@@ -144,6 +144,13 @@ impl STerm {
         let press_origin = ui.input(|i| i.pointer.press_origin());
         let snap_px = |p: Pos2| pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
         let mut copy_text = None;
+        let mut open_link: Option<crate::links::LinkTarget> = None;
+        let mut link_hint: Option<(Rect, String)> = None;
+        let modal = self.modal_open();
+        let ctrl_held = ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt);
+        if !ctrl_held || modal {
+            self.hover_link = None;
+        }
 
         for &(id, target, r) in &shown {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
@@ -162,8 +169,33 @@ impl STerm {
 
             // ---- mouse
             let resp = ui.interact(r, Id::new(("s-term-pane", id)), CLICK_DRAG);
+            let mut hovered_link: Option<crate::links::LinkMatch> = None;
+            if ctrl_held && !modal && pane.press.is_none_or(|p| matches!(p, Press::Link)) {
+                if let Some(pos) = resp.hover_pos().or(resp.interact_pointer_pos()).filter(|p| body.contains(*p)) {
+                    let term = pane.term.lock();
+                    let offset = term.grid().display_offset();
+                    let (pt, _) = grid_point(pos, origin, cell, size, offset);
+                    let cached = self.hover_link.as_ref().filter(|(pid, cpt, _)| *pid == id && *cpt == pt);
+                    hovered_link = match cached {
+                        Some((_, _, m)) => m.clone(),
+                        None => {
+                            let cwd = pane.cwd();
+                            let found = crate::links::link_at(&term, pt, cwd.as_deref());
+                            self.hover_link = Some((id, pt, found.clone()));
+                            found
+                        }
+                    };
+                }
+            }
             if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::Text);
+                ctx.set_cursor_icon(if hovered_link.is_some() { CursorIcon::PointingHand } else { CursorIcon::Text });
+            }
+            if let Some(l) = &hovered_link {
+                let verb = match l.target {
+                    crate::links::LinkTarget::Url(_) => "Open",
+                    crate::links::LinkTarget::File { .. } => "View",
+                };
+                link_hint = Some((body, format!("{verb} {}", l.display)));
             }
             if resp.clicked() || resp.drag_started() {
                 new_focus = Some(id);
@@ -186,7 +218,9 @@ impl STerm {
                 if down && pane.press.is_none() {
                     let pos = press_origin.or(resp.interact_pointer_pos()).unwrap_or(origin);
                     // Presses on the header only focus the pane.
-                    pane.press = Some(if app_mouse && !mods.shift && body.contains(pos) {
+                    pane.press = Some(if ctrl_held && hovered_link.is_some() && ui.input(|i| i.pointer.primary_down()) && body.contains(pos) {
+                        Press::Link
+                    } else if app_mouse && !mods.shift && body.contains(pos) {
                         let button = ui.input(|i| if i.pointer.primary_down() { 0 } else if i.pointer.middle_down() { 1 } else { 2 });
                         let (col, row) = cell_at(pos, origin, cell, size);
                         out.extend(input::mouse_report(button | input::mouse_mods(mods), col, row, sgr, true));
@@ -200,6 +234,11 @@ impl STerm {
                 }
                 let press = pane.press;
                 match press {
+                    Some(Press::Link) => {
+                        if !down && resp.clicked() {
+                            open_link = hovered_link.as_ref().map(|l| l.target.clone());
+                        }
+                    }
                     Some(Press::App { button }) => {
                         // Moves and the release are reported at the nearest cell, even off the pane's edge.
                         let pos = resp.interact_pointer_pos().or(ctx.pointer_latest_pos()).unwrap_or(origin);
@@ -378,8 +417,19 @@ impl STerm {
             let term = pane.term.lock();
             let offset = term.grid().display_offset();
             if header_h > 0.0 {
+                let mut right_x = header.max.x - 12.0;
                 if offset > 0 {
-                    painter.with_clip_rect(header).text(pos2(header.max.x - 12.0, header.center().y), Align2::RIGHT_CENTER, format!("↑{offset}"), FontId::monospace(11.0), theme.muted);
+                    let rr = painter.with_clip_rect(header).text(pos2(right_x, header.center().y), Align2::RIGHT_CENTER, format!("↑{offset}"), FontId::monospace(11.0), theme.muted);
+                    right_x = rr.min.x - 10.0;
+                }
+                if !focused {
+                    if let Some(att) = &pane.attention {
+                        let dot_col = match att {
+                            crate::pane::Attention::Bell => theme.accent,
+                            crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => crate::theme::c32(theme.palette[2]),
+                        };
+                        painter.circle_filled(pos2(right_x - 4.0, header.center().y), 4.0, dot_col);
+                    }
                 }
             } else if offset > 0 {
                 // Scrolled-back badge when there is no header.
@@ -391,7 +441,22 @@ impl STerm {
             }
 
             let tp = painter.with_clip_rect(body.shrink(1.0));
-            let frame = render::Frame { painter: &tp, origin, theme, cell, focused, faux_bold: self.faux_bold, cursor_k, cursor_tail_k, cursor_shape, time, blink };
+            let search_hi = self.search.highlight_for(id);
+            let frame = render::Frame {
+                painter: &tp,
+                origin,
+                theme,
+                cell,
+                focused,
+                faux_bold: self.faux_bold,
+                cursor_k,
+                cursor_tail_k,
+                cursor_shape,
+                time,
+                blink,
+                search: search_hi,
+                link: hovered_link.as_ref(),
+            };
             next_frame = next_frame.min(render::paint_terminal(&frame, &term, &mut self.glyphs, &mut pane.cursor_anim));
             drop(term);
 
@@ -471,6 +536,27 @@ impl STerm {
         }
         if let Some(s) = copy_text {
             ctx.output_mut(|o| o.copied_text = s);
+        }
+        if let Some((body, label)) = link_hint {
+            let lp = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("s-term-link-hint")));
+            let g = lp.layout_no_wrap(label, FontId::monospace(11.5), theme.text);
+            let br = Rect::from_min_size(pos2(body.min.x + 10.0, body.max.y - g.size().y - 16.0), g.size() + vec2(16.0, 8.0));
+            lp.rect_filled(br, 7.0, theme.elevated.gamma_multiply(0.96));
+            lp.rect_stroke(br.shrink(0.5), 7.0, Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.55)));
+            lp.galley(br.min + vec2(8.0, 4.0), g, theme.text);
+        }
+        if let Some(target) = open_link {
+            match target {
+                crate::links::LinkTarget::Url(url) => {
+                    match std::process::Command::new("xdg-open").arg(&url).spawn() {
+                        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+                        Err(e) => eprintln!("s-term: xdg-open {url}: {e}"),
+                    }
+                }
+                crate::links::LinkTarget::File { path, line, .. } => {
+                    self.sidebar.open_preview_at(path, line);
+                }
+            }
         }
 
         // ---- dividers (drag to resize)

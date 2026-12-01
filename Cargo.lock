@@ -2952,11 +2952,15 @@ dependencies = [
  "egui_commonmark",
  "image",
  "libc",
+ "raw-window-handle",
  "rusqlite",
  "s-style",
  "serde",
  "serde_json",
  "ureq",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

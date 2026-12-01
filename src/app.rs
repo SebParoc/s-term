@@ -15,6 +15,7 @@ mod history;
 mod launch;
 mod palette;
 mod panes;
+mod search;
 mod settings;
 mod setup;
 
@@ -47,6 +48,17 @@ struct Tab {
     focus: PaneId,
     zoomed: Option<PaneId>,
     broadcast: bool,
+}
+
+/// In-app glass notification toast (shown for 5 s with smooth fade-in / fade-out).
+struct Toast {
+    pane: PaneId,
+    att: crate::pane::Attention,
+    summary: String,
+    body: String,
+    age: f32,
+    /// Seconds left before fade-out begins (pauses while hovered).
+    remaining: f32,
 }
 
 pub struct STerm {
@@ -113,6 +125,17 @@ pub struct STerm {
     peers: crate::peers::Peers,
     /// A V press or a Paste event arrived since the last V release (see `handle_keyboard`).
     v_seen: bool,
+    /// Floating scrollback search bar (Ctrl+Shift+F).
+    search: search::Search,
+    /// Cached Ctrl+hover link detection for `(pane_id, grid_point)` so we don't stat every frame.
+    hover_link: Option<(PaneId, alacritty_terminal::index::Point, Option<crate::links::LinkMatch>)>,
+    /// Pane ids requested by clicking a desktop notification.
+    notify_tx: Sender<PaneId>,
+    notify_rx: Receiver<PaneId>,
+    /// Wayland `xdg_activation_v1` handle so clicking a notification raises a hidden/unfocused window.
+    activator: Option<crate::notify::WaylandActivator>,
+    /// Floating in-app notification toasts (bottom-right, 5 s + smooth fade).
+    toasts: Vec<Toast>,
 }
 
 impl STerm {
@@ -129,6 +152,8 @@ impl STerm {
         let font = fonts::install(&ctx, &config.font_family, &fallbacks);
 
         let (tx, rx) = channel();
+        let (notify_tx, notify_rx) = channel();
+        let activator = crate::notify::WaylandActivator::from_creation(cc);
         let mut app = Self {
             ctx: ctx.clone(),
             theme,
@@ -179,6 +204,12 @@ impl STerm {
             launch_checked: None,
             hist: Default::default(),
             v_seen: false,
+            search: Default::default(),
+            hover_link: None,
+            notify_tx,
+            notify_rx,
+            activator,
+            toasts: Vec::new(),
         };
         if app.config.zoom_ui {
             ctx.set_zoom_factor(app.config.ui_scale);
@@ -282,10 +313,10 @@ impl STerm {
         self.sidebar.agents = list;
     }
 
-    /// Another window's AI view asked to see one of this window's panes: show it and raise the
-    /// window (the compositor may only flag it as wanting attention instead).
+    /// Another window's AI view (or a clicked desktop notification) asked to see one of this
+    /// window's panes: show it and raise the window.
     fn peer_requests(&mut self, ctx: &egui::Context) {
-        while let Some(pane) = self.peers.focus_request() {
+        while let Some(pane) = self.peers.focus_request().or_else(|| self.notify_rx.try_recv().ok()) {
             if self.focus_pane(pane) {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -528,6 +559,7 @@ impl STerm {
             Action::ToggleSidebar => self.sidebar.toggle(),
             Action::ReopenClosed => self.reopen_last(),
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
+            Action::Find => self.open_search(),
             Action::OpenPalette => self.palette.toggle(),
             Action::OpenSettings => self.settings_open = !self.settings_open,
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -576,6 +608,123 @@ impl STerm {
         }
     }
 
+    /// Floating glass notification toasts (bottom-right of the terminal area): stay 5 s (paused on
+    /// hover) with smooth slide/fade in and fade out. Click one to jump straight to that pane.
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
+        if self.toasts.is_empty() {
+            return;
+        }
+        let win_focused = ctx.input(|i| i.focused);
+        let active_pane = self.tab().map(|t| t.focus);
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        let anim = self.config.animations;
+        let theme = self.theme.clone();
+        let area = self.central;
+        if !area.is_positive() {
+            return;
+        }
+
+        // Drop toasts whose pane was closed or just became focused.
+        self.toasts.retain(|t| self.panes.contains_key(&t.pane) && !(win_focused && active_pane == Some(t.pane)));
+        if self.toasts.is_empty() {
+            return;
+        }
+
+        const FADE_IN: f32 = 0.20;
+        const FADE_OUT: f32 = 0.50;
+        const HOLD: f32 = 5.0;
+        let w = 296.0_f32.min((area.width() - 28.0).max(180.0));
+        let h = 58.0;
+        let gap = 8.0;
+        let mut y_bottom = area.max.y - 16.0;
+        let mut jump = None;
+        let mut dismiss = None;
+
+        for idx in (0..self.toasts.len()).rev() {
+            let t = &mut self.toasts[idx];
+            t.age += dt;
+            let in_t = if anim { (t.age / FADE_IN).clamp(0.0, 1.0) } else { 1.0 };
+            let ease_in = 1.0 - (1.0 - in_t).powi(3);
+            let out_a = if t.remaining >= 0.0 { 1.0 } else if anim { (1.0 + t.remaining / FADE_OUT).clamp(0.0, 1.0) } else { 0.0 };
+            let alpha = ease_in * out_a;
+            let slide_y = if anim { (1.0 - ease_in) * 10.0 } else { 0.0 };
+
+            let rect = Rect::from_min_size(egui::pos2(area.max.x - w - 16.0, y_bottom - h + slide_y), vec2(w, h));
+            y_bottom -= h + gap;
+
+            let dot_col = match &t.att {
+                crate::pane::Attention::Bell => theme.accent,
+                crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => crate::theme::c32(theme.palette[2]),
+            };
+            let pane_id = t.pane;
+            let summary = t.summary.clone();
+            let body = t.body.clone();
+            let progress = (t.remaining / HOLD).clamp(0.0, 1.0);
+            let mut hovered = false;
+
+            egui::Area::new(egui::Id::new(("s-term-toast", pane_id, idx)))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(rect.min)
+                .show(ctx, |ui| {
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, h), CLICK);
+                    let xr = Rect::from_center_size(egui::pos2(r.max.x - 16.0, r.min.y + 16.0), vec2(20.0, 20.0));
+                    let xresp = ui.interact(xr, egui::Id::new(("s-term-toast-x", pane_id, idx)), CLICK);
+                    hovered = resp.hovered() || xresp.hovered();
+                    if hovered {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let p = ui.painter();
+                    let fill = crate::theme::lerp_color(theme.panel, theme.header_focused, if hovered { 0.35 } else { 0.0 }).gamma_multiply(0.95 * alpha);
+                    crate::glass::paint(p, r, 12.0, fill, &theme, crate::glass::Lift::High);
+                    p.rect_stroke(r.shrink(0.5), 12.0, egui::Stroke::new(1.0_f32, crate::theme::lerp_color(theme.border, dot_col, if hovered { 0.65 } else { 0.28 }).gamma_multiply(alpha)));
+
+                    // Status dot
+                    let dc = egui::pos2(r.min.x + 18.0, r.center().y - 1.0);
+                    p.circle_filled(dc, 7.0, dot_col.gamma_multiply(0.18 * alpha));
+                    p.circle_filled(dc, 3.8, dot_col.gamma_multiply(alpha));
+
+                    // Summary + subtitle
+                    let text_clip = p.with_clip_rect(Rect::from_min_max(egui::pos2(r.min.x + 32.0, r.min.y), egui::pos2(r.max.x - 28.0, r.max.y)));
+                    text_clip.text(egui::pos2(r.min.x + 34.0, r.min.y + 19.0), egui::Align2::LEFT_CENTER, &summary, FontId::proportional(13.0), theme.text.gamma_multiply(alpha));
+                    let sub = if body.is_empty() { "Click to open pane".into() } else { format!("{body}  ·  Click to open") };
+                    text_clip.text(egui::pos2(r.min.x + 34.0, r.min.y + 38.0), egui::Align2::LEFT_CENTER, sub, FontId::proportional(11.0), theme.muted.gamma_multiply(alpha));
+
+                    // Dismiss button
+                    let xc = if xresp.hovered() { theme.text } else { theme.muted.gamma_multiply(0.65) };
+                    crate::icons::draw(p, crate::icons::Icon::Close, crate::icons::center_rect(xr.center(), 10.0), xc.gamma_multiply(alpha));
+
+                    // Subtle bottom countdown bar
+                    if progress > 0.0 {
+                        let bar_w = (r.width() - 24.0) * progress;
+                        let br = Rect::from_min_size(egui::pos2(r.min.x + 12.0, r.max.y - 3.0), vec2(bar_w, 2.0));
+                        p.rect_filled(br, 1.0, dot_col.gamma_multiply(0.55 * alpha));
+                    }
+
+                    if xresp.clicked() {
+                        dismiss = Some(idx);
+                    } else if resp.clicked() {
+                        jump = Some(pane_id);
+                    }
+                });
+
+            if !hovered {
+                self.toasts[idx].remaining -= dt;
+            }
+        }
+
+        if let Some(i) = dismiss {
+            self.toasts.remove(i);
+        }
+        if let Some(pane) = jump {
+            self.focus_pane(pane);
+            self.toasts.retain(|t| t.pane != pane);
+        }
+        self.toasts.retain(|t| t.remaining > -FADE_OUT);
+        if !self.toasts.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Small pill showing the zoom level, fading out.
     fn zoom_hud(&mut self, ctx: &egui::Context) {
         let Some((label, at)) = &self.zoom_hud else { return };
@@ -617,8 +766,8 @@ impl STerm {
                 _ => {}
             }
         }
-        // So does a text field in the side panel (it reports this from the last frame).
-        if self.modal_open() || self.sidebar.typing() {
+        // So does a text field in the side panel or search bar (they report this from the last frame).
+        if self.modal_open() || self.sidebar.typing() || self.search.typing {
             // Overlays own the keyboard: Esc closes the top one, nothing reaches the shell.
             for ev in events {
                 if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
@@ -631,13 +780,16 @@ impl STerm {
                             self.palette.open = false;
                             self.settings_open = !self.settings_open;
                         }
+                        Some(Action::Find) if self.search.typing => self.open_search(),
                         _ if key == Key::Escape => {
                             if self.palette.open {
                                 self.palette.open = false;
                             } else if self.sidebar.viewer_active() {
                                 self.sidebar.close_viewer();
-                            } else {
+                            } else if self.settings_open {
                                 self.settings_open = false;
+                            } else if self.search.open {
+                                self.search.close();
                             }
                         }
                         _ => {}
@@ -653,6 +805,10 @@ impl STerm {
         for ev in events {
             match ev {
                 egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                    if key == Key::Escape && self.search.open {
+                        self.search.close();
+                        continue;
+                    }
                     if let Some(a) = input::action_for(key, modifiers) {
                         self.do_action(a, ctx);
                         continue;
@@ -701,6 +857,7 @@ impl STerm {
 
     fn process_term_events(&mut self, ctx: &egui::Context) {
         let mut dead = Vec::new();
+        let mut bells = Vec::new();
         while let Ok((id, ev)) = self.rx.try_recv() {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
             match ev {
@@ -719,12 +876,88 @@ impl STerm {
                     let s = fmt(pane.window_size());
                     pane.write(s.into_bytes());
                 }
+                TermEvent::Wakeup => {
+                    pane.note_output();
+                    if self.search.open && self.search.pane == Some(id) {
+                        self.search.dirty = true;
+                    }
+                }
+                TermEvent::Bell => bells.push(id),
                 TermEvent::ChildExit(_) | TermEvent::Exit => dead.push(id),
                 _ => {}
             }
         }
+        for id in bells {
+            self.note_attention(ctx, id, crate::pane::Attention::Bell);
+        }
         for id in dead {
             self.close_pane(id);
+        }
+    }
+
+    /// Records an attention event (bell, finished command, agent ready) on `id` if the user isn't
+    /// actively looking at it, and sends a desktop notification when it's in another tab or the
+    /// window is unfocused.
+    fn note_attention(&mut self, ctx: &egui::Context, id: PaneId, att: crate::pane::Attention) {
+        let win_focused = ctx.input(|i| i.focused);
+        let is_active_pane = self.tab().is_some_and(|t| t.focus == id);
+        let is_active_tab = self.tab().is_some_and(|t| t.root.contains(id));
+        if win_focused && is_active_pane {
+            return;
+        }
+        let Some(pane) = self.panes.get_mut(&id) else { return };
+        let title = chrome::tab_title(&pane.title).to_string();
+        if !is_active_pane || !win_focused {
+            pane.attention = Some(att.clone());
+        }
+        if (!win_focused || !is_active_tab) && self.config.desktop_notifications && self.devshot.is_none() {
+            let cooldown = Duration::from_secs(5);
+            if pane.last_notified.is_none_or(|t| t.elapsed() >= cooldown) {
+                pane.last_notified = Some(Instant::now());
+                let summary = match &att {
+                    crate::pane::Attention::Bell => format!("Bell in {title}"),
+                    crate::pane::Attention::Done(prog) => format!("{prog} finished"),
+                    crate::pane::Attention::Agent(msg) => msg.clone(),
+                };
+                let body = match &att {
+                    crate::pane::Attention::Bell => "A terminal pane is asking for attention.".into(),
+                    crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => title,
+                };
+                let sound = self.config.notification_sound.then_some(match &att {
+                    crate::pane::Attention::Bell => crate::notify::Sound::Bell,
+                    crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => crate::notify::Sound::Tone(self.config.notification_tone),
+                });
+                if win_focused {
+                    // Inside S-term (background tab): show a 5 s fading glass toast + play the sound.
+                    if let Some(s) = sound {
+                        crate::notify::play_sound(s);
+                    }
+                    self.toasts.retain(|t| t.pane != id);
+                    self.toasts.push(Toast { pane: id, att, summary, body, age: 0.0, remaining: 5.0 });
+                    if self.toasts.len() > 3 {
+                        self.toasts.remove(0);
+                    }
+                } else {
+                    // Window unfocused/hidden: send a clickable OS desktop notification + sound.
+                    crate::notify::send(ctx.clone(), id, summary, body, sound, self.notify_tx.clone(), self.activator.clone());
+                }
+            }
+        }
+    }
+
+    /// Polls every pane for completed long-running commands or AI agent turns.
+    fn poll_pane_activity(&mut self, ctx: &egui::Context) {
+        let ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        let mut events = Vec::new();
+        for id in ids {
+            if let Some(p) = self.panes.get_mut(&id) {
+                if let Some(att) = p.poll_activity() {
+                    events.push((id, att));
+                }
+            }
+        }
+        for (id, att) in events {
+            self.note_attention(ctx, id, att);
         }
     }
 
@@ -869,7 +1102,16 @@ impl eframe::App for STerm {
             if !self.devshot.as_ref().is_some_and(|d| d.has("agents")) {
                 self.track_agents();
             }
+            self.poll_pane_activity(ctx);
         }
+        if ctx.input(|i| i.focused) {
+            if let Some(id) = self.tab().map(|t| t.focus) {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.attention = None;
+                }
+            }
+        }
+        self.search_tick();
 
         self.frame_resize(ctx);
         let scene = ctx.layer_painter(egui::LayerId::background());
@@ -890,6 +1132,7 @@ impl eframe::App for STerm {
             .frame(egui::Frame::none())
             .show(ctx, |ui| self.panes_ui(ui));
 
+        self.search_bar_ui(ctx);
         let actions = self.sidebar.show_viewer(ctx, &self.theme, self.central);
         self.run_sidebar_actions(ctx, actions);
         self.os_file_drops(ctx);
@@ -910,6 +1153,7 @@ impl eframe::App for STerm {
         if self.setup.is_some() {
             self.setup_ui(ctx);
         }
+        self.toasts_ui(ctx);
         self.zoom_hud(ctx);
         self.window_border(ctx);
         self.update_title(ctx);

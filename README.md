@@ -85,6 +85,10 @@ S-term is in your app menu, ready to pin to your dock. It uses `git` for Source 
 in other apps. `install.sh --uninstall` removes it again. Your settings and History stay in `~/.config/s-term` and
 `~/.local/share/s-term` until you delete those folders.
 
+In GNOME Files (Nautilus), right-click a folder, or the background of one, and pick **Open in S-term** for a new window
+there. Files only loads such entries through `nautilus-python`, so install that once (`sudo dnf install nautilus-python`
+or `sudo apt install python3-nautilus`) and restart Files with `nautilus -q`.
+
 The first time S-term starts, a short setup asks which AI coding tools you use and which provider the assistant
 should talk to. Both are optional, and you can change them later in Settings.
 
@@ -118,6 +122,17 @@ should talk to. Both are optional, and you can change them later in Settings.
 - **Copy and paste:** `Ctrl+Shift+C` and `Ctrl+Shift+V`. Plain `Ctrl+C` interrupts as usual, and plain `Ctrl+V` goes
   to the program, so Claude Code can paste an image from the clipboard. Turn on Settings → Terminal → *Copy on
   select* to copy as soon as you select.
+- **Find in scrollback:** `Ctrl+Shift+F` opens a floating search bar on the focused pane (prefilled from your
+  selection if you have one). Matches highlight across wrapped lines; press `Enter` / `Shift+Enter` to step through
+  them, toggle `Aa` for case sensitivity, and press `Esc` to close.
+- **Clickable URLs and file paths:** hold `Ctrl` and hover a URL, OSC 8 hyperlink, or local file path (such as
+  `src/app.rs:42` in compiler or agent output) to underline it, then `Ctrl+Click` to open URLs in your browser or open
+  local files right inside S-term's built-in file viewer scrolled to that line.
+- **Background attention & notifications:** when a bell rings, an AI agent (Claude Code, Antigravity or Codex) finishes
+  a turn, or a long-running command finishes in an inactive tab or split, a glowing badge appears on that tab/header
+  until you look at it. It also sends a clickable desktop notification with a selectable sound (Deep bubble, Steam,
+  Blip, Micro triad, Flourish, or Rhodes) when the event happens in a background tab or while S-term isn't focused —
+  click the notification to jump straight to that pane (Settings → Terminal → *Notifications*).
 - `Shift+Enter` types a newline without submitting, in Claude Code and tools like it.
 
 Each pane can have a title bar showing what runs in it, with the icon of Claude Code, Codex or Antigravity when one of
@@ -300,7 +315,7 @@ Open Settings with `Ctrl+,` or the gear at the bottom of the rail. Changes apply
 | Section | What's in it |
 |---|---|
 | Appearance | Theme (Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, dimming inactive panes, the status bar, the system title bar, minimize and maximize buttons |
-| Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, remembering closed tabs, reopening the last session at startup |
+| Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, remembering closed tabs, reopening the last session at startup, desktop notifications |
 | Explorer | Extra folders, hidden files, git-ignored files, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |
 | AI tools | Which tools to track, what the activity heatmap measures, the Claude Code status-line hook |
@@ -345,6 +360,8 @@ Settings → Terminal → *Before the ❯* adds the folder (`~/s-term ❯`), or 
 | `Ctrl+Shift+B` | Show or hide the side panel |
 | `Ctrl+Shift+H` | Show or hide History |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
+| `Ctrl+Shift+F` | Find in scrollback (`Enter` / `Shift+Enter` for next / previous match) |
+| `Ctrl+Click` | Open URL in browser, or open local file path (`path:line`) in S-term's viewer |
 | `Shift+PageUp/PageDown/Home/End` | Scroll back |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl` + wheel | Zoom in / out / reset (terminal text, or the whole interface: Settings → Appearance) |
 | `Shift+Enter` or `Alt+Enter` | Newline without submitting (sends `ESC CR`, which Claude Code understands) |
@@ -426,7 +443,8 @@ glibc as new as yours.
 | `src/main.rs` | Entry point, and the `statusline` and `usage` subcommands |
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/chrome.rs` | Title bar, activity rail, status bar and window resizing |
-| `src/app/panes.rs` | Pane layout animation, mouse handling and painting |
+| `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
+| `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`) |
 | `src/app/palette.rs` | Command palette and the Ask S-term popup |
 | `src/app/ask.rs` | The conversation view, and the assistant's tools (reading panes, running commands, approvals) |
 | `src/app/launch.rs` | Runs launchers: opens their pane, types the commands at the prompt, tracks what they're doing |
@@ -438,6 +456,9 @@ glibc as new as yours.
 | `src/pane.rs` | One shell session (PTY and emulator state), and reading its folder and program from `/proc` |
 | `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows |
 | `src/layout.rs` | The split tree |
+| `src/search.rs` | Scrollback search across wrapped lines |
+| `src/links.rs` | URL, OSC 8 hyperlink, and local file path (`path:line`) detection |
+| `src/notify.rs` | Click-to-focus desktop notifications and synthesized notification chimes |
 | `src/render.rs` | Grid painting |
 | `src/input.rs` | Keybindings, and keys to escape sequences |
 | `src/sidebar.rs` | Side panel: git and files on a background thread, Explorer, Source control, and the diff/file viewer |
@@ -453,11 +474,10 @@ glibc as new as yours.
 | `scripts/install.sh` | Installs from a clone (builds it) or from a release tarball, and `--uninstall` |
 | `scripts/package.sh` | Builds the release tarball |
 | `scripts/s-term-prompt.sh` | The bash prompt for S-term |
+| `scripts/s_term_nautilus.py` | *Open in S-term* in the right-click menu of GNOME Files |
 
 ## Roadmap
 
-- Search in scrollback
-- Clickable URLs
 - Italic font faces
 - Scrollback in reopened tabs (History brings back folders, splits and agent conversations, not the output)
 - A drop-down (quake-style) mode

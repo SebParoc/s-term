@@ -3,7 +3,7 @@
 # and from an extracted release tarball (copies the prebuilt binary, no Rust needed).
 #
 #   install.sh               install, or update: run it again after `git pull` or a new download
-#   install.sh --uninstall   remove the app menu entry, icon, s-term command and prompt script
+#   install.sh --uninstall   remove the app menu entry, right-click entry, icon, s-term command and prompt script
 #
 # From a clone, ~/.local/bin/s-term links to target/release/s-term, so keep the checkout where it
 # is, and every later `cargo build --release` updates the installed app.
@@ -22,6 +22,8 @@ SIZES="16 24 32 48 64 128 256 512"
 # The prompt script goes in ~/.bashrc.d when it exists (Fedora sources it), otherwise next to S-term's data.
 PROMPT_RC="$HOME/.bashrc.d/s-term-prompt.sh"
 PROMPT_DATA="$DATA_HOME/s-term/s-term-prompt.sh"
+# "Open in S-term" in the right-click menu of Files (Nautilus).
+NAUTILUS_EXT="$DATA_HOME/nautilus-python/extensions/s_term_nautilus.py"
 
 say() { printf '\033[1;35m==>\033[0m %s\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
@@ -35,7 +37,7 @@ refresh_caches() {
 
 uninstall() {
   say "Removing S-term"
-  rm -f "$BIN_DIR/s-term" "$APPS_DIR/s-term.desktop" "$ICONS_DIR/scalable/apps/s-term.svg" "$PROMPT_RC" "$PROMPT_DATA"
+  rm -f "$BIN_DIR/s-term" "$APPS_DIR/s-term.desktop" "$ICONS_DIR/scalable/apps/s-term.svg" "$PROMPT_RC" "$PROMPT_DATA" "$NAUTILUS_EXT"
   for n in $SIZES; do
     rm -f "$ICONS_DIR/${n}x${n}/apps/s-term.png"
   done
@@ -115,6 +117,18 @@ else
   if ! grep -qs "s-term-prompt.sh" "$HOME/.bashrc"; then
     say "For the S-term prompt, add this line to ~/.bashrc:"
     note "source \"$PROMPT_DATA\""
+  fi
+fi
+
+# The right-click entry. Files loads it through nautilus-python, which needs root to install, so only point at it.
+if command -v nautilus >/dev/null; then
+  install -Dm644 scripts/s_term_nautilus.py "$NAUTILUS_EXT"
+  if compgen -G "/usr/lib*/nautilus/extensions-*/libnautilus-python.so" >/dev/null || compgen -G "/usr/lib/*/nautilus/extensions-*/libnautilus-python.so" >/dev/null; then
+    say "Added \"Open in S-term\" to the right-click menu of Files (restart Files to see it: nautilus -q)"
+  else
+    say "For \"Open in S-term\" in the right-click menu of Files, install nautilus-python and restart Files:"
+    note "sudo dnf install nautilus-python   (Debian and Ubuntu: sudo apt install python3-nautilus)"
+    note "nautilus -q"
   fi
 fi
 

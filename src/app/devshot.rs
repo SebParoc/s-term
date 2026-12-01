@@ -178,6 +178,34 @@ impl STerm {
                     "splitdown" => self.do_action(Action::SplitStacked, ctx),
                     "tab" => self.do_action(Action::NewTab, ctx),
                     "zoom" => self.do_action(Action::FontBigger, ctx),
+                    s if s.starts_with("search=") => {
+                        self.open_search();
+                        self.search.query = s[7..].to_string();
+                        self.search_refresh(true);
+                    }
+                    "attention" => {
+                        // Mark an inactive tab's pane (or a split pane) as having finished work.
+                        let target = self
+                            .tabs
+                            .iter()
+                            .enumerate()
+                            .find(|(i, _)| *i != self.active)
+                            .map(|(_, t)| t.focus)
+                            .or_else(|| self.panes.keys().copied().find(|id| self.tab().is_none_or(|t| t.focus != *id)));
+                        if let Some(id) = target {
+                            if let Some(p) = self.panes.get_mut(&id) {
+                                p.attention = Some(crate::pane::Attention::Done("cargo".into()));
+                            }
+                            self.toasts.push(super::Toast {
+                                pane: id,
+                                att: crate::pane::Attention::Agent("Antigravity is ready".into()),
+                                summary: "Antigravity is ready".into(),
+                                body: "~/s-term".into(),
+                                age: 1.0,
+                                remaining: 3.6,
+                            });
+                        }
+                    }
                     s if s.starts_with("view=") => self.sidebar.open_preview(PathBuf::from(&s[5..])),
                     s if s.starts_with("folder=") => crate::sidebar::Sidebar::add_folder(&mut self.config, PathBuf::from(&s[7..])),
                     s if s.starts_with("theme=") => self.config.theme = s[6..].to_string(),

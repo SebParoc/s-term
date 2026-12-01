@@ -54,7 +54,37 @@ pub enum Press {
     /// S-term's own selection, anchored in grid lines where the button went down so scrolling can't move it.
     /// `started` once a drag or the wheel has made the selection.
     Select { anchor: alacritty_terminal::index::Point, side: alacritty_terminal::index::Side, started: bool },
+    /// Ctrl+click on a URL or local file path (handled on release without selecting text).
+    Link,
 }
+
+/// Why an inactive pane or tab is asking for the user's attention.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Attention {
+    /// Terminal bell (`\x07`) rang.
+    Bell,
+    /// A long-running command finished and returned to the shell prompt.
+    Done(String),
+    /// An AI coding agent finished working and is ready for input.
+    Agent(String),
+}
+
+impl Attention {
+    pub fn label(&self) -> String {
+        match self {
+            Attention::Bell => "Bell".into(),
+            Attention::Done(prog) => format!("{prog} finished"),
+            Attention::Agent(msg) => msg.clone(),
+        }
+    }
+}
+
+/// Minimum seconds a foreground program must run before its completion raises an attention badge.
+const LONG_CMD_SECS: u64 = 5;
+/// Minimum milliseconds an AI agent spinner must run before returning to idle raises an attention badge.
+const AGENT_WORK_MS: u64 = 1500;
+/// Milliseconds of PTY quiet after output before an `agy`/`codex` turn counts as finished.
+const AGENT_QUIET_MS: u64 = 1800;
 
 fn window_size(size: GridSize, cell: egui::Vec2) -> WindowSize {
     WindowSize {
@@ -83,6 +113,19 @@ pub struct Pane {
     pub cursor_anim: crate::render::CursorAnim,
     /// `ai_tool`'s last answer and when it was read.
     ai: Cell<(Option<std::time::Instant>, Option<&'static str>)>,
+    /// Unseen attention event (bell, finished command, agent ready); cleared when the pane is focused.
+    pub attention: Option<Attention>,
+    /// Foreground program tracking for "command finished" detection: (name, is_shell, busy_since).
+    last_fg: Option<(String, bool)>,
+    busy_since: Option<std::time::Instant>,
+    /// Claude Code spinner tracking: when the current working turn started.
+    agent_working_since: Option<std::time::Instant>,
+    /// Recent PTY output burst tracking (for `agy` / `codex` turn completion).
+    out_burst_start: Option<std::time::Instant>,
+    out_last: Option<std::time::Instant>,
+    out_events: u32,
+    /// Last time a desktop notification was sent for this pane (rate limit).
+    pub last_notified: Option<std::time::Instant>,
 }
 
 impl Pane {
@@ -134,6 +177,14 @@ impl Pane {
             mouse_cell: None,
             cursor_anim: Default::default(),
             ai: Cell::new((None, None)),
+            attention: None,
+            last_fg: None,
+            busy_since: None,
+            agent_working_since: None,
+            out_burst_start: None,
+            out_last: None,
+            out_events: 0,
+            last_notified: None,
         })
     }
 
@@ -187,6 +238,82 @@ impl Pane {
         let tool = self.foreground_pgid().and_then(ai_tool_of);
         self.ai.set((Some(std::time::Instant::now()), tool));
         tool
+    }
+
+    /// Records PTY output (`TermEvent::Wakeup`) for agent turn-completion detection.
+    pub fn note_output(&mut self) {
+        let now = std::time::Instant::now();
+        let fresh = self.out_last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(AGENT_QUIET_MS + 500));
+        if fresh {
+            self.out_burst_start = Some(now);
+            self.out_events = 1;
+        } else {
+            self.out_events = self.out_events.saturating_add(1);
+        }
+        self.out_last = Some(now);
+    }
+
+    /// Checks whether a long-running command or AI agent turn just finished in this pane.
+    /// Called every ~500 ms on every open pane.
+    pub fn poll_activity(&mut self) -> Option<Attention> {
+        let mut out = None;
+        let (fg_name, is_shell) = self.foreground();
+        let now = std::time::Instant::now();
+        if let Some((prev_name, prev_shell)) = &self.last_fg {
+            if !*prev_shell && is_shell {
+                if self.busy_since.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(LONG_CMD_SECS)) {
+                    let name = if prev_name.is_empty() { "Command".into() } else { prev_name.clone() };
+                    out = Some(Attention::Done(name));
+                }
+                self.busy_since = None;
+            } else if *prev_shell && !is_shell {
+                self.busy_since = Some(now);
+            } else if !is_shell && prev_name != &fg_name {
+                // Switched foreground process without returning to the shell; keep running timer.
+                self.busy_since.get_or_insert(now);
+            }
+        } else if !is_shell {
+            self.busy_since = Some(now);
+        }
+        self.last_fg = Some((fg_name, is_shell));
+
+        match self.ai_tool() {
+            // Claude Code prefixes its title with a Braille spinner while working and "✳ " when ready.
+            Some("claude") => {
+                let first = self.title.chars().next();
+                let spinning = first.is_some_and(|c| ('\u{2800}'..='\u{28FF}').contains(&c));
+                if spinning {
+                    self.agent_working_since.get_or_insert(now);
+                } else if let Some(since) = self.agent_working_since.take() {
+                    if first == Some('✳') && since.elapsed() >= std::time::Duration::from_millis(AGENT_WORK_MS) {
+                        out = Some(Attention::Agent("Claude Code is ready".into()));
+                    }
+                }
+            }
+            // Antigravity (`agy`) and Codex don't swap a title spinner, so detect an active output
+            // burst followed by quiet at their prompt.
+            Some(tool @ ("agy" | "codex")) => {
+                self.agent_working_since = None;
+                if let (Some(start), Some(last)) = (self.out_burst_start, self.out_last) {
+                    if last.elapsed() >= std::time::Duration::from_millis(AGENT_QUIET_MS) {
+                        self.out_burst_start = None;
+                        self.out_last = None;
+                        let evs = std::mem::take(&mut self.out_events);
+                        if evs >= 3 || last.saturating_duration_since(start) >= std::time::Duration::from_millis(800) {
+                            let name = if tool == "agy" { "Antigravity" } else { "Codex" };
+                            out = Some(Attention::Agent(format!("{name} is ready")));
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.agent_working_since = None;
+                self.out_burst_start = None;
+                self.out_last = None;
+                self.out_events = 0;
+            }
+        }
+        out
     }
 
     /// The process group in the foreground of the terminal when it isn't the shell's own: the

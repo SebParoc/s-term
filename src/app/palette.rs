@@ -147,6 +147,8 @@ enum Cmd {
     AddFolder,
     CyclePrompt,
     ToggleHidden,
+    ToggleNotifications,
+    ToggleNotificationSound,
     /// Run a Launchpad launcher (by id).
     Launch(u64),
     NewLauncher,
@@ -207,6 +209,7 @@ fn entries(app: &STerm) -> Vec<Entry> {
         e("Focus pane right", "Terminal", "Alt+→", Icon::ChevronRight, Cmd::Act(Action::Focus(Dir::Right))),
         e("Broadcast input to all panes", "Terminal", "Alt+A", Icon::Broadcast, Cmd::Act(Action::BroadcastAll)),
         e("Stop broadcasting", "Terminal", "Alt+O", Icon::Broadcast, Cmd::Act(Action::BroadcastOff)),
+        e("Find in scrollback", "Terminal", "Ctrl+Shift+F", Icon::Search, Cmd::Act(Action::Find)),
         e("Clear scrollback", "Terminal", "", Icon::Text, Cmd::ClearScrollback),
         e("Scroll to top", "Terminal", "Shift+Home", Icon::ChevronRight, Cmd::Act(Action::ScrollTop)),
         e("Scroll to bottom", "Terminal", "Shift+End", Icon::ChevronRight, Cmd::Act(Action::ScrollBottom)),
@@ -228,6 +231,8 @@ fn entries(app: &STerm) -> Vec<Entry> {
         e(&format!("Toggle status bar ({})", on_off(c.status_bar)), "Preferences", "", Icon::Panel, Cmd::ToggleStatusBar),
         e(&format!("Toggle system title bar ({})", on_off(c.system_titlebar)), "Preferences", "", Icon::Maximize, Cmd::ToggleTitlebar),
         e(&format!("Toggle dim inactive panes ({})", on_off(c.dim_inactive)), "Preferences", "", Icon::SplitRight, Cmd::ToggleDim),
+        e(&format!("Toggle desktop notifications ({})", on_off(c.desktop_notifications)), "Preferences", "", Icon::Info, Cmd::ToggleNotifications),
+        e(&format!("Toggle notification sound ({})", on_off(c.notification_sound)), "Preferences", "", Icon::Info, Cmd::ToggleNotificationSound),
         e("Cycle shell prompt (arrow / folder / user@host + folder)", "Preferences", "", Icon::Terminal, Cmd::CyclePrompt),
         e("Cycle pane title bars (always / splits / never)", "Preferences", "", Icon::Terminal, Cmd::CycleHeaders),
         e("Quit S-term", "Application", "Ctrl+Shift+Q", Icon::Close, Cmd::Act(Action::Quit)),
@@ -297,6 +302,8 @@ impl STerm {
                 }
             }
             Cmd::ToggleHidden => self.config.show_hidden ^= true,
+            Cmd::ToggleNotifications => self.config.desktop_notifications ^= true,
+            Cmd::ToggleNotificationSound => self.config.notification_sound ^= true,
             Cmd::Launch(id) => self.launch_op(id, crate::launchpad::Op::Run),
             Cmd::NewLauncher => {
                 let cwd = self.focused_cwd();

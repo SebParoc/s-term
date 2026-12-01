@@ -35,6 +35,7 @@ pub enum Action {
     /// Reopen the newest History entry.
     ReopenClosed,
     ShowHistory,
+    Find,
     OpenPalette,
     OpenSettings,
     Quit,
@@ -69,6 +70,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::B => Some(ToggleSidebar),
             Key::R => Some(ReopenClosed),
             Key::H => Some(ShowHistory),
+            Key::F => Some(Find),
             Key::N => Some(NewWindow),
             Key::P => Some(OpenPalette),
             Key::Tab => Some(PrevTab),

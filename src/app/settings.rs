@@ -70,6 +70,9 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("terminal", "Terminal", "Copy on select", "clipboard"),
     ("terminal", "Terminal", "Remember closed tabs", "history reopen restore"),
     ("terminal", "Terminal", "Reopen last session at startup", "history restore session tabs"),
+    ("terminal", "Terminal", "Desktop notifications", "bell finished agent alert notify"),
+    ("terminal", "Terminal", "Notification sound", "chime audio bell sound"),
+    ("terminal", "Terminal", "Sound preset", "bubble steam blip triad flourish rhodes audio"),
     ("explorer", "Explorer", "Explorer folders", "add folder files"),
     ("explorer", "Explorer", "Show hidden files", "dotfiles"),
     ("explorer", "Explorer", "Hide ignored files", "gitignore"),
@@ -176,6 +179,8 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+B", "Toggle side panel"),
     ("Alt+A / Alt+O", "Broadcast input on / off"),
     ("Ctrl+Shift+C / V", "Copy / paste"),
+    ("Ctrl+Shift+F", "Find in scrollback"),
+    ("Ctrl+Click", "Open URL or view file path"),
     ("Shift+PgUp / PgDn / Home / End", "Scroll back"),
     ("Ctrl+= / Ctrl+- / Ctrl+0", "Font bigger / smaller / reset"),
     ("Shift+Enter", "Newline without submitting (Claude Code)"),
@@ -536,6 +541,35 @@ impl STerm {
                 ui.add_enabled_ui(cfg.keep_history, |ui| {
                     row(ui, theme, "Reopen last session at startup", "Off: a popup at the bottom offers it until you start typing.", |ui| {
                         switch(ui, theme, &mut cfg.restore_session, Id::new("sw-restore"));
+                    });
+                });
+                group(ui, theme, "Notifications");
+                row(ui, theme, "Desktop notifications", "Show a desktop notification when a bell rings, an agent is ready, or a command finishes in a background tab or while S-term isn't focused. Click it to jump straight to that pane.", |ui| {
+                    switch(ui, theme, &mut cfg.desktop_notifications, Id::new("sw-notify"));
+                });
+                ui.add_enabled_ui(cfg.desktop_notifications, |ui| {
+                    row(ui, theme, "Notification sound", "Play a sound when a notification arrives.", |ui| {
+                        switch(ui, theme, &mut cfg.notification_sound, Id::new("sw-notify-sound"));
+                    });
+                    ui.add_enabled_ui(cfg.notification_sound, |ui| {
+                        row(ui, theme, "Sound preset", "Picking one plays a preview.", |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui.button("Test").on_hover_text("Play the selected sound").clicked() {
+                                crate::notify::play_sound(crate::notify::Sound::Tone(cfg.notification_tone));
+                            }
+                            let before = cfg.notification_tone;
+                            egui::ComboBox::from_id_salt("s-term-notify-tone")
+                                .selected_text(cfg.notification_tone.name())
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for t in crate::config::NotificationTone::ALL {
+                                        ui.selectable_value(&mut cfg.notification_tone, t, t.name());
+                                    }
+                                });
+                            if cfg.notification_tone != before {
+                                crate::notify::play_sound(crate::notify::Sound::Tone(cfg.notification_tone));
+                            }
+                        });
                     });
                 });
             }

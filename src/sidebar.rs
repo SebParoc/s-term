@@ -654,6 +654,10 @@ pub struct Sidebar {
     viewer_loading: bool,
     viewer_tex: Option<egui::TextureHandle>,
     viewer_sel: Option<Sel>,
+    /// 1-based line to scroll to once the file loads (Ctrl+click on `path:line`).
+    viewer_jump_line: Option<usize>,
+    /// 1-based line highlighted in the viewer (from `open_preview_at`).
+    viewer_highlight_line: Option<usize>,
     /// Markdown files: show them rendered instead of as source.
     md_rendered: bool,
     md_cache: egui_commonmark::CommonMarkCache,
@@ -821,6 +825,8 @@ impl Sidebar {
             viewer_loading: false,
             viewer_tex: None,
             viewer_sel: None,
+            viewer_jump_line: None,
+            viewer_highlight_line: None,
             md_rendered: true,
             md_cache: Default::default(),
             dragging: None,
@@ -979,8 +985,22 @@ impl Sidebar {
 
     /// Opens the file viewer on `path` (used by the dev screenshot tool).
     pub fn open_preview(&mut self, path: PathBuf) {
+        self.open_preview_at(path, None);
+    }
+
+    /// Opens the file viewer on `path`, optionally scrolling to and highlighting a 1-based `line`.
+    pub fn open_preview_at(&mut self, path: PathBuf, line: Option<usize>) {
         self.viewer_loading = true;
-        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.viewer_jump_line = line;
+        self.viewer_highlight_line = line;
+        if line.is_some() {
+            // Show raw source with line numbers when jumping to a specific line in Markdown.
+            self.md_rendered = false;
+        }
+        let title = match line {
+            Some(l) => format!("{}:{l}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+            None => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        };
         let _ = self.tx.send(Req::Preview(path, title));
     }
 
@@ -995,6 +1015,8 @@ impl Sidebar {
     pub fn close_viewer(&mut self) {
         self.viewer_tex = None;
         self.viewer_sel = None;
+        self.viewer_jump_line = None;
+        self.viewer_highlight_line = None;
         self.viewer = None;
         self.viewer_loading = false;
     }
@@ -1307,6 +1329,8 @@ impl Sidebar {
             resp.context_menu(|ui| Self::path_menu(ui, &snap.dir, &snap.root.join(&c.rel), actions));
         }
         if let Some(c) = open {
+            self.viewer_jump_line = None;
+            self.viewer_highlight_line = None;
             self.open_diff(&snap.root, c);
         }
         if g.truncated {
@@ -1609,6 +1633,8 @@ impl Sidebar {
         }
         if let Some((p, t)) = preview {
             self.viewer_loading = true;
+            self.viewer_jump_line = None;
+            self.viewer_highlight_line = None;
             let _ = self.tx.send(Req::Preview(p, t));
         }
     }
@@ -1844,7 +1870,7 @@ impl Sidebar {
                             Self::image(ui, theme, tex);
                         } else if let (Some(md), true) = (&v.markdown, self.md_rendered) {
                             Self::markdown(ui, &mut self.md_cache, md);
-                        } else if let Some(t) = Self::lines(ui, theme, v, &mut self.viewer_sel) {
+                        } else if let Some(t) = Self::lines(ui, theme, v, &mut self.viewer_sel, &mut self.viewer_jump_line, self.viewer_highlight_line) {
                             actions.push(UiAction::Copy(t));
                         }
                     });
@@ -1899,7 +1925,7 @@ impl Sidebar {
 
     /// File/diff lines with mouse selection (drag, double-click word, triple-click line,
     /// shift-click to extend, Ctrl+A). Returns the selected text when the user copies.
-    fn lines(ui: &mut egui::Ui, theme: &Theme, v: &FileView, sel: &mut Option<Sel>) -> Option<String> {
+    fn lines(ui: &mut egui::Ui, theme: &Theme, v: &FileView, sel: &mut Option<Sel>, jump_line: &mut Option<usize>, highlight_line: Option<usize>) -> Option<String> {
         let font = FontId::monospace(13.0);
         let (cw, row_h) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) + 2.0));
         let gutter = if v.is_diff { 6.0 } else { cw * (v.lines.len().max(1).ilog10() as f32 + 2.0) + 8.0 };
@@ -1920,7 +1946,14 @@ impl Sidebar {
         }
         let copy = if copy_ev { sel_text(v, *sel) } else { None };
 
-        egui::ScrollArea::both().auto_shrink(false).drag_to_scroll(false).show_viewport(ui, |ui, viewport| {
+        let mut scroll = egui::ScrollArea::both().auto_shrink(false).drag_to_scroll(false);
+        if let Some(target) = jump_line.take() {
+            let idx = target.saturating_sub(1).min(n - 1);
+            let avail_h = ui.available_height();
+            let offset_y = (idx as f32 * row_h - avail_h * 0.3).max(0.0);
+            scroll = scroll.vertical_scroll_offset(offset_y);
+        }
+        scroll.show_viewport(ui, |ui, viewport| {
             let origin = ui.max_rect().min;
             let total = vec2(content_w, row_h * n as f32);
             ui.allocate_rect(Rect::from_min_size(origin, total), Sense::hover());
@@ -1989,8 +2022,11 @@ impl Sidebar {
                     LineKind::Meta => (None, theme.muted),
                     LineKind::Context => (None, Color32::from_gray(205)),
                 };
+                let is_hi = !v.is_diff && highlight_line == Some(i + 1);
                 if let Some(bg) = bg {
                     p.rect_filled(r, 0.0, bg);
+                } else if is_hi {
+                    p.rect_filled(r, 0.0, theme.accent.gamma_multiply(0.16));
                 }
                 if let Some(((sl, sc), (el, ec))) = ordered {
                     if (sl..=el).contains(&i) {
@@ -2004,7 +2040,8 @@ impl Sidebar {
                     }
                 }
                 if !v.is_diff {
-                    p.text(pos2(r.min.x + gutter - 12.0, r.center().y), Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), theme.muted.gamma_multiply(0.7));
+                    let num_col = if is_hi { theme.accent } else { theme.muted.gamma_multiply(0.7) };
+                    p.text(pos2(r.min.x + gutter - 12.0, r.center().y), Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), num_col);
                 }
                 p.text(pos2(r.min.x + gutter, r.center().y), Align2::LEFT_CENTER, text, font.clone(), fg);
             }

@@ -15,7 +15,7 @@ cargo test                     # unit tests live in #[cfg(test)] blocks at the b
 cargo test calendar            # one test, by name substring (or a full path: usage::tests::calendar)
 cargo test -- --ignored live_  # live tests that call the real Anthropic/OpenAI/Gemini APIs (needs network)
 cargo clippy                   # about a dozen warnings already exist; it isn't a gate
-./scripts/install.sh           # symlinks ~/.local/bin/s-term -> target/release/s-term, plus icons, desktop entry and prompt script
+./scripts/install.sh           # symlinks ~/.local/bin/s-term -> target/release/s-term, plus icons, desktop entry, prompt script and Files extension
 ./scripts/package.sh           # release tarball in dist/ (the same install.sh, run from the tarball, copies the prebuilt binary)
 ```
 
@@ -46,7 +46,8 @@ conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
 `agents` (sample agents in the AI view's Now list, one per open pane; add `split`/`tab` first) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries) `restoreoffer` (the startup
-"reopen your last session?" popup). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
+"reopen your last session?" popup) `search=<text>` (open scrollback search bar with query) `attention` (mark an
+inactive tab/pane with an attention dot). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
 forces a font.
 
 ## Architecture

@@ -128,6 +128,12 @@ pub struct CursorAnim {
     moved_at: f64,
 }
 
+/// Active scrollback search matches to highlight in the painted pane.
+pub struct SearchHighlight<'a> {
+    pub matches: &'a [crate::search::Match],
+    pub current: Option<usize>,
+}
+
 pub struct Frame<'a> {
     pub painter: &'a Painter,
     pub origin: Pos2,
@@ -143,6 +149,10 @@ pub struct Frame<'a> {
     /// Seconds since start, for the blink.
     pub time: f64,
     pub blink: bool,
+    /// Optional search matches to highlight in this pane.
+    pub search: Option<SearchHighlight<'a>>,
+    /// Optional hovered link (Ctrl+hover) to underline in this pane.
+    pub link: Option<&'a crate::links::LinkMatch>,
 }
 
 /// Solid for this long after the cursor moves, then fades in and out.
@@ -219,6 +229,7 @@ pub fn paint_terminal(
     let mut reqs: Vec<GlyphReq> = Vec::with_capacity(4096);
     // (cell rect, index of its glyph in reqs, fg, bg)
     let mut cursor_cell: Option<(Rect, Option<usize>, Color32)> = None;
+    let mut match_idx = 0usize;
 
     for indexed in content.display_iter {
         let point = indexed.point;
@@ -249,14 +260,32 @@ pub fn paint_terminal(
         let pos = f.origin + vec2(point.column.0 as f32 * cell.x, row as f32 * cell.y);
         let rect = Rect::from_min_size(pos, vec2(span, cell.y));
 
+        // Search match highlight (matches are sorted in Point order, so advancing `match_idx` is O(1) amortized).
+        let search_hit = f.search.as_ref().and_then(|s| {
+            while match_idx < s.matches.len() && s.matches[match_idx].end < point {
+                match_idx += 1;
+            }
+            s.matches.get(match_idx).filter(|m| m.contains(point)).map(|_| s.current == Some(match_idx))
+        });
+
+        let mut fg32 = c32(fg);
         if selection.is_some_and(|s| s.contains(point)) {
             p.rect_filled(rect, 0.0, theme.selection);
+        } else if let Some(is_cur) = search_hit {
+            if is_cur {
+                p.rect_filled(rect, 0.0, theme.accent);
+                fg32 = theme.bar;
+            } else {
+                p.rect_filled(rect, 0.0, theme.accent.gamma_multiply(0.28));
+            }
         } else if bg != theme.bg {
             p.rect_filled(rect, 0.0, c32(bg));
         }
 
-        let fg32 = c32(fg);
-        if flags.contains(Flags::UNDERLINE) {
+        if f.link.is_some_and(|l| l.contains(point)) {
+            let y = rect.max.y - 1.5;
+            p.line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], Stroke::new(1.2_f32, theme.accent));
+        } else if flags.contains(Flags::UNDERLINE) {
             let y = rect.max.y - 1.5;
             p.line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], Stroke::new(1.0_f32, fg32));
         }

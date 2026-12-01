@@ -107,6 +107,20 @@ impl STerm {
         let mut plus_rect = Rect::NOTHING;
         // Tabs running a Launchpad launcher show its name.
         let launched: Vec<Option<String>> = self.tabs.iter().map(|t| self.launched(t.focus).map(String::from)).collect();
+        // Inactive tabs whose panes have an unseen attention event (bell, finished command, agent ready).
+        let attentions: Vec<Option<crate::pane::Attention>> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if i == self.active {
+                    return None;
+                }
+                let mut ids = Vec::new();
+                t.root.leaves(&mut ids);
+                ids.into_iter().find_map(|id| self.panes.get(&id).and_then(|p| p.attention.clone()))
+            })
+            .collect();
         let theme = &self.theme;
 
         egui::TopBottomPanel::top("s-term-title")
@@ -237,6 +251,14 @@ impl STerm {
 
                     if !active && hover > 0.01 {
                         p.rect_filled(r, r.height() / 2.0, theme.header.gamma_multiply(hover));
+                    } else if !active {
+                        if let Some(att) = &attentions[i] {
+                            let tint = match att {
+                                crate::pane::Attention::Bell => theme.accent,
+                                crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => c32(theme.palette[2]),
+                            };
+                            p.rect_filled(r, r.height() / 2.0, tint.gamma_multiply(0.10));
+                        }
                     }
                     let panes = {
                         let mut v = Vec::new();
@@ -257,6 +279,20 @@ impl STerm {
                     let (ic, at) = (lerp_color(theme.muted, theme.pick_ink, on), pos2(r.min.x + 18.0, r.center().y));
                     if !tool.is_some_and(|t| usage_ui::tool_glyph(t, &p, at, 4.6, ic, on)) {
                         icons::draw(&p, icon, icons::center_rect(at, 14.0), ic);
+                    }
+                    if let Some(att) = &attentions[i] {
+                        let dot_pos = pos2(r.min.x + 24.0, r.min.y + 8.5);
+                        let dot_col = match att {
+                            crate::pane::Attention::Bell => theme.accent,
+                            crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => c32(theme.palette[2]),
+                        };
+                        if self.config.animations {
+                            let phase = ((ui.input(|inp| inp.time) * 2.4).sin() * 0.5 + 0.5) as f32;
+                            p.circle_filled(dot_pos, 4.0 + 2.5 * phase, dot_col.gamma_multiply(0.32 * (1.0 - phase)));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                        }
+                        p.circle_filled(dot_pos, 3.6, theme.bar);
+                        p.circle_filled(dot_pos, 2.7, dot_col);
                     }
                     let lit = hover.max(on);
                     let clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.max.x - if lit > 0.05 { 28.0 } else { 10.0 }, r.max.y)));
@@ -284,7 +320,10 @@ impl STerm {
                             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                         }
                     }
-                    let tip = format!("{}  ·  {panes} pane{}", titles[i], if panes == 1 { "" } else { "s" });
+                    let tip = match &attentions[i] {
+                        Some(att) => format!("{}  ·  {panes} pane{}  ·  {}", titles[i], if panes == 1 { "" } else { "s" }, att.label()),
+                        None => format!("{}  ·  {panes} pane{}", titles[i], if panes == 1 { "" } else { "s" }),
+                    };
                     resp.on_hover_text(tip);
                 }
                 if let Some((from, px)) = dragged {

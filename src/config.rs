@@ -64,6 +64,47 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// Which sound plays with desktop notifications.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationTone {
+    /// Warm low-register double-bubble (C4 → G4).
+    #[default]
+    Bubble,
+    /// Punchy Steam chat-style two-tap with subtle octave shimmer.
+    Steam,
+    /// Rounded low-mid double-blip.
+    Blip,
+    /// Snappy 3-note rising micro-triad.
+    Triad,
+    /// Confident 3-note success flourish with warm sub pad.
+    Flourish,
+    /// Warm lo-fi Rhodes electric piano interval.
+    Rhodes,
+}
+
+impl NotificationTone {
+    pub const ALL: [NotificationTone; 6] = [
+        NotificationTone::Bubble,
+        NotificationTone::Steam,
+        NotificationTone::Blip,
+        NotificationTone::Triad,
+        NotificationTone::Flourish,
+        NotificationTone::Rhodes,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NotificationTone::Bubble => "Deep bubble",
+            NotificationTone::Steam => "Steam",
+            NotificationTone::Blip => "Blip",
+            NotificationTone::Triad => "Micro triad",
+            NotificationTone::Flourish => "Flourish",
+            NotificationTone::Rhodes => "Rhodes",
+        }
+    }
+}
+
 /// Where a launcher runs its commands.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -150,6 +191,13 @@ pub struct Config {
     pub keep_history: bool,
     /// Reopen the last session at startup. Off: a popup offers it until something is typed.
     pub restore_session: bool,
+    /// Show desktop notifications (`notify-send`) when a bell rings, an agent is ready, or a
+    /// long command finishes in a background tab or while S-term isn't focused.
+    pub desktop_notifications: bool,
+    /// Play a sound when a notification fires.
+    pub notification_sound: bool,
+    /// Which synthesized notification sound to play.
+    pub notification_tone: NotificationTone,
 }
 
 impl Config {
@@ -201,6 +249,9 @@ impl Default for Config {
             launchers: Vec::new(),
             keep_history: true,
             restore_session: false,
+            desktop_notifications: true,
+            notification_sound: true,
+            notification_tone: NotificationTone::Bubble,
         }
     }
 }
