@@ -28,8 +28,9 @@ to a GitHub Release. `install.sh` detects its mode: `Cargo.toml` next to it mean
   one-line expressions, and rustfmt would rewrite almost every file. Match the style around your change.
 - Dependencies build at `opt-level = 2` even in debug (`[profile.dev.package."*"]`), so debug builds run at a
   usable speed.
-- The binary has two subcommands besides the GUI: `s-term statusline`, the Claude Code status-line hook, and
-  `s-term usage`, which prints usage totals. Both are handled in `main.rs` before eframe starts.
+- The binary has subcommands besides the GUI: `s-term statusline`, the Claude Code status-line hook, `s-term usage`,
+  which prints usage totals, and `s-term agents` / `read` / `send` / `--help` (`ctl.rs`). All are handled in `main.rs`
+  before eframe starts.
 
 ### Checking UI changes visually
 
@@ -113,8 +114,13 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   `usage_ui.rs` draws the AI view and the status-bar meter.
 - **Peers** (`peers.rs`, thread `s-term-peers`): each window is its own process. It writes its agent panes (from
   `track_agents`, every 500 ms) to `$XDG_RUNTIME_DIR/s-term/windows/<pid>.json`, reads the other windows' files every
-  400 ms, and deletes those of windows that are gone. Each window listens on `<pid>.sock` for `focus <pane>` (nothing
-  else is accepted). Screenshot mode stays out of it.
+  400 ms, and deletes those of windows that are gone. Each window listens on `<pid>.sock` for `focus <pane>`, `read` and
+  `send` (nothing else is accepted). Screenshot mode stays out of it.
+- **Agent messages** (`ctl.rs`): `read` and `send` are answered on the socket's own threads through a `ctl::Handle` per
+  pane (registered in `spawn_pane`, dropped in `drop_pane`), not by the UI thread, so hidden windows answer too. Keep the
+  guards: `Config::agent_messages` is off by default and read from the file on each request, the pane must be running an
+  agent at that moment, and Enter is pressed only once `in_input_box` sees the message right after the prompt character.
+  Dialogs ignore a paste but take Enter as "Yes". The checks rely on how `claude`, `codex` and `agy` draw their input box.
 - **Font fallbacks** (`fonts::Fallbacks`, thread `s-term-fonts`): `render.rs` reports each character no installed
   font has (`GlyphCache::missing`); the thread finds a system font for it with `fc-match` and `STerm::font_fallbacks`
   installs it. egui panics on a font file it can't parse, so every system font is checked with `ab_glyph` first.

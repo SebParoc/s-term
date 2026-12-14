@@ -19,7 +19,7 @@ mkdir -p "$out/scripts" "$out/assets/icon" "$out/licenses"
 install -m755 target/release/s-term "$out/s-term"
 strip "$out/s-term" 2>/dev/null || true
 install -m755 scripts/install.sh "$out/install.sh"
-install -m644 scripts/s-term-prompt.sh scripts/s_term_nautilus.py "$out/scripts/"
+install -m644 scripts/s-term-prompt.sh scripts/s-term-prompt.zsh scripts/s-term-prompt.fish scripts/s_term_nautilus.py "$out/scripts/"
 install -m644 assets/icon/s-term-*.png assets/icon/s-term.svg "$out/assets/icon/"
 install -m644 README.md "$out/"
 install -m644 "$style/assets/fonts/Inter-LICENSE.txt" "$style/assets/fonts/JetBrainsMono-OFL.txt" "$out/licenses/"

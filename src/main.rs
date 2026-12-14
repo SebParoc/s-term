@@ -3,6 +3,7 @@
 //! Module map (each one is a seam for future features):
 //! - `app`    : window, tabs, pane tree, input dispatch (+ chrome, panes, palette, ask, settings, setup)
 //! - `assistant`: "Ask S-term" (providers, API keys, the tool-calling loop)
+//! - `ctl`    : `s-term agents`, `read` and `send`: agents in different panes messaging each other
 //! - `config` : user settings (~/.config/s-term/config.json)
 //! - `history`: closed tabs and last sessions (~/.local/share/s-term/history.json) + the History view
 //! - `icons`  : vector line icons
@@ -18,6 +19,7 @@
 mod app;
 mod assistant;
 mod config;
+mod ctl;
 mod fonts;
 mod glass;
 mod history;
@@ -33,6 +35,7 @@ mod pricing;
 mod render;
 mod search;
 mod sidebar;
+mod syntax;
 mod theme;
 mod usage;
 mod usage_ui;
@@ -46,6 +49,10 @@ fn main() -> eframe::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("usage") {
         usage::report_main();
         return Ok(());
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = ctl::main(&args) {
+        std::process::exit(code);
     }
     let config = config::Config::load();
     let options = eframe::NativeOptions {

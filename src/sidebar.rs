@@ -136,6 +136,10 @@ pub struct Change {
     /// Repo-relative path.
     pub rel: String,
     pub kind: ChangeKind,
+    /// Has staged changes in the index.
+    pub staged: bool,
+    /// Has unstaged working-tree changes (or is untracked).
+    pub unstaged: bool,
     pub adds: Option<u32>,
     pub dels: Option<u32>,
     pub mtime: Option<SystemTime>,
@@ -202,6 +206,8 @@ pub struct Snapshot {
     pub root: PathBuf,
     pub git: Option<GitInfo>,
     pub tree: HashMap<PathBuf, Vec<Entry>>,
+    /// Flat list of files under `root` (for the Explorer quick-filter box).
+    pub all_files: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,6 +255,8 @@ enum Req {
     Watch(Watch),
     Diff { root: PathBuf, rel: String, untracked: bool },
     Preview(PathBuf, String),
+    /// Stage (`stage = true`) or unstage (`stage = false`) a file in `root`.
+    GitStage { root: PathBuf, rel: String, stage: bool },
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -336,7 +344,9 @@ fn git_info(root: &Path) -> Option<GitInfo> {
         } else if s.len() > 3 {
             let mut cs = s.chars();
             let (x, y) = (cs.next().unwrap_or(' '), cs.next().unwrap_or(' '));
-            entries.push((ChangeKind::from_xy(x, y), s[3..].to_string()));
+            let staged = x != ' ' && x != '?';
+            let unstaged = y != ' ' || x == '?';
+            entries.push((ChangeKind::from_xy(x, y), staged, unstaged, s[3..].to_string()));
             if x == 'R' || x == 'C' {
                 i += 1; // skip the old path
             }
@@ -355,7 +365,7 @@ fn git_info(root: &Path) -> Option<GitInfo> {
     let mut changes: Vec<Change> = entries
         .into_iter()
         .take(MAX_CHANGES)
-        .map(|(kind, rel)| {
+        .map(|(kind, staged, unstaged, rel)| {
             let abs = root.join(&rel);
             by_path.insert(abs.clone(), kind);
             let (adds, dels) = match stats.get(&rel) {
@@ -364,7 +374,7 @@ fn git_info(root: &Path) -> Option<GitInfo> {
                 None => (None, None),
             };
             let mtime = std::fs::metadata(&abs).and_then(|m| m.modified()).ok();
-            Change { rel, kind, adds, dels, mtime }
+            Change { rel, kind, staged, unstaged, adds, dels, mtime }
         })
         .collect();
     // Most recently touched first: that's what you want to see while an agent works.
@@ -461,20 +471,46 @@ fn list_tree(root: &Path, expanded: &[PathBuf], show_hidden: bool) -> HashMap<Pa
     tree
 }
 
+/// Fast flat list of files under `root` for Explorer quick-filter (uses `git ls-files` in repos).
+fn collect_all_files(root: &Path, is_repo: bool, show_hidden: bool) -> Vec<PathBuf> {
+    if is_repo {
+        if let Some(raw) = git(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]) {
+            return nul_split(&raw).into_iter().take(4000).map(|p| root.join(p)).collect();
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= 2000 || depth > 5 {
+            continue;
+        }
+        for e in list_dir(&dir, show_hidden) {
+            if e.is_dir {
+                stack.push((e.path, depth + 1));
+            } else {
+                out.push(e.path);
+            }
+        }
+    }
+    out
+}
+
 /// The followed folder: its tree starts at the repository root.
 fn build_snapshot(dir: &Path, expanded: &[PathBuf], show_hidden: bool) -> Snapshot {
     let repo = repo_root(dir);
     let git = repo.as_deref().and_then(git_info);
+    let is_repo = repo.is_some();
     let root = repo.unwrap_or_else(|| dir.to_path_buf());
     let tree = list_tree(&root, expanded, show_hidden);
-    Snapshot { dir: dir.to_path_buf(), root, git, tree }
+    let all_files = collect_all_files(&root, is_repo, show_hidden);
+    Snapshot { dir: dir.to_path_buf(), root, git, tree, all_files }
 }
 
 /// An extra Explorer folder: its tree starts at the folder itself, colored by its repo's status.
 fn build_folder(root: &Path, expanded: &[PathBuf], show_hidden: bool) -> Snapshot {
     let git = repo_root(root).as_deref().and_then(git_info);
     let tree = list_tree(root, expanded, show_hidden);
-    Snapshot { dir: root.to_path_buf(), root: root.to_path_buf(), git, tree }
+    Snapshot { dir: root.to_path_buf(), root: root.to_path_buf(), git, tree, all_files: Vec::new() }
 }
 
 fn classify(lines: impl Iterator<Item = String>, diff: bool) -> FileView {
@@ -636,6 +672,8 @@ pub struct Sidebar {
     adding: Option<String>,
     /// Put the cursor in the "Add folder" field (once, when it opens).
     adding_focus: bool,
+    /// Explorer quick-filter query.
+    filter: String,
     /// A text field in the panel has the keyboard this frame.
     typing: bool,
     /// Folder picked in the system dialog, delivered by its thread.
@@ -783,6 +821,11 @@ impl Sidebar {
                             ctx.request_repaint();
                             continue;
                         }
+                        Ok(Req::GitStage { root, rel, stage }) => {
+                            let args: &[&str] = if stage { &["add", "--", &rel] } else { &["restore", "--staged", "--", &rel] };
+                            let _ = Command::new("git").arg("-C").arg(&root).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                            // Fall through to immediately rebuild the snapshot so the UI reflects the change.
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
@@ -811,6 +854,7 @@ impl Sidebar {
             extra_snaps,
             adding: None,
             adding_focus: false,
+            filter: String::new(),
             typing: false,
             picked: Arc::default(),
             watching: None,
@@ -1285,6 +1329,7 @@ impl Sidebar {
         let font = FontId::monospace(12.5);
         let small = FontId::monospace(11.0);
         let mut open = None;
+        let mut stage_req: Option<(String, bool)> = None;
         for c in &g.changes {
             let (when, age) = ago(c.mtime);
             let recent = (1.0 - age / RECENT_SECS).clamp(0.0, 1.0);
@@ -1297,6 +1342,9 @@ impl Sidebar {
                 let badge = Rect::from_min_size(pos2(r.min.x + 6.0, r.center().y - 8.0), vec2(16.0, 16.0));
                 p.rect_filled(badge, 4.0, kc.gamma_multiply(0.18));
                 p.text(badge.center(), Align2::CENTER_CENTER, c.kind.badge(), small.clone(), kc);
+                if c.staged {
+                    p.circle_filled(pos2(badge.max.x, badge.min.y + 1.0), 2.5, c32(theme.palette[2]));
+                }
 
                 // Right side: +adds −dels and age.
                 let mut x = r.max.x - 6.0;
@@ -1318,7 +1366,14 @@ impl Sidebar {
                     p.circle_filled(pos2(r.min.x + 2.0, r.center().y), 2.5, theme.accent.gamma_multiply(recent));
                 }
             });
-            let resp = resp.on_hover_text(&c.rel);
+            let tip = if c.staged && c.unstaged {
+                format!("{}  ·  staged + unstaged  ·  right-click to stage/unstage", c.rel)
+            } else if c.staged {
+                format!("{}  ·  staged  ·  right-click to unstage", c.rel)
+            } else {
+                format!("{}  ·  right-click to stage", c.rel)
+            };
+            let resp = resp.on_hover_text(tip);
             if resp.clicked() {
                 open = Some(c);
             }
@@ -1326,7 +1381,21 @@ impl Sidebar {
                 actions.push(UiAction::Insert(Self::insert_text(&snap.dir, &snap.root.join(&c.rel))));
             }
             Self::drag_source(&mut self.dragging, &resp, &snap.root.join(&c.rel), actions);
-            resp.context_menu(|ui| Self::path_menu(ui, &snap.dir, &snap.root.join(&c.rel), actions));
+            resp.context_menu(|ui| {
+                if c.unstaged && ui.button("Stage file  (git add)").clicked() {
+                    stage_req = Some((c.rel.clone(), true));
+                    ui.close_menu();
+                }
+                if c.staged && ui.button("Unstage file").clicked() {
+                    stage_req = Some((c.rel.clone(), false));
+                    ui.close_menu();
+                }
+                ui.separator();
+                Self::path_menu(ui, &snap.dir, &snap.root.join(&c.rel), actions);
+            });
+        }
+        if let Some((rel, stage)) = stage_req {
+            let _ = self.tx.send(Req::GitStage { root: snap.root.clone(), rel, stage });
         }
         if let Some(c) = open {
             self.viewer_jump_line = None;
@@ -1522,7 +1591,84 @@ impl Sidebar {
         // ---- followed project (its card sits above the shared area, so every tree gets the same height)
         if let Some(snap) = snap {
             self.header(ui, theme, snap);
-            ui.add_space(10.0);
+            ui.add_space(6.0);
+            // Quick-filter box across the whole repo/folder.
+            egui::Frame::none()
+                .fill(theme.bar)
+                .stroke(egui::Stroke::new(1.0_f32, theme.border))
+                .rounding(8.0)
+                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
+                        crate::icons::draw(ui.painter(), crate::icons::Icon::Search, crate::icons::center_rect(ir.center(), 12.0), theme.muted);
+                        let fw = (ui.available_width() - if self.filter.is_empty() { 4.0 } else { 22.0 }).max(40.0);
+                        let resp = ui.add(egui::TextEdit::singleline(&mut self.filter).id(Id::new("s-term-files-filter")).hint_text("Filter files…").frame(false).desired_width(fw).font(FontId::monospace(12.0)));
+                        self.typing |= ui.memory(|m| m.has_focus(resp.id));
+                        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.filter.clear();
+                            resp.surrender_focus();
+                        }
+                        if !self.filter.is_empty()
+                            && crate::icons::button(ui, crate::icons::Icon::Close, 18.0, theme.muted, theme.header, false, Id::new("s-term-files-filter-x")).clicked()
+                        {
+                            self.filter.clear();
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+        let q = self.filter.trim().to_lowercase();
+        if !q.is_empty() {
+            if let Some(snap) = snap {
+                let mut hits: Vec<(&PathBuf, String)> = snap
+                    .all_files
+                    .iter()
+                    .filter_map(|p| {
+                        let rel = p.strip_prefix(&snap.root).unwrap_or(p).to_string_lossy().into_owned();
+                        rel.to_lowercase().contains(&q).then_some((p, rel))
+                    })
+                    .take(150)
+                    .collect();
+                hits.sort_by_key(|(_, rel)| rel.len());
+                egui::ScrollArea::vertical().id_salt("s-term-files-filtered").auto_shrink(false).show(ui, |ui| {
+                    if hits.is_empty() {
+                        ui.add_space(12.0);
+                        ui.vertical_centered(|ui| ui.label(RichText::new("No matching files").color(theme.muted)));
+                    }
+                    let font = FontId::monospace(12.0);
+                    let small = FontId::monospace(10.5);
+                    for (path, rel) in hits {
+                        let (dir, name) = match rel.rsplit_once('/') {
+                            Some((d, n)) => (format!("{d}/"), n.to_string()),
+                            None => (String::new(), rel.clone()),
+                        };
+                        let resp = Self::row(ui, theme, Id::new(("s-term-flt", path)), |p, r| {
+                            let (icon, ic) = file_icon(path, false, false, theme);
+                            crate::icons::draw(p, icon, crate::icons::center_rect(pos2(r.min.x + 12.0, r.center().y), 13.0), ic);
+                            let nr = p.text(pos2(r.min.x + 24.0, r.center().y), Align2::LEFT_CENTER, &name, font.clone(), Color32::from_gray(230));
+                            if !dir.is_empty() {
+                                p.text(pos2(nr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, &dir, small.clone(), theme.muted);
+                            }
+                        });
+                        if resp.clicked() {
+                            preview = Some((path.clone(), rel));
+                        }
+                        if resp.middle_clicked() {
+                            actions.push(UiAction::Insert(Self::insert_text(&base, path)));
+                        }
+                        Self::drag_source(&mut self.dragging, &resp, path, actions);
+                        resp.context_menu(|ui| Self::path_menu(ui, &base, path, actions));
+                    }
+                });
+            }
+            if let Some((p, t)) = preview {
+                self.viewer_loading = true;
+                self.viewer_jump_line = None;
+                self.viewer_highlight_line = None;
+                let _ = self.tx.send(Req::Preview(p, t));
+            }
+            return;
         }
         let heads = folders.len() as f32 * (EXTRA_HEAD_H + gap);
         let main_key = PathBuf::new();
@@ -2011,6 +2157,7 @@ impl Sidebar {
             let sel_fill = theme.accent.gamma_multiply(0.32);
             let first = ((viewport.min.y / row_h).floor().max(0.0) as usize).min(n);
             let last = ((viewport.max.y / row_h).ceil() as usize + 1).min(n);
+            let lang = if v.is_diff { crate::syntax::Lang::Plain } else { crate::syntax::Lang::from_path(&v.abs) };
             let p = ui.painter();
             for i in first..last {
                 let (kind, text) = &v.lines[i];
@@ -2043,7 +2190,13 @@ impl Sidebar {
                     let num_col = if is_hi { theme.accent } else { theme.muted.gamma_multiply(0.7) };
                     p.text(pos2(r.min.x + gutter - 12.0, r.center().y), Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), num_col);
                 }
-                p.text(pos2(r.min.x + gutter, r.center().y), Align2::LEFT_CENTER, text, font.clone(), fg);
+                if lang != crate::syntax::Lang::Plain {
+                    let job = crate::syntax::layout_line(text, lang, font.clone(), theme);
+                    let g = p.layout_job(job);
+                    p.galley(pos2(r.min.x + gutter, r.center().y - g.size().y * 0.5), g, fg);
+                } else {
+                    p.text(pos2(r.min.x + gutter, r.center().y), Align2::LEFT_CENTER, text, font.clone(), fg);
+                }
             }
         });
         copy

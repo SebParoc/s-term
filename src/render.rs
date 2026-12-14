@@ -7,13 +7,13 @@ use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::CursorShape;
 use egui::{pos2, vec2, Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, Stroke, Vec2};
 
-use crate::fonts::{MONO_BOLD, TOFU};
+use crate::fonts::{MONO_BOLD, MONO_BOLD_ITALIC, MONO_ITALIC, TOFU};
 use crate::pane::Listener;
 use crate::theme::{c32, lerp_rect, TermColors, Theme};
 
 /// Laid-out single glyphs, reused across frames (text layout is the expensive part).
 pub struct GlyphCache {
-    map: HashMap<(char, bool), Arc<Galley>>,
+    map: HashMap<(char, bool, bool), Arc<Galley>>,
     size: f32,
     /// Characters no installed font has, for the app to find a system font for (`fonts::Fallbacks`).
     pub missing: Vec<char>,
@@ -29,11 +29,12 @@ impl GlyphCache {
         self.size = size;
     }
 
-    fn font(&self, bold: bool) -> FontId {
-        if bold {
-            FontId::new(self.size, FontFamily::Name(MONO_BOLD.into()))
-        } else {
-            FontId::monospace(self.size)
+    fn font(&self, bold: bool, italic: bool) -> FontId {
+        match (bold, italic) {
+            (true, true) => FontId::new(self.size, FontFamily::Name(MONO_BOLD_ITALIC.into())),
+            (true, false) => FontId::new(self.size, FontFamily::Name(MONO_BOLD.into())),
+            (false, true) => FontId::new(self.size, FontFamily::Name(MONO_ITALIC.into())),
+            (false, false) => FontId::monospace(self.size),
         }
     }
 }
@@ -45,6 +46,7 @@ struct GlyphReq {
     combining: Option<String>,
     color: Color32,
     bold: bool,
+    italic: bool,
 }
 
 /// Paints Unicode block elements (U+2580–U+259F) procedurally. Returns false for other chars.
@@ -244,6 +246,7 @@ pub fn paint_terminal(
         }
 
         let bold = flags.contains(Flags::BOLD);
+        let italic = flags.contains(Flags::ITALIC);
         let mut fg = theme.resolve(c.fg, colors, bold);
         let mut bg = theme.resolve(c.bg, colors, false);
         if flags.contains(Flags::INVERSE) {
@@ -282,12 +285,39 @@ pub fn paint_terminal(
             p.rect_filled(rect, 0.0, c32(bg));
         }
 
+        let ul_col = c.underline_color().map(|uc| c32(theme.resolve(uc, colors, false))).unwrap_or(fg32);
         if f.link.is_some_and(|l| l.contains(point)) {
             let y = rect.max.y - 1.5;
             p.line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], Stroke::new(1.2_f32, theme.accent));
+        } else if flags.contains(Flags::UNDERCURL) {
+            let y = rect.max.y - 2.0;
+            let amp = 1.4_f32;
+            let steps = 4usize;
+            let pts: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let frac = i as f32 / steps as f32;
+                    let x = rect.min.x + frac * rect.width();
+                    let dy = (frac * std::f32::consts::TAU).sin() * amp;
+                    pos2(x, y + dy)
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, Stroke::new(1.1_f32, ul_col)));
+        } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
+            p.line_segment([pos2(rect.min.x, rect.max.y - 2.8), pos2(rect.max.x, rect.max.y - 2.8)], Stroke::new(0.9_f32, ul_col));
+            p.line_segment([pos2(rect.min.x, rect.max.y - 0.9), pos2(rect.max.x, rect.max.y - 0.9)], Stroke::new(0.9_f32, ul_col));
+        } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+            let y = rect.max.y - 1.5;
+            let w = rect.width();
+            for frac in [0.18, 0.52, 0.85] {
+                p.circle_filled(pos2(rect.min.x + w * frac, y), 0.85, ul_col);
+            }
+        } else if flags.contains(Flags::DASHED_UNDERLINE) {
+            let y = rect.max.y - 1.5;
+            let mid = rect.min.x + rect.width() * 0.65;
+            p.line_segment([pos2(rect.min.x + 0.5, y), pos2(mid, y)], Stroke::new(1.0_f32, ul_col));
         } else if flags.contains(Flags::UNDERLINE) {
             let y = rect.max.y - 1.5;
-            p.line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], Stroke::new(1.0_f32, fg32));
+            p.line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], Stroke::new(1.0_f32, ul_col));
         }
         if flags.contains(Flags::STRIKEOUT) {
             let y = rect.center().y;
@@ -310,6 +340,7 @@ pub fn paint_terminal(
                 combining: c.zerowidth().map(|zw| std::iter::once(c.c).chain(zw.iter().copied()).collect()),
                 color: fg32,
                 bold,
+                italic,
             });
         }
     }
@@ -319,18 +350,18 @@ pub fn paint_terminal(
         reqs.iter()
             .map(|r| match &r.combining {
                 Some(s) => {
-                    let font = glyphs.font(r.bold);
+                    let font = glyphs.font(r.bold, r.italic);
                     if r.c != TOFU && !fonts.has_glyph(&font, r.c) {
                         glyphs.missing.push(r.c);
                     }
                     fonts.layout_no_wrap(s.clone(), font, Color32::WHITE)
                 }
                 None => {
-                    let font = glyphs.font(r.bold);
+                    let font = glyphs.font(r.bold, r.italic);
                     let missing = &mut glyphs.missing;
                     glyphs
                         .map
-                        .entry((r.c, r.bold))
+                        .entry((r.c, r.bold, r.italic))
                         .or_insert_with(|| {
                             if r.c != TOFU && !fonts.has_glyph(&font, r.c) {
                                 missing.push(r.c);

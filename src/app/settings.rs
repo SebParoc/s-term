@@ -32,6 +32,8 @@ pub struct SettingsUi {
     new_folder: String,
     /// About → Reset settings was clicked once and asks to confirm.
     confirm_reset: bool,
+    /// Action id currently waiting for a new key combo in Settings → Keybindings.
+    pub(super) capturing_key: Option<&'static str>,
 }
 
 const SECTIONS: [(Section, Icon, &str); 7] = [
@@ -85,6 +87,7 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("ai", "AI tools", "Codex CLI", "usage tokens"),
     ("ai", "AI tools", "Antigravity CLI", "usage tokens"),
     ("ai", "AI tools", "Activity heatmap", "usage"),
+    ("ai", "AI tools", "Let agents message each other", "send read panes talk communicate claude codex antigravity agy"),
     ("keys", "Keybindings", "Keybindings", "shortcuts keyboard"),
     ("about", "About", "Version", "about s-term build"),
     ("about", "About", "What's inside", "features tour overview"),
@@ -163,28 +166,15 @@ fn open_external(p: &Path) {
 }
 
 const KEYS: &[(&str, &str)] = &[
-    ("Ctrl+Shift+P", "Command palette"),
-    ("Ctrl+,", "Settings"),
-    ("Ctrl+Shift+T", "New tab"),
-    ("Ctrl+Shift+E", "Split right"),
-    ("Ctrl+Shift+O", "Split down"),
-    ("Ctrl+Shift+W", "Close pane"),
-    ("Ctrl+Shift+R", "Reopen closed tab"),
-    ("Ctrl+Shift+H", "History"),
-    ("Ctrl+Shift+X", "Maximize / restore pane"),
+    ("Alt+1..9", "Jump to tab 1–9"),
     ("Alt+Arrows", "Move focus between panes"),
     ("Ctrl+Shift+Arrows", "Resize pane"),
-    ("Ctrl+Shift+N", "New window"),
     ("Ctrl+PgUp / PgDn, Ctrl+Tab", "Previous / next tab"),
-    ("Ctrl+Shift+B", "Toggle side panel"),
-    ("Alt+A / Alt+O", "Broadcast input on / off"),
     ("Ctrl+Shift+C / V", "Copy / paste"),
-    ("Ctrl+Shift+F", "Find in scrollback"),
     ("Ctrl+Click", "Open URL or view file path"),
     ("Shift+PgUp / PgDn / Home / End", "Scroll back"),
     ("Ctrl+= / Ctrl+- / Ctrl+0", "Font bigger / smaller / reset"),
     ("Shift+Enter", "Newline without submitting (Claude Code)"),
-    ("Ctrl+Shift+Q", "Quit"),
 ];
 
 /// iOS-style switch.
@@ -727,6 +717,16 @@ impl STerm {
                 row(ui, theme, "Activity heatmap", "What each day's square measures.", |ui| {
                     segmented(ui, theme, &mut cfg.heat_metric, &[(HeatMetric::Output, "Output tokens"), (HeatMetric::Total, "All tokens")], "seg-heat");
                 });
+                group(ui, theme, "Between agents");
+                row(
+                    ui,
+                    theme,
+                    "Let agents message each other",
+                    "Agents in S-term's panes can read each other's panes and send each other messages with s-term read and s-term send. Any program you run could do the same, but only in panes running an agent.",
+                    |ui| {
+                        switch(ui, theme, &mut cfg.agent_messages, Id::new("sw-agentmsg"));
+                    },
+                );
                 group(ui, theme, "Claude Code plan limits");
                 let ok = statusline_configured();
                 if !cfg.show_claude {
@@ -751,7 +751,69 @@ impl STerm {
                 }
             }
             Section::Keys => {
-                heading(ui, theme, "Keybindings", "Terminator-style shortcuts, plus a command palette for everything else.");
+                heading(ui, theme, "Keybindings", "Click any shortcut below to rebind it (Esc cancels, Backspace unbinds).");
+                if let Some(cap_id) = self.settings.capturing_key {
+                    let captured = ui.input(|i| {
+                        i.events.iter().find_map(|ev| match ev {
+                            egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                            _ => None,
+                        })
+                    });
+                    if let Some((key, mods)) = captured {
+                        if key == egui::Key::Escape {
+                            self.settings.capturing_key = None;
+                        } else if key == egui::Key::Backspace && !mods.ctrl && !mods.alt && !mods.shift {
+                            cfg.keybindings.insert(cap_id.to_string(), String::new());
+                            self.settings.capturing_key = None;
+                        } else {
+                            let spec = crate::input::Keybind { ctrl: mods.ctrl, shift: mods.shift, alt: mods.alt, key }.format();
+                            let def = crate::input::BINDABLE_ACTIONS.iter().find(|(id, ..)| *id == cap_id).map(|(_, _, d, _)| *d).unwrap_or("");
+                            if spec.eq_ignore_ascii_case(def) {
+                                cfg.keybindings.remove(cap_id);
+                            } else {
+                                cfg.keybindings.insert(cap_id.to_string(), spec);
+                            }
+                            self.settings.capturing_key = None;
+                        }
+                    }
+                }
+                group(ui, theme, "Customizable");
+                ui.add_space(6.0);
+                for &(id, what, def, _) in crate::input::BINDABLE_ACTIONS {
+                    let custom = cfg.keybindings.get(id).cloned();
+                    let capturing = self.settings.capturing_key == Some(id);
+                    let label = if capturing {
+                        "Press keys…".to_string()
+                    } else if let Some(ref s) = custom {
+                        if s.is_empty() { "Unbound".into() } else { s.clone() }
+                    } else {
+                        def.to_string()
+                    };
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(30.0);
+                        ui.label(RichText::new(what).size(13.0).color(theme.text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let fg = if capturing { theme.bar } else if custom.is_some() { theme.accent } else { theme.text };
+                            let g = ui.painter().layout_no_wrap(label, FontId::monospace(11.5), fg);
+                            let (r, resp) = ui.allocate_exact_size(g.size() + vec2(16.0, 8.0), Sense::click());
+                            let fill = if capturing { theme.accent } else if resp.hovered() { theme.header_focused } else { theme.bar };
+                            let rim = if capturing || custom.is_some() { theme.accent.gamma_multiply(0.7) } else { theme.border };
+                            ui.painter().rect_filled(r, 6.0, fill);
+                            ui.painter().rect_stroke(r.shrink(0.5), 6.0, Stroke::new(1.0_f32, rim));
+                            ui.painter().galley(r.min + vec2(8.0, 4.0), g, fg);
+                            if resp.on_hover_text("Click to change shortcut").clicked() {
+                                self.settings.capturing_key = if capturing { None } else { Some(id) };
+                            }
+                            if custom.is_some() && !capturing && ui.small_button("Reset").on_hover_text(format!("Restore {def}")).clicked() {
+                                cfg.keybindings.remove(id);
+                            }
+                        });
+                    });
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(r, 0.0, theme.border.gamma_multiply(0.6));
+                }
+                group(ui, theme, "Built-in");
                 ui.add_space(6.0);
                 for (k, what) in KEYS {
                     ui.horizontal(|ui| {

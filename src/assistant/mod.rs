@@ -92,6 +92,8 @@ Use \"\\u0003\" for Ctrl+C. The user may have to approve it first. Returns the p
 
 /// Messages from the worker to the UI.
 pub enum Event {
+    /// A streamed text chunk for the in-progress assistant reply.
+    Delta(String),
     /// The model replied (text and/or tool calls); append it to the history.
     Turn(Turn),
     /// The model wants a tool run. Send the result back on `reply`.
@@ -145,7 +147,11 @@ fn run(provider: AiProvider, mut model: String, mut history: Vec<Turn>, stop: &A
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let turn = provider::send(provider, &key, &model, SYSTEM, &history, &tools)?;
+        let turn = provider::send_stream(provider, &key, &model, SYSTEM, &history, &tools, stop, &|chunk| {
+            if !chunk.is_empty() {
+                send(Event::Delta(chunk.to_string()));
+            }
+        })?;
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }

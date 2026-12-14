@@ -13,8 +13,8 @@ panes and runs commands once you say OK. All of that is optional.
   image viewer
 - **Launchpad**: save the commands that start a project (say `npm install`, then `npm run dev`) and run them in a new
   tab with one click
-- **History**: reopen closed tabs, panes and your last session with their folders and splits. Claude Code and Codex
-  conversations resume.
+- **History**: reopen closed tabs, panes and your last session with their folders, splits and recent scrollback. Claude
+  Code, Codex and Antigravity conversations resume.
 - **Command palette**: every action, view, theme, setting and launcher, a few keystrokes away
 - **Seven themes**, glass surfaces, its own title bar, and settings that apply as you change them
 - **Ask S-term** (optional): an assistant in the title bar that reads your panes, opens new ones and runs commands with
@@ -32,7 +32,7 @@ and the PTY, and [`egui`/`eframe`](https://github.com/emilk/egui) for the window
 - [Panes and tabs](#panes-and-tabs)
 - [Ask S-term](#ask-s-term)
 - [Side panel](#side-panel): [Explorer](#explorer), [Source control](#source-control), [Launchpad](#launchpad),
-  [History](#history), [AI usage](#ai-usage)
+  [History](#history), [Agents messaging each other](#agents-messaging-each-other), [AI usage](#ai-usage)
 - [Command palette](#command-palette)
 - [Settings](#settings)
 - [Shell prompt](#shell-prompt)
@@ -95,11 +95,11 @@ should talk to. Both are optional, and you can change them later in Settings.
 ## The window
 
 - **Title bar:** your tabs, **+** for a new tab, the **Ask S-term** box and the close button (minimize and maximize
-  are optional). Drag a tab to reorder it and middle-click it to close it. A tab's icon shows when it has splits, when
-  it's broadcasting, when a launcher runs in it (the tab then takes the launcher's name), and which AI CLI runs in its
-  pane: Claude Code, Codex or Antigravity. Drag empty space to move
-  the window, and double-click it to maximize. Settings → Appearance → *System title bar* uses your desktop's title
-  bar instead.
+  are optional). Drag a tab to reorder it, double-click it to rename it, middle-click it to close it, and right-click
+  it to rename, duplicate or close other tabs. A tab's icon shows when it has splits, when it's broadcasting, when a
+  launcher runs in it (the tab then takes the launcher's name), and which AI CLI runs in its pane: Claude Code, Codex or
+  Antigravity. Drag empty space to move the window, and double-click it to maximize. Settings → Appearance → *System
+  title bar* uses your desktop's title bar instead.
 - **Activity rail** (left edge): Explorer, Source control (with the number of changed files), Launchpad (a green dot
   while a launcher runs), History, and AI usage (a dot that goes green, yellow or red with Claude Code's context).
   Click an icon to open its view in the side panel, and click it again to close it. Settings is the gear at the bottom.
@@ -130,9 +130,13 @@ should talk to. Both are optional, and you can change them later in Settings.
   local files right inside S-term's built-in file viewer scrolled to that line.
 - **Background attention & notifications:** when a bell rings, an AI agent (Claude Code, Antigravity or Codex) finishes
   a turn, or a long-running command finishes in an inactive tab or split, a glowing badge appears on that tab/header
-  until you look at it. It also sends a clickable desktop notification with a selectable sound (Deep bubble, Steam,
-  Blip, Micro triad, Flourish, or Rhodes) when the event happens in a background tab or while S-term isn't focused —
-  click the notification to jump straight to that pane (Settings → Terminal → *Notifications*).
+  (green on success, red on failure, with duration and exit code when using the prompt script). Inside S-term a
+  5-second frosted glass toast fades in at the bottom-right; when S-term is unfocused it sends a clickable desktop
+  notification (using Wayland `xdg_activation_v1` to raise the window) with a selectable sound preset (Deep bubble,
+  Steam, Blip, Micro triad, Flourish, or Rhodes) in Settings → Terminal → *Notifications*.
+- **Prompt navigation & output copy:** `Ctrl+Alt+↑/↓` jumps between shell prompts in scrollback, and `Ctrl+Shift+L`
+  copies the last completed command's output. Right-click any pane (hold `Shift` in mouse-capturing apps) for Copy,
+  Paste, Split, Find, Clear scrollback and **Ask S-term about selection** (`Ctrl+Shift+A`).
 - `Shift+Enter` types a newline without submitting, in Claude Code and tools like it.
 
 Each pane can have a title bar showing what runs in it, with the icon of Claude Code, Codex or Antigravity when one of
@@ -180,9 +184,10 @@ it won't get in the way of git commands an agent is running.
 The project tree of the focused pane's folder. Changed files are colored, and git-ignored files are dimmed (or hidden,
 see Settings → Explorer).
 
-- **Click a file** to preview it. Markdown opens formatted, with a toggle for the source. PNG, JPEG, GIF, WebP, BMP
+- **Click a file** to preview it with syntax highlighting. Markdown opens formatted, with a toggle for the source. PNG, JPEG, GIF, WebP, BMP
   and ICO files open as images. The viewer can copy the selection or the whole file, open the file in its default
   app, and copy the path or type it into the terminal. `Esc` closes it.
+- **Filter files:** type in the filter box under the project card to search every file in the repo or folder instantly.
 - **Middle-click a file** to type its path into the terminal. **Right-click** it to do the same, copy the path, or
   open it in the default app. Right-click a folder to add it as its own section, or to make a launcher for it.
 - **Drag a file** onto a pane to paste its path.
@@ -193,8 +198,8 @@ see Settings → Explorer).
 ### Source control
 
 The branch (with how far it's ahead of or behind its upstream) and git status, with the most recently touched files
-first, their +/− line counts and how long ago they changed. Files changed in the last 90 seconds get an accent dot.
-Click a file to see its diff.
+first, their +/− line counts and how long ago they changed. Files changed in the last 90 seconds get an accent dot, and
+staged files get a green dot on their status badge. Click a file to see its diff, or right-click to stage/unstage it.
 
 Recent commits are listed underneath. A commit is tagged when Claude or Gemini wrote it or co-wrote it, going by the
 author or a `Co-authored-by` line. Right-click a commit to type or copy its hash, or copy its author.
@@ -227,10 +232,12 @@ History (`Ctrl+Shift+H`) lists the tabs and panes you closed, newest first, grou
 a new tab, or press `Ctrl+Shift+R` to reopen the newest. A closed shell can't come back to life, so reopening starts
 new shells from what was saved:
 
-- **The layout and folders:** a tab with splits comes back with the same splits, each pane in its old folder.
-- **Claude Code and Codex conversations resume:** S-term types `claude --resume <id>` (keeping `--model`,
-  `--permission-mode` and `--dangerously-skip-permissions`) or `codex resume <id>`. It finds the id while the agent
-  runs, from Claude Code's `~/.claude/sessions/<pid>.json` and from the rollout file Codex has open.
+- **The layout, folders and scrollback:** a tab with splits comes back with the same splits, each pane in its old
+  folder with its recent scrollback restored dimmed above the fresh prompt.
+- **Claude Code, Codex and Antigravity conversations resume:** S-term types `claude --resume <id>` (keeping `--model`,
+  `--permission-mode` and `--dangerously-skip-permissions`), `codex resume <id>`, or `agy --resume <id>` (keeping
+  `--model`, `--mode`, `--effort` and `--dangerously-skip-permissions`). It finds the id while the agent runs, from
+  Claude Code's `~/.claude/sessions/<pid>.json`, Codex's open rollout file, and Antigravity's presence lock.
 - **Other programs are typed but not run:** a pane closed while running `npm run dev` comes back with `npm run dev`
   at the prompt, so you decide whether to press `Enter`.
 - **The last session:** when a window closes with tabs open, they become one *Session* entry. Next time S-term starts,
@@ -244,6 +251,32 @@ the newest 60 entries.
 
 History is saved in `~/.local/share/s-term/history.json`, readable only by you, since it holds folder names and
 command lines. Turn it off in Settings → Terminal → *Remember closed tabs*.
+
+### Agents messaging each other
+
+AI agents in different panes can work together. Turn on *Let agents message each other* in Settings → AI tools, then
+tell one of them, for example, "ask the Antigravity in the other pane to review this, with `s-term send`". These are
+the commands it runs (`s-term --help` explains them too):
+
+```sh
+s-term agents                      # the agents in every S-term window, and their pane numbers
+s-term read 2                      # the last 100 lines of pane 2 (`s-term read 2 400` for more)
+s-term send 2 "Review src/app.rs"  # types a message to the agent in pane 2 and sends it
+git diff | s-term send 2 -         # the message from stdin
+s-term send --raw 2 /compact       # exactly this text, e.g. one of the agent's own commands
+```
+
+A message says which pane it came from, that an agent sent it and how to reply, so the conversation can go both ways.
+For a pane in another window, use the `<window>:<pane>` that `s-term agents` shows.
+
+- **Only agents:** only panes running Claude Code, Codex or Antigravity can be read or typed into, never a plain shell.
+- **No blind Enter:** S-term presses Enter only once the message is in the agent's input box with nothing before it. If
+  a dialog is open (a permission request, say) or you were typing there, the command fails and says why, so an agent
+  can't approve something for another one by accident.
+- **It's off by default** because any program you run can use these commands, and an agent acts on what it's sent.
+- Each agent's own permissions still apply: Antigravity, for one, may ask you before it runs `s-term send`.
+
+It works in panes opened after S-term was updated, so restart windows that were open before.
 
 ### AI usage
 
@@ -318,7 +351,7 @@ Open Settings with `Ctrl+,` or the gear at the bottom of the rail. Changes apply
 | Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, remembering closed tabs, reopening the last session at startup, desktop notifications |
 | Explorer | Extra folders, hidden files, git-ignored files, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |
-| AI tools | Which tools to track, what the activity heatmap measures, the Claude Code status-line hook |
+| AI tools | Which tools to track, what the activity heatmap measures, letting agents message each other, the Claude Code status-line hook |
 | Keybindings | Every shortcut |
 | About | Version, a tour of the features (click a tile to open it), where your data is kept, running setup again, resetting settings (launchers, API keys and History are kept) |
 
@@ -349,6 +382,7 @@ Settings → Terminal → *Before the ❯* adds the folder (`~/s-term ❯`), or 
 | `Ctrl+Shift+T` | New tab |
 | `Ctrl+Tab` or `Ctrl+PageDown` | Next tab |
 | `Ctrl+Shift+Tab` or `Ctrl+PageUp` | Previous tab |
+| `Alt+1..9` | Jump to tab 1–9 |
 | `Ctrl+Shift+N` | New window, in the focused pane's folder |
 
 ### Everything else
@@ -361,6 +395,9 @@ Settings → Terminal → *Before the ❯* adds the folder (`~/s-term ❯`), or 
 | `Ctrl+Shift+H` | Show or hide History |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Ctrl+Shift+F` | Find in scrollback (`Enter` / `Shift+Enter` for next / previous match) |
+| `Ctrl+Shift+A` | Ask S-term about the current terminal selection |
+| `Ctrl+Shift+L` | Copy last completed command's output |
+| `Ctrl+Alt+↑/↓` | Jump to previous / next shell prompt |
 | `Ctrl+Click` | Open URL in browser, or open local file path (`path:line`) in S-term's viewer |
 | `Shift+PageUp/PageDown/Home/End` | Scroll back |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl` + wheel | Zoom in / out / reset (terminal text, or the whole interface: Settings → Appearance) |
@@ -401,6 +438,8 @@ the provider you picked, and Antigravity's own quota check when that tool is tur
 |---|---|
 | `s-term` | Opens a window. Its first tab starts in the current folder. |
 | `s-term statusline` | The Claude Code status-line hook (see [Claude Code plan limits](#claude-code-plan-limits)) |
+| `s-term agents`, `s-term read <pane>`, `s-term send <pane> <message>` | See and message the AI agents in other panes (see [Agents messaging each other](#agents-messaging-each-other)) |
+| `s-term --help` | Lists these commands |
 | `s-term usage` | Prints the token totals and API costs the AI view shows, per tool and model |
 | `S_TERM_FONT="Family Name" s-term` | Forces a terminal font |
 
@@ -441,6 +480,7 @@ glibc as new as yours.
 | Path | What it does |
 |---|---|
 | `src/main.rs` | Entry point, and the `statusline` and `usage` subcommands |
+| `src/ctl.rs` | `s-term agents`, `read` and `send`: agents in different panes reading and messaging each other |
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/chrome.rs` | Title bar, activity rail, status bar and window resizing |
 | `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
@@ -454,12 +494,13 @@ glibc as new as yours.
 | `src/app/devshot.rs` | Screenshot mode |
 | `src/assistant/` | Ask S-term: the tool-calling loop, Anthropic / OpenAI / Gemini requests, API keys |
 | `src/pane.rs` | One shell session (PTY and emulator state), and reading its folder and program from `/proc` |
-| `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows |
+| `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows. Its socket also answers `s-term read` and `send` |
 | `src/layout.rs` | The split tree |
 | `src/search.rs` | Scrollback search across wrapped lines |
 | `src/links.rs` | URL, OSC 8 hyperlink, and local file path (`path:line`) detection |
-| `src/notify.rs` | Click-to-focus desktop notifications and synthesized notification chimes |
-| `src/render.rs` | Grid painting |
+| `src/notify.rs` | Click-to-focus desktop notifications (with Wayland `xdg_activation_v1`) and synthesized sound presets |
+| `src/syntax.rs` | Lightweight per-line syntax highlighter for the built-in file viewer |
+| `src/render.rs` | Grid painting (italics, bold, undercurls, colored underlines, search & link highlights) |
 | `src/input.rs` | Keybindings, and keys to escape sequences |
 | `src/sidebar.rs` | Side panel: git and files on a background thread, Explorer, Source control, and the diff/file viewer |
 | `src/launchpad.rs` | Launchpad view: the launcher list and editor, and the command lines they type |
@@ -473,13 +514,11 @@ glibc as new as yours.
 | `src/fonts.rs` | Bundled fonts, the installed-font picker, and system fonts loaded on demand for missing characters |
 | `scripts/install.sh` | Installs from a clone (builds it) or from a release tarball, and `--uninstall` |
 | `scripts/package.sh` | Builds the release tarball |
-| `scripts/s-term-prompt.sh` | The bash prompt for S-term |
+| `scripts/s-term-prompt.sh` | The bash prompt & OSC 133 integration for S-term (plus `.zsh` and `.fish` snippets) |
 | `scripts/s_term_nautilus.py` | *Open in S-term* in the right-click menu of GNOME Files |
 
 ## Roadmap
 
-- Italic font faces
-- Scrollback in reopened tabs (History brings back folders, splits and agent conversations, not the output)
 - A drop-down (quake-style) mode
 
 ## Credits

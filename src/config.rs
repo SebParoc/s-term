@@ -1,5 +1,6 @@
 //! User settings, saved as JSON in `~/.config/s-term/config.json`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -183,6 +184,8 @@ pub struct Config {
     pub ai_model_gemini: String,
     /// Run the assistant's commands without asking first.
     pub ai_auto_run: bool,
+    /// AI agents in S-term's panes can read and message each other with `s-term read` and `s-term send`.
+    pub agent_messages: bool,
     /// The Ask popup's size as the user last resized it (the panel, not its shadow); 0 = default.
     pub ask_size: [f32; 2],
     /// The Launchpad's saved command sequences, in the order shown.
@@ -198,6 +201,9 @@ pub struct Config {
     pub notification_sound: bool,
     /// Which synthesized notification sound to play.
     pub notification_tone: NotificationTone,
+    /// User keybinding overrides: action id (e.g. `"find"`) -> shortcut string (`"Ctrl+Shift+K"`, or `""` to unbind).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub keybindings: HashMap<String, String>,
 }
 
 impl Config {
@@ -245,6 +251,7 @@ impl Default for Config {
             ai_model_openai: String::new(),
             ai_model_gemini: String::new(),
             ai_auto_run: false,
+            agent_messages: false,
             ask_size: [0.0, 0.0],
             launchers: Vec::new(),
             keep_history: true,
@@ -252,6 +259,7 @@ impl Default for Config {
             desktop_notifications: true,
             notification_sound: true,
             notification_tone: NotificationTone::Bubble,
+            keybindings: HashMap::new(),
         }
     }
 }
@@ -350,6 +358,7 @@ mod tests {
         assert_eq!(c.pane_headers, PaneHeaders::Splits);
         assert_eq!(c.prompt, PromptPrefix::HostFolder);
         assert!(c.window_buttons);
+        assert!(!c.agent_messages);
         assert!(!c.show_claude && !c.show_codex && !c.show_antigravity);
         assert!(c.explorer_folders.is_empty());
     }
