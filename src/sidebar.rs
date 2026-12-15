@@ -2052,8 +2052,9 @@ impl Sidebar {
         };
         ui.horizontal(|ui| {
             let kind = if v.is_diff { "DIFF" } else if v.image.is_some() { "IMAGE" } else { "FILE" };
-            ui.label(RichText::new(format!(" {kind} ")).monospace().size(11.0).color(theme.bar).background_color(theme.accent));
-            ui.label(RichText::new(&v.title).monospace().strong().size(13.5).color(Color32::WHITE));
+            // What it is, quietly, then its name in the theme's ink (white vanished on a light theme).
+            ui.label(RichText::new(kind).size(11.0).strong().color(theme.ink.tertiary));
+            ui.label(RichText::new(&v.title).monospace().strong().size(13.5).color(theme.text));
             if v.is_diff {
                 ui.label(RichText::new(format!("+{}", v.adds)).monospace().color(c32(theme.palette[2])));
                 ui.label(RichText::new(format!("−{}", v.dels)).monospace().color(c32(theme.palette[1])));
@@ -2137,8 +2138,9 @@ impl Sidebar {
     }
 
     /// Rendered Markdown in a readable centered column; its text is selectable like any label.
+    /// A code line or table row wider than the column scrolls sideways inside the viewer instead of widening it.
     fn markdown(ui: &mut egui::Ui, cache: &mut egui_commonmark::CommonMarkCache, md: &str) {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
             let avail = ui.available_width();
             let w = avail.min(920.0);
             ui.horizontal_top(|ui| {
@@ -2322,6 +2324,30 @@ fn word_at(line: &str, col: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    /// A Markdown file with a code line or table row wider than the viewer scrolls sideways in it: it must not
+    /// widen the card, or egui moves the card's Area left until it fits the window, over the roster.
+    #[test]
+    fn wide_markdown_stays_in_its_card() {
+        let ctx = egui::Context::default();
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let wide = "x".repeat(400);
+        let md = format!("# Title\n\nSome text.\n\n```\n{wide}\n```\n\n| a | b |\n|---|---|\n| {wide} | {wide} |\n");
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let mut used = Rect::NOTHING;
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::Area::new(Id::new("card")).fixed_pos(pos2(100.0, 50.0)).show(ctx, |ui| {
+                    ui.set_min_size(vec2(500.0, 400.0));
+                    ui.set_max_size(vec2(500.0, 400.0));
+                    Sidebar::markdown(ui, &mut cache, &md);
+                    used = ui.min_rect();
+                });
+            });
+        }
+        assert!(used.width() <= 500.5 && used.min.x >= 99.5, "the card grew to {used:?}");
+    }
+
     use super::*;
 
     #[test]

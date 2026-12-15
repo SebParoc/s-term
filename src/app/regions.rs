@@ -101,9 +101,9 @@ impl STerm {
             egui::Area::new(Id::new("s-term-viewer")).order(egui::Order::Foreground).fixed_pos(card.min).show(ctx, |ui| {
                 egui::Frame::none()
                     .fill(c32(self.theme.bg))
-                    .rounding(18.0)
-                    .stroke(egui::Stroke::new(1.0_f32, self.theme.rim))
-                    .shadow(egui::epaint::Shadow { offset: vec2(0.0, 8.0), blur: 30.0, spread: 0.0, color: Color32::from_black_alpha(160) })
+                    .rounding(14.0)
+                    .stroke(egui::Stroke::new(1.0_f32, self.look.line))
+                    .shadow(egui::epaint::Shadow { offset: vec2(0.0, 10.0), blur: 32.0, spread: 0.0, color: Color32::from_black_alpha(120) })
                     .inner_margin(12.0)
                     .show(ui, |ui| {
                         let inner = card.size() - vec2(24.0, 24.0);
