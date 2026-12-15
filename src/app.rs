@@ -360,7 +360,9 @@ impl STerm {
                 let s = p.status.summary();
                 let (state, wait, unseen) = s.as_ref().map_or((None, None, false), |s| (Some(s.state), s.wait, s.unseen));
                 let msg = s.and_then(|s| s.msg);
-                list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone(), state, wait, msg, since, unseen });
+                // What its question offers, read off the screen only while it says it waits.
+                let menu = (state == Some(crate::status::State::Blocked)).then(|| crate::ctl::menu(&crate::pane::lines_from(&p.term.lock(), 0))).flatten();
+                list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone(), state, wait, msg, since, unseen, menu });
             }
         }
         self.peers.set_mine(&list);
@@ -1128,6 +1130,20 @@ impl STerm {
                     self.focus_pane(id);
                 }
                 UiAction::FocusPane(Some(window), id) => self.peers.focus(window, id),
+                UiAction::Answer(id, menu, pick) => {
+                    // Off the UI thread: each key waits until the screen shows the one before took. If the answer
+                    // can't be given (the question changed, or was answered in the pane), the pane comes into view.
+                    let (Some(pane), shown) = (self.panes.get(&id), self.notify_tx.clone()) else { continue };
+                    let handle = pane.handle();
+                    let ctx = ctx.clone();
+                    std::thread::Builder::new().name("s-term-answer".into()).spawn(move || {
+                        if let Err(e) = handle.choose(&menu, pick) {
+                            eprintln!("s-term: {e}");
+                            let _ = shown.send(id);
+                            ctx.request_repaint();
+                        }
+                    }).ok();
+                }
             }
         }
     }

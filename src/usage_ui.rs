@@ -60,6 +60,9 @@ pub struct AgentPane {
     pub since: Option<i64>,
     /// It finished or failed and the user hasn't looked at its pane since.
     pub unseen: bool,
+    /// The menu its question shows on screen while it waits, which the Now list answers with buttons. This
+    /// window's panes only.
+    pub menu: Option<crate::ctl::Menu>,
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -668,7 +671,7 @@ fn agent_label(a: &AgentPane, d: Option<&PaneAgent>) -> String {
 
 /// A group of the Now list: its name and how many, folding its rows. Returns the agent clicked.
 #[allow(clippy::too_many_arguments)]
-fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a AgentPane, State)], data: &HashMap<u32, PaneAgent>, now: i64, focused: Option<u64>, animate: bool) -> Option<&'a AgentPane> {
+fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a AgentPane, State)], data: &HashMap<u32, PaneAgent>, now: i64, focused: Option<u64>, animate: bool) -> Option<Pick<'a>> {
     let id = Id::new(("s-term-now", g.name()));
     let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), CLICK);
@@ -692,7 +695,10 @@ fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a Agen
     fold.show_body_unindented(ui, |ui| {
         for (a, st) in rows {
             if agent_row(ui, theme, a, *st, entry(data, a), now, a.window.is_none() && focused == Some(a.pane), animate).clicked() {
-                go = Some(*a);
+                go = Some(Pick::Go(*a));
+            }
+            if let Some(k) = a.menu.as_ref().filter(|_| *st == State::Blocked).and_then(|m| answers(ui, theme, a.pane, m)) {
+                go = Some(Pick::Answer(*a, k));
             }
         }
     });
@@ -705,6 +711,26 @@ fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a Agen
 /// icon carries the state's mark as the tab does: a turning arc while it works, a dot in amber while it
 /// waits, in red when it failed, in green when it finished and the user hasn't looked yet. Idle agents
 /// take two lines (the group says what they do).
+/// The answers its question offers, as buttons under its row, in the menu's order: the first (allow) is the
+/// primary one. Returns the option clicked.
+fn answers(ui: &mut egui::Ui, theme: &Theme, pane: u64, menu: &crate::ctl::Menu) -> Option<usize> {
+    use s_style::widgets::{button, Kind};
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(36.0);
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (i, o) in menu.options.iter().enumerate() {
+            let kind = if i == 0 { Kind::Primary } else { Kind::Secondary };
+            let r = ui.push_id((pane, i), |ui| button(ui, theme, kind, None, &crate::ctl::answer_label(o), true)).inner;
+            if r.on_hover_text(o).clicked() {
+                picked = Some(i);
+            }
+        }
+    });
+    ui.add_space(space::S);
+    picked
+}
+
 /// "edited panes.rs +3": the name of the file it changed last, and how many others.
 fn edited(paths: &[String]) -> String {
     let last = paths.first().map(|p| std::path::Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).unwrap_or_default();
@@ -1064,7 +1090,15 @@ pub fn card(ui: &mut egui::Ui, theme: &Theme, add: impl FnOnce(&mut egui::Ui)) {
 /// The AI tab: one flat page in four sections (now, plan limits, usage, activity). No cards.
 /// `agents` are the AI CLIs in S-term's panes, this window's first, each window's in tab order;
 /// `focused` is this window's focused pane. Returns the agent clicked, to go to its pane.
-pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mut UsageUi, cfg: &mut Config, agents: &'a [AgentPane], focused: Option<u64>) -> Option<&'a AgentPane> {
+/// What the user did with an agent in the Now list.
+pub enum Pick<'a> {
+    /// Clicked its row: show its pane.
+    Go(&'a AgentPane),
+    /// Clicked one of its question's answers: this option of its menu.
+    Answer(&'a AgentPane, usize),
+}
+
+pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mut UsageUi, cfg: &mut Config, agents: &'a [AgentPane], focused: Option<u64>) -> Option<Pick<'a>> {
     let Some(s) = snap else {
         ui.label(RichText::new("Reading usage…").color(theme.muted));
         return None;
@@ -1379,7 +1413,7 @@ mod tests {
 
     /// A Claude Code agent in this window's pane `pane` (tab order is pane order), reporting `state` since `since`.
     fn agent(pane: u64, state: Option<State>, since: Option<i64>, unseen: bool) -> AgentPane {
-        AgentPane { window: None, pane, tool: "claude", pgid: pane as u32, tab: 0, title: "Task".into(), state, wait: None, msg: None, since, unseen }
+        AgentPane { window: None, pane, tool: "claude", pgid: pane as u32, tab: 0, title: "Task".into(), state, wait: None, msg: None, since, unseen, menu: None }
     }
 
     /// Its conversation, last replied to at `last_ts`.

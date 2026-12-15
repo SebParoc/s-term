@@ -59,7 +59,7 @@ impl Wire {
         let tool = ["claude", "codex", "agy"].into_iter().find(|t| *t == self.tool)?;
         let msg = self.msg.as_ref().map(|m| m.chars().filter(|c| !c.is_control()).take(300).collect());
         let (wait, since, unseen) = (self.wait, self.since, self.unseen);
-        Some(AgentPane { window: Some(pid), pane: self.pane, tool, pgid: self.pgid, tab: self.tab, title: self.title.chars().take(300).collect(), state: self.state, wait, msg, since, unseen })
+        Some(AgentPane { window: Some(pid), pane: self.pane, tool, pgid: self.pgid, tab: self.tab, title: self.title.chars().take(300).collect(), state: self.state, wait, msg, since, unseen, menu: None })
     }
 }
 

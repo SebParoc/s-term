@@ -86,9 +86,112 @@ impl Handle {
         Ok(format!("Sent to {name}."))
     }
 
+    /// Picks option `pick` of the menu the agent shows (its question, answered from S-term's own buttons), as a
+    /// person would: an arrow key at a time until its prompt character is on the option, then Enter. Each key goes
+    /// only once the screen shows the one before took, and only while the menu is still `seen`: a question that
+    /// changed or went away (answered in the pane meanwhile) gets nothing more.
+    pub fn choose(&self, seen: &Menu, pick: usize) -> Result<(), String> {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let name = tool_name(self.agent()?.1);
+        let gone = || format!("{name}'s question changed or went away, so nothing more was pressed.");
+        let now = || menu(&pane::lines_from(&self.term.lock(), 0)).filter(|m| m.options == seen.options);
+        if pick >= seen.options.len() {
+            return Err(gone());
+        }
+        let start = Instant::now();
+        let mut m = now().ok_or_else(gone)?;
+        while m.selected != pick {
+            let app = self.term.lock().mode().contains(TermMode::APP_CURSOR);
+            self.write(match (m.selected < pick, app) {
+                (true, false) => "\x1b[B",
+                (false, false) => "\x1b[A",
+                (true, true) => "\x1bOB",
+                (false, true) => "\x1bOA",
+            }.into());
+            let was = m.selected;
+            while m.selected == was {
+                if start.elapsed() > SHOWN {
+                    return Err(format!("{name} didn't move its selection, so Enter wasn't pressed."));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+                m = now().ok_or_else(gone)?;
+            }
+        }
+        self.write("\r".into());
+        Ok(())
+    }
+
     fn write(&self, s: String) {
         let _ = self.io.send(Msg::Input(s.into_bytes().into()));
     }
+}
+
+/// A numbered menu an agent shows for its question (Claude Code's "Do you want to proceed?", Codex's approvals):
+/// its options in order, and the one its prompt character is on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Menu {
+    pub options: Vec<String>,
+    pub selected: usize,
+}
+
+/// The menu at the bottom of the screen: the last rows numbered from 1 one after another ("❯ 1. Yes", "  2. No"),
+/// at least two, exactly one behind a prompt character. A numbered list in the conversation has none selected,
+/// and the input box sits between rules, so text typed there ("❯ 3. x") never joins a list above it.
+pub fn menu(rows: &[String]) -> Option<Menu> {
+    let item = |r: &String| {
+        let r = r.trim_matches(|c: char| c.is_whitespace() || c == '│');
+        let (mark, r) = match r.strip_prefix(['>', '❯', '›']) {
+            Some(r) => (true, r.trim_start()),
+            None => (false, r),
+        };
+        let (n, label) = r.split_once(". ")?;
+        let n = n.parse::<usize>().ok().filter(|_| n.bytes().all(|b| b.is_ascii_digit()))?;
+        Some((n, mark, label.trim().to_string()))
+    };
+    let (mut last, mut run): (Vec<(bool, String)>, Vec<(bool, String)>) = (Vec::new(), Vec::new());
+    for r in rows {
+        match item(r) {
+            Some((n, mark, label)) if n == run.len() + 1 => run.push((mark, label)),
+            other => {
+                if !run.is_empty() {
+                    last = std::mem::take(&mut run);
+                }
+                if let Some((1, mark, label)) = other {
+                    run.push((mark, label));
+                }
+            }
+        }
+    }
+    if !run.is_empty() {
+        last = run;
+    }
+    let marked: Vec<usize> = last.iter().enumerate().filter(|(_, (m, _))| *m).map(|(i, _)| i).collect();
+    (last.len() >= 2 && marked.len() == 1).then(|| Menu { selected: marked[0], options: last.into_iter().map(|(_, l)| l).collect() })
+}
+
+/// What a button says for a menu option: "Allow", "Always for cargo test", "Deny", or the option's own words,
+/// short. The agents word the same answers a little differently and end them with their key ("(esc)", "(y)").
+pub fn answer_label(option: &str) -> String {
+    let o = match option.rsplit_once(" (") {
+        Some((head, key)) if key.len() <= 6 && key.ends_with(')') => head,
+        _ => option,
+    };
+    let lower = o.to_lowercase();
+    if lower == "yes" || lower == "yes, proceed" || lower == "allow" || lower == "allow once" {
+        return "Allow".into();
+    }
+    if let Some(at) = ["yes, and don't ask again for ", "yes, don't ask again for "].iter().find_map(|p| lower.starts_with(p).then_some(p.len())) {
+        let what = o.get(at..).unwrap_or("").split(" commands").next().unwrap_or("").trim();
+        return if what.is_empty() || what.starts_with("this ") { "Always".into() } else { format!("Always for {what}") };
+    }
+    if lower == "no" || lower.starts_with("no,") || lower.starts_with("no ") {
+        return "Deny".into();
+    }
+    if o.chars().count() > 24 {
+        return format!("{}…", o.chars().take(23).collect::<String>().trim_end());
+    }
+    o.to_string()
 }
 
 fn tool_name(tool: &str) -> &'static str {
@@ -280,6 +383,41 @@ mod tests {
     /// A screen with an old message in the transcript and `input` at the prompt.
     fn screen(input: &str) -> Vec<String> {
         rows(&format!("> [From Codex in pane 2] old one\n  Done.\n{RULE}\n{input}\n{RULE}\n  ? for shortcuts"))
+    }
+
+    #[test]
+    fn a_menu_is_read_from_the_screen_only_when_it_is_one() {
+        // Claude Code's permission dialog, with the hint line under it.
+        let claude = rows(" Bash command\n\n   cargo test --locked usage::\n   Run the usage tests\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test commands in /x/s-term\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel · Tab to amend");
+        let m = menu(&claude).unwrap();
+        assert_eq!(m.options, ["Yes", "Yes, and don't ask again for cargo test commands in /x/s-term", "No, and tell Claude what to do differently (esc)"]);
+        assert_eq!(m.selected, 0);
+        // Codex's, selected further down, and one in a box.
+        let m = menu(&rows("  Would you like to run the following command?\n  $ cargo test\n  1. Yes, proceed (y)\n› 2. Yes, and don't ask again for this command (a)\n  3. No, and tell Codex what to do differently (esc)")).unwrap();
+        assert_eq!((m.options.len(), m.selected), (3, 1));
+        assert_eq!(menu(&rows("│ Allow?          │\n│ ❯ 1. Yes        │\n│   2. No         │")).unwrap().options, ["Yes", "No"]);
+        // The last menu on the screen, not an older one above it.
+        let m = menu(&rows("❯ 1. Old\n  2. Older\nsome output\n  1. Allow\n❯ 2. Deny")).unwrap();
+        assert_eq!((m.options[0].as_str(), m.selected), ("Allow", 1));
+        // Not menus: a numbered list in the conversation (nothing selected), a lone item, the input box
+        // holding "1. x", a gap in the numbers, two rows selected.
+        assert_eq!(menu(&rows("● Plan:\n  1. Read the file\n  2. Fix the test\n❯ ")), None);
+        assert_eq!(menu(&rows("❯ 1. Yes")), None);
+        assert_eq!(menu(&rows("  1. Read\n  2. Fix\n──────\n❯ 3. what I typed\n──────")), None);
+        assert_eq!(menu(&rows("❯ 1. Yes\n  3. No")), None);
+        assert_eq!(menu(&rows("❯ 1. Yes\n❯ 2. No")), None);
+        assert_eq!(menu(&[]), None);
+    }
+
+    #[test]
+    fn a_menu_option_reads_as_its_answer() {
+        assert_eq!(answer_label("Yes"), "Allow");
+        assert_eq!(answer_label("Yes, proceed (y)"), "Allow");
+        assert_eq!(answer_label("Yes, and don't ask again for cargo test commands in /x/s-term"), "Always for cargo test");
+        assert_eq!(answer_label("Yes, and don't ask again for this command (a)"), "Always");
+        assert_eq!(answer_label("No, and tell Claude what to do differently (esc)"), "Deny");
+        assert_eq!(answer_label("Use the red one"), "Use the red one");
+        assert_eq!(answer_label("Split the module into three files by area"), "Split the module into t…");
     }
 
     #[test]

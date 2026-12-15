@@ -215,7 +215,12 @@ impl STerm {
             let (tool, title, model, used, size, reply, state, wait, msg, held, unseen, cost, toks) = s;
             let pgid = 990_000 + i as u32;
             let since = state.map(|_| now - held);
-            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state, wait, msg: msg.map(str::to_string), since, unseen });
+            // The permission it waits on, as Claude Code's dialog offers it (this window's panes only).
+            let menu = (wait == Some(Wait::Permission) && window.is_none()).then(|| crate::ctl::Menu {
+                options: ["Yes", "Yes, and don't ask again for cargo test commands in ~/code/app", "No, and tell Claude what to do differently (esc)"].map(String::from).to_vec(),
+                selected: 0,
+            });
+            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state, wait, msg: msg.map(str::to_string), since, unseen, menu });
             let label = if title == "agy" { "Port the renderer to wgpu".into() } else { String::new() };
             let totals = vec![ModelTotal { model: model.into(), input: toks, requests: 12, cost: cost.map(|c| Cost { input: c, ..Default::default() }), ..Default::default() }];
             // Files each Claude Code agent edited (two in one repo, different files), the latest first: only its
