@@ -387,6 +387,9 @@ Goals:
   only after the card has stood still 0.5 s. Tested as pure functions (arrival, settled).
 - 06:13 Merged 9852a51 (segslide): the segmented control's pill slides between views (Animations setting).
 
+- 06:17 Merged ee5e684 (nowlist): the AI view's Now list had a third set of answer buttons, against CHOICE's
+  correction 3; gone, and its agents wear their roster colour. Week 96 %: fewer, larger steps from here.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,

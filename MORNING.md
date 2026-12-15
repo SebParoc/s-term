@@ -61,4 +61,4 @@ came first from then on. Next: (1) the inspector's views (Files, Changes, Histor
 type; (2) the Ask conversation and the viewer as stage pages; (3) move the frame onto `s_style::stage` and
 `s_style::sidebar` as style publishes them, so the family shares it.
 
-_Last update: 06:14._
+_Last update: 06:18._
