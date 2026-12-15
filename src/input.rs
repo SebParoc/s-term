@@ -374,8 +374,9 @@ pub fn key_to_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<(Vec<u8>
                 return Some((v, true));
             }
             if m.alt {
-                // Meta sends ESC prefix: Alt+b -> ESC b (readline word-back etc.)
-                if let Some(c) = ch.filter(|c| c.is_ascii_alphanumeric()) {
+                // Meta sends ESC prefix: Alt+b -> ESC b (readline word-back etc.). Digits and symbols get
+                // theirs with the character the layout gives (Alt+Shift+3 is ESC #), in `keyboard_frame`.
+                if let Some(c) = ch.filter(|c| c.is_ascii_alphabetic()) {
                     let c = if m.shift { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() };
                     return Some((vec![0x1b, c], true));
                 }
@@ -384,6 +385,105 @@ pub fn key_to_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<(Vec<u8>
         }
     };
     Some((s.into_bytes(), false))
+}
+
+/// What a frame's keyboard events do, in order (see `keyboard_frame`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyOut {
+    Action(Action),
+    /// Bytes for the focused pane (or every pane, while broadcasting).
+    Bytes(Vec<u8>),
+    CopySelection,
+    /// A paste of the clipboard's text (bracketed when the program asks for it).
+    Paste(String),
+    CloseSearch,
+}
+
+/// What happens to the Text event egui-winit sends right after a key's Key event (with Alt held
+/// too, never with Ctrl).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TextAfterKey {
+    #[default]
+    Type,
+    /// The key already did its job (a shortcut ran, or its bytes were sent): its character is dropped.
+    Drop,
+    /// Alt is held: ESC goes before the character, as alacritty and xterm's metaSendsEscape do (Alt+. is ESC .).
+    Meta,
+}
+
+/// Where in the pane the keys go: they decide what some keys send.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyTarget {
+    pub app_cursor: bool,
+    /// A full-screen program (vim, less, an agent's full-screen view) gets Shift+PageUp and friends
+    /// instead of S-term scrolling a history that the alternate screen doesn't have.
+    pub alt_screen: bool,
+    pub search_open: bool,
+}
+
+/// One frame's keyboard events turned into shortcuts and bytes. `mods` are the modifiers held at the
+/// end of the frame (egui's Copy, Cut and Paste events carry none of their own). Each key decides
+/// alone what happens to its own character, so a shortcut never types one and a Ctrl key never
+/// swallows the next key's.
+pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMap<String, String>, to: KeyTarget) -> Vec<KeyOut> {
+    use Action::*;
+    let mut out = Vec::new();
+    let mut after_key = TextAfterKey::Type;
+    let esc = |alt: bool, b: u8| if alt { vec![0x1b, b] } else { vec![b] };
+    for ev in events {
+        match ev {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let (key, m) = (*key, *modifiers);
+                after_key = TextAfterKey::Drop;
+                if key == Key::Escape && to.search_open {
+                    out.push(KeyOut::CloseSearch);
+                    continue;
+                }
+                let action = action_for_with(key, m, bindings).filter(|a| !(to.alt_screen && matches!(a, ScrollPageUp | ScrollPageDown | ScrollTop | ScrollBottom)));
+                if let Some(a) = action {
+                    out.push(KeyOut::Action(a));
+                    continue;
+                }
+                if let Some((bytes, _)) = key_to_bytes(key, m, to.app_cursor) {
+                    out.push(KeyOut::Bytes(bytes));
+                } else if m.alt && !m.ctrl {
+                    after_key = TextAfterKey::Meta;
+                } else {
+                    after_key = TextAfterKey::Type;
+                }
+            }
+            egui::Event::Text(t) => match std::mem::take(&mut after_key) {
+                TextAfterKey::Type => out.push(KeyOut::Bytes(t.clone().into_bytes())),
+                TextAfterKey::Meta => out.push(KeyOut::Bytes([&b"\x1b"[..], t.as_bytes()].concat())),
+                TextAfterKey::Drop => {}
+            },
+            // egui-winit turns Ctrl(+Shift)(+Alt)+C, X and V into these and drops their Key events, so a
+            // shortcut bound to one of them (Ctrl+Shift+X: maximize) is looked up here.
+            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
+                after_key = TextAfterKey::Drop;
+                let key = match ev {
+                    egui::Event::Copy => Key::C,
+                    egui::Event::Cut => Key::X,
+                    _ => Key::V,
+                };
+                if let Some(a) = action_for_with(key, mods, bindings) {
+                    out.push(KeyOut::Action(a));
+                    continue;
+                }
+                out.push(match (ev, mods.shift) {
+                    (egui::Event::Copy, true) => KeyOut::CopySelection,
+                    (egui::Event::Paste(s), true) => KeyOut::Paste(s.clone()),
+                    (egui::Event::Cut, true) => continue,
+                    // Ctrl+C is SIGINT, Ctrl+X 0x18, Ctrl+V 0x16 (Claude Code pastes an image on it); ESC first with Alt.
+                    (egui::Event::Copy, false) => KeyOut::Bytes(esc(mods.alt, 0x03)),
+                    (egui::Event::Cut, false) => KeyOut::Bytes(esc(mods.alt, 0x18)),
+                    _ => KeyOut::Bytes(esc(mods.alt, 0x16)),
+                });
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Encode a mouse event at a 0-based cell (xterm protocol): buttons 0-2 are left, middle and right, 64/65 the
@@ -448,6 +548,88 @@ mod tests {
         let alt = Modifiers { alt: true, ..Default::default() };
         assert_eq!(action_for(Key::ArrowLeft, alt), Some(Action::Focus(Dir::Left)));
         assert_eq!(action_for(Key::Num3, alt), Some(Action::SelectTab(2)));
+    }
+
+    /// egui-winit's events for a key press: its Key event, then (without Ctrl) its character.
+    fn press(key: Key, m: Modifiers, text: Option<&str>) -> Vec<egui::Event> {
+        let mut v = vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: m }];
+        v.extend(text.map(|t| egui::Event::Text(t.into())));
+        v
+    }
+
+    fn frame(events: &[Vec<egui::Event>], mods: Modifiers, to: KeyTarget) -> Vec<KeyOut> {
+        keyboard_frame(&events.concat(), mods, &HashMap::new(), to)
+    }
+
+    #[test]
+    fn shortcuts_dont_type_their_character() {
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let t = KeyTarget::default();
+        // Alt+2 switches to tab 2 without typing "2" there; Alt+A broadcasts without typing "a" everywhere.
+        assert_eq!(frame(&[press(Key::Num2, alt, Some("2"))], alt, t), vec![KeyOut::Action(Action::SelectTab(1))]);
+        assert_eq!(frame(&[press(Key::A, alt, Some("a"))], alt, t), vec![KeyOut::Action(Action::BroadcastAll)]);
+        // Typing right after, in the same frame, still types.
+        let none = Modifiers::NONE;
+        assert_eq!(frame(&[press(Key::Num2, alt, Some("2")), press(Key::H, none, Some("h"))], none, t), vec![KeyOut::Action(Action::SelectTab(1)), KeyOut::Bytes(b"h".to_vec())]);
+    }
+
+    #[test]
+    fn a_ctrl_key_never_swallows_the_next_character() {
+        let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let none = Modifiers::NONE;
+        // Ctrl+U (no character of its own) then x, in one frame: both arrive.
+        let out = frame(&[press(Key::U, ctrl, None), press(Key::X, none, Some("x"))], none, KeyTarget::default());
+        assert_eq!(out, vec![KeyOut::Bytes(vec![0x15]), KeyOut::Bytes(b"x".to_vec())]);
+        let out = frame(&[press(Key::H, none, Some("h")), press(Key::I, none, Some("i"))], none, KeyTarget::default());
+        assert_eq!(out, vec![KeyOut::Bytes(b"h".to_vec()), KeyOut::Bytes(b"i".to_vec())]);
+    }
+
+    #[test]
+    fn alt_sends_escape_before_any_character() {
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let alt_shift = Modifiers { alt: true, shift: true, ..Default::default() };
+        let t = KeyTarget::default();
+        // Alt+. (bash's last argument), Alt+Shift+3 (ESC #), Alt+ñ, and Alt+b as before.
+        assert_eq!(frame(&[press(Key::Period, alt, Some("."))], alt, t), vec![KeyOut::Bytes(b"\x1b.".to_vec())]);
+        assert_eq!(frame(&[press(Key::Num3, alt_shift, Some("#"))], alt_shift, t), vec![KeyOut::Bytes(b"\x1b#".to_vec())]);
+        assert_eq!(frame(&[press(Key::Semicolon, alt, Some("ñ"))], alt, t), vec![KeyOut::Bytes("\x1bñ".as_bytes().to_vec())]);
+        assert_eq!(frame(&[press(Key::B, alt, Some("b"))], alt, t), vec![KeyOut::Bytes(b"\x1bb".to_vec())]);
+        assert_eq!(frame(&[press(Key::B, alt_shift, Some("B"))], alt_shift, t), vec![KeyOut::Bytes(b"\x1bB".to_vec())]);
+    }
+
+    #[test]
+    fn copy_cut_and_paste_events() {
+        let t = KeyTarget::default();
+        let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let cs = Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+        let ca = Modifiers { ctrl: true, alt: true, command: true, ..Default::default() };
+        // egui-winit sends Ctrl+Shift+X as a Cut event and drops the key: it still maximizes the pane.
+        assert_eq!(frame(&[vec![egui::Event::Cut]], cs, t), vec![KeyOut::Action(Action::ToggleZoom)]);
+        assert_eq!(frame(&[vec![egui::Event::Copy]], cs, t), vec![KeyOut::CopySelection]);
+        assert_eq!(frame(&[vec![egui::Event::Paste("hi".into())]], cs, t), vec![KeyOut::Paste("hi".into())]);
+        assert_eq!(frame(&[vec![egui::Event::Copy]], ctrl, t), vec![KeyOut::Bytes(vec![0x03])]);
+        assert_eq!(frame(&[vec![egui::Event::Cut]], ctrl, t), vec![KeyOut::Bytes(vec![0x18])]);
+        assert_eq!(frame(&[vec![egui::Event::Paste("hi".into())]], ctrl, t), vec![KeyOut::Bytes(vec![0x16])]);
+        // Ctrl+Alt+C is ESC ^C, like every other Ctrl+Alt key.
+        assert_eq!(frame(&[vec![egui::Event::Copy]], ca, t), vec![KeyOut::Bytes(vec![0x1b, 0x03])]);
+        // Moved to another key, Ctrl+Shift+X does nothing.
+        let mut moved = HashMap::new();
+        moved.insert("zoom-pane".to_string(), "Ctrl+Shift+Z".to_string());
+        assert_eq!(keyboard_frame(&[egui::Event::Cut], cs, &moved, t), vec![]);
+    }
+
+    #[test]
+    fn full_screen_programs_get_shift_page_keys() {
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let plain = KeyTarget::default();
+        let full = KeyTarget { alt_screen: true, ..Default::default() };
+        assert_eq!(frame(&[press(Key::PageUp, shift, None)], shift, plain), vec![KeyOut::Action(Action::ScrollPageUp)]);
+        assert_eq!(frame(&[press(Key::PageUp, shift, None)], shift, full), vec![KeyOut::Bytes(b"\x1b[5;2~".to_vec())]);
+        assert_eq!(frame(&[press(Key::End, shift, None)], shift, full), vec![KeyOut::Bytes(b"\x1b[1;2F".to_vec())]);
+        // Esc closes the search bar first.
+        let search = KeyTarget { search_open: true, ..Default::default() };
+        assert_eq!(frame(&[press(Key::Escape, Modifiers::NONE, None)], Modifiers::NONE, search), vec![KeyOut::CloseSearch]);
+        assert_eq!(frame(&[press(Key::Escape, Modifiers::NONE, None)], Modifiers::NONE, plain), vec![KeyOut::Bytes(vec![0x1b])]);
     }
 
     #[test]

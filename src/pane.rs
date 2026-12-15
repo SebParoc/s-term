@@ -459,8 +459,6 @@ impl Pane {
     /// Extracts the plain text output of the most recent completed command (between the last two
     /// shell prompts), or `None` if fewer than two prompts exist.
     pub fn last_command_output(&self) -> Option<String> {
-        use alacritty_terminal::index::{Column, Line};
-        use alacritty_terminal::term::cell::Flags;
         let prompts = self.prompt_lines();
         if prompts.len() < 2 {
             return None;
@@ -470,46 +468,7 @@ impl Pane {
         if start >= end {
             return None;
         }
-        let term = self.term.lock();
-        let grid = term.grid();
-        let cols = grid.columns();
-        let mut lines: Vec<String> = Vec::new();
-        for l in start..end {
-            let row = &grid[Line(l)];
-            let mut s = String::with_capacity(cols);
-            for c in 0..cols {
-                let cell = &row[Column(c)];
-                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                s.push(cell.c);
-                if let Some(zw) = cell.zerowidth() {
-                    s.extend(zw);
-                }
-            }
-            let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-            let s = s.trim_end().to_string();
-            match lines.last_mut() {
-                Some(prev) if prev.ends_with('\u{0}') => {
-                    prev.pop();
-                    prev.push_str(&s);
-                }
-                _ => lines.push(s),
-            }
-            if wrapped {
-                if let Some(last) = lines.last_mut() {
-                    last.push('\u{0}');
-                }
-            }
-        }
-        for l in &mut lines {
-            if l.ends_with('\u{0}') {
-                l.pop();
-            }
-        }
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
+        let lines = lines_between(&self.term.lock(), start, end);
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 }
@@ -523,13 +482,19 @@ pub fn text_tail_of(term: &Term<Listener>, max_lines: usize) -> String {
 /// A terminal's lines from grid line `from` (0 is the top of the screen, below 0 is scrollback) to the
 /// bottom, as plain text: wrapped lines joined, trailing blank lines removed.
 pub fn lines_from(term: &Term<Listener>, from: i32) -> Vec<String> {
+    lines_between(term, from, term.grid().screen_lines() as i32)
+}
+
+/// Grid lines `from..to` as plain text: wrapped lines joined, trailing blank lines removed. The end of
+/// a row is trimmed only where a line really ends: a row that wraps keeps its last spaces, which are
+/// part of the line ("aaaa bbbb cccc" wrapped after "bbbb " must not come back as "aaaa bbbbcccc").
+fn lines_between<T>(term: &Term<T>, from: i32, to: i32) -> Vec<String> {
     use alacritty_terminal::index::{Column, Line};
     use alacritty_terminal::term::cell::Flags;
     let grid = term.grid();
-    let screen = grid.screen_lines() as i32;
     let cols = grid.columns();
     let mut lines: Vec<String> = Vec::new();
-    for l in from..screen {
+    for l in from..to {
         let row = &grid[Line(l)];
         let mut s = String::with_capacity(cols);
         for c in 0..cols {
@@ -543,7 +508,7 @@ pub fn lines_from(term: &Term<Listener>, from: i32) -> Vec<String> {
             }
         }
         let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-        let s = s.trim_end().to_string();
+        let s = if wrapped { s } else { s.trim_end().to_string() };
         match lines.last_mut() {
             Some(prev) if prev.ends_with('\u{0}') => {
                 prev.pop();
@@ -633,4 +598,38 @@ pub fn ai_tool_of(pid: u32) -> Option<&'static str> {
             None
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::term::Config;
+    use alacritty_terminal::vte::ansi::Processor;
+
+    fn term(cols: usize, rows: usize, input: &str) -> Term<VoidListener> {
+        struct Dims(usize, usize);
+        impl Dimensions for Dims {
+            fn total_lines(&self) -> usize { self.1 }
+            fn screen_lines(&self) -> usize { self.1 }
+            fn columns(&self) -> usize { self.0 }
+        }
+        let mut term = Term::new(Config::default(), &Dims(cols, rows), VoidListener);
+        let mut proc: Processor = Processor::new();
+        for &b in input.as_bytes() {
+            proc.advance(&mut term, b);
+        }
+        term
+    }
+
+    #[test]
+    fn wrapped_lines_keep_the_space_at_the_wrap() {
+        // 10 columns: "aaaa bbbb " fills the first row exactly, so the space before "cccc" ends it.
+        let t = term(10, 4, "aaaa bbbb cccc\r\nnext   \r\n");
+        assert_eq!(lines_between(&t, 0, 4), vec!["aaaa bbbb cccc", "next"]);
+        // A word cut by the wrap joins without a space, and a line that ends in spaces is still trimmed.
+        let t = term(10, 4, "abcdefghijklm  \r\n");
+        assert_eq!(lines_between(&t, 0, 4), vec!["abcdefghijklm"]);
+    }
 }

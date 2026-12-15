@@ -936,54 +936,15 @@ impl STerm {
         if image_ctrl_v {
             self.send_input(vec![0x16]);
         }
-        let mut suppress_text = false;
-        for ev in events {
-            match ev {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                    if key == Key::Escape && self.search.open {
-                        self.search.close();
-                        continue;
-                    }
-                    if let Some(a) = input::action_for_with(key, modifiers, &self.config.keybindings) {
-                        self.do_action(a, ctx);
-                        continue;
-                    }
-                    // Ctrl(+Shift)+C/X/V come through as Copy/Cut/Paste events below.
-                    if modifiers.ctrl && matches!(key, Key::C | Key::X | Key::V) {
-                        continue;
-                    }
-                    let app_cursor = self.focused_mode().contains(TermMode::APP_CURSOR);
-                    if let Some((bytes, sup)) = input::key_to_bytes(key, modifiers, app_cursor) {
-                        suppress_text |= sup;
-                        self.send_input(bytes);
-                    }
-                }
-                egui::Event::Text(t) => {
-                    if std::mem::take(&mut suppress_text) {
-                        continue;
-                    }
-                    self.send_input(t.into_bytes());
-                }
-                egui::Event::Copy => {
-                    if mods.shift {
-                        self.copy_selection(ctx);
-                    } else {
-                        self.send_input(vec![0x03]); // Ctrl+C -> SIGINT
-                    }
-                }
-                egui::Event::Cut => {
-                    if !mods.shift {
-                        self.send_input(vec![0x18]);
-                    }
-                }
-                egui::Event::Paste(s) => {
-                    if mods.shift {
-                        self.paste(&s);
-                    } else {
-                        self.send_input(vec![0x16]); // Ctrl+V (e.g. image paste in Claude Code)
-                    }
-                }
-                _ => {}
+        let mode = self.focused_mode();
+        let to = input::KeyTarget { app_cursor: mode.contains(TermMode::APP_CURSOR), alt_screen: mode.contains(TermMode::ALT_SCREEN), search_open: self.search.open };
+        for out in input::keyboard_frame(&events, mods, &self.config.keybindings, to) {
+            match out {
+                input::KeyOut::Action(a) => self.do_action(a, ctx),
+                input::KeyOut::Bytes(b) => self.send_input(b),
+                input::KeyOut::CopySelection => self.copy_selection(ctx),
+                input::KeyOut::Paste(s) => self.paste(&s),
+                input::KeyOut::CloseSearch => self.search.close(),
             }
         }
     }
