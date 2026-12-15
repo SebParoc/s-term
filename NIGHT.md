@@ -390,6 +390,10 @@ Goals:
 - 06:17 Merged ee5e684 (nowlist): the AI view's Now list had a third set of answer buttons, against CHOICE's
   correction 3; gone, and its agents wear their roster colour. Week 96 %: fewer, larger steps from here.
 
+- 06:20 Merged 6f495e9 (settype): Settings' titles in s-style's roles (HEADLINE in the display face, OVERLINE).
+- 06:22 Retook the seven after pictures with 6f495e9 (frozen in redesign/s-term/after/bin/); pairs rebuilt; the
+  8601bbf ones kept in after/8601bbf/. Told style for the board.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
