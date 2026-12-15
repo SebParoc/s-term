@@ -71,10 +71,8 @@ pub struct STerm {
     config: Config,
     /// …and as last applied/saved.
     applied: Config,
-    /// The settings in config.json as this window last read or wrote them, the file's time then, and when
-    /// it was last looked at: other windows' changes are taken from there (`follow_config_file`).
-    config_disk: Config,
-    config_seen: Option<std::time::SystemTime>,
+    /// config.json, which every window reads and writes, and when this window last looked at it.
+    config_file: crate::config::ConfigFile,
     config_checked: Instant,
     tabs: Vec<Tab>,
     active: usize,
@@ -157,7 +155,7 @@ pub struct STerm {
 }
 
 impl STerm {
-    pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, config: Config, config_file: crate::config::ConfigFile) -> Self {
         let ctx = cc.egui_ctx.clone();
         let theme = Theme::preset(&config.theme);
         theme.apply_visuals(&ctx);
@@ -176,8 +174,7 @@ impl STerm {
             ctx: ctx.clone(),
             theme,
             applied: config.clone(),
-            config_disk: config.clone(),
-            config_seen: std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok(),
+            config_file,
             config_checked: Instant::now(),
             glyphs: GlyphCache::new(config.font_size),
             config,
@@ -260,6 +257,11 @@ impl STerm {
         if self.config == self.applied {
             return;
         }
+        // Screenshot runs (S_TERM_SCREENSHOT) must not touch the user's settings. The save takes what other
+        // windows saved meanwhile first, so the changes below cover those too.
+        if self.devshot.is_none() {
+            self.config_file.save(&mut self.config);
+        }
         let (new, old) = (&self.config, &self.applied);
         if new.theme != old.theme {
             self.theme = Theme::preset(&new.theme);
@@ -279,14 +281,8 @@ impl STerm {
         if new.system_titlebar != old.system_titlebar {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(new.system_titlebar));
         }
-        // Screenshot runs (S_TERM_SCREENSHOT) must not touch the user's settings.
-        if self.devshot.is_none() {
-            if let Some((disk, written)) = self.config.save_changes(&self.applied) {
-                (self.config_disk, self.config_seen) = (disk, written);
-            }
-            if new.prompt != old.prompt {
-                self.config.write_prompt_flags();
-            }
+        if self.devshot.is_none() && new.prompt != old.prompt {
+            self.config.write_prompt_flags();
         }
         self.applied = self.config.clone();
         self.sync_desk();
@@ -307,25 +303,7 @@ impl STerm {
             return;
         }
         self.config_checked = Instant::now();
-        let seen = std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok();
-        if seen.is_none() || seen == self.config_seen {
-            return;
-        }
-        self.config_seen = seen;
-        match crate::config::read_json(&Config::path()) {
-            Some(v) => {
-                let disk = Config::from_json(v);
-                self.config.take_changes(&self.config_disk, &disk);
-                self.config_disk = disk;
-            }
-            // It couldn't be read (and was set aside): this window's settings go back in its place, rather
-            // than a damaged file counting as every setting changed to its default.
-            None => {
-                if let Some((disk, written)) = self.applied.save_changes(&self.applied) {
-                    (self.config_disk, self.config_seen) = (disk, written);
-                }
-            }
-        }
+        self.config_file.follow(&mut self.config);
     }
 
     // ---------------------------------------------------------------- panes & tabs

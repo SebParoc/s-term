@@ -1,6 +1,6 @@
 //! User settings, saved as JSON in `~/.config/s-term/config.json`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -303,8 +303,15 @@ impl Config {
     /// only a newer S-term knows, keeps its default instead of resetting every setting; a list (launchers,
     /// folders) keeps the items it can read.
     pub fn from_json(v: Value) -> Self {
-        let Value::Object(file) = &v else { return Self::default() };
-        let Ok(Value::Object(mut obj)) = serde_json::to_value(Self::default()) else { return Self::default() };
+        Self::from_json_parts(v).0
+    }
+
+    /// `from_json`, and the keys whose value this version couldn't read, or not all of (a list with an item
+    /// it can't read): a newer S-term's, which this window must neither take as a change nor write over.
+    pub fn from_json_parts(v: Value) -> (Self, BTreeSet<String>) {
+        let mut odd = BTreeSet::new();
+        let Value::Object(file) = &v else { return (Self::default(), odd) };
+        let Ok(Value::Object(mut obj)) = serde_json::to_value(Self::default()) else { return (Self::default(), odd) };
         let fits = |obj: &Map<String, Value>, k: &str, val: &Value| {
             let mut t = obj.clone();
             t.insert(k.to_string(), val.clone());
@@ -313,7 +320,10 @@ impl Config {
         for (k, val) in file {
             if fits(&obj, k, val) {
                 obj.insert(k.clone(), val.clone());
-            } else if let Value::Array(items) = val {
+                continue;
+            }
+            odd.insert(k.clone());
+            if let Value::Array(items) = val {
                 let kept: Vec<Value> = items.iter().filter(|i| fits(&obj, k, &Value::Array(vec![(*i).clone()]))).cloned().collect();
                 if fits(&obj, k, &Value::Array(kept.clone())) {
                     obj.insert(k.clone(), Value::Array(kept));
@@ -329,34 +339,13 @@ impl Config {
         c.ui_scale = c.ui_scale.clamp(0.5, 2.5);
         c.scrollback = c.scrollback.min(1_000_000);
         c.scroll_speed = c.scroll_speed.clamp(0.25, 5.0);
-        c
+        (c, odd)
     }
 
     /// Settings each window keeps for itself: zoom (Ctrl+= changes the font size or the UI scale) and the
     /// size of the Ask popup. They are saved, for the next window, but another window's change doesn't
     /// zoom this one.
     const PER_WINDOW: [&'static str; 3] = ["font_size", "ui_scale", "ask_size"];
-
-    /// Takes the settings that changed on disk from `was` to `now` (another window saved them), leaving
-    /// the others, and the per-window ones, as this window has them.
-    pub fn take_changes(&mut self, was: &Config, now: &Config) {
-        let (Ok(Value::Object(was)), Ok(Value::Object(now)), Ok(Value::Object(mut mine))) = (serde_json::to_value(was), serde_json::to_value(now), serde_json::to_value(&*self)) else { return };
-        let mut any = false;
-        for k in was.keys().chain(now.keys()) {
-            if was.get(k) != now.get(k) && !Self::PER_WINDOW.contains(&k.as_str()) {
-                any = true;
-                match now.get(k) {
-                    Some(v) => mine.insert(k.clone(), v.clone()),
-                    None => mine.remove(k),
-                };
-            }
-        }
-        if any {
-            if let Ok(c) = serde_json::from_value(Value::Object(mine)) {
-                *self = c;
-            }
-        }
-    }
 
     /// Older configs had two switches, `prompt_dir` and `prompt_user`.
     fn legacy_prompt(v: &serde_json::Value) -> PromptPrefix {
@@ -385,56 +374,193 @@ impl Config {
             }
         }
     }
+}
 
-    /// Saves the settings that changed since `before`, over the file as it is now: what another window
-    /// saved meanwhile (a launcher it added) and settings only a newer S-term knows stay as they are.
-    /// Returns the settings now on disk and the file's time (None if nothing was written).
-    pub fn save_changes(&self, before: &Config) -> Option<(Config, Option<SystemTime>)> {
-        self.save_changes_to(&Self::path(), before)
+/// One window's link to config.json, which every window (each its own process) reads and writes: it takes
+/// what the others saved and writes only what this window changed, both over the file as it is now.
+pub struct ConfigFile {
+    path: PathBuf,
+    /// The settings in the file when this window last read or wrote it, and the keys whose value there it
+    /// couldn't read (a newer S-term's).
+    disk: Config,
+    odd: BTreeSet<String>,
+    /// The file's time then.
+    seen: Option<SystemTime>,
+    /// This window's settings as last saved (or taken from the file): a save writes what changed since,
+    /// so a setting whose save failed goes out with the next one.
+    saved: Config,
+    failed: bool,
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn to_map(c: &Config) -> Map<String, Value> {
+    match serde_json::to_value(c) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    }
+}
+
+impl ConfigFile {
+    /// The settings at start, and the link that follows them. The file's time is taken before it is read,
+    /// so a save by another window in between is read again at the first `follow`.
+    pub fn open(path: PathBuf) -> (Config, Self) {
+        let seen = modified(&path);
+        let (config, odd) = match read_settings(&path) {
+            Some(v) => Config::from_json_parts(v),
+            None => (Config::default(), BTreeSet::new()),
+        };
+        let file = Self { path, disk: config.clone(), odd, seen, saved: config.clone(), failed: false };
+        (config, file)
     }
 
-    pub fn save_changes_to(&self, path: &Path, before: &Config) -> Option<(Config, Option<SystemTime>)> {
-        let (Ok(Value::Object(new)), Ok(Value::Object(old))) = (serde_json::to_value(self), serde_json::to_value(before)) else { return None };
-        let (mut file, mut changed) = match read_json(path) {
-            Some(Value::Object(m)) => (m, false),
-            // Nothing readable there (none yet, or set aside): write all of it.
-            _ => (new.clone(), true),
-        };
-        for k in new.keys().chain(old.keys()) {
-            if new.get(k) == old.get(k) {
+    /// Takes the settings other windows saved since this window last looked: not the ones this window
+    /// changed and hasn't saved yet, not the per-window ones, and not values it can't read. A file that is
+    /// damaged or isn't settings gets this window's settings back. Retries a save that failed.
+    pub fn follow(&mut self, config: &mut Config) {
+        let seen = modified(&self.path);
+        if seen.is_some() && seen == self.seen {
+            if self.failed {
+                self.save(config);
+            }
+            return;
+        }
+        match read_settings(&self.path) {
+            Some(v) => {
+                self.seen = seen;
+                self.take(config, v);
+                if self.failed {
+                    self.save(config);
+                }
+            }
+            None => {
+                // Nothing to read there (set aside, or removed): this window's settings go back in its place.
+                self.disk = Config::default();
+                self.save_all(config);
+            }
+        }
+    }
+
+    /// Writes what this window changed since its last save over the file as it is now, after taking what
+    /// other windows saved meanwhile. False if it couldn't be written (it is tried again at `follow`).
+    pub fn save(&mut self, config: &mut Config) -> bool {
+        let Some(v) = read_settings(&self.path) else { return self.save_all(config) };
+        let Value::Object(mut file) = v.clone() else { return self.save_all(config) };
+        self.take(config, v);
+        let (mine, saved) = (to_map(config), to_map(&self.saved));
+        let mut changed = false;
+        for (k, v) in &mine {
+            if saved.get(k) == Some(v) || file.get(k) == Some(v) {
                 continue;
             }
-            match new.get(k) {
-                Some(v) if file.get(k) != Some(v) => {
-                    file.insert(k.clone(), v.clone());
-                    changed = true;
-                }
-                None => changed |= file.remove(k).is_some(),
-                _ => {}
+            let mut v = v.clone();
+            // A list holding items this version can't read keeps them, after this window's.
+            if let (true, Some(Value::Array(theirs)), Value::Array(ours)) = (self.odd.contains(k), file.get(k), &mut v) {
+                let readable = |i: &Value| Config::from_json(serde_json::json!({ k.clone(): [i.clone()] })) != Config::default();
+                ours.extend(theirs.iter().filter(|i| !readable(i)).cloned());
             }
+            file.insert(k.clone(), v);
+            changed = true;
         }
         if !changed {
-            return None;
+            self.saved = config.clone();
+            self.failed = false;
+            return true;
         }
-        let json = serde_json::to_vec_pretty(&file).ok()?;
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Each window its own temp file: two saving at once must not write into the same one.
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        // The time of the file written, taken before the rename (which keeps it): after it, another
-        // window's save could already be in its place.
-        let mut written = None;
-        if let Err(e) = std::fs::write(&tmp, json).and_then(|_| {
-            written = std::fs::metadata(&tmp).and_then(|m| m.modified()).ok();
-            std::fs::rename(&tmp, path)
-        }) {
-            eprintln!("s-term: settings: {}: {e}", path.display());
-            let _ = std::fs::remove_file(&tmp);
-            return None;
-        }
-        Some((Self::from_json(Value::Object(file)), written))
+        self.write(config, file)
     }
+
+    /// Writes all of this window's settings, where there is no file to write over.
+    fn save_all(&mut self, config: &Config) -> bool {
+        self.odd.clear();
+        self.write(config, to_map(config))
+    }
+
+    fn write(&mut self, config: &Config, file: Map<String, Value>) -> bool {
+        match write_atomic(&self.path, &file) {
+            Some(written) => {
+                (self.disk, self.odd) = Config::from_json_parts(Value::Object(file));
+                (self.seen, self.saved, self.failed) = (written, config.clone(), false);
+                true
+            }
+            None => {
+                self.failed = true;
+                false
+            }
+        }
+    }
+
+    /// The settings that changed in the file `v` since `self.disk`, into `config` (see `follow`).
+    fn take(&mut self, config: &mut Config, v: Value) {
+        let (now, odd) = Config::from_json_parts(v);
+        let (was, now_map, mut mine, mut saved) = (to_map(&self.disk), to_map(&now), to_map(config), to_map(&self.saved));
+        let mut any = false;
+        for k in was.keys().chain(now_map.keys()) {
+            let unsaved = mine.get(k) != saved.get(k);
+            if was.get(k) == now_map.get(k) || Config::PER_WINDOW.contains(&k.as_str()) || odd.contains(k) || unsaved {
+                continue;
+            }
+            for m in [&mut mine, &mut saved] {
+                match now_map.get(k) {
+                    Some(v) => m.insert(k.clone(), v.clone()),
+                    None => m.remove(k),
+                };
+            }
+            any = true;
+        }
+        if any {
+            if let (Ok(c), Ok(s)) = (serde_json::from_value(Value::Object(mine)), serde_json::from_value(Value::Object(saved))) {
+                (*config, self.saved) = (c, s);
+            }
+        }
+        (self.disk, self.odd) = (now, odd);
+    }
+}
+
+/// The file's settings object; JSON that isn't one is set aside like a damaged file (`read_json`).
+fn read_settings(path: &Path) -> Option<Value> {
+    match read_json(path)? {
+        v @ Value::Object(_) => Some(v),
+        _ => {
+            set_aside(path, "it holds no settings");
+            None
+        }
+    }
+}
+
+/// Writes `file` in place of `path` through a temp file of this process; the file's time, or None if it
+/// couldn't be written.
+fn write_atomic(path: &Path, file: &Map<String, Value>) -> Option<Option<SystemTime>> {
+    let json = serde_json::to_vec_pretty(file).ok()?;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // Each window its own temp file: two saving at once must not write into the same one.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    // The time of the file written, taken before the rename (which keeps it): after it, another window's
+    // save could already be in its place.
+    let mut written = None;
+    if let Err(e) = std::fs::write(&tmp, json).and_then(|_| {
+        written = modified(&tmp);
+        std::fs::rename(&tmp, path)
+    }) {
+        eprintln!("s-term: settings: {}: {e}", path.display());
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    Some(written)
+}
+
+fn set_aside(path: &Path, why: &str) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // The pid too: two windows setting the same damaged file aside in one second mustn't put the second
+    // (by then a good file another window wrote) over the first.
+    let aside = path.with_file_name(format!("{name}.bad-{secs}-{}", std::process::id()));
+    eprintln!("s-term: {}: {why}; moved to {}", path.display(), aside.display());
+    let _ = std::fs::rename(path, &aside);
 }
 
 /// A JSON file's contents, or None if there is none. A file that isn't JSON (cut short, edited by hand)
@@ -444,11 +570,7 @@ pub fn read_json(path: &Path) -> Option<Value> {
     match serde_json::from_slice(&bytes) {
         Ok(v) => Some(v),
         Err(e) => {
-            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let aside = path.with_file_name(format!("{name}.bad-{secs}"));
-            eprintln!("s-term: {}: {e}; moved to {}", path.display(), aside.display());
-            let _ = std::fs::rename(path, &aside);
+            set_aside(path, &e.to_string());
             None
         }
     }
@@ -512,36 +634,38 @@ mod tests {
     #[test]
     fn saving_keeps_what_other_windows_and_newer_versions_wrote() {
         let p = temp("merge");
+        std::fs::write(&p, r#"{"setup_done": true}"#).unwrap();
         // Window A started with no launchers. Window B then added one, and a newer S-term wrote a setting
         // this one doesn't know.
-        let a_before = Config { setup_done: true, ..Config::default() };
-        let mut b = a_before.clone();
-        b.launchers.push(Launcher { id: 1, name: "web".into(), ..Default::default() });
-        b.save_changes_to(&p, &a_before);
+        let (mut a, mut b) = (Window::open(&p), Window::open(&p));
+        b.config.launchers.push(Launcher { id: 1, name: "web".into(), ..Default::default() });
+        b.apply(&p);
         let mut file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         file["pane_headers"] = "hover".into();
         file["future_setting"] = 3.into();
         std::fs::write(&p, serde_json::to_vec(&file).unwrap()).unwrap();
         // A changes its font size: only that is written.
-        let a_after = Config { font_size: 17.0, ..a_before.clone() };
-        let (on_disk, written) = a_after.save_changes_to(&p, &a_before).unwrap();
-        assert_eq!(written, std::fs::metadata(&p).and_then(|m| m.modified()).ok());
+        a.config.font_size = 17.0;
+        a.apply(&p);
+        assert_eq!(a.file.seen, std::fs::metadata(&p).and_then(|m| m.modified()).ok());
         let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(file["font_size"], 17.0);
         assert_eq!(file["launchers"][0]["name"], "web");
         assert_eq!((file["pane_headers"].as_str(), file["future_setting"].as_i64()), (Some("hover"), Some(3)));
-        // What's on disk now, as this version reads it, and A takes B's launcher from it.
-        assert_eq!((on_disk.font_size, on_disk.launchers.len()), (17.0, 1));
-        let mut a = a_after.clone();
-        a.take_changes(&a_after, &on_disk);
-        assert_eq!(a.launchers.len(), 1);
+        // What's on disk now, as this version reads it, and A took B's launcher from it.
+        assert_eq!((a.file.disk.font_size, a.file.disk.launchers.len()), (17.0, 1));
+        assert_eq!(a.config.launchers.len(), 1);
         // Another window's zoom (and Ask size) stays its own; its theme reaches this window.
-        let b_now = Config { font_size: 20.0, ask_size: [900.0, 700.0], theme: "ember".into(), ..on_disk.clone() };
-        let mut a2 = a.clone();
-        a2.take_changes(&on_disk, &b_now);
-        assert_eq!((a2.font_size, a2.ask_size, a2.theme.as_str()), (a.font_size, a.ask_size, "ember"));
+        let before = a.config.clone();
+        b.follow(&p);
+        (b.config.font_size, b.config.ask_size, b.config.theme) = (20.0, [900.0, 700.0], "ember".into());
+        b.apply(&p);
+        a.follow(&p);
+        assert_eq!((a.config.font_size, a.config.ask_size, a.config.theme.as_str()), (before.font_size, before.ask_size, "ember"));
         // Saving what's already there writes nothing.
-        assert!(a.save_changes_to(&p, &a_after).is_none());
+        let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+        assert!(a.file.save(&mut a.config));
+        assert_eq!(std::fs::metadata(&p).and_then(|m| m.modified()).ok(), t);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
@@ -549,14 +673,14 @@ mod tests {
     fn a_damaged_file_is_set_aside() {
         let p = temp("damaged");
         std::fs::write(&p, b"{\"theme\": \"ember\", \"font_si").unwrap();
-        let c = Config::load_from(&p);
-        assert_eq!(c.theme, Config::default().theme);
+        let mut w = Window::open(&p);
+        assert_eq!(w.config.theme, Config::default().theme);
         assert!(!p.exists());
         let aside: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("config.json.bad-")).collect();
         assert_eq!(aside.len(), 1);
         // The first save then writes every setting.
-        let c2 = Config { theme: "ember".into(), ..c.clone() };
-        c2.save_changes_to(&p, &c);
+        w.config.theme = "ember".into();
+        w.apply(&p);
         assert_eq!(Config::load_from(&p).theme, "ember");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
@@ -566,30 +690,24 @@ mod tests {
     struct Window {
         config: Config,
         applied: Config,
-        disk: Config,
+        file: ConfigFile,
     }
 
     impl Window {
         fn open(p: &Path) -> Self {
-            let c = Config::load_from(p);
-            Window { config: c.clone(), applied: c.clone(), disk: c }
+            let (c, file) = ConfigFile::open(p.to_path_buf());
+            Window { config: c.clone(), applied: c, file }
         }
 
-        /// `follow_config_file` once the file's time has changed (app.rs, the `Some(v)` arm).
-        fn follow(&mut self, p: &Path) {
-            if let Some(v) = read_json(p) {
-                let disk = Config::from_json(v);
-                self.config.take_changes(&self.disk, &disk);
-                self.disk = disk;
-            }
+        /// `follow_config_file` (app.rs), which runs about once a second.
+        fn follow(&mut self, _p: &Path) {
+            self.file.follow(&mut self.config);
         }
 
         /// `apply_config`'s save, which runs in the next frame whenever `config` differs from `applied`.
-        fn apply(&mut self, p: &Path) {
+        fn apply(&mut self, _p: &Path) {
             if self.config != self.applied {
-                if let Some((disk, _)) = self.config.save_changes_to(p, &self.applied) {
-                    self.disk = disk;
-                }
+                self.file.save(&mut self.config);
                 self.applied = self.config.clone();
             }
         }

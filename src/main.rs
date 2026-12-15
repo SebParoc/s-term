@@ -55,7 +55,7 @@ fn main() -> eframe::Result<()> {
     if let Some(code) = ctl::main(&args) {
         std::process::exit(code);
     }
-    let config = config::Config::load();
+    let (config, config_file) = config::ConfigFile::open(config::Config::path());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("S-term")
@@ -76,6 +76,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "S-term",
         options,
-        Box::new(move |cc| Ok(Box::new(app::STerm::new(cc, config)))),
+        Box::new(move |cc| Ok(Box::new(app::STerm::new(cc, config, config_file)))),
     )
 }
