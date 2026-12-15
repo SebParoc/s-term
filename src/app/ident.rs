@@ -56,13 +56,17 @@ impl Ident {
     }
 }
 
+/// A repository's name and the branch checked out.
+type Repo = (String, Option<String>);
+
 /// The identities, and what makes them: agents' colours and the repositories' branches.
 #[derive(Default)]
 pub(super) struct Idents {
     pub by_pane: HashMap<PaneId, Ident>,
     hues: HashMap<PaneId, usize>,
     next_hue: usize,
-    repos: HashMap<PathBuf, (Option<(String, Option<String>)>, Instant)>,
+    /// Each folder's repository (its name and branch) and when it was read.
+    repos: HashMap<PathBuf, (Option<Repo>, Instant)>,
 }
 
 impl STerm {
