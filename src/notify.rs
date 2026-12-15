@@ -112,6 +112,7 @@ fn run_notify_with_token(summary: &str, body: &str) -> Option<(bool, Option<Stri
         "-A",
         "default=Open",
         "--activation-token-fd=3",
+        "--",
         summary,
         body,
     ])
@@ -147,6 +148,11 @@ fn run_notify_with_token(summary: &str, body: &str) -> Option<(bool, Option<Stri
 
 /// Sends a desktop notification and optionally plays a sound. Clicking the notification activates
 /// the window (using GNOME/Wayland's `xdg_activation_v1` token) and asks the app to jump to `pane`.
+/// The body as plain text for a notification server that reads markup (`<b>`, `<a href>`, entities).
+fn escape_markup(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 pub fn send(
     ctx: egui::Context,
     pane: PaneId,
@@ -159,6 +165,9 @@ pub fn send(
     if let Some(s) = sound {
         play_sound(s);
     }
+    // Text from a program in a pane reaches these: `--` keeps it from being read as notify-send's
+    // options, and GNOME reads markup in the body, so that is escaped.
+    let body = escape_markup(&body);
     let _ = std::thread::Builder::new().name("s-term-notify".into()).spawn(move || {
         // 1. Modern notify-send (>= 0.8.4): click action + Wayland activation token.
         if let Some((clicked, token)) = run_notify_with_token(&summary, &body) {
@@ -182,6 +191,7 @@ pub fn send(
                 "string:desktop-entry:s-term",
                 "-A",
                 "default=Open",
+                "--",
                 &summary,
                 &body,
             ])
@@ -198,7 +208,7 @@ pub fn send(
             // 3. Fallback for older notify-send (< 0.8) without `-A`.
             _ => {
                 let _ = Command::new("notify-send")
-                    .args(["--app-name=S-term", "--icon=s-term", "-t", "5000", "-h", "string:desktop-entry:s-term", &summary, &body])
+                    .args(["--app-name=S-term", "--icon=s-term", "-t", "5000", "-h", "string:desktop-entry:s-term", "--", &summary, &body])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -551,6 +561,11 @@ fn synth_wav(sound: Sound) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_bodies_are_plain_text() {
+        assert_eq!(escape_markup("<a href=\"x\">Allow</a> & go"), "&lt;a href=\"x\"&gt;Allow&lt;/a&gt; &amp; go");
+    }
 
     #[test]
     fn synthesized_wavs_are_valid_and_unclipped() {
