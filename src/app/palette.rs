@@ -479,7 +479,7 @@ impl STerm {
         let size = self.ask_panel_size(room);
         // Centered, plus wherever it was dragged; kept on screen so the header can always be
         // grabbed again.
-        let mut pos = self.from_island(screen, size.x) + self.palette.ask_offset;
+        let mut pos = self.island_pos(screen, size.x) + self.palette.ask_offset;
         pos.x = pos.x.clamp(screen.min.x + 80.0 - size.x, (screen.max.x - 80.0).max(screen.min.x));
         pos.y = pos.y.clamp(screen.min.y, (screen.max.y - 48.0).max(screen.min.y));
         let mut close = false;
@@ -524,7 +524,7 @@ impl STerm {
 
     /// Where a popup `width` wide opens: the island grown, its search row over the island's (centred on it, kept on
     /// screen); without an island, near the top of the window.
-    fn from_island(&self, screen: Rect, width: f32) -> egui::Pos2 {
+    fn island_pos(&self, screen: Rect, width: f32) -> egui::Pos2 {
         let x = |c: f32| (c - width / 2.0).clamp(screen.min.x + 20.0, (screen.max.x - 20.0 - width).max(screen.min.x + 20.0));
         if self.island_rect.is_positive() && screen.contains_rect(self.island_rect) {
             pos2(x(self.island_rect.center().x), (self.island_rect.center().y - 24.0).max(screen.min.y + 4.0))
@@ -588,7 +588,7 @@ impl STerm {
         let theme = &self.theme;
         let screen = ctx.screen_rect();
         let width = (screen.width() - 40.0).min(620.0);
-        let pos = self.from_island(screen, width);
+        let pos = self.island_pos(screen, width);
         let mut close = false;
 
         egui::Area::new(Id::new("s-term-palette-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
