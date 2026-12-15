@@ -176,6 +176,8 @@ impl STerm {
         let ctx = cc.egui_ctx.clone();
         let theme = Theme::preset(&config.theme);
         crate::glass::set_level(&ctx, config.glass.level());
+        // The frame holds terminals darker than the stage: its light and grain stay no lighter than them.
+        crate::glass::set_framing(&ctx, Some(theme.surface.content));
         theme.apply_visuals(&ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.style_mut(|s| {
@@ -290,6 +292,7 @@ impl STerm {
         let (new, old) = (&self.config, &self.applied);
         if new.theme != old.theme {
             self.theme = Theme::preset(&new.theme);
+            crate::glass::set_framing(ctx, Some(self.theme.surface.content));
             self.theme.apply_visuals(ctx);
         }
         if new.glass != old.glass {

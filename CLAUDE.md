@@ -87,7 +87,7 @@ colours are `s_style::sidebar::agent_color` of the slot `Idents::slot` picks (fr
 The chrome's glass is s-style's, never S-term's own: `glass::backdrop` under everything, `s_style::stage::paint` for
 the stage (handed a theme whose `surface.stage` is `Look::stage`), `glass::float` for the island and toasts,
 `glass::frame` for the other floats; its strength is `Config::glass`, given to s-style with `glass::set_level`
-before `apply_visuals`. Panes and cards stay solid at every strength.
+before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the frame no lighter than the panes. Panes and cards stay solid at every strength.
 
 | Region | Container today | Draws it | Reads | Gives back |
 |---|---|---|---|---|
