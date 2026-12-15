@@ -95,10 +95,6 @@ pub struct STerm {
     last_area: Rect,
     last_active: usize,
     tab_fade: f32,
-    /// The tab being dragged along the strip, and how far from its left edge it was grabbed.
-    tab_drag: Option<(PaneId, f32)>,
-    /// Left edges of the tabs on screen while a drag moves them; empty once they all sit in their slots.
-    tab_x: HashMap<PaneId, f32>,
     dragging_divider: bool,
     sidebar: Sidebar,
     /// Terminal area of the last frame (overlays float over it).
@@ -198,8 +194,6 @@ impl STerm {
             last_area: Rect::NOTHING,
             last_active: 0,
             tab_fade: 0.0,
-            tab_drag: None,
-            tab_x: HashMap::new(),
             dragging_divider: false,
             sidebar: Sidebar::new(ctx.clone()),
             central: Rect::NOTHING,
