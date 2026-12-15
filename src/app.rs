@@ -112,6 +112,8 @@ pub struct STerm {
     rects: Vec<(PaneId, Rect)>,
     /// The tab bar's "+" button from the last frame (a folder dropped on it opens a new tab there).
     plus_rect: Rect,
+    /// Where the island was drawn this frame: the palette and Ask open from it.
+    island_rect: Rect,
     window_title: String,
     palette: palette::Palette,
     ask: ask::Ask,
@@ -214,6 +216,7 @@ impl STerm {
             central: Rect::NOTHING,
             rects: Vec::new(),
             plus_rect: Rect::NOTHING,
+            island_rect: Rect::NOTHING,
             window_title: String::new(),
             palette: Default::default(),
             ask: Default::default(),

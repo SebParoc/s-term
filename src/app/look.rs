@@ -108,10 +108,10 @@ pub(super) fn ui(size: f32, w: W) -> FontId {
     FontId::new(size, family)
 }
 
-/// The display face, for the app's name and the stage's title: Red Hat Display Bold once s-style bundles it; until
-/// then Inter SemiBold. The one place to swap it.
+/// The display face, for the app's name and the stage's title: Red Hat Display Bold (s-style's, installed by
+/// `add_weights`).
 pub(super) fn display(size: f32) -> FontId {
-    ui(size, W::SemiBold)
+    FontId::new(size, FontFamily::Name(s_style::fonts::DISPLAY.into()))
 }
 
 /// Numbers, times, keys and code.
