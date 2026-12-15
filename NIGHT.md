@@ -348,6 +348,14 @@ Goals:
   correction 1). 167 tests, clippy, release. Not done: the blind "same app?" check (no subagents allowed now),
   Red Hat Display (s-style's), the dialogs (Settings, palette, Ask, setup, viewer) and the inspector's own views.
 
+- 04:47 Merged 4f3162e (polish1): the palette and Ask open from the island; Red Hat Display for the app name and
+  stage title (s-style d76a512 embeds it); the palette's match wants word starts or runs ("split" no longer
+  lists Quit S-term: the before record's finding); the branch icon in the Needs-you cards; same-named tabs
+  numbered. Before/after pairs of the same staged scenes in ~/overnight/redesign/s-term/pairs/ (after/ has the
+  frozen binary); told style for the board.
+- 04:58 Merged 49a7d61 (setpage): Settings is a page on the stage beside the roster, the one screen that was
+  still the same dialog. Tab and Shift+Tab checked with key= steps.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
