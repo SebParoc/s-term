@@ -577,6 +577,13 @@ impl STerm {
         // With no AI tools tracked, the AI usage view has nothing to show.
         let ai_tools = self.config.any_ai_tool();
         let launching = self.any_launch_busy();
+        // Agents waiting for the user, in any window, of the tools the AI view lists: its Needs you group.
+        let shown = |t: &str| match t {
+            "claude" => self.config.show_claude,
+            "codex" => self.config.show_codex,
+            _ => self.config.show_antigravity,
+        };
+        let waiting = self.sidebar.agents.iter().filter(|a| a.state == Some(crate::status::State::Blocked) && shown(a.tool)).count();
         if !ai_tools && self.sidebar.view() == View::Ai {
             let open = self.sidebar.open;
             self.sidebar.show_view(View::Files);
@@ -624,7 +631,11 @@ impl STerm {
                 };
                 for (view, icon, label) in items {
                     let active = self.sidebar.open && self.sidebar.view() == view;
-                    let resp = item(icon, active, label, label, y);
+                    let tip = match waiting {
+                        n if view == View::Ai && n > 0 => format!("{label}: {n} agent{} waiting for you", if n == 1 { "" } else { "s" }),
+                        _ => label.to_string(),
+                    };
+                    let resp = item(icon, active, &tip, label, y);
                     let br = resp.rect;
                     if view == View::Changes && changes > 0 {
                         let txt = if changes > 99 { "99+".to_string() } else { changes.to_string() };
@@ -637,7 +648,15 @@ impl STerm {
                     if view == View::Launch && launching {
                         p.circle_filled(pos2(br.max.x - 6.0, br.min.y + 6.0), 3.5, c32(theme.palette[2]));
                     }
-                    if view == View::Ai {
+                    if view == View::Ai && waiting > 0 {
+                        // How many wait for the user, in amber: the colour of waiting everywhere.
+                        let txt = if waiting > 9 { "9+".to_string() } else { waiting.to_string() };
+                        let g = p.layout_no_wrap(txt, FontId::proportional(9.0), theme.tone.warning.on);
+                        let badge = Rect::from_min_size(pos2(br.max.x - g.size().x - 2.0, br.min.y - 1.0), vec2(g.size().x + 8.0, 14.0));
+                        p.rect_filled(badge.expand(1.5), 8.5, theme.bar);
+                        p.rect_filled(badge, 7.0, theme.tone.warning.fill);
+                        p.galley(pos2(badge.min.x + 4.0, badge.center().y - g.size().y / 2.0), g, theme.tone.warning.on);
+                    } else if view == View::Ai {
                         if let Some(l) = usage.as_ref().filter(|u| u.claude.running).and_then(|u| u.claude.live.as_ref()).filter(|l| l.here) {
                             if let Some(pct) = l.context_pct.or_else(|| l.context_size.map(|s| l.context_tokens as f32 / s as f32 * 100.0)) {
                                 let c = if pct >= 75.0 { c32(theme.palette[1]) } else if pct >= 50.0 { c32(theme.palette[3]) } else { c32(theme.palette[2]) };
