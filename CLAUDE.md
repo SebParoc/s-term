@@ -129,6 +129,10 @@ or sends on a channel, then calls `ctx.request_repaint()`:
 - **Usage** (`usage.rs`, 3 s refresh): reads Claude Code's `~/.claude/projects/**.jsonl` incrementally (appended
   bytes only), Codex's `~/.codex/sessions`, and Antigravity's SQLite databases (read-only, protobuf blobs). It keeps
   its own `~/.local/share/s-term/usage-daily.json`. The data of other tools is read-only: never write to it.
+  Where each transcript was read to, and its records, are cached in `~/.cache/s-term/usage-claude.json` (checked by
+  inode and a hash of the bytes before that point), so a new window doesn't read gigabytes again; requests older than
+  8 days are then added up per model into one `Rec` (its `n` is the count), which `daily_from` leaves out, so the
+  ledger must take a scan's days before `save_index` folds them. The cache test compares a cold scan with a warm one.
   Antigravity's plan quota isn't on disk: `AgyQuotaPoll` runs `agy -p /usage --output-format json` as a background
   child (every minute while `agy` runs, every 10 minutes otherwise, only while Antigravity is on in Settings, and
   never in screenshot mode: without a login, `agy` opens a browser to sign in). Don't read its login from the

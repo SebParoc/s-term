@@ -217,7 +217,7 @@ mod tests {
     use std::sync::Arc;
 
     fn rec(model: &str, ts: i64, input: u64, output: u64, cache_read: u64, cache_write: u64) -> Rec {
-        Rec { ts, model: Arc::from(model), input, output, cache_read, cache_write, cost: None }
+        Rec { ts, model: Arc::from(model), input, output, cache_read, cache_write, cost: None, n: 1 }
     }
 
     fn total(model: &str, ts: i64, t: (u64, u64, u64, u64), write_1h: u64) -> Option<f64> {

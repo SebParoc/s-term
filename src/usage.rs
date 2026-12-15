@@ -37,6 +37,9 @@ pub struct Rec {
     pub cache_write: u64,
     /// What the request would cost on the model's API (None if its price isn't known).
     pub cost: Option<Cost>,
+    /// How many requests this stands for: 1, or more for an old transcript's requests added up
+    /// (`ClaudeFile::fold`).
+    pub n: u32,
 }
 
 impl Rec {
@@ -320,7 +323,8 @@ pub fn weekday(day: i64) -> u32 {
 
 fn daily_from<'a>(recs: impl Iterator<Item = &'a Rec>) -> Daily {
     let mut d = Daily::new();
-    for r in recs {
+    // Requests added up over several days (`ClaudeFile::fold`) belong to no one day; the ledger has those days.
+    for r in recs.filter(|r| r.n == 1) {
         let e = d.entry(day_of(r.ts)).or_default().entry(r.model.to_string()).or_default();
         e.output += r.output;
         e.total += r.input + r.cache_write + r.cache_read + r.output;
@@ -469,7 +473,7 @@ fn aggregate<'a>(recs: impl Iterator<Item = &'a Rec>) -> Vec<ModelTotal> {
         t.output += r.output;
         t.cache_read += r.cache_read;
         t.cache_write += r.cache_write;
-        t.requests += 1;
+        t.requests += r.n;
         if let Some(c) = r.cost {
             *t.cost.get_or_insert_with(Cost::default) += c;
         }
@@ -513,11 +517,137 @@ struct ClaudeFile {
     recs: Vec<Rec>,
 }
 
+impl ClaudeFile {
+    /// Adds up the requests older than `cutoff`, per model, into one record each, so that the cache and the
+    /// memory hold a week of records rather than a year's (a conversation's cost still counts them all). The
+    /// newest record stays as it is: it is the conversation's model and context.
+    fn fold(&mut self, cutoff: i64) {
+        let Some(newest) = self.recs.iter().map(|r| r.ts).max() else { return };
+        let old = |r: &Rec| r.ts < cutoff && r.ts < newest;
+        if !self.recs.iter().any(old) {
+            return;
+        }
+        let (mut folded, mut keep): (Vec<Rec>, Vec<Rec>) = (Vec::new(), Vec::new());
+        let mut moved = vec![None; self.recs.len()];
+        for (i, r) in std::mem::take(&mut self.recs).into_iter().enumerate() {
+            if !old(&r) {
+                moved[i] = Some(keep.len());
+                keep.push(r);
+                continue;
+            }
+            match folded.iter_mut().find(|f| f.model == r.model) {
+                Some(f) => {
+                    (f.ts, f.n) = (f.ts.max(r.ts), f.n + r.n);
+                    (f.input, f.output, f.cache_read, f.cache_write) = (f.input + r.input, f.output + r.output, f.cache_read + r.cache_read, f.cache_write + r.cache_write);
+                    f.cost = match (f.cost, r.cost) {
+                        (Some(mut a), Some(b)) => {
+                            a += b;
+                            Some(a)
+                        }
+                        (a, b) => a.or(b),
+                    };
+                }
+                None => folded.push(r),
+            }
+        }
+        let n = folded.len();
+        self.ids = std::mem::take(&mut self.ids).into_iter().filter_map(|(k, i)| moved.get(i).copied().flatten().map(|j| (k, n + j))).collect();
+        folded.extend(keep);
+        self.recs = folded;
+    }
+}
+
+/// Records older than this (from the start of that day) are added up when the cache is written.
+const FOLD_SECS: i64 = 8 * 86400;
+const INDEX_VERSION: u32 = 1;
+
+/// `~/.cache/s-term/usage-claude.json`: how far each transcript was read and what it held, so that a new window
+/// reads only what was written since (Claude Code's transcripts run to gigabytes: reading them all again took
+/// 20 s and 16 s of CPU at every start). A cache: deleting it costs one full read.
+fn index_path() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".cache")).join("s-term/usage-claude.json")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IndexFile {
+    v: u32,
+    files: HashMap<String, IndexEntry>,
+}
+
+/// One transcript in the cache: which file it was (device and inode), how far it was read, a hash of the bytes
+/// just before that (a file written over in place is read again from the start), its records, and the message
+/// keys of the last ones (a message's next content block, written later, replaces its record).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IndexEntry {
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    tail: u64,
+    recs: Vec<IndexRec>,
+    keys: Vec<(String, usize)>,
+}
+
+/// A record: time, model, input, output, cache read, cache write, cost (input, cache write, cache read, output),
+/// and how many requests it stands for.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IndexRec(i64, String, u64, u64, u64, u64, Option<[f64; 4]>, u32);
+
+/// FNV-1a of the (up to) 64 bytes before `offset`.
+fn tail_hash(path: &Path, offset: u64) -> Option<u64> {
+    let start = offset.saturating_sub(64);
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0; (offset - start) as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)))
+}
+
+impl IndexEntry {
+    fn of(path: &Path, f: &ClaudeFile) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        let recs = f.recs.iter().map(|r| IndexRec(r.ts, r.model.to_string(), r.input, r.output, r.cache_read, r.cache_write, r.cost.map(|c| [c.input, c.cache_write, c.cache_read, c.output]), r.n)).collect();
+        let from = f.recs.len().saturating_sub(64);
+        let keys = f.ids.iter().filter(|(_, &i)| i >= from).map(|(k, &i)| (k.clone(), i)).collect();
+        Some(IndexEntry { dev: m.dev(), ino: m.ino(), offset: f.offset, tail: tail_hash(path, f.offset)?, recs, keys })
+    }
+
+    /// The file as the cache has it, if it is still the same file, grown or not.
+    fn restore(self, path: &Path, models: &mut HashMap<String, Arc<str>>) -> Option<ClaudeFile> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        if (m.dev(), m.ino()) != (self.dev, self.ino) || m.len() < self.offset || tail_hash(path, self.offset)? != self.tail {
+            return None;
+        }
+        let recs: Vec<Rec> = self
+            .recs
+            .into_iter()
+            .map(|IndexRec(ts, model, input, output, cache_read, cache_write, cost, n)| {
+                let model = models.entry(model.clone()).or_insert_with(|| Arc::from(model.as_str())).clone();
+                let cost = cost.map(|[input, cache_write, cache_read, output]| Cost { input, cache_write, cache_read, output });
+                Rec { ts, model, input, output, cache_read, cache_write, cost, n }
+            })
+            .collect();
+        let ids = self.keys.into_iter().filter(|(_, i)| *i < recs.len()).collect();
+        Some(ClaudeFile { offset: self.offset, ids, recs })
+    }
+}
+
 #[derive(Default)]
 struct ClaudeScanner {
     files: HashMap<PathBuf, ClaudeFile>,
     models: HashMap<String, Arc<str>>,
+    /// The cache (None: none), what it held for the files not seen yet, whether more was read since it was
+    /// written, and when that was.
+    index: Option<PathBuf>,
+    cached: HashMap<PathBuf, IndexEntry>,
+    dirty: bool,
+    saved: Option<Instant>,
+    /// How much of a file is read at once (0: 256 MiB): the memory a scan takes. A scan still reads each file to
+    /// its end, so that `s-term usage` and a window's first numbers count all of a long conversation.
+    chunk: u64,
 }
+
 
 fn find_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -537,13 +667,53 @@ impl ClaudeScanner {
         std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude")).join("projects")
     }
 
+    /// A scanner that starts from the cache at `index` (a damaged or older one counts as empty), if `trust`: the
+    /// cache adds up old requests that only the ledger has by day, so with no ledger it reads them all again.
+    fn with_index(index: PathBuf, trust: bool) -> Self {
+        let cached = std::fs::read(&index).ok().filter(|_| trust).and_then(|b| serde_json::from_slice::<IndexFile>(&b).ok()).filter(|f| f.v == INDEX_VERSION);
+        let cached = cached.map(|f| f.files.into_iter().map(|(k, v)| (PathBuf::from(k), v)).collect()).unwrap_or_default();
+        ClaudeScanner { index: Some(index), cached, ..Default::default() }
+    }
+
+    /// Writes what was read to the cache, after adding up the records older than `FOLD_SECS`: at most once a
+    /// minute unless `now_or_never`, and only when something new was read. Call it after the ledger has taken
+    /// this round's days (adding up leaves them out of `daily_from`).
+    fn save_index(&mut self, now: i64, now_or_never: bool) {
+        let Some(path) = self.index.clone() else { return };
+        if !self.dirty || (!now_or_never && self.saved.is_some_and(|t| t.elapsed() < Duration::from_secs(60))) {
+            return;
+        }
+        let from = now - FOLD_SECS;
+        let cutoff = from - (from + local_offset(from)).rem_euclid(86400);
+        let mut files = HashMap::new();
+        for (p, f) in &mut self.files {
+            f.fold(cutoff);
+            if let (Some(k), Some(e)) = (p.to_str(), IndexEntry::of(p, f)) {
+                files.insert(k.to_string(), e);
+            }
+        }
+        (self.saved, self.dirty) = (Some(Instant::now()), false);
+        let Ok(json) = serde_json::to_vec(&IndexFile { v: INDEX_VERSION, files }) else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
     fn scan(&mut self, now: i64) -> bool {
-        let root = Self::root();
+        self.scan_in(&Self::root(), now)
+    }
+
+    fn scan_in(&mut self, root: &Path, now: i64) -> bool {
         if !root.is_dir() {
             return false;
         }
+
         let mut found = Vec::new();
-        find_jsonl(&root, 3, &mut found);
+        find_jsonl(root, 3, &mut found);
         let mut seen = HashSet::new();
         for p in found {
             if mtime_secs(&p).is_some_and(|t| t >= now - KEEP_SECS) {
@@ -551,16 +721,25 @@ impl ClaudeScanner {
                 seen.insert(p);
             }
         }
+        let before = self.files.len();
         self.files.retain(|p, _| seen.contains(p));
+        self.dirty |= self.files.len() != before;
+        self.cached.clear();
         true
     }
 
     fn update(&mut self, path: &Path) {
+        if !self.files.contains_key(path) {
+            if let Some(f) = self.cached.remove(path).and_then(|e| e.restore(path, &mut self.models)) {
+                self.files.insert(path.to_path_buf(), f);
+            }
+        }
         let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let f = self.files.entry(path.to_path_buf()).or_insert_with(|| ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new() });
         if len < f.offset {
             *f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new() };
         }
+        self.dirty |= len != f.offset;
         if len == f.offset {
             return;
         }
@@ -568,16 +747,23 @@ impl ClaudeScanner {
         if file.seek(SeekFrom::Start(f.offset)).is_err() {
             return;
         }
+        let chunk = if self.chunk == 0 { 256 << 20 } else { self.chunk };
         let mut buf = Vec::new();
-        if file.take(256 * 1024 * 1024).read_to_end(&mut buf).is_err() {
-            return;
+        loop {
+            buf.clear();
+            if (&mut file).take(chunk).read_to_end(&mut buf).is_err() {
+                return;
+            }
+            // Only consume complete lines; a half-written last line is read next time.
+            let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return };
+            for line in buf[..end].split(|&b| b == b'\n') {
+                Self::line(&mut self.models, f, line);
+            }
+            f.offset += end as u64 + 1;
+            if (buf.len() as u64) < chunk || file.seek(SeekFrom::Start(f.offset)).is_err() {
+                return;
+            }
         }
-        // Only consume complete lines; a half-written last line is read next time.
-        let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return };
-        for line in buf[..end].split(|&b| b == b'\n') {
-            Self::line(&mut self.models, f, line);
-        }
-        f.offset += end as u64 + 1;
     }
 
     fn line(models: &mut HashMap<String, Arc<str>>, f: &mut ClaudeFile, line: &[u8]) {
@@ -601,6 +787,7 @@ impl ClaudeScanner {
             cache_read: g("cache_read_input_tokens"),
             cache_write: g("cache_creation_input_tokens"),
             cost: None,
+            n: 1,
         };
         // Claude Code writes its prompt cache for an hour, which costs more than 5 minutes; fast mode and
         // US-only inference cost more too.
@@ -668,7 +855,7 @@ impl ClaudeScanner {
             context_size: cw.and_then(|c| c["context_window_size"].as_u64()),
             context_pct: cw.filter(|_| current).and_then(|c| c["used_percentage"].as_f64()).map(|x| x as f32),
             last_ts: latest.ts,
-            requests: f.recs.len() as u32,
+            requests: f.recs.iter().map(|r| r.n).sum(),
             totals: aggregate(f.recs.iter()),
             here,
         })
@@ -890,7 +1077,7 @@ impl AgyScanner {
             let name = pb::int(u, 1).and_then(|id| names.get(&id).cloned()).or_else(|| fallback.clone()).unwrap_or_else(|| "gemini".into());
             raw.push((ts, name, g(2), g(3), g(5), g(4)));
         }
-        let recs = raw.into_iter().map(|(ts, name, input, output, cache_read, cache_write)| Rec { ts, model: self.intern(&name), input, output, cache_read, cache_write, cost: None }.priced(0, 1.0)).collect();
+        let recs = raw.into_iter().map(|(ts, name, input, output, cache_read, cache_write)| Rec { ts, model: self.intern(&name), input, output, cache_read, cache_write, cost: None, n: 1 }.priced(0, 1.0)).collect();
         Some(AgyConv { stamp: (None, None), recs, context })
     }
 
@@ -1194,6 +1381,7 @@ impl CodexScanner {
                     cache_read: cached,
                     cache_write: 0,
                     cost: None,
+                    n: 1,
                 }
                 .priced(0, 1.0));
             }
@@ -1288,10 +1476,10 @@ impl Usage {
         std::thread::Builder::new()
             .name("s-term-usage".into())
             .spawn(move || {
-                let mut claude = ClaudeScanner::default();
+                let mut ledger = Ledger::load();
+                let mut claude = ClaudeScanner::with_index(index_path(), !ledger.days.is_empty());
                 let mut agy = AgyScanner::default();
                 let mut codex = CodexScanner::default();
-                let mut ledger = Ledger::load();
                 let mut quota = AgyQuotaPoll::default();
                 loop {
                     let now = now_secs();
@@ -1319,6 +1507,7 @@ impl Usage {
                             .chain(codex.files.values().flat_map(|f| f.recs.iter())),
                     );
                     ledger.merge(&fresh);
+                    claude.save_index(now, false);
                     let agents = pane_agents(&in_panes, &claude, &codex, &agy, &status);
                     let snap = Snapshot {
                         now,
@@ -1408,7 +1597,8 @@ pub fn report_main() {
     let now = now_secs();
     let focus = std::env::current_dir().ok();
     let (status, limits, _) = read_status_files(now);
-    let mut claude = ClaudeScanner::default();
+    let mut ledger = Ledger::load();
+    let mut claude = ClaudeScanner::with_index(index_path(), !ledger.days.is_empty());
     let mut agy = AgyScanner::default();
     let mut codex = CodexScanner::default();
     let tools = [
@@ -1416,6 +1606,9 @@ pub fn report_main() {
         ("Antigravity", agy.scan(now).then(|| agy.stats(now, focus.as_deref()))),
         ("Codex", codex.scan(now).then(|| codex.stats(now, focus.as_deref()))),
     ];
+    // As a window does: the ledger takes the days before the cache adds old records up.
+    ledger.merge(&daily_from(claude.files.values().flat_map(|f| f.recs.iter())));
+    claude.save_index(now, true);
     for (name, st) in tools {
         let Some(st) = st else {
             println!("{name}: not found\n");
@@ -1731,5 +1924,94 @@ mod tests {
         let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|e| std::fs::read_to_string(e.path()).is_ok_and(|s| s == body));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(kept);
+    }
+
+    /// What the AI view shows from a Claude scanner: each window's totals, the hours, each conversation's model,
+    /// context and totals, and the days the cache keeps records for.
+    fn summary(s: &ClaudeScanner, now: i64) -> Vec<String> {
+        let t = |v: &[ModelTotal]| {
+            let mut v: Vec<String> = v.iter().map(|t| format!("{} {} {} {} {} {} {:.6}", t.model, t.input, t.output, t.cache_read, t.cache_write, t.requests, t.cost.map_or(0.0, |c| c.total()))).collect();
+            v.sort();
+            v.join("; ")
+        };
+        let st = tool_stats(s.files.values().map(|f| f.recs.as_slice()), now);
+        let mut out: Vec<String> = [Window::FiveHours, Window::Today, Window::Week].iter().map(|w| format!("{w:?}: {}", t(&st.windows[w]))).collect();
+        out.push(format!("hours {:?} {:?} last {:?} today {}", st.hourly, st.hourly_in, st.last_active, st.sessions_today));
+        let mut ids: Vec<String> = s.files.keys().filter_map(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).collect();
+        ids.sort();
+        for id in ids {
+            if let Some(l) = s.session(&id, &HashMap::new()) {
+                out.push(format!("{id}: {} {} {} {}", l.model, l.context_tokens, l.requests, t(&l.totals)));
+            }
+        }
+        let days = daily_from(s.files.values().flat_map(|f| f.recs.iter()));
+        out.push(format!("{:?}", days.range(day_of(now - FOLD_SECS) + 1..).collect::<Vec<_>>()));
+        out
+    }
+
+    #[test]
+    fn a_window_started_from_the_cache_counts_what_a_full_read_counts() {
+        let dir = std::env::temp_dir().join(format!("s-term-uscan-{}", std::process::id()));
+        let (root, index) = (dir.join("projects"), dir.join("cache/usage-claude.json"));
+        let proj = root.join("-home-x");
+        std::fs::create_dir_all(&proj).unwrap();
+        let now = parse_ts("2026-12-14T12:00:00Z").unwrap();
+        let (old, new) = ("2026-12-01T10:00:00Z", "2026-12-14T11:00:00Z");
+        let line = |id: &str, t: &str, model: &str, i: u64, o: u64| {
+            format!(r#"{{"type":"assistant","requestId":"r{id}","timestamp":"{t}","message":{{"id":"m{id}","model":"{model}","usage":{{"input_tokens":{i},"output_tokens":{o},"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}}}}"#) + "\n"
+        };
+        let write = |name: &str, s: &str| std::fs::write(proj.join(name), s).unwrap();
+        let append = |name: &str, s: &str| {
+            use std::io::Write;
+            std::fs::OpenOptions::new().append(true).open(proj.join(name)).unwrap().write_all(s.as_bytes()).unwrap()
+        };
+        let (opus, sonnet) = ("claude-opus-5-5", "claude-sonnet-5-5");
+        write("a.jsonl", &[line("1", "2026-11-30T10:00:00Z", opus, 10, 20), line("2", old, sonnet, 30, 40), line("3", old, opus, 50, 60), line("4", new, opus, 70, 80)].concat());
+        write("b.jsonl", &line("5", new, opus, 1, 2));
+        write("c.jsonl", &line("6", new, opus, 3, 4));
+        let mut first = ClaudeScanner::with_index(index.clone(), true);
+        first.scan_in(&root, now);
+        first.save_index(now, true);
+        // Then: a grows, with the next content block of its last message (which replaces its record) and a new
+        // reply; b is replaced by another file; c is deleted; d is new.
+        append("a.jsonl", &[line("4", new, opus, 71, 81), line("7", new, "claude-haiku-5-5", 5, 6)].concat());
+        std::fs::remove_file(proj.join("b.jsonl")).unwrap();
+        write("b.jsonl", &[line("8", new, opus, 9, 9), line("9", old, opus, 11, 12)].concat());
+        std::fs::remove_file(proj.join("c.jsonl")).unwrap();
+        write("d.jsonl", &line("10", new, sonnet, 13, 14));
+        let counts = |s: &mut ClaudeScanner| {
+            s.scan_in(&root, now);
+            summary(s, now)
+        };
+        let (mut warm, mut full) = (ClaudeScanner::with_index(index.clone(), true), ClaudeScanner::default());
+        let cold = counts(&mut full);
+        assert_eq!(counts(&mut warm), cold);
+        // One scan reads each file to its end, a piece at a time.
+        assert_eq!(counts(&mut ClaudeScanner { chunk: 300, ..Default::default() }), cold);
+        assert!(warm.files[&proj.join("a.jsonl")].recs.len() < 5, "the old replies weren't added up");
+        // Replies added up over two days belong to neither: no day may count more than a full read gives it (the
+        // ledger takes the larger, and keeps those days from before).
+        let (dw, df) = (daily_from(warm.files.values().flat_map(|f| f.recs.iter())), daily_from(full.files.values().flat_map(|f| f.recs.iter())));
+        assert!(dw.iter().all(|(d, ms)| ms.iter().all(|(m, st)| st.total <= df[d][m].total)), "{dw:?}");
+        warm.save_index(now, true);
+        // The cache is what a new window starts from: a's earlier bytes, changed in place here (the bytes the cache
+        // checks left as they were), aren't read again...
+        let a = std::fs::read_to_string(proj.join("a.jsonl")).unwrap();
+        write("a.jsonl", &a.replacen("\"output_tokens\":20", "\"output_tokens\":29", 1));
+        assert_eq!(counts(&mut ClaudeScanner::with_index(index.clone(), true)), cold);
+        assert_ne!(counts(&mut ClaudeScanner::default()), cold);
+        // ...but a change in those bytes reads the whole file again.
+        let a = std::fs::read_to_string(proj.join("a.jsonl")).unwrap();
+        let at = a.rfind("\"cache_creation_input_tokens\":3").unwrap();
+        write("a.jsonl", &format!("{}\"cache_creation_input_tokens\":4{}", &a[..at], &a[at + 31..]));
+        let cold = counts(&mut ClaudeScanner::default());
+        assert_eq!(counts(&mut ClaudeScanner::with_index(index.clone(), true)), cold);
+        // With no ledger, the days the cache added up must be read again.
+        assert!(ClaudeScanner::with_index(index.clone(), false).cached.is_empty());
+        assert!(!ClaudeScanner::with_index(index.clone(), true).cached.is_empty());
+        // A damaged cache counts as none.
+        std::fs::write(&index, "{not json").unwrap();
+        assert_eq!(counts(&mut ClaudeScanner::with_index(index.clone(), true)), cold);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -321,8 +321,9 @@ Code's plan limits, Antigravity's for the model group of the conversation in use
 
 Token counts come from Claude Code's transcripts in `~/.claude/projects`, Codex's session logs in `~/.codex/sessions`
 and Antigravity's conversation databases in `~/.gemini/antigravity-cli/conversations`, all read-only. S-term also
-keeps its own daily totals in `~/.local/share/s-term/usage-daily.json`, so your history outlives transcript cleanup.
-S-term itself never sends usage anywhere. The only request it causes is Antigravity's own quota check (see below).
+keeps its own daily totals in `~/.local/share/s-term/usage-daily.json`, so your history outlives transcript cleanup,
+and notes in `~/.cache/s-term/usage-claude.json` how far it has read each transcript, so a new window reads only what
+was written since (each request's tokens, model and time, never what was said). S-term itself never sends usage anywhere. The only request it causes is Antigravity's own quota check (see below).
 
 #### Claude Code plan limits
 
@@ -442,6 +443,7 @@ and middle-click a tab to close it.
 | `~/.local/share/s-term/usage-daily.json` | Daily token totals |
 | `~/.local/share/s-term/s-term-prompt.sh` | The prompt script, when you don't have `~/.bashrc.d` |
 | `~/.cache/s-term/claude-status/` | What Claude Code's status line last reported |
+| `~/.cache/s-term/usage-claude.json` | How far each Claude Code transcript was read, and its token counts (safe to delete) |
 
 S-term follows `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` when they're set. Settings → About opens
 these folders.
