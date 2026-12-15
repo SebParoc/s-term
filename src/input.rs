@@ -639,6 +639,19 @@ mod tests {
     }
 
     #[test]
+    fn copy_and_paste_go_by_the_keys_held_when_pressed() {
+        // A slow frame can hold a whole Ctrl+Shift+C: the press (a Copy event, no modifiers of its own), the C
+        // release and the modifiers let go. The release egui-winit passes on still says Ctrl+Shift; the
+        // modifiers at the end of the frame say nothing is held, and Ctrl+C (SIGINT) went to the program.
+        let cs = Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+        let release = |key| egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: cs };
+        let t = KeyTarget::default();
+        assert_eq!(frame(&[vec![egui::Event::Copy, release(Key::C)]], Modifiers::NONE, t), vec![KeyOut::CopySelection]);
+        assert_eq!(frame(&[vec![egui::Event::Paste("hi".into()), release(Key::V)]], Modifiers::NONE, t), vec![KeyOut::Paste("hi".into())]);
+        assert_eq!(frame(&[vec![egui::Event::Cut, release(Key::X)]], Modifiers::NONE, t), vec![KeyOut::Action(Action::ToggleZoom)]);
+    }
+
+    #[test]
     fn full_screen_programs_get_shift_page_keys() {
         let shift = Modifiers { shift: true, ..Default::default() };
         let plain = KeyTarget::default();

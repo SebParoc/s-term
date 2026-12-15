@@ -561,6 +561,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
+    /// One window's settings as app.rs keeps them: `config` (what the UI edits), `applied` and `disk`
+    /// (`STerm::config_disk`), changed by the same calls `follow_config_file` and `apply_config` make.
+    struct Window {
+        config: Config,
+        applied: Config,
+        disk: Config,
+    }
+
+    impl Window {
+        fn open(p: &Path) -> Self {
+            let c = Config::load_from(p);
+            Window { config: c.clone(), applied: c.clone(), disk: c }
+        }
+
+        /// `follow_config_file` once the file's time has changed (app.rs, the `Some(v)` arm).
+        fn follow(&mut self, p: &Path) {
+            if let Some(v) = read_json(p) {
+                let disk = Config::from_json(v);
+                self.config.take_changes(&self.disk, &disk);
+                self.disk = disk;
+            }
+        }
+
+        /// `apply_config`'s save, which runs in the next frame whenever `config` differs from `applied`.
+        fn apply(&mut self, p: &Path) {
+            if self.config != self.applied {
+                if let Some((disk, _)) = self.config.save_changes_to(p, &self.applied) {
+                    self.disk = disk;
+                }
+                self.applied = self.config.clone();
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_window_never_writes_back_what_it_cant_read() {
+        let p = temp("newer-value");
+        std::fs::write(&p, r#"{"setup_done": true, "pane_headers": "never", "launchers": [{"id": 1, "name": "web", "commands": ["npm run dev"]}]}"#).unwrap();
+        let mut a = Window::open(&p);
+        // A window of a newer S-term picks a header style this one doesn't know, renames "web" and adds a
+        // launcher that runs somewhere this one doesn't know.
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        file["pane_headers"] = "hover".into();
+        file["launchers"] = serde_json::json!([{"id": 2, "name": "db", "run_in": "window"}, {"id": 1, "name": "web dev", "commands": ["npm run dev"]}]);
+        std::fs::write(&p, serde_json::to_vec(&file).unwrap()).unwrap();
+        a.follow(&p);
+        a.apply(&p);
+        let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(file["pane_headers"], "hover", "the older window wrote its default over the newer window's choice");
+        let names: Vec<_> = file["launchers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(names, ["db", "web dev"], "the older window dropped the launcher it can't read");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_save_never_hides_what_another_window_saved_just_before() {
+        let p = temp("race");
+        std::fs::write(&p, r#"{"setup_done": true}"#).unwrap();
+        let (mut a, mut b) = (Window::open(&p), Window::open(&p));
+        // B adds a launcher. Less than a second later, before A's next look at the file, A changes its theme.
+        b.config.launchers.push(Launcher { id: 1, name: "web".into(), ..Default::default() });
+        b.apply(&p);
+        a.config.theme = "ember".into();
+        a.apply(&p);
+        // A's next look finds the file's time to be the one it wrote itself (`config_seen`), so it reads nothing:
+        // whatever B saved has to be in A's settings by now.
+        assert_eq!(a.config.launchers.len(), 1, "A never shows B's launcher");
+        // And A's next change to its launchers must not delete B's.
+        a.config.launchers.push(Launcher { id: 2, name: "db".into(), ..Default::default() });
+        a.apply(&p);
+        let mut names: Vec<_> = Config::load_from(&p).launchers.into_iter().map(|l| l.name).collect();
+        names.sort();
+        assert_eq!(names, ["db", "web"]);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_setting_whose_save_failed_goes_out_with_the_next_save() {
+        let p = temp("failed");
+        std::fs::write(&p, r#"{"setup_done": true}"#).unwrap();
+        let mut a = Window::open(&p);
+        // The temp file can't be written for a moment (a full disk, here a folder in its place).
+        let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        a.config.theme = "ember".into();
+        a.apply(&p);
+        std::fs::remove_dir(&tmp).unwrap();
+        // The disk has room again, and the next change is saved.
+        a.config.scrollback = 50_000;
+        a.apply(&p);
+        let c = Config::load_from(&p);
+        assert_eq!(c.scrollback, 50_000);
+        assert_eq!(c.theme, "ember", "the theme picked while the save failed is gone at the next start");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn json_that_isnt_a_settings_object_resets_nothing() {
+        let p = temp("not-an-object");
+        std::fs::write(&p, r#"{"setup_done": true, "theme": "ember", "launchers": [{"id": 1, "name": "web"}]}"#).unwrap();
+        let mut a = Window::open(&p);
+        // Something writes JSON that isn't an object (a script's `jq` gone wrong, a hand edit).
+        std::fs::write(&p, "null").unwrap();
+        a.follow(&p);
+        a.apply(&p);
+        assert_eq!((a.config.theme.as_str(), a.config.launchers.len(), a.config.setup_done), ("ember", 1, true), "the open window took every default");
+        let c = Config::load_from(&p);
+        assert_eq!((c.theme.as_str(), c.launchers.len()), ("ember", 1), "and saved them");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
     #[test]
     fn launchers_load_with_defaults() {
         let c: Config = serde_json::from_str(r#"{"launchers":[{"name":"web","commands":["npm install","npm run dev"]},{"id":7,"run_in":"split"}]}"#).unwrap();
