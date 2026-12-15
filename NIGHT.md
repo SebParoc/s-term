@@ -400,6 +400,10 @@ Goals:
   ENTER", "3 ESC[B ESC[B ENTER". `ONLY=3 SWAP=1 … run2.sh` (another question with the same options after the
   first key) → "question changed… nothing more was pressed", no Enter. 3f9a46b and e02b698 come off the list.
 
+- 06:32 Merged 2d4b002 (freehue): with fresh eyes on the retaken main screen, the two agents waiting were both
+  cyan (each window counted colours from the first). A new agent takes a colour no live agent wears here or in
+  another window's peers file, else the least worn, and keeps it.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
