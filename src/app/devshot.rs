@@ -27,6 +27,32 @@ pub struct DevShot {
     keys: std::collections::VecDeque<(egui::Key, egui::Modifiers)>,
     key_at: u32,
     held: Option<(egui::Key, egui::Modifiers)>,
+    /// `S_TERM_STATS=1`: each frame's time from its input to the end of its update, and from the end of the
+    /// last one (tessellation, painting and presenting included), from the first `S_TERM_RUN` line typed to
+    /// the shot, printed with the memory when the shot is taken.
+    stats: Option<Stats>,
+}
+
+#[derive(Default)]
+struct Stats {
+    began: Option<std::time::Instant>,
+    ended: Option<std::time::Instant>,
+    update: Vec<f32>,
+    interval: Vec<f32>,
+}
+
+impl Stats {
+    fn report(&self) -> String {
+        let pct = |v: &[f32]| {
+            let mut v = v.to_vec();
+            v.sort_by(f32::total_cmp);
+            let at = |p: f32| v.get(((v.len() as f32 - 1.0) * p).round() as usize).copied().unwrap_or(0.0);
+            format!("p50 {:.1} p95 {:.1} p99 {:.1} max {:.1} ms", at(0.5), at(0.95), at(0.99), at(1.0))
+        };
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let kb = |k: &str| status.lines().find_map(|l| l.strip_prefix(k)).map_or(String::new(), |v| v.trim().to_string());
+        format!("s-term stats: {} frames; update {}; frame interval {}; VmRSS {}; VmHWM {}", self.update.len(), pct(&self.update), pct(&self.interval), kb("VmRSS:"), kb("VmHWM:"))
+    }
 }
 
 impl DevShot {
@@ -37,12 +63,16 @@ impl DevShot {
         let shot_at = demo.iter().find_map(|s| s.strip_prefix("wait=")?.parse::<u32>().ok()).map_or(90, |s| 90 + s * 60);
         let run = std::env::var("S_TERM_RUN").unwrap_or_default().lines().map(str::to_string).filter(|l| !l.trim().is_empty()).collect();
         let keys = demo.iter().filter_map(|s| s.strip_prefix("key=")).filter_map(parse_key).collect();
-        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0, keys, key_at: 0, held: None })
+        let stats = std::env::var_os("S_TERM_STATS").map(|_| Stats::default());
+        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0, keys, key_at: 0, held: None, stats })
     }
 
     /// Puts the next `key=` press, or the release of the last, into this frame's input, as egui-winit
     /// would: one key every 10 frames, from frame 10 (after the steps have shown).
     pub fn feed(&mut self, raw: &mut egui::RawInput) {
+        if let Some(s) = &mut self.stats {
+            s.began = Some(std::time::Instant::now());
+        }
         let (key, modifiers, pressed) = if let Some((key, modifiers)) = self.held.take() {
             (key, modifiers, false)
         } else if self.frame >= 10 && self.frame >= self.key_at + 10 && !self.keys.is_empty() {
@@ -319,7 +349,18 @@ impl STerm {
         if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60 || !d.keys.is_empty() || d.frame < d.key_at + 30) && d.frame < 1800 {
             d.shot_at += 1;
         }
+        if let (Some(s), true) = (&mut d.stats, d.typed_at > 0 && !d.requested) {
+            let now = std::time::Instant::now();
+            if let (Some(b), Some(e)) = (s.began, s.ended) {
+                s.update.push(now.duration_since(b).as_secs_f32() * 1000.0);
+                s.interval.push(now.duration_since(e).as_secs_f32() * 1000.0);
+            }
+            s.ended = Some(now);
+        }
         if d.frame == d.shot_at && !d.requested {
+            if let Some(s) = &d.stats {
+                eprintln!("{}", s.report());
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
             d.requested = true;
         }

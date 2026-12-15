@@ -53,7 +53,9 @@ every 10 frames from frame 10, through `raw_input_hook`: `key=Tab`, `key=ctrl+sh
 forces a font. `S_TERM_RUN` holds command lines, one per line, typed into the focused pane one at a time (each once the
 shell is back at a prompt); the shot waits until they have run, so `S_TERM_RUN=$'printf "\\e[1mbold\\n"\nls'` shows
 real program output. A line starting with `@N ` goes to the window's Nth pane instead (from 0, tab by tab, in layout
-order), so with `split,tab` a program can run in a pane that isn't in view.
+order), so with `split,tab` a program can run in a pane that isn't in view. `S_TERM_STATS=1` prints, when the shot is taken, the
+frame times from the first `S_TERM_RUN` line on (each update, and the interval between frames, which includes
+painting; p50/p95/p99/max) and the memory (VmRSS, VmHWM): `S_TERM_RUN='cat big.log'` measures a pane flooding.
 
 ## Architecture
 
