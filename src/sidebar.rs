@@ -1615,6 +1615,7 @@ impl Sidebar {
         };
         let font = FontId::monospace(12.5);
         let small = FontId::monospace(11.0);
+        let mut shown = 0;
         for e in entries {
             let is_open = e.is_dir && cx.expanded.contains(&e.path);
             let git = snap.git.as_ref();
@@ -1622,6 +1623,7 @@ impl Sidebar {
             if ignored && cx.hide_ignored {
                 continue;
             }
+            shown += 1;
             let kind = git.and_then(|g| g.by_path.get(&e.path).copied());
             // A folder is "dirty" if anything inside it changed.
             let dirty_dir = e.is_dir && git.is_some_and(|g| g.by_path.keys().any(|p| p.starts_with(&e.path)));
@@ -1683,6 +1685,10 @@ impl Sidebar {
             if is_open {
                 Self::tree(ui, cx, &e.path, depth + 1);
             }
+        }
+        if let Some(note) = empty_note(entries.len(), shown).filter(|_| depth == 0) {
+            ui.add_space(18.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new(note).size(12.5).color(theme.ink.secondary)));
         }
     }
 
@@ -2322,8 +2328,25 @@ fn word_at(line: &str, col: usize) -> (usize, usize) {
     (a, b)
 }
 
+/// What a folder's tree says when it shows nothing: `total` entries, `shown` of them not hidden as ignored.
+fn empty_note(total: usize, shown: usize) -> Option<&'static str> {
+    match (total, shown) {
+        (0, _) => Some("This folder is empty"),
+        (_, 0) => Some("Only files git ignores are here. Settings → Explorer → Hide ignored files shows them."),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A folder that shows nothing says why, instead of an empty panel.
+    #[test]
+    fn an_empty_tree_says_why() {
+        assert_eq!(empty_note(0, 0), Some("This folder is empty"));
+        assert_eq!(empty_note(3, 0), Some("Only files git ignores are here. Settings → Explorer → Hide ignored files shows them."));
+        assert_eq!(empty_note(3, 1), None);
+    }
+
     /// A Markdown file with a code line or table row wider than the viewer scrolls sideways in it: it must not
     /// widen the card, or egui moves the card's Area left until it fits the window, over the roster.
     #[test]
