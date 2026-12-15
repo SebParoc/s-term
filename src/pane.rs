@@ -556,14 +556,41 @@ impl Pane {
 }
 
 /// `Pane::text_tail` of a terminal.
-pub fn text_tail_of(term: &Term<Listener>, max_lines: usize) -> String {
+pub fn text_tail_of<T>(term: &Term<T>, max_lines: usize) -> String {
     let lines = lines_from(term, -(term.grid().history_size() as i32));
-    lines[lines.len().saturating_sub(max_lines)..].join("\n")
+    let tail: Vec<String> = lines[lines.len().saturating_sub(max_lines)..].iter().map(|l| last_chars(l, TAIL_LINE)).collect();
+    last_chars(&tail.join("\n"), TAIL_TOTAL)
+}
+
+/// The most of one line, and of all of them, that `text_tail_of` gives: the assistant sends it with each
+/// step of a conversation, and a program can print a line of megabytes.
+const TAIL_LINE: usize = 2_000;
+const TAIL_TOTAL: usize = 32_000;
+
+/// The end of `s`, at most `max` characters, starting with "…" when cut.
+fn last_chars(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    std::iter::once('…').chain(s.chars().skip(n + 1 - max)).collect()
+}
+
+/// The longest title a program can give its pane. Titles go into tab labels, the window title, the
+/// sessions and History files, other windows (`peers`) and each message to the assistant.
+pub const MAX_TITLE: usize = 256;
+
+/// A title a program set (OSC 0/2), as S-term keeps it: no control characters, at most `MAX_TITLE`.
+pub fn title_from(t: String) -> String {
+    if t.len() <= MAX_TITLE && !t.chars().any(char::is_control) {
+        return t;
+    }
+    t.chars().filter(|c| !c.is_control()).take(MAX_TITLE).collect()
 }
 
 /// A terminal's lines from grid line `from` (0 is the top of the screen, below 0 is scrollback) to the
 /// bottom, as plain text: wrapped lines joined, trailing blank lines removed.
-pub fn lines_from(term: &Term<Listener>, from: i32) -> Vec<String> {
+pub fn lines_from<T>(term: &Term<T>, from: i32) -> Vec<String> {
     lines_between(term, from, term.grid().screen_lines() as i32)
 }
 
@@ -713,5 +740,23 @@ mod tests {
         // A word cut by the wrap joins without a space, and a line that ends in spaces is still trimmed.
         let t = term(10, 4, "abcdefghijklm  \r\n");
         assert_eq!(lines_between(&t, 0, 4), vec!["abcdefghijklm"]);
+    }
+
+    #[test]
+    fn what_a_program_sends_is_capped() {
+        // One line of 300,000 characters (wrapped over thousands of rows) and many short ones: the
+        // assistant's view of the pane stays small, and ends with the newest output.
+        let big = "A".repeat(300_000);
+        let t = term(100, 30, &format!("{big}\r\n{}last line\r\n", "short\r\n".repeat(50)));
+        let tail = text_tail_of(&t, 40);
+        assert!(tail.chars().count() <= TAIL_TOTAL, "{}", tail.len());
+        assert!(tail.ends_with("short\nlast line"));
+        let t = term(100, 30, &format!("x{big}y\r\n"));
+        let tail = text_tail_of(&t, 40);
+        assert!(tail.chars().count() <= TAIL_LINE && tail.ends_with("Ay"), "{}", tail.len());
+        // A title of 600,000 characters, and one with control characters.
+        assert_eq!(title_from("B".repeat(600_000)).chars().count(), MAX_TITLE);
+        assert_eq!(title_from("a\u{7f}b\u{9b}c".into()), "abc");
+        assert_eq!(title_from("✳ Claude Code".into()), "✳ Claude Code");
     }
 }

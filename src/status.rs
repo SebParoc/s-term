@@ -481,7 +481,7 @@ impl Shared {
     }
 
     pub fn set_title(&self, title: &str) {
-        *self.title.lock().unwrap_or_else(|e| e.into_inner()) = title.chars().take(300).collect();
+        *self.title.lock().unwrap_or_else(|e| e.into_inner()) = crate::pane::title_from(title.to_string());
     }
 
     /// Whether to send the desktop notification for report `seq`: yes once, to whichever of the UI and

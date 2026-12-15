@@ -970,6 +970,7 @@ impl STerm {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
             match ev {
                 TermEvent::Title(t) => {
+                    let t = crate::pane::title_from(t);
                     self.fallbacks.want_text(ctx, &t);
                     pane.title = t;
                 }
