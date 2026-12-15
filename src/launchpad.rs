@@ -345,7 +345,9 @@ fn row(ui: &mut egui::Ui, theme: &Theme, l: &Launcher, status: Option<&Status>, 
 
     let x = r.min.x + 48.0;
     let clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(er.min.x - 4.0, r.max.y)));
-    clip.text(pos2(x, r.min.y + 16.5), Align2::LEFT_CENTER, &l.name, FontId::proportional(13.5), theme.text);
+    let room = er.min.x - 6.0 - x;
+    let name_font = FontId::proportional(13.5);
+    clip.text(pos2(x, r.min.y + 16.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&clip, &l.name, &name_font, room), name_font, theme.text);
     let missing = expand(&l.dir).is_some_and(|d| !d.is_dir());
     let (sub, col) = match status {
         Some(Status { state: State::Starting, tab }) => (format!("starting in tab {tab}…"), theme.accent),
@@ -354,7 +356,8 @@ fn row(ui: &mut egui::Ui, theme: &Theme, l: &Launcher, status: Option<&Status>, 
         None if missing => (format!("folder not found: {}", l.dir.trim()), red),
         None => (steps(l).join("  →  "), theme.muted),
     };
-    clip.text(pos2(x, r.min.y + 33.0), Align2::LEFT_CENTER, sub, FontId::monospace(10.5), col);
+    let sub_font = FontId::monospace(10.5);
+    clip.text(pos2(x, r.min.y + 33.0), Align2::LEFT_CENTER, s_style::chrome::elide_title(&clip, &sub, &sub_font, room), sub_font, col);
 
     let tip = if busy { "Stop (Ctrl+C)" } else if status.is_some() { "Run again in its tab" } else { "Run" };
     if go.on_hover_text(tip).clicked() {

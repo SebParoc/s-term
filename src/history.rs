@@ -954,8 +954,12 @@ fn row(ui: &mut egui::Ui, theme: &Theme, e: &Entry, actions: &mut Vec<UiAction>)
     // What ran, as the row's name; where, under it.
     let name = FontId::new(13.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
     let name = if ui.ctx().fonts(|f| f.families().contains(&name.family)) { name } else { FontId::proportional(13.0) };
+    // Both lines cut with "…" before the age and the delete button.
+    let room = r.max.x - 40.0 - x;
+    let small = FontId::proportional(12.0);
+    let (head, detail) = (s_style::chrome::elide_title(&clip, &head, &name, room), s_style::chrome::elide_title(&clip, &detail, &small, room));
     clip.text(pos2(x, r.min.y + 15.5), Align2::LEFT_CENTER, head, name, theme.text);
-    clip.text(pos2(x, r.min.y + 32.0), Align2::LEFT_CENTER, detail, FontId::proportional(12.0), theme.ink.secondary);
+    clip.text(pos2(x, r.min.y + 32.0), Align2::LEFT_CENTER, detail, small, theme.ink.secondary);
 
     if del.on_hover_text("Delete").clicked() {
         actions.push(UiAction::History(e.id, Op::Delete));

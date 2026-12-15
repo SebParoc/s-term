@@ -1444,7 +1444,8 @@ impl Sidebar {
             ui.add_space(12.0);
             ui.vertical_centered(|ui| ui.label(RichText::new("✓ Working tree clean").color(c32(theme.palette[2]))));
         }
-        let font = FontId::monospace(12.5);
+        // Names in the interface's face; the badges, counts and ages stay monospace, as figures.
+        let font = FontId::proportional(13.0);
         let small = FontId::monospace(11.0);
         let mut open = None;
         let mut stage_req: Option<(String, bool)> = None;
@@ -1478,8 +1479,14 @@ impl Sidebar {
                 }
 
                 let text_clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(x - 4.0, r.max.y)));
-                let nr = text_clip.text(pos2(badge.max.x + 8.0, r.center().y), Align2::LEFT_CENTER, &name, font.clone(), Color32::WHITE);
-                text_clip.text(pos2(nr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, &dir, small.clone(), theme.muted);
+                // The name keeps what room there is, cut with "…"; its folder takes what is left, losing its start.
+                let room = x - 4.0 - (badge.max.x + 8.0);
+                let name = s_style::chrome::elide_title(&p, &name, &font, room);
+                let nr = text_clip.text(pos2(badge.max.x + 8.0, r.center().y), Align2::LEFT_CENTER, name, font.clone(), theme.text);
+                if !dir.is_empty() && x - 4.0 - (nr.max.x + 6.0) > 24.0 {
+                    let dir = s_style::chrome::elide_title(&p, &format!("/{dir}"), &small, x - 4.0 - (nr.max.x + 6.0));
+                    text_clip.text(pos2(nr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, dir.strip_prefix('/').unwrap_or(&dir), small.clone(), theme.muted);
+                }
                 if recent > 0.0 {
                     p.circle_filled(pos2(r.min.x + 2.0, r.center().y), 2.5, theme.accent.gamma_multiply(recent));
                 }
@@ -1567,9 +1574,11 @@ impl Sidebar {
         let top = r.min.y + 11.0;
         let bottom = r.min.y + 27.0;
         let wr = p.text(pos2(r.max.x - 6.0, top), Align2::RIGHT_CENTER, short_age(&c.when), small.clone(), theme.muted);
-        p.with_clip_rect(Rect::from_min_max(r.min, pos2(wr.min.x - 6.0, r.max.y)))
-            .text(pos2(x, top), Align2::LEFT_CENTER, &c.subject, FontId::monospace(12.0), Color32::from_gray(225));
-        let ar = p.text(pos2(x, bottom), Align2::LEFT_CENTER, &c.author, small.clone(), col);
+        // The subject is prose: the interface's face, cut with "…" before the age.
+        let font = FontId::proportional(13.0);
+        let subject = s_style::chrome::elide_title(&p, &c.subject, &font, wr.min.x - 8.0 - x);
+        p.with_clip_rect(Rect::from_min_max(r.min, pos2(wr.min.x - 6.0, r.max.y))).text(pos2(x, top), Align2::LEFT_CENTER, subject, font, theme.text);
+        let ar = p.text(pos2(x, bottom), Align2::LEFT_CENTER, &c.author, FontId::proportional(11.5), col);
         let mut tail = format!("  {}", c.hash);
         if !c.coauthors.is_empty() {
             let names: Vec<&str> = c.coauthors.iter().map(|a| a.split(" <").next().unwrap_or(a)).collect();
