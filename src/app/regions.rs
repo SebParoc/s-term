@@ -20,6 +20,7 @@ impl STerm {
     /// floats over the panes follows; its egui `Order` decides what is on top. Returns false once the last tab has
     /// closed: the window is closing, and nothing more is drawn.
     pub(super) fn regions(&mut self, ctx: &egui::Context) -> bool {
+        self.idents();
         // ---- the window: its edges resize it (frameless), and the backdrop every region sits on
         self.frame_resize(ctx);
         let scene = ctx.layer_painter(egui::LayerId::background());

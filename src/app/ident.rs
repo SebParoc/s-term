@@ -1,0 +1,201 @@
+//! Who is in each pane, as the roster and the pane headers name it: a name, the project and branch it works in,
+//! an agent's colour (kept while its pane lives) and what it is doing. `STerm::idents` makes it once a frame from
+//! what other parts already read (titles, `track_agents`, the History's reads of /proc every 2 s), and reads a
+//! repository's HEAD at most every 2 s, so drawing reads nothing itself.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use egui::Color32;
+
+use super::STerm;
+use crate::pane::PaneId;
+use crate::status::State;
+
+/// The colours that tell agents apart, handed out in this order: teal, coral, gold, pink.
+pub(super) const HUES: [Color32; 4] = [Color32::from_rgb(0x3F, 0xD1, 0xB0), Color32::from_rgb(0xFF, 0x8A, 0x65), Color32::from_rgb(0xE9, 0xC4, 0x6A), Color32::from_rgb(0xF4, 0x7F, 0xB6)];
+
+/// How long a repository's branch is trusted before HEAD is read again.
+const BRANCH_FOR: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Ident {
+    /// What the pane is called: an agent's conversation (its title), else the program in front, else the shell.
+    pub name: String,
+    /// The repository's folder name, or the folder's own outside one.
+    pub project: Option<String>,
+    pub branch: Option<String>,
+    /// The folder, with ~ for home ("~/code").
+    pub place: Option<String>,
+    /// `claude`, `codex` or `agy` while an agent runs there.
+    pub tool: Option<&'static str>,
+    /// An agent's colour.
+    pub hue: Option<Color32>,
+    /// What the agent reports (or is guessed) to be doing.
+    pub state: Option<State>,
+    /// Since when (unix seconds) it is in that state.
+    pub since: Option<i64>,
+    /// Its own line for that state: the question it waits on, what it finished.
+    pub msg: Option<String>,
+}
+
+impl Ident {
+    /// The letter on its disc.
+    pub fn initial(&self) -> String {
+        self.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_lowercase().to_string()).unwrap_or_default()
+    }
+
+    /// "s-term ⎇ fix-meter", or the folder outside a repository.
+    pub fn where_(&self) -> Option<String> {
+        match (&self.project, &self.branch) {
+            (Some(p), Some(b)) => Some(format!("{p} ⎇ {b}")),
+            (Some(p), None) => Some(p.clone()),
+            _ => self.place.clone(),
+        }
+    }
+}
+
+/// The identities, and what makes them: agents' colours and the repositories' branches.
+#[derive(Default)]
+pub(super) struct Idents {
+    pub by_pane: HashMap<PaneId, Ident>,
+    hues: HashMap<PaneId, usize>,
+    next_hue: usize,
+    repos: HashMap<PathBuf, (Option<(String, Option<String>)>, Instant)>,
+}
+
+impl STerm {
+    /// Makes `self.idents.by_pane` for this frame.
+    pub(super) fn idents(&mut self) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let shell = std::env::var("SHELL").ok().and_then(|s| Path::new(&s).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "shell".into());
+        let ids = &mut self.idents;
+        ids.hues.retain(|id, _| self.panes.contains_key(id));
+        ids.repos.retain(|_, (_, at)| at.elapsed() < BRANCH_FOR * 30);
+        let mut by_pane = HashMap::new();
+        for (&id, p) in &self.panes {
+            let live = self.hist.live.get(&id);
+            let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id);
+            let tool = agent.map(|a| a.tool);
+            let title = super::chrome::tab_title(&p.title).trim();
+            let name = match (tool, live.and_then(|l| l.command.first())) {
+                (Some(t), _) if title.is_empty() || title.eq_ignore_ascii_case(t) || title == "Claude Code" => tool_name(t).to_string(),
+                (Some(_), _) => title.to_string(),
+                (None, Some(cmd)) => Path::new(cmd).file_name().map_or_else(|| cmd.clone(), |n| n.to_string_lossy().into_owned()),
+                (None, None) => shell.clone(),
+            };
+            let cwd = live.and_then(|l| l.cwd.clone());
+            let repo = cwd.as_ref().and_then(|d| {
+                let (found, at) = ids.repos.entry(d.clone()).or_insert_with(|| (repo_of(d), Instant::now()));
+                if at.elapsed() > BRANCH_FOR {
+                    (*found, *at) = (repo_of(d), Instant::now());
+                }
+                found.clone()
+            });
+            let hue = tool.map(|_| {
+                let n = *ids.hues.entry(id).or_insert_with(|| {
+                    ids.next_hue += 1;
+                    ids.next_hue - 1
+                });
+                HUES[n % HUES.len()]
+            });
+            let folder = cwd.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+            by_pane.insert(id, Ident {
+                name,
+                project: repo.as_ref().map(|r| r.0.clone()).or(folder),
+                branch: repo.and_then(|r| r.1),
+                place: cwd.as_deref().map(|d| tilde(d, home.as_deref())),
+                tool,
+                hue,
+                state: agent.and_then(|a| a.state),
+                since: agent.and_then(|a| a.since),
+                msg: agent.and_then(|a| a.msg.clone()),
+            });
+        }
+        ids.by_pane = by_pane;
+    }
+}
+
+fn tool_name(tool: &str) -> &'static str {
+    match tool {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        _ => "Antigravity",
+    }
+}
+
+/// `/home/me/code` as `~/code`.
+fn tilde(dir: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|h| dir.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => dir.display().to_string(),
+    }
+}
+
+/// The repository `dir` is in: its folder's name, and the branch checked out (a short hash when detached). A
+/// worktree's `.git` is a file naming its own git folder (`<repo>/.git/worktrees/<name>`), whose HEAD is the
+/// worktree's; it is named after the repository it belongs to.
+fn repo_of(dir: &Path) -> Option<(String, Option<String>)> {
+    let root = dir.ancestors().find(|a| a.join(".git").exists())?;
+    let dot = root.join(".git");
+    let git = if dot.is_file() {
+        let s = std::fs::read_to_string(&dot).ok()?;
+        let to = PathBuf::from(s.strip_prefix("gitdir:")?.trim());
+        if to.is_absolute() { to } else { root.join(to) }
+    } else {
+        dot
+    };
+    let main = git.parent().filter(|w| w.file_name().is_some_and(|n| n == "worktrees")).and_then(Path::parent).and_then(Path::parent);
+    let head = std::fs::read_to_string(git.join("HEAD")).ok();
+    let branch = head.as_deref().map(str::trim).and_then(|h| match h.strip_prefix("ref: refs/heads/") {
+        Some(b) => Some(b.to_string()),
+        None => (h.len() >= 7 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h[..7].to_string()),
+    });
+    let name = main.unwrap_or(root).file_name()?.to_string_lossy().into_owned();
+    Some((name, branch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_names_its_repository_and_branch() {
+        let base = std::env::temp_dir().join(format!("s-term-ident-{}", std::process::id()));
+        let repo = base.join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/fix-meter\n").unwrap();
+        assert_eq!(repo_of(&repo.join("src/deep")), Some(("app".into(), Some("fix-meter".into()))));
+        // Detached.
+        std::fs::write(repo.join(".git/HEAD"), "3f9a46b0c1d2e3f4a5b6c7d8e9f00112233445566\n").unwrap();
+        assert_eq!(repo_of(&repo), Some(("app".into(), Some("3f9a46b".into()))));
+        // A worktree: `.git` is a file naming its git folder, relative or not.
+        let wt = base.join("wt-x");
+        std::fs::create_dir_all(repo.join(".git/worktrees/wt-x")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(repo.join(".git/worktrees/wt-x/HEAD"), "ref: refs/heads/night-x\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/wt-x").display())).unwrap();
+        assert_eq!(repo_of(&wt), Some(("app".into(), Some("night-x".into()))));
+        std::fs::write(wt.join(".git"), "gitdir: ../app/.git/worktrees/wt-x\n").unwrap();
+        assert_eq!(repo_of(&wt), Some(("app".into(), Some("night-x".into()))));
+        // Outside any repository.
+        let plain = base.join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(repo_of(&plain), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_pane_reads_as_who_and_where() {
+        let id = Ident { name: "Fix the login redirect".into(), project: Some("s-term".into()), branch: Some("fix-meter".into()), ..Default::default() };
+        assert_eq!((id.initial().as_str(), id.where_().as_deref()), ("f", Some("s-term ⎇ fix-meter")));
+        let shell = Ident { name: "bash".into(), place: Some("~/notes".into()), ..Default::default() };
+        assert_eq!(shell.where_().as_deref(), Some("~/notes"));
+        assert_eq!(tilde(Path::new("/h/me/code"), Some(Path::new("/h/me"))), "~/code");
+        assert_eq!(tilde(Path::new("/h/me"), Some(Path::new("/h/me"))), "~");
+        assert_eq!(tilde(Path::new("/srv"), Some(Path::new("/h/me"))), "/srv");
+    }
+}

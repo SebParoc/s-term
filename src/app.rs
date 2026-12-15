@@ -12,6 +12,7 @@ mod ask;
 mod chrome;
 mod devshot;
 mod history;
+mod ident;
 mod launch;
 mod palette;
 mod panes;
@@ -128,6 +129,8 @@ pub struct STerm {
     launch_checked: Option<Instant>,
     /// Closed tabs and the last session (the History view).
     hist: history::HistState,
+    /// Who is in each pane (name, project, branch, colour, state), made once a frame for the roster and pane headers.
+    idents: ident::Idents,
     /// The other S-term windows: their agents, and requests to show one of this window's panes.
     peers: crate::peers::Peers,
     /// A V press or a Paste event arrived since the last V release (see `handle_keyboard`).
@@ -222,6 +225,7 @@ impl STerm {
             launch_status: Default::default(),
             launch_checked: None,
             hist: Default::default(),
+            idents: Default::default(),
             v_seen: false,
             search: Default::default(),
             hover_link: None,
