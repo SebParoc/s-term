@@ -1613,8 +1613,9 @@ impl Sidebar {
             }
             return;
         };
-        let font = FontId::monospace(12.5);
-        let small = FontId::monospace(11.0);
+        // Names in the interface's face and ink, as Roster sets every row; the icon and git's colours say what each is.
+        let font = FontId::proportional(13.0);
+        let small = FontId::proportional(11.5);
         let mut shown = 0;
         for e in entries {
             let is_open = e.is_dir && cx.expanded.contains(&e.path);
@@ -1633,7 +1634,7 @@ impl Sidebar {
             let resp = Self::row(ui, theme, Id::new(("s-term-tree", &e.path)), |p, r| {
                 let x = r.min.x + 8.0 + depth as f32 * 14.0;
                 let y = r.center().y;
-                let mut color = if e.is_dir { theme.accent2 } else { Color32::from_gray(215) };
+                let mut color = theme.text;
                 if let Some(k) = kind {
                     color = k.color(theme);
                 } else if dirty_dir {
@@ -1727,7 +1728,7 @@ impl Sidebar {
                         let (ir, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
                         crate::icons::draw(ui.painter(), crate::icons::Icon::Search, crate::icons::center_rect(ir.center(), 12.0), theme.muted);
                         let fw = (ui.available_width() - if self.filter.is_empty() { 4.0 } else { 22.0 }).max(40.0);
-                        let resp = ui.add(egui::TextEdit::singleline(&mut self.filter).id(Id::new("s-term-files-filter")).hint_text("Filter files…").frame(false).desired_width(fw).font(FontId::monospace(12.0)));
+                        let resp = ui.add(egui::TextEdit::singleline(&mut self.filter).id(Id::new("s-term-files-filter")).hint_text("Filter files…").frame(false).desired_width(fw).font(FontId::proportional(13.0)));
                         self.typing |= ui.memory(|m| m.has_focus(resp.id));
                         if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                             self.filter.clear();
@@ -1760,8 +1761,8 @@ impl Sidebar {
                         ui.add_space(12.0);
                         ui.vertical_centered(|ui| ui.label(RichText::new("No matching files").color(theme.muted)));
                     }
-                    let font = FontId::monospace(12.0);
-                    let small = FontId::monospace(10.5);
+                    let font = FontId::proportional(13.0);
+                    let small = FontId::proportional(11.5);
                     for (path, rel) in hits {
                         let (dir, name) = match rel.rsplit_once('/') {
                             Some((d, n)) => (format!("{d}/"), n.to_string()),
@@ -1770,7 +1771,7 @@ impl Sidebar {
                         let resp = Self::row(ui, theme, Id::new(("s-term-flt", path)), |p, r| {
                             let (icon, ic) = file_icon(path, false, false, theme);
                             crate::icons::draw(p, icon, crate::icons::center_rect(pos2(r.min.x + 12.0, r.center().y), 13.0), ic);
-                            let nr = p.text(pos2(r.min.x + 24.0, r.center().y), Align2::LEFT_CENTER, &name, font.clone(), Color32::from_gray(230));
+                            let nr = p.text(pos2(r.min.x + 24.0, r.center().y), Align2::LEFT_CENTER, &name, font.clone(), theme.text);
                             if !dir.is_empty() {
                                 p.text(pos2(nr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, &dir, small.clone(), theme.muted);
                             }
