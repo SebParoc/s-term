@@ -10,7 +10,8 @@ This page is updated as the night goes on; the last update is at the bottom.
    **Allow / Deny / Always** buttons, a group per tab, plan and cost in its foot. One matte stage holds the panes flush
    under 34 px headers (colour disc, name, project ⎇ branch, state, cost); a waiting agent's header turns amber with its
    question. The island at the top is the command field. Under 1180 px the roster folds to a rail of discs.
-   Before/after of the same scenes: `~/overnight/redesign/s-term/pairs/` (01 is the main screen).
+   Before/after of the same scenes: `~/overnight/redesign/s-term/pairs/` (01 is the main screen). It costs no
+   speed (frames while a pane floods: the same p50 and p95) and uses 37 MB less memory (277 vs 314 MB).
 2. **Answer an agent from S-term** (`3f9a46b`): the buttons read the agent's own menu off the screen and press the keys a
    person would, one at a time, checking each took; nothing is pressed if the question changed, even for another
    question with the same options (`e02b698`).
@@ -60,4 +61,4 @@ came first from then on. Next: (1) the inspector's views (Files, Changes, Histor
 type; (2) the Ask conversation and the viewer as stage pages; (3) move the frame onto `s_style::stage` and
 `s_style::sidebar` as style publishes them, so the family shares it.
 
-_Last update: 05:48._
+_Last update: 05:57._

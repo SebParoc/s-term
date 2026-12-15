@@ -373,6 +373,14 @@ Goals:
   can offer the same options, and the card is up to 0.5 s old, so a click could approve a question the user
   never saw. The menu keeps the rows above its options and choose presses nothing unless they match too.
 
+- 05:50 Merged 76e403c (renamefrom): a rename opens with the tab's shown name. 05:53 e1d35c5 (lnedit): the
+  launcher editor's fields get an inner margin and readable labels (the studio's "cramped").
+- 05:55 Measured the redesign (out/bench/redesign.sh, slot bench, load 9-14): before binary vs main, `cat` of
+  100,000 coloured lines in a 1400x900 window with a split and the sample agents, 3 runs each. cat 0.255-0.266 s
+  vs 0.240-0.254 s; update p95 9.2-12.0 vs 9.4-12.3 ms; frame interval p50 16.7 vs 16.6 ms (vsync), p95 18.6-22.0
+  vs 18.4-20.7 ms; VmHWM 314 vs 277 MB. The new frame costs nothing and uses 37 MB less (the glass is gone).
+  Key trace with split, tab, agents and Tab/Shift+Tab/Ctrl+Shift+J/Alt+1: egui's focus stayed on no widget.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
