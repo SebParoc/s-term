@@ -404,7 +404,7 @@ Goals:
   cyan (each window counted colours from the first). A new agent takes a colour no live agent wears here or in
   another window's peers file, else the least worn, and keeps it.
 
-- 06:39 Merged 204c4ef (showq), found by rereading GOALS.md ("no approving without seeing"): the card's text was
+- 06:35 Merged 204c4ef (showq), found by rereading GOALS.md ("no approving without seeing"): the card's text was
   the agent's OSC line while its buttons answer the screen's menu; a stale line, or none (Codex: "Asks for
   permission"), could sit over buttons for another command. The card shows the screen's question unless the line
   names it as Bash(cmd); no question rows, no buttons. GOALS.md says why the card may answer at all.

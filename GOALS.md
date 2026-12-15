@@ -68,7 +68,7 @@ and for what, what each one did and cost, and that never loses their place, thei
 5. Not started beyond s-style's tokens arriving by themselves.
 6, 7. Not started.
 
-## Where the redesign stands (Tue 06:40)
+## Where the redesign stands (Tue 06:35)
 
 Built: the Roster frame (roster, stage, island, flush pane headers, the 56 px rail), Settings as a stage page, the
 palette from the island, the inspector's views in interface type, Needs-you cards that grow in, the segmented
