@@ -219,6 +219,16 @@ Goals:
   transcripts (out/uscan/bench.sh): cold 20.4 s wall, 16 s CPU; from the cache 4.0 s wall, 0.9 s CPU, and the
   same numbers printed, twice over. The remaining 4 s and ~270 MB peak are Antigravity's databases (backlog 19).
   Seven mutations caught (out/logs/uscan-mutate.log). Every test and shot script now isolates XDG_CACHE_HOME too.
+- 22:28 Status: week 57%, even 44%: alone.
+- 23:09 Merged d46c776 (night-tabfocus, 148 tests). Found from style's note (e31e94a: a focus ring that follows Tab):
+  egui 0.29's `context_menu` adds its focusable click sense, so nine S-term widgets with context menus (tab chip,
+  panes, file/History/launcher rows) were Tab stops despite CLICK. Each Tab typed in the shell gave the tab chip
+  egui's focus for one frame, and s-style ringed it (out/pictures/tabfocus/before-chip.png vs after-chip.png, the
+  key's own frame; eframe shoots the frame after the request). Fix: outside dialogs, `drop_stray_focus` takes
+  egui's focus from anything but a text field at the end of each frame. Checked in the real app: Tab still reaches
+  bash (final-tab-crop.png), the scrollback search keeps its focus and a real Escape closes it (search-pair.png).
+  New screenshot step `key=<name>`: real key events through `raw_input_hook` (drive.py still can't send keys).
+  Test failed first; two mutations caught. Told style (chrome.rs promises CLICK is never focusable).
 
 ## Awaiting a breaker
 
