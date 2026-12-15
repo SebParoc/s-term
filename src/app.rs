@@ -382,7 +382,9 @@ impl STerm {
                 let msg = s.and_then(|s| s.msg);
                 // What its question offers, read off the screen only while it says it waits.
                 let menu = (state == Some(crate::status::State::Blocked)).then(|| crate::ctl::menu(&crate::pane::lines_from(&p.term.lock(), 0))).flatten();
-                let (hue, name) = (Some(self.idents.slot(id)), ident::agent_name(tool, &p.title));
+                // Its colour: one no agent here or in another window wears yet, when there is one.
+                let others = self.peers.others();
+                let (hue, name) = (Some(self.idents.slot(id, others.iter().filter_map(|a| a.hue))), ident::agent_name(tool, &p.title));
                 list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone(), state, wait, msg, since, unseen, menu, hue, name });
             }
         }

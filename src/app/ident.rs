@@ -70,18 +70,24 @@ pub(super) fn agent_name(tool: &str, title: &str) -> String {
 pub(super) struct Idents {
     pub by_pane: HashMap<PaneId, Ident>,
     hues: HashMap<PaneId, usize>,
-    next_hue: usize,
     /// Each folder's repository (its name and branch) and when it was read.
     repos: HashMap<PathBuf, (Option<Repo>, Instant)>,
 }
 
 impl Idents {
-    /// The pane's colour slot: given once, in turn, and kept while the pane lives.
-    pub(super) fn slot(&mut self, id: PaneId) -> usize {
-        *self.hues.entry(id).or_insert_with(|| {
-            self.next_hue += 1;
-            self.next_hue - 1
-        })
+    /// The pane's colour (one of `agent_color`'s four), given once and kept while the pane lives: the first no
+    /// live agent wears, in this window or in `others` (other windows' agents' slots), else the one worn least.
+    pub(super) fn slot(&mut self, id: PaneId, others: impl IntoIterator<Item = usize>) -> usize {
+        if let Some(&s) = self.hues.get(&id) {
+            return s;
+        }
+        let mut worn = [0usize; 4];
+        for s in self.hues.values().copied().chain(others) {
+            worn[s % 4] += 1;
+        }
+        let s = (0..4).min_by_key(|&c| (worn[c], c)).unwrap_or(0);
+        self.hues.insert(id, s);
+        s
     }
 }
 
@@ -115,7 +121,7 @@ impl STerm {
                 found.clone()
             });
             // Agents take the theme's four agent colours in turn, as s-style gives them to every app.
-            let hue = agent.map(|a| s_style::sidebar::agent_color(&self.theme, a.hue.unwrap_or_else(|| ids.slot(id))));
+            let hue = agent.map(|a| s_style::sidebar::agent_color(&self.theme, a.hue.unwrap_or_else(|| ids.slot(id, []))));
             let folder = cwd.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
             by_pane.insert(id, Ident {
                 name,
@@ -177,6 +183,20 @@ fn repo_of(dir: &Path) -> Option<(String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new agent takes the first of the four colours no live agent wears, here or in another window, and keeps
+    /// it; when all four are worn, the one worn least.
+    #[test]
+    fn a_new_agent_takes_a_free_colour_and_keeps_it() {
+        let mut ids = Idents::default();
+        assert_eq!(ids.slot(1, [0]), 1, "another window's agent wears the first");
+        assert_eq!(ids.slot(2, [0]), 2);
+        assert_eq!(ids.slot(1, [1, 2, 3]), 1, "kept, whatever the others wear now");
+        assert_eq!(ids.slot(3, [4]), 3, "slot 4 is colour 0");
+        assert_eq!(ids.slot(4, []), 0, "the one left");
+        // Here 0, 1, 2, 3 once each; elsewhere 0 twice, 1 and 2 once, 3 twice: 1 is worn least (then 2).
+        assert_eq!(ids.slot(5, [0, 0, 1, 2, 3, 3]), 1);
+    }
 
     #[test]
     fn a_folder_names_its_repository_and_branch() {

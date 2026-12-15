@@ -241,6 +241,11 @@ impl STerm {
             let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed });
             data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live });
         }
+        // This window's samples take their colours as `track_agents` gives them: free of the other windows' ones.
+        let others: Vec<usize> = list.iter().filter(|a| a.window.is_some()).filter_map(|a| a.hue).collect();
+        for a in list.iter_mut().filter(|a| a.window.is_none()) {
+            a.hue = Some(self.idents.slot(a.pane, others.iter().copied()));
+        }
         self.sidebar.agents_demo(list, data);
         // The roster's foot: a plan at 41 % that resets at the next noon, and a day's cost.
         let local = now + crate::usage::local_offset(now);
