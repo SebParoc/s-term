@@ -102,8 +102,11 @@ the panes. There is no title bar, tab strip or status bar.
 - **The roster** says who is in each pane and what waits for you.
   - **Needs you:** a card for each agent that waits on a question (or failed while you weren't looking), in any S-term
     window: its colour and name, its project and branch, the question, and how long it has waited. When the question
-    is on screen in this window, the card has its answers as buttons (*Allow*, *Deny*, *Always for cargo test*…);
-    click elsewhere on the card to go to the pane. `Ctrl+Shift+J` goes to them in turn.
+    is on screen in this window, the card has its answers as buttons (*Allow*, *Deny*, *Always for cargo test*…), and
+    it shows the question as the screen asks it, so the buttons answer what you read; S-term presses the keys you
+    would, checking before each that the same question is still there, and a card that has just appeared or moved
+    takes a click only once it stands still. Click elsewhere on the card to go to the pane. `Ctrl+Shift+J` goes to
+    them in turn. A new agent takes a colour no other agent wears, in this window or another, and keeps it.
   - **Sessions:** a group per tab, in tab order (`Alt+1`…`Alt+9`), named after the tab (the name you gave it, else
     the project and branch it works in). Each pane is a row: an agent (Claude Code, Codex, Antigravity) with its
     colour and initial, what it does, for how long and what it has cost so far, and a mark for its state (a turning
@@ -381,7 +384,8 @@ Type a question instead and the top row asks S-term, as long as you've added an 
 
 ## Settings
 
-Open Settings with `Ctrl+,` or the gear at the foot of the roster. Changes apply immediately and are saved to
+Open Settings with `Ctrl+,` or the gear at the foot of the roster: it opens on the stage, beside the roster, and a
+click outside it or `Esc` closes it. Changes apply immediately and are saved to
 `~/.config/s-term/config.json`. It works from the keyboard too: `Tab` and `Shift+Tab` go round its sections and
 controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change a choice.
 
