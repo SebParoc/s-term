@@ -47,7 +47,7 @@ This page is updated as the night goes on; the last update is at the bottom.
 ## 4. Final checks
 
 To be filled at 12:00: `cargo test --locked`, `cargo clippy --locked`, `cargo build --release --locked` in main.
-At 04:47: 167 tests pass (2 ignored live API tests not run), clippy clean, release builds.
+At 06:38: 173 tests pass (2 ignored live API tests not run), clippy clean, release builds.
 Not tested: X11 (Wayland only), the live provider tests, a real login to Codex or Antigravity.
 
 ## 5. What didn't work
@@ -63,4 +63,9 @@ came first from then on. Next: (1) the inspector's views (Files, Changes, Histor
 type; (2) the Ask conversation and the viewer as stage pages; (3) move the frame onto `s_style::stage` and
 `s_style::sidebar` as style publishes them, so the family shares it.
 
-_Last update: 06:36._
+**Stopped at 06:40 by you (week 97 %).** Nothing in progress, nothing uncommitted. Next, not started: the setup
+welcome still says Ask is "in the top bar" and doesn't mention the roster (`src/app/setup.rs:72-81`), and its titles
+should take s-style's roles as Settings' do; the blind "same app or new?" check; breakers for the list in
+NIGHT.md. Final checks (section 4) were last run at the 06:38 merge: 173 tests pass, clippy clean, release builds.
+
+_Last update: 06:41 (stopped)._
