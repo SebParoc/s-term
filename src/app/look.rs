@@ -1,0 +1,322 @@
+//! Roster's look: the surfaces, inks and type of the frame, derived from the theme so that every theme keeps its
+//! ground, ink and accent, and the small things the roster and the stage draw with (discs, key hints, badges,
+//! buttons, the state marks). Moves to s-style when it has Roster's tokens.
+
+use egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke};
+use s_style::color::reach;
+use s_style::{c32, Rgb, Theme};
+
+use crate::icons::{self, Icon};
+
+/// The window's surfaces and inks, in steps from the theme's terminal ground: the frame (window and roster) 12 %
+/// darker, the stage 4.5 % toward the ink, raised 8.5 %, raised 2 13 %, sunk 30 % darker. The quiet ink is made
+/// to read at 4.5:1 on the stage and on raised cards.
+#[derive(Clone, Debug)]
+pub(super) struct Look {
+    /// The theme it was made from.
+    pub id: &'static str,
+    pub frame: Color32,
+    pub stage: Color32,
+    pub raised: Color32,
+    pub raised2: Color32,
+    pub sunk: Color32,
+    pub ink1: Color32,
+    pub ink2: Color32,
+    pub ink3: Color32,
+    /// Ink for what can't be used now, and the faintest hints.
+    pub off: Color32,
+    pub hair: Color32,
+    pub line: Color32,
+    pub accent: Color32,
+    pub on_accent: Color32,
+    pub good: Color32,
+    pub warn: Color32,
+    pub bad: Color32,
+    /// Dark ink on the warning fill (the waiting badge and disc).
+    pub on_warn: Color32,
+}
+
+fn rgb_of(c: Color32) -> Rgb {
+    Rgb { r: c.r(), g: c.g(), b: c.b() }
+}
+
+fn scale(c: Rgb, f: f32) -> Color32 {
+    let ch = |x: u8| (x as f32 * f).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(ch(c.r), ch(c.g), ch(c.b))
+}
+
+impl Look {
+    pub fn of(theme: &Theme) -> Self {
+        let bg = theme.bg;
+        let ink = rgb_of(theme.ink.primary);
+        let toward = |t: f32| s_style::mix(bg, ink, t);
+        let (stage, raised, raised2) = (toward(0.045), toward(0.085), toward(0.13));
+        let frame = scale(bg, 0.88);
+        let quiet = [rgb_of(frame), rgb_of(stage), rgb_of(raised)];
+        let ink2 = c32(reach(rgb_of(theme.ink.secondary), &[rgb_of(frame), rgb_of(stage), rgb_of(raised), rgb_of(raised2)], 4.5, true));
+        let ink3 = c32(reach(rgb_of(theme.ink.tertiary), &quiet, 4.5, true));
+        Self {
+            id: theme.id,
+            frame,
+            stage,
+            raised,
+            raised2,
+            sunk: scale(bg, 0.70),
+            ink1: theme.ink.primary,
+            ink2,
+            ink3,
+            off: toward(0.30),
+            hair: toward(0.09),
+            line: toward(0.15),
+            accent: theme.tone.accent.fill,
+            on_accent: theme.tone.accent.on,
+            good: theme.tone.good.fg,
+            warn: theme.tone.warning.fg,
+            bad: theme.tone.bad.fg,
+            on_warn: Color32::from_rgb(0x1A, 0x13, 0x00),
+        }
+    }
+
+    /// `ink` made to read at 4.5:1 on a card of `tone` (its tint, and the brighter one under the pointer) over
+    /// `ground`.
+    pub fn on_tint(ink: Color32, tone: Color32, ground: Color32) -> Color32 {
+        let on = |k: f32| s_style::color::over(Self::tint(tone).gamma_multiply(k), rgb_of(ground));
+        c32(reach(rgb_of(ink), &[on(1.0), on(1.4)], 4.5, true))
+    }
+
+    /// A tone as a tint over the surface under it (14 %).
+    pub fn tint(c: Color32) -> Color32 {
+        c.gamma_multiply(0.14)
+    }
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self::of(&Theme::preset("neon"))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- type
+
+/// Inter by weight: Regular, Medium (the default face) or SemiBold.
+#[derive(Clone, Copy)]
+pub(super) enum W {
+    Regular,
+    Medium,
+    SemiBold,
+}
+
+pub(super) fn ui(size: f32, w: W) -> FontId {
+    let family = match w {
+        W::Regular => FontFamily::Name(s_style::fonts::REGULAR.into()),
+        W::Medium => FontFamily::Proportional,
+        W::SemiBold => FontFamily::Name(s_style::fonts::SEMIBOLD.into()),
+    };
+    FontId::new(size, family)
+}
+
+/// The display face, for the app's name and the stage's title: Red Hat Display Bold (s-style's, installed by
+/// `add_weights`).
+pub(super) fn display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(s_style::fonts::DISPLAY.into()))
+}
+
+/// Numbers, times, keys and code.
+pub(super) fn mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+
+/// Text with extra space between its letters (overlines want room), placed by `align` at `at`. Returns its rect.
+pub(super) fn text(p: &Painter, at: Pos2, align: Align2, s: &str, font: FontId, color: Color32, tracking: f32) -> Rect {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(s, 0.0, egui::TextFormat { font_id: font, color, extra_letter_spacing: tracking, ..Default::default() });
+    let g = p.layout_job(job);
+    let r = align.anchor_size(at, g.size());
+    p.galley(r.min, g, color);
+    r
+}
+
+/// Text cut with "…" to `max_w`, placed with its left end at `at` (vertically centred). Returns its rect.
+pub(super) fn text_cut(p: &Painter, at: Pos2, s: &str, font: FontId, color: Color32, max_w: f32) -> Rect {
+    let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping { max_width: max_w.max(8.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let g = p.layout_job(job);
+    let r = Align2::LEFT_CENTER.anchor_size(at, g.size());
+    p.galley(r.min, g, color);
+    r
+}
+
+/// Where an agent works, "project ⎇ branch", with s-style's branch icon in place of the sign (the fonts draw it
+/// badly), cut with "…" to `max_w`; any other place as text. Returns its rect.
+pub(super) fn place_cut(p: &Painter, at: Pos2, s: &str, font: FontId, color: Color32, max_w: f32) -> Rect {
+    let Some((project, branch)) = s.split_once(" ⎇ ") else { return text_cut(p, at, &path_fit(p, s, &font, max_w), font, color, max_w) };
+    let a = text_cut(p, at, project, font.clone(), color, max_w);
+    let left = at.x + max_w - a.max.x - 18.0;
+    if left < 24.0 {
+        return a;
+    }
+    icons::draw(p, Icon::Git, icons::center_rect(pos2(a.max.x + 9.0, at.y), 12.0), color);
+    a.union(text_cut(p, pos2(a.max.x + 18.0, at.y), branch, font, color, left))
+}
+
+/// A path that doesn't fit in `max_w` loses its start, at a "/" ("…/s-term/main"), so the folder's own name shows;
+/// any other text is returned whole, for a cut at its end.
+pub(super) fn path_fit(p: &Painter, s: &str, font: &FontId, max_w: f32) -> String {
+    if !(s.starts_with('~') || s.starts_with('/')) {
+        return s.to_string();
+    }
+    let cut = s_style::chrome::elide_title(p, s, font, max_w);
+    match cut.strip_prefix('…').and_then(|rest| rest.find('/').map(|i| &rest[i..])) {
+        Some(tail) if tail.len() > 1 => format!("…{tail}"),
+        _ => cut,
+    }
+}
+
+/// A section's overline: 11 SemiBold capitals, tracked, in the quiet ink. Returns its rect.
+pub(super) fn overline(p: &Painter, at: Pos2, s: &str, color: Color32, max_w: f32) -> Rect {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&s.to_uppercase(), 0.0, egui::TextFormat { font_id: ui(11.0, W::SemiBold), color, extra_letter_spacing: 0.6, ..Default::default() });
+    job.wrap = egui::text::TextWrapping { max_width: max_w.max(8.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let g = p.layout_job(job);
+    let r = Align2::LEFT_CENTER.anchor_size(at, g.size());
+    p.galley(r.min, g, color);
+    r
+}
+
+// ---------------------------------------------------------------------------------------------------- marks
+
+/// A session's disc: its colour, its initial in dark ink.
+pub(super) fn disc(p: &Painter, c: Pos2, d: f32, hue: Color32, initial: &str) {
+    p.circle_filled(c, d / 2.0, hue);
+    if !initial.is_empty() {
+        p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, initial, ui((d * 0.46).round(), W::SemiBold), Color32::from_rgb(0x0F, 0x10, 0x20));
+    }
+}
+
+/// A key hint ("Ctrl+Shift+P"): sunk, a hairline, mono. Placed with its right end at `right` (vertically centred).
+/// Returns its rect.
+pub(super) fn key_hint(p: &Painter, look: &Look, right: Pos2, keys: &str, h: f32) -> Rect {
+    let g = p.layout_no_wrap(keys.to_string(), mono(if h < 20.0 { 10.5 } else { 11.0 }), look.ink2);
+    let r = Rect::from_min_max(pos2(right.x - g.size().x - 12.0, right.y - h / 2.0), pos2(right.x, right.y + h / 2.0));
+    p.rect_filled(r, 5.0, look.sunk);
+    p.rect_stroke(r.shrink(0.5), 5.0, Stroke::new(1.0_f32, look.hair));
+    p.galley(pos2(r.min.x + 6.0, r.center().y - g.size().y / 2.0), g, look.ink2);
+    r
+}
+
+/// A count badge, 18 high: the waiting one in the warning fill with dark ink. Placed with its left end at `left`.
+pub(super) fn badge(p: &Painter, look: &Look, left: Pos2, n: &str, warn: bool) -> Rect {
+    let (fill, ink) = if warn { (look.warn, look.on_warn) } else { (look.raised2, look.ink1) };
+    let g = p.layout_no_wrap(n.to_string(), FontId::new(11.0, FontFamily::Name(crate::fonts::MONO_BOLD.into())), ink);
+    let w = (g.size().x + 12.0).max(18.0);
+    let r = Rect::from_min_size(pos2(left.x, left.y - 9.0), vec2(w, 18.0));
+    p.rect_filled(r, 9.0, fill);
+    p.galley(r.center() - g.size() / 2.0, g, ink);
+    r
+}
+
+/// The waiting mark: a warning disc with a dark "!".
+pub(super) fn wait_disc(p: &Painter, look: &Look, c: Pos2, d: f32) {
+    p.circle_filled(c, d / 2.0, look.warn);
+    p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, "!", ui((d * 0.7).round(), W::SemiBold), look.on_warn);
+}
+
+/// The working mark: a faint ring with an arc of `color` turning on it (still when `turn` is None).
+pub(super) fn arc(p: &Painter, c: Pos2, d: f32, color: Color32, turn: Option<f64>) {
+    let r = d / 2.0 - 0.75;
+    p.circle_stroke(c, r, Stroke::new(1.5_f32, Color32::from_white_alpha(28)));
+    let start = turn.map_or(-0.6, |t| (t * 4.0 % std::f64::consts::TAU) as f32);
+    let n = 24;
+    let pts: Vec<Pos2> = (0..=n).map(|i| start + std::f32::consts::PI * i as f32 / n as f32).map(|a| c + vec2(a.cos(), a.sin()) * r).collect();
+    p.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
+}
+
+/// What an agent is doing, as one mark: a turning arc while it works, a good tick when it is done, a warning disc
+/// while it waits for the user, a bad disc when it failed. Nothing while idle.
+pub(super) fn state_mark(p: &Painter, look: &Look, c: Pos2, state: Option<crate::status::State>, hue: Color32, turn: Option<f64>) {
+    use crate::status::State;
+    match state {
+        Some(State::Working) => arc(p, c, 16.0, hue, turn),
+        Some(State::Done) => icons::draw(p, Icon::Check, icons::center_rect(c, 16.0), look.good),
+        Some(State::Blocked) => wait_disc(p, look, c, 16.0),
+        Some(State::Error) => {
+            p.circle_filled(c, 8.0, look.bad);
+            p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, "!", ui(11.0, W::SemiBold), Color32::from_rgb(0x1A, 0x05, 0x06));
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- controls
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// The one thing to do: the accent fill.
+    Primary,
+    /// Raised 2, a strong line.
+    Secondary,
+}
+
+/// How wide a button is for `label`, `h` high (24: small, 32: regular).
+pub(super) fn button_w(p: &Painter, label: &str, h: f32) -> f32 {
+    let size = if h < 30.0 { 12.0 } else { 13.0 };
+    p.layout_no_wrap(label.to_string(), ui(size, W::SemiBold), Color32::WHITE).size().x + if h < 30.0 { 20.0 } else { 28.0 }
+}
+
+/// A button in `r` that never takes the keyboard (`CLICK`): Tab, Space and Enter stay with the shell.
+pub(super) fn button(ui_: &mut egui::Ui, look: &Look, r: Rect, label: &str, kind: Kind, id: egui::Id) -> egui::Response {
+    let resp = ui_.interact(r, id, super::CLICK);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let hot = ui_.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
+    let p = ui_.painter();
+    let round = if r.height() < 30.0 { 7.0 } else { 8.0 };
+    let (fill, ink) = match kind {
+        Kind::Primary => (crate::theme::lerp_color(look.accent, Color32::WHITE, 0.12 * hot), look.on_accent),
+        Kind::Secondary => (crate::theme::lerp_color(look.raised2, look.line, 0.5 * hot), look.ink1),
+    };
+    if fill.a() > 0 {
+        p.rect_filled(r, round, fill);
+    }
+    if kind == Kind::Secondary {
+        p.rect_stroke(r.shrink(0.5), round, Stroke::new(1.0_f32, look.line));
+    }
+    let size = if r.height() < 30.0 { 12.0 } else { 13.0 };
+    p.text(r.center(), Align2::CENTER_CENTER, label, ui(size, W::SemiBold), ink);
+    if resp.hovered() {
+        ui_.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use s_style::color::contrast;
+
+    /// Every theme keeps Roster's order of surfaces (frame < stage < raised < raised 2, sunk under the ground), and
+    /// its quiet ink reads at 4.5:1 on the frame, the stage and raised cards.
+    #[test]
+    fn surfaces_step_and_the_quiet_ink_reads_in_every_theme() {
+        let lum = |c: Color32| s_style::color::luminance(rgb_of(c));
+        for (id, _) in s_style::PRESETS {
+            let l = Look::of(&Theme::preset(id));
+            let ground = c32(Theme::preset(id).bg);
+            assert!(lum(l.sunk) < lum(ground) && lum(l.frame) < lum(ground), "{id}");
+            assert!(lum(ground) < lum(l.stage) && lum(l.stage) < lum(l.raised) && lum(l.raised) < lum(l.raised2), "{id}");
+            for s in [l.frame, l.stage, l.raised] {
+                assert!(contrast(rgb_of(l.ink3), rgb_of(s)) >= 4.5, "{id}: ink 3 on {s:?}");
+                assert!(contrast(rgb_of(l.ink2), rgb_of(s)) >= 4.5, "{id}: ink 2 on {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_neutral_steps_match_the_spec() {
+        // The spec's neutral ground #17191C with ink #F3F4F6 gives frame #141619 and stage #212326.
+        let mut t = Theme::preset("graphite");
+        t.bg = Rgb { r: 0x17, g: 0x19, b: 0x1C };
+        t.ink.primary = Color32::from_rgb(0xF3, 0xF4, 0xF6);
+        let l = Look::of(&t);
+        assert_eq!((l.frame, l.stage, l.raised, l.raised2), (Color32::from_rgb(0x14, 0x16, 0x19), Color32::from_rgb(0x21, 0x23, 0x26), Color32::from_rgb(0x2A, 0x2C, 0x2F), Color32::from_rgb(0x34, 0x35, 0x38)));
+    }
+}

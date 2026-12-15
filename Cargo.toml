@@ -26,12 +26,16 @@ serde_json = "1"
 # Read Antigravity CLI conversation databases (read-only)
 rusqlite = { version = "0.32", features = ["bundled"] }
 libc = "0.2"
+# alacritty_terminal's own version: status.rs implements its PTY traits, which name these types.
+polling = "3"
 # Decode images for the file viewer
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 ureq = { version = "2", features = ["json"] }
 egui_commonmark = "0.18"
 # Already in the tree through eframe/winit: Wayland xdg_activation_v1 window raising when a notification is clicked.
 raw-window-handle = "0.6"
+# Already in the tree through egui-winit (its Wayland clipboard): the primary selection, which egui doesn't expose.
+smithay-clipboard = "0.7"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

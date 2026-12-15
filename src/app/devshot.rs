@@ -1,5 +1,6 @@
 //! Developer aid: `S_TERM_SCREENSHOT=out.png [S_TERM_DEMO=ai,split,settings,palette,files,launch,folder=/some/dir] s-term`
-//! sets up the requested views, saves a screenshot of the window as PNG and exits.
+//! sets up the requested views, saves a screenshot of the window as PNG and exits. `S_TERM_RUN` holds
+//! command lines, one per line, typed into the focused pane before the shot.
 
 use std::path::PathBuf;
 
@@ -15,6 +16,47 @@ pub struct DevShot {
     /// data such as usage can arrive first.
     shot_at: u32,
     requested: bool,
+    /// Command lines from `S_TERM_RUN` (one per line), typed into the focused pane one at a time,
+    /// each once the shell is back at an empty prompt.
+    run: std::collections::VecDeque<String>,
+    /// The frame the last line was typed at, so the next waits for its output.
+    typed_at: u32,
+    /// Keys from `key=<name>` steps (`key=Tab`, `key=ctrl+shift+C`), pressed one at a time as real key
+    /// events (`feed`, before egui sees the frame's input), the frame the last went in, and the key to
+    /// let go of on the next frame.
+    keys: std::collections::VecDeque<(egui::Key, egui::Modifiers)>,
+    key_at: u32,
+    held: Option<(egui::Key, egui::Modifiers)>,
+    /// `S_TERM_STATS=1`: each frame's time from its input to the end of its update, and from the end of the
+    /// last one (tessellation, painting and presenting included), from the first `S_TERM_RUN` line typed to
+    /// the shot, printed with the memory when the shot is taken.
+    stats: Option<Stats>,
+    /// `answer=<n>`: the option (from 1) to answer the first of this window's agents to show a menu with, as a
+    /// click on its card's button would, once it does; and the frame it was sent at.
+    answer: Option<usize>,
+    answered_at: u32,
+}
+
+#[derive(Default)]
+struct Stats {
+    began: Option<std::time::Instant>,
+    ended: Option<std::time::Instant>,
+    update: Vec<f32>,
+    interval: Vec<f32>,
+}
+
+impl Stats {
+    fn report(&self) -> String {
+        let pct = |v: &[f32]| {
+            let mut v = v.to_vec();
+            v.sort_by(f32::total_cmp);
+            let at = |p: f32| v.get(((v.len() as f32 - 1.0) * p).round() as usize).copied().unwrap_or(0.0);
+            format!("p50 {:.1} p95 {:.1} p99 {:.1} max {:.1} ms", at(0.5), at(0.95), at(0.99), at(1.0))
+        };
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let kb = |k: &str| status.lines().find_map(|l| l.strip_prefix(k)).map_or(String::new(), |v| v.trim().to_string());
+        format!("s-term stats: {} frames; update {}; frame interval {}; VmRSS {}; VmHWM {}", self.update.len(), pct(&self.update), pct(&self.interval), kb("VmRSS:"), kb("VmHWM:"))
+    }
 }
 
 impl DevShot {
@@ -23,13 +65,54 @@ impl DevShot {
         let demo = std::env::var("S_TERM_DEMO").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let demo: Vec<String> = demo;
         let shot_at = demo.iter().find_map(|s| s.strip_prefix("wait=")?.parse::<u32>().ok()).map_or(90, |s| 90 + s * 60);
-        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false })
+        let run = std::env::var("S_TERM_RUN").unwrap_or_default().lines().map(str::to_string).filter(|l| !l.trim().is_empty()).collect();
+        let keys = demo.iter().filter_map(|s| s.strip_prefix("key=")).filter_map(parse_key).collect();
+        let stats = std::env::var_os("S_TERM_STATS").map(|_| Stats::default());
+        let answer = demo.iter().find_map(|s| s.strip_prefix("answer=")?.parse::<usize>().ok()).filter(|&n| n > 0);
+        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0, keys, key_at: 0, held: None, stats, answer, answered_at: 0 })
     }
 
-    /// The demo includes `step`.
-    pub fn has(&self, step: &str) -> bool {
-        self.demo.iter().any(|s| s == step)
+    /// Puts the next `key=` press, or the release of the last, into this frame's input, as egui-winit
+    /// would: one key every 10 frames, from frame 10 (after the steps have shown), once the `S_TERM_RUN`
+    /// lines have been typed and had half a second to run.
+    pub fn feed(&mut self, raw: &mut egui::RawInput) {
+        if let Some(s) = &mut self.stats {
+            s.began = Some(std::time::Instant::now());
+        }
+        let (key, modifiers, pressed) = if let Some((key, modifiers)) = self.held.take() {
+            (key, modifiers, false)
+        } else if self.frame >= 10 && self.frame >= self.key_at + 10 && !self.keys.is_empty() && self.run.is_empty() && self.frame >= self.typed_at + 30 {
+            let Some((key, modifiers)) = self.keys.pop_front() else { return };
+            (self.held, self.key_at) = (Some((key, modifiers)), self.frame);
+            (key, modifiers, true)
+        } else {
+            return;
+        };
+        raw.modifiers = modifiers;
+        raw.events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
     }
+
+    /// How many sample agents the demo asks for: `agents` (six, one in each state and two waiting) or
+    /// `agents=<n>` (up to ten).
+    pub fn agents(&self) -> Option<usize> {
+        self.demo.iter().find_map(|s| if s == "agents" { Some(6) } else { s.strip_prefix("agents=")?.parse().ok() })
+    }
+}
+
+/// `Tab`, `ctrl+shift+C`, `alt+Enter`: egui's key name after any modifiers.
+fn parse_key(s: &str) -> Option<(egui::Key, egui::Modifiers)> {
+    let mut m = egui::Modifiers::NONE;
+    let mut parts: Vec<&str> = s.split('+').collect();
+    let key = egui::Key::from_name(parts.pop()?)?;
+    for p in parts {
+        match p.to_ascii_lowercase().as_str() {
+            "ctrl" => (m.ctrl, m.command) = (true, true),
+            "shift" => m.shift = true,
+            "alt" => m.alt = true,
+            _ => return None,
+        }
+    }
+    Some((key, m))
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -89,7 +172,7 @@ fn write_png(path: &std::path::Path, w: usize, h: usize, rgba: &[u8]) -> std::io
 fn demo_launchers() -> Vec<crate::config::Launcher> {
     use crate::config::{Launcher, RunIn};
     let here = std::env::current_dir().map(|d| crate::launchpad::tilde(&d)).unwrap_or_default();
-    let l = |id, name: &str, dir: &str, cmds: &[&str], run_in| Launcher { id, name: name.into(), dir: dir.into(), commands: cmds.iter().map(|c| c.to_string()).collect(), run_in };
+    let l = |id, name: &str, dir: &str, cmds: &[&str], run_in| Launcher { id, name: name.into(), dir: dir.into(), commands: cmds.iter().map(|c| c.to_string()).collect(), run_in, extra: Default::default() };
     vec![
         l(1, "Dev server", &here, &["npm install", "npm run dev"], RunIn::Tab),
         l(2, "Release build", &here, &["cargo build --release", "./scripts/install.sh"], RunIn::Tab),
@@ -98,37 +181,77 @@ fn demo_launchers() -> Vec<crate::config::Launcher> {
 }
 
 impl STerm {
-    /// Sample agents in the AI view, one per pane in tab order: two Claude Code sessions (one
-    /// working), a Codex one nearly out of context, and an Antigravity one; plus a Claude Code
-    /// session in another window.
-    fn agents_demo(&mut self) {
-        use crate::usage::{Live, PaneAgent};
+    /// `n` sample agents in the AI view (up to ten): one per pane in tab order, the rest in another
+    /// window. The first six are in every state the Now list shows: two wait with different questions,
+    /// one works, one finished and one failed while the user wasn't looking, one is idle (it never
+    /// reported). The next four add a long run with a full context, one with no reply yet, one finished
+    /// and seen, and one that says what it does.
+    fn agents_demo(&mut self, n: usize) {
+        use crate::pricing::Cost;
+        use crate::status::{State, Wait};
+        use crate::usage::{Live, ModelTotal, PaneAgent};
         use crate::usage_ui::AgentPane;
         let now = crate::history::now();
-        let samples: [(&str, &str, &str, u64, u64, i64); 4] = [
-            ("claude", "✳ Fix the login redirect", "claude-opus-5-5", 124_000, 200_000, 300),
-            ("claude", "⠂ Add a dark mode toggle", "claude-sonnet-5-5", 36_000, 200_000, 20),
-            ("codex", "Refactor the config parser", "gpt-5.1-codex", 221_000, 272_000, 90),
-            ("agy", "agy", "gemini-4-neon-high", 48_000, 1_000_000, 600),
+        // (tool, title, model, context used and size, seconds since its last reply, state, what it waits for,
+        // its message, seconds in that state, unseen, API cost, tokens)
+        type Sample = (&'static str, &'static str, &'static str, u64, u64, i64, Option<State>, Option<Wait>, Option<&'static str>, i64, bool, Option<f64>, u64);
+        let samples: [Sample; 10] = [
+            ("claude", "Fix the login redirect", "claude-opus-5-5", 124_000, 200_000, 130, Some(State::Blocked), Some(Wait::Permission), Some("Allow Bash(cargo test --workspace)?"), 120, false, Some(4.12), 2_900_000),
+            ("claude", "Add a dark mode toggle", "claude-sonnet-5-5", 36_000, 200_000, 5, Some(State::Working), None, None, 250, false, Some(0.58), 640_000),
+            ("codex", "Refactor the config parser", "gpt-5.1-codex", 221_000, 272_000, 370, Some(State::Done), None, Some("Split Config::load into parse and validate; all 41 tests pass"), 360, true, Some(1.93), 3_400_000),
+            ("agy", "agy", "gemini-4-neon-high", 48_000, 1_000_000, 70, Some(State::Error), None, Some("Model overloaded (529): stopped after 3 retries"), 65, true, None, 1_900_000),
+            ("claude", "Write the release notes", "claude-opus-5-5", 410_000, 1_000_000, 430, Some(State::Blocked), Some(Wait::Question), Some("Which version should this release be: 0.9.0 or 1.0.0?"), 420, false, Some(9.87), 7_300_000),
+            ("claude", "✳ Explain the scrollback reflow", "claude-sonnet-5-5", 18_000, 200_000, 1500, None, None, None, 0, false, Some(0.21), 210_000),
+            ("claude", "Bump alacritty_terminal to 0.25", "claude-opus-5-5", 166_000, 200_000, 3, Some(State::Working), None, None, 1260, false, Some(2.40), 1_800_000),
+            ("codex", "codex", "", 0, 0, 0, None, None, None, 0, false, None, 0),
+            ("claude", "Update the shortcut table", "claude-haiku-4-5", 12_000, 200_000, 2400, Some(State::Done), None, Some("Added the Ctrl+Shift+J row to the README"), 2400, false, Some(0.04), 90_000),
+            ("agy", "Write the Gemini provider tests", "gemini-4-neon-high", 92_000, 1_000_000, 8, Some(State::Working), None, Some("Running cargo test (3 of 9)"), 140, false, None, 600_000),
         ];
         let (mut list, mut data) = (Vec::new(), std::collections::HashMap::new());
         let mut panes = Vec::new();
         for (ti, tab) in self.tabs.iter().enumerate() {
             let mut leaves = Vec::new();
             tab.root.leaves(&mut leaves);
-            panes.extend(leaves.into_iter().map(|id| (ti, id)));
+            panes.extend(leaves.into_iter().map(|id| (None, id, ti)));
         }
-        // Made-up process groups and another window's pid.
-        let other = (Some(4242), 1, 0, ("claude", "✳ Write the release notes", "claude-opus-5-5", 410_000, 1_000_000, 1200));
-        let here = panes.into_iter().zip(samples).map(|((ti, id), s)| (None, id, ti, s));
-        for (i, (window, id, ti, (tool, title, model, used, size, ago))) in here.chain([other]).enumerate() {
+        // Made-up process groups, and another window's pid, panes and tabs.
+        let other = (0..).map(|j: usize| (Some(4242), 100 + j as u64, j / 2));
+        for (i, ((window, id, ti), s)) in panes.into_iter().chain(other).zip(samples).take(n).enumerate() {
+            let (tool, title, model, used, size, reply, state, wait, msg, held, unseen, cost, toks) = s;
             let pgid = 990_000 + i as u32;
-            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into() });
-            let label = if tool == "agy" { "Port the renderer to wgpu".into() } else { String::new() };
-            let live = Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - ago, requests: 12, totals: Vec::new(), here: false };
-            data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live: Some(live) });
+            let since = state.map(|_| now - held);
+            // The permission it waits on, as Claude Code's dialog offers it (this window's panes only).
+            let menu = (wait == Some(Wait::Permission) && window.is_none()).then(|| crate::ctl::Menu {
+                options: ["Yes", "Yes, and don't ask again for cargo test commands in ~/code/app", "No, and tell Claude what to do differently (esc)"].map(String::from).to_vec(),
+                selected: 0,
+                question: vec!["Bash command".into(), "cargo test --workspace".into(), "Do you want to proceed?".into()],
+            });
+            let (hue, name) = (Some(i), super::ident::agent_name(tool, title));
+            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state, wait, msg: msg.map(str::to_string), since, unseen, menu, hue, name });
+            let label = if title == "agy" { "Port the renderer to wgpu".into() } else { String::new() };
+            let totals = vec![ModelTotal { model: model.into(), input: toks, requests: 12, cost: cost.map(|c| Cost { input: c, ..Default::default() }), ..Default::default() }];
+            // Files each Claude Code agent edited (two in one repo, different files), the latest first: only its
+            // transcripts name them so far.
+            let changed: &[&str] = match (tool, i % 3) {
+                ("claude", 0) => &["src/app/panes.rs", "src/render.rs", "src/pane.rs", "README.md"],
+                ("claude", 1) => &["src/usage_ui.rs"],
+                _ => &[],
+            };
+            let changed = changed.iter().map(|f| format!("/home/user/s-term/{f}")).collect();
+            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed });
+            data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live });
+        }
+        // This window's samples take their colours as `track_agents` gives them: free of the other windows' ones.
+        let others: Vec<usize> = list.iter().filter(|a| a.window.is_some()).filter_map(|a| a.hue).collect();
+        for a in list.iter_mut().filter(|a| a.window.is_none()) {
+            a.hue = Some(self.idents.slot(a.pane, others.iter().copied()));
         }
         self.sidebar.agents_demo(list, data);
+        // The roster's foot: a plan at 41 % that resets at the next noon, and a day's cost.
+        let local = now + crate::usage::local_offset(now);
+        let noon = local - local.rem_euclid(86400) + 12 * 3600;
+        let noon = if noon <= local { noon + 86400 } else { noon };
+        self.foot_demo = Some(super::roster::Foot { plan: Some((41.0, Some(noon - (local - now)))), week: Some(12.0), today: Some(1.04), ..Default::default() });
     }
 
     pub(super) fn devshot(&mut self, ctx: &egui::Context) {
@@ -139,7 +262,7 @@ impl STerm {
             for step in d.demo.clone() {
                 match step.as_str() {
                     "ai" => self.sidebar.show_view(View::Ai),
-                    "agents" => self.agents_demo(),
+                    s if s == "agents" || s.starts_with("agents=") => self.agents_demo(d.agents().unwrap_or(6)),
                     "changes" => self.sidebar.show_view(View::Changes),
                     "files" => self.sidebar.show_view(View::Files),
                     "launch" => self.sidebar.show_view(View::Launch),
@@ -209,6 +332,10 @@ impl STerm {
                     s if s.starts_with("view=") => self.sidebar.open_preview(PathBuf::from(&s[5..])),
                     s if s.starts_with("folder=") => crate::sidebar::Sidebar::add_folder(&mut self.config, PathBuf::from(&s[7..])),
                     s if s.starts_with("theme=") => self.config.theme = s[6..].to_string(),
+                    s if s.starts_with("glass=") => {
+                        let level = s_style::glass::Level::from_id(&s[6..]).unwrap_or_default();
+                        self.config.glass = crate::config::Glass::ALL.into_iter().find(|g| g.level() == level).unwrap_or_default();
+                    }
                     s if s.starts_with("section=") => self.settings_section_by_name(&s[8..]),
                     // The window's size in points, e.g. `size=1100x1300` to see all of a long panel.
                     s if s.starts_with("size=") => {
@@ -220,7 +347,68 @@ impl STerm {
                 }
             }
         }
+        // Type the next `S_TERM_RUN` line once the shell shows its prompt again, and hold the
+        // screenshot (for up to 30 s) until every line has been typed and has had a second to run.
+        // A line that starts with `@N ` goes to the window's Nth pane instead (from 0, tab by tab, in layout order).
+        if d.frame > 3 && d.frame >= d.typed_at + 30 {
+            let next = d.run.front().map(|l| match l.strip_prefix('@').and_then(|r| r.split_once(' ')).and_then(|(n, rest)| Some((n.parse::<usize>().ok()?, rest))) {
+                Some((n, rest)) => (Some(n), rest.to_string()),
+                None => (None, l.clone()),
+            });
+            if let Some((n, line)) = next {
+                let id = match n {
+                    Some(n) => {
+                        let mut leaves = Vec::new();
+                        for t in &self.tabs {
+                            t.root.leaves(&mut leaves);
+                        }
+                        leaves.get(n).copied()
+                    }
+                    None => self.tab().map(|t| t.focus),
+                };
+                if let Some(p) = id.and_then(|id| self.panes.get(&id)).filter(|p| p.at_empty_prompt()) {
+                    p.write(format!("{line}\r").into_bytes());
+                    d.run.pop_front();
+                    d.typed_at = d.frame;
+                }
+            }
+        }
+        // `answer=<n>`: the agent's menu is read off its screen (`track_agents`) and answered through the same action a
+        // click on the card sends, so the keys are pressed by `Handle::choose` as in use.
+        if let Some(n) = d.answer {
+            if let Some((pane, menu)) = self.sidebar.agents.iter().filter(|a| a.window.is_none()).find_map(|a| Some((a.pane, a.menu.clone()?))) {
+                eprintln!("s-term answer: option {n} of {:?}", menu.options);
+                let act = crate::sidebar::UiAction::Answer(pane, menu, n - 1);
+                (d.answer, d.answered_at) = (None, d.frame);
+                self.run_sidebar_actions(ctx, vec![act]);
+            }
+        }
+        let answering = d.answer.is_some() || (d.answered_at > 0 && d.frame < d.answered_at + 90);
+        if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60 || !d.keys.is_empty() || d.frame < d.key_at + 30 || answering) && d.frame < 1800 {
+            d.shot_at += 1;
+        }
+        // Where each key left the focus: the tab, and the pane as `@N` counts them.
+        if d.stats.is_some() && d.key_at > 0 && d.frame == d.key_at + 5 {
+            let mut leaves = Vec::new();
+            for t in &self.tabs {
+                t.root.leaves(&mut leaves);
+            }
+            let focus = self.tab().map(|t| t.focus);
+            let widget = ctx.memory(|m| m.focused()).map(|id| ctx.read_response(id).map_or_else(|| format!("{id:?}"), |r| format!("at {:.0?}", r.rect)));
+            eprintln!("s-term key: tab {} pane @{}, widget {}", self.active + 1, leaves.iter().position(|id| Some(*id) == focus).map_or(-1, |i| i as i64), widget.unwrap_or_else(|| "none".into()));
+        }
+        if let (Some(s), true) = (&mut d.stats, d.typed_at > 0 && !d.requested) {
+            let now = std::time::Instant::now();
+            if let (Some(b), Some(e)) = (s.began, s.ended) {
+                s.update.push(now.duration_since(b).as_secs_f32() * 1000.0);
+                s.interval.push(now.duration_since(e).as_secs_f32() * 1000.0);
+            }
+            s.ended = Some(now);
+        }
         if d.frame == d.shot_at && !d.requested {
+            if let Some(s) = &d.stats {
+                eprintln!("{}", s.report());
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
             d.requested = true;
         }

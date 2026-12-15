@@ -43,28 +43,114 @@ S_TERM_SCREENSHOT=target/shots/x.png S_TERM_DEMO=split,ai ./target/release/s-ter
 
 Steps, comma-separated: `ai` `changes` `files` `settings` `section=<name>` `palette` `commands` `ask` (a sample
 conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split` `splitdown` `tab` `zoom`
-`theme=<id>` `folder=<dir>` `view=<file>` `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
+`theme=<id>` `glass=<off|touch|middle|rich>` `folder=<dir>` `view=<file>` `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
-`agents` (sample agents in the AI view's Now list, one per open pane; add `split`/`tab` first) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
+`answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
+action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries) `restoreoffer` (the startup
 "reopen your last session?" popup) `search=<text>` (open scrollback search bar with query) `attention` (mark an
-inactive tab/pane with an attention dot). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
-forces a font.
+inactive tab/pane with an attention dot) `key=<name>` (a real key press and release, as egui-winit sends them, one
+every 10 frames from frame 10 and after the `S_TERM_RUN` lines, through `raw_input_hook`: `key=Tab`,
+`key=ctrl+shift+C`; egui's key names; with `S_TERM_STATS=1` each prints the tab and pane it left the focus in, and
+the rect of the widget egui's focus is on). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
+forces a font. `S_TERM_RUN` holds command lines, one per line, typed into the focused pane one at a time (each once the
+shell is back at a prompt); the shot waits until they have run, so `S_TERM_RUN=$'printf "\\e[1mbold\\n"\nls'` shows
+real program output. A line starting with `@N ` goes to the window's Nth pane instead (from 0, tab by tab, in layout
+order), so with `split,tab` a program can run in a pane that isn't in view. `S_TERM_STATS=1` prints, when the shot is taken, the
+frame times from the first `S_TERM_RUN` line on (each update, and the interval between frames, which includes
+painting; p50/p95/p99/max) and the memory (VmRSS, VmHWM): `S_TERM_RUN='cat big.log'` measures a pane flooding.
 
 ## Architecture
 
 ### One immediate-mode frame loop
 
 All app state is one struct, `STerm` in `src/app.rs`. `eframe::App::update` is the whole per-frame pipeline, in
-this order: apply config changes, cell metrics, drain terminal events, keyboard, title bar, status bar, rail, side
-panel, panes, viewer, settings, assistant tick, palette, setup, overlays. Each file in `src/app/` (`chrome`, `panes`,
-`palette`, `ask`, `settings`, `setup`, `devshot`) is another `impl STerm` block for one area of the UI, with
-`pub(super)` methods. They aren't separate components with their own state.
+this order: apply config changes, cell metrics, drain terminal events, keyboard, then `regions` (title bar, status
+bar, rail, side panel, panes, viewer, settings, assistant tick, palette, setup, overlays), then the window title and
+the focus rules. Each file in `src/app/` (`chrome`, `regions`, `panes`, `palette`, `ask`, `settings`, `setup`,
+`devshot`) is another `impl STerm` block for one area of the UI, with `pub(super)` methods. They aren't separate
+components with their own state.
+
+### Regions (`src/app/regions.rs`)
+
+`STerm::regions` is the only place that decides where each part of the window goes: the egui container that holds it
+(a panel, its side and size, or the rect a floating part is placed over), whether it shows, and the order they are
+made in. Each part draws into the `Ui` or rect it is handed and returns its clicks, so a new layout is written in
+`regions`, and the parts move without changes inside them.
+
+The window is the "Roster" layout: no title band, tab strip, icon rail or status bar. A darker frame holds the roster
+on the left (who is in each pane, what waits for you, the plan) and one lighter sheet, the stage, inset 8 px, with its
+head across the top, the inspector (the side panel's views) at its right when open, and the panes in what is left.
+Colours are `look::Look`, derived from the theme once per theme (frame 12 % darker than the terminal ground, stage
++4.5 % toward the ink, raised +8.5 %, raised 2 +13 %, sunk 30 % darker; `ink3` made to read at 4.5:1); agents'
+colours are `s_style::sidebar::agent_color` of the slot `Idents::slot` picks (free of other windows' too); `look::display` is the one place the display face (Red Hat Display, later) is chosen.
+The chrome's glass is s-style's, never S-term's own: `glass::backdrop` under everything, `s_style::stage::paint` for
+the stage (handed a theme whose `surface.stage` is `Look::stage`), `glass::float` for the island and toasts,
+`glass::frame` for the other floats; its strength is `Config::glass`, given to s-style with `glass::set_level`
+before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the frame no lighter than the panes. Panes and cards stay solid at every strength.
+
+| Region | Container today | Draws it | Reads | Gives back |
+|---|---|---|---|---|
+| Window | `frame_resize` (edge resizing) and `glass::backdrop` (the frame colour, and with glass its light and grain) on the background layer, first | | `config.system_titlebar` | `frame_resizing`, which the heads read so a resize from the top edge isn't also a window drag |
+| Roster | `SidePanel::left("s-term-roster")`, `ROSTER_W` (272), or `RAIL_W` (56) when the window is under `NARROW` (1180) | `roster(ui)` / `roster_rail(ui)` (`roster.rs`): head (a drag surface), Needs you cards with the answer buttons, a group per tab and a row per pane, other windows' agents, New session, the foot (plan, today's cost, gear) | tabs, `idents.by_pane`, `sidebar.agents` (every window), launchers, attention, usage, `foot_demo` | `Vec<Act>`; sets `plus_rect` (New session) |
+| Stage | `CentralPanel` with no frame; the sheet is painted inset `INSET` from the window, its left edge at the roster | | | |
+| Stage head | the stage's top `HEAD_H` (56) | `stage_head(ui, head)` (`stage.rs`): window drag, the tab's name (or the rename field), the island (the palette and Ask), the segmented views, window buttons | the tab, the Ask's state, `palette.open`, changes and launches for the segment marks, `renaming_tab` | `Vec<Act>`; sets `tab_typing` |
+| Inspector | `SidePanel::right("s-term-sidebar")` shown inside the stage's body (`show_animated_inside` on `sidebar.open`), 360 at first, resizable 280 to 900 (egui keeps the width under its id), raised, 8 px from the panes | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |
+| Panes | a child `Ui` over what the inspector leaves of the stage's body (inset 8 from the stage, under its head) | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
+| Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
+| Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)`, after `take_loaded` | the loaded file or diff, `snap` for Insert path | `UiAction`s, and true to close |
+| Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
+| Settings, setup | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)` | `config` | |
+| Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`, `ask.rs`) | | |
+| Toasts, zoom HUD | bottom right and centre of the terminal area | `toasts_ui(ctx, area)`, `zoom_hud(ctx, area)` (`app.rs`) | `toasts`, `zoom_hud` | |
+| Window edge | the whole window, `Order::Foreground` | `window_border(ctx)`: a hairline, no rim light | | |
+
+To move or replace one:
+
+- egui's panels take their space in the order they are made, outside first: the roster is made before the stage, so
+  it runs the full height. A panel inside the stage (the inspector) is shown with `show_inside` on a child `Ui` of the
+  stage's body, and the panes take that `Ui`'s `available_rect_before_wrap` after it. The `CentralPanel` must come
+  after every top-level panel.
+- A new region is a `fn x(&mut self, ui: &mut egui::Ui) -> Vec<Act>` called from its container in `regions`; a new
+  kind of click is an `Act` (carried out in `apply_acts`; `Act::Go` and `Act::Answer` go through
+  `run_sidebar_actions`) or a `UiAction` (`run_sidebar_actions`).
+- Keep a panel's id when it moves (`"s-term-sidebar"` holds the width the user dragged); change it to start fresh.
+- Dropping a region's container must not drop its upkeep: `ai_view_fallback` (the inspector's view falls back from
+  the AI view when no AI tool is on) runs before anything shows that view, and `Sidebar::begin` and `end` run every
+  frame whether or not the inspector shows (they reset `typing`, draw the chip of a dragged file and end a stale
+  drag). Whatever draws "New session" sets `plus_rect` (files dropped on it open tabs); without one, set it to
+  `Rect::NOTHING`.
+- Floating parts that anchor on the terminal area (`terminal` in `regions`) come after the `CentralPanel`, since
+  `panes_ui` sets `central` and `rects` from the rect it is given. The search bar, file drops and the keys that
+  move the focus between panes read `rects`.
+- Within one egui `Order`, Areas stack by when they first showed and which was clicked last, not by the order they
+  are made in. The dialogs and the viewer's card are `Foreground`, their backdrops `Middle`, toasts and the zoom HUD
+  `Tooltip`.
+- `os_file_drops`, `launch_tick`, `history_tick`, `ask_tick` and `ask_keep_size` sit among the overlays but draw
+  nothing: they act on this frame's pane rects, and the popups after them show what they did in the same frame.
+  Keep them after the `CentralPanel` and in that order.
+- Keyboard: a text field in a region must set a flag that `handle_keyboard` checks (`Sidebar::typing()`,
+  `tab_typing`, `search.typing`), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
+  id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`), and `modal_open` lists what takes the keyboard. The
+  viewer is in that list: docked beside the panes instead of over them, it would still take every key from the shell.
+  Everything clickable in the roster and the stage head uses `CLICK` (`look::button` too), never a focusable sense.
+- With a frameless window, the empty space of the stage's head and of the roster's head moves and maximizes it
+  (`shell::title_drag`, made before their widgets so they win). A layout without them needs another drag surface.
+- A hidden window runs no `update()`, so nothing in `regions` runs; what must work hidden lives on the I/O threads.
 
 ### Panes, tabs and terminal I/O
 
 - `Pane::spawn` (`src/pane.rs`) creates a PTY and a `Term` behind an `Arc<FairMutex<…>>`, and starts alacritty's
   `EventLoop` thread for the I/O. Dropping a `Pane` sends `Msg::Shutdown`, which hangs up the shell.
+- `Pane::spawn` wraps the PTY in `status::ScanPty`, so each byte the program prints passes a scanner on the pane's
+  I/O thread before alacritty parses it: OSC 7501 reports (the Program Status Protocol, which Claude Code and `agy`
+  speak) land in `status::Shared`, the probe is answered there, and the `Listener` writes `PtyWrite` answers straight
+  to the PTY. All of this works while the window isn't drawn (a hidden window runs no `update()`); a new "waits",
+  "done" or "error" state that no frame shows within 1.5 s gets its desktop notification from there
+  (`Shared::watch`, `claim_notice` so the UI and the I/O thread never both send it). `Pane::agent_state` is what the
+  tab and `Ctrl+Shift+J` go by; the AI view's Now list gets the report itself from `track_agents` (with
+  `Pane::agent_since`, and through `peers.rs` for other windows) and groups it in `usage_ui::now_groups`. The title
+  and output guesses are only for programs that never report.
 - Terminal events reach the UI through the `Listener`. It sends `(PaneId, Event)` on an mpsc channel and calls
   `request_repaint()`. `process_term_events` drains the channel every frame (titles, PTY replies, clipboard, child
   exit closes the pane).
@@ -86,14 +172,29 @@ shell.
   the palette's command list (`app/palette.rs`), and a row in the README shortcut table.
 - Clickable widgets use `app::CLICK`, `CLICK_DRAG` and `DRAG` (and an equivalent `CLICK` in sidebar/usage_ui).
   These `Sense`s are never keyboard-focusable, so Tab, Space and Enter always go to the shell. Don't use the default
-  `Sense::click()` for anything that sits in the main window.
+  `Sense::click()` for anything that sits in the main window. A `context_menu` adds it anyway (egui 0.29), so at the
+  end of each frame outside dialogs `drop_stray_focus` takes egui's focus from anything but a text field; otherwise
+  Tab in the shell focused the tab chip and s-style drew its focus ring there.
+- Dialogs (Settings, setup) are the other way round: their controls are s-style's `form` ones, which take focus, and
+  `tab_in_dialog` (from `raw_input_hook`) sends Tab and Shift+Tab round the controls of the layer `dialog_layer`
+  names, because egui 0.29 has no modal layers and gives Tab to the first control of the frame, behind the dialog.
+  A new dialog needs its layer there, and its `ScrollArea` output passed to `dialog_scroll` so the bars aren't stops.
 
 ### Settings
 
 `STerm.config` is what the UI edits directly, and `STerm.applied` is the last applied copy. `apply_config` compares
-them every frame, applies the side effects (theme, fonts, zoom, decorations) and saves atomically to
-`~/.config/s-term/config.json` (write to `.json.tmp`, then rename). `Config` is `#[serde(default)]`, so a new field
-needs a sensible `Default` value, and old config files still load. The prompt setting reaches bash through flag
+them every frame, applies the side effects (theme, fonts, zoom, decorations) and saves the settings that changed
+through `config::ConfigFile` over `~/.config/s-term/config.json` as it is now, atomically (a temp file per process,
+then rename). Every window is its own process: `ConfigFile::follow` (once a second) and each save first take the
+settings another window saved, except the ones this window changed and hasn't saved and the per-window zoom; a save
+writes only what this window changed since its last successful save (so a failed one is retried), and never a value
+this version can't read (a newer S-term's) unless the user changed it here; a list follows its readable items and
+keeps the others, and a launcher keeps fields it doesn't know (`Launcher::extra`). A save reads, merges and writes
+under `config.lock` (`history::FileLock`, at most a second's wait), and a file that is there but can't be read is
+never written over. `Config::from_json` reads each setting
+on its own, so one bad value costs only itself, and a file that isn't JSON, or isn't an object, is moved aside as
+`config.json.bad-<time>-<pid>`. All of this is tested in `config.rs` through the same calls `app.rs` makes. `Config` is `#[serde(default)]`, so a new field needs a sensible `Default` value, and old
+config files still load. The prompt setting reaches bash through flag
 files (`~/.config/s-term/prompt-dir`, `prompt-user`), which `scripts/s-term-prompt.sh` checks at every prompt.
 
 ### Background threads
@@ -101,16 +202,24 @@ files (`~/.config/s-term/prompt-dir`, `prompt-user`), which `scripts/s-term-prom
 Nothing slow runs on the UI thread. Each worker publishes a snapshot (usually `Arc<Mutex<Option<Arc<Snapshot>>>>`)
 or sends on a channel, then calls `ctx.request_repaint()`:
 
-- **Sidebar** (`sidebar.rs`, thread `s-term-sidebar`): a git and file-tree snapshot of the focused pane's folder
+- **Sidebar** (`sidebar.rs`, thread `s-term-sidebar`; the inspector shows its views): a git and file-tree snapshot of the focused pane's folder
   about every 1.2 s, plus diff and preview loads on request (`Req`). The UI sends `follow(cwd)` every 500 ms. Every
   git call sets `GIT_OPTIONAL_LOCKS=0` so it never takes `index.lock` while an agent runs git in a pane. Keep that
   setting.
 - **Usage** (`usage.rs`, 3 s refresh): reads Claude Code's `~/.claude/projects/**.jsonl` incrementally (appended
   bytes only), Codex's `~/.codex/sessions`, and Antigravity's SQLite databases (read-only, protobuf blobs). It keeps
   its own `~/.local/share/s-term/usage-daily.json`. The data of other tools is read-only: never write to it.
+  Where each transcript was read to, and its records, are cached in `~/.cache/s-term/usage-claude.json` (checked by
+  inode and a hash of the bytes before that point), so a new window doesn't read gigabytes again; requests older than
+  8 days are then added up per model into one `Rec` (its `n` is the count), which `daily_from` leaves out, so the
+  ledger must take a scan's days before `save_index` folds them. The cache test compares a cold scan with a warm one.
+  Antigravity's conversation databases are cached the same way in `usage-agy.json`, by `db_stamp` (the database's
+  and its WAL's mtime in ns and size, SQLite's change counter and the WAL's salt: pages and a coarse clock can hide
+  a change from the first two).
   Antigravity's plan quota isn't on disk: `AgyQuotaPoll` runs `agy -p /usage --output-format json` as a background
-  child (every minute while `agy` runs, every 10 minutes otherwise, only while Antigravity is on in Settings). Don't
-  read its login from the keyring instead.
+  child (every minute while `agy` runs, every 10 minutes otherwise, only while Antigravity is on in Settings, and
+  never in screenshot mode: without a login, `agy` opens a browser to sign in). Don't read its login from the
+  keyring instead.
   `usage_ui.rs` draws the AI view and the status-bar meter.
 - **Peers** (`peers.rs`, thread `s-term-peers`): each window is its own process. It writes its agent panes (from
   `track_agents`, every 500 ms) to `$XDG_RUNTIME_DIR/s-term/windows/<pid>.json`, reads the other windows' files every

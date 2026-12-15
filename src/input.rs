@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use alacritty_terminal::term::TermMode;
 use egui::{Key, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +36,8 @@ pub enum Action {
     PrevPrompt,
     NextPrompt,
     CopyLastOutput,
+    /// Paste the primary selection (the text last selected in any program), as middle-click does.
+    PastePrimary,
     BroadcastAll,
     BroadcastOff,
     ToggleSidebar,
@@ -45,6 +48,8 @@ pub enum Action {
     AskSelection,
     OpenPalette,
     OpenSettings,
+    /// Go to the next pane whose program waits for the user, then to one that failed or finished.
+    NextWaiting,
     Quit,
 }
 
@@ -167,6 +172,7 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("find", "Find in scrollback", "Ctrl+Shift+F", Action::Find),
     ("ask-selection", "Ask S-term about selection", "Ctrl+Shift+A", Action::AskSelection),
     ("copy-last-output", "Copy last command output", "Ctrl+Shift+L", Action::CopyLastOutput),
+    ("next-waiting", "Go to the agent that waits for you", "Ctrl+Shift+J", Action::NextWaiting),
     ("prev-prompt", "Jump to previous prompt", "Ctrl+Alt+Up", Action::PrevPrompt),
     ("next-prompt", "Jump to next prompt", "Ctrl+Alt+Down", Action::NextPrompt),
     ("zoom-pane", "Maximize / restore pane", "Ctrl+Shift+X", Action::ToggleZoom),
@@ -249,6 +255,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::L => Some(CopyLastOutput),
             Key::N => Some(NewWindow),
             Key::P => Some(OpenPalette),
+            Key::J => Some(NextWaiting),
             Key::Tab => Some(PrevTab),
             Key::Plus | Key::Equals => Some(FontBigger),
             _ => None,
@@ -291,6 +298,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::PageDown => Some(ScrollPageDown),
             Key::Home => Some(ScrollTop),
             Key::End => Some(ScrollBottom),
+            Key::Insert => Some(PastePrimary),
             _ => None,
         };
     }
@@ -363,7 +371,8 @@ pub fn key_to_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<(Vec<u8>
                     (Key::OpenBracket, _) => 0x1b,
                     (Key::Backslash, _) => 0x1c,
                     (Key::CloseBracket, _) => 0x1d,
-                    (Key::Slash, _) => 0x1f,
+                    // Ctrl+_ arrives as Minus (egui has no key for "_"); Ctrl+- alone zooms out (`action_for`).
+                    (Key::Slash | Key::Minus, _) => 0x1f,
                     _ => return None,
                 };
                 let mut v = Vec::new();
@@ -374,8 +383,9 @@ pub fn key_to_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<(Vec<u8>
                 return Some((v, true));
             }
             if m.alt {
-                // Meta sends ESC prefix: Alt+b -> ESC b (readline word-back etc.)
-                if let Some(c) = ch.filter(|c| c.is_ascii_alphanumeric()) {
+                // Meta sends ESC prefix: Alt+b -> ESC b (readline word-back etc.). Digits and symbols get
+                // theirs with the character the layout gives (Alt+Shift+3 is ESC #), in `keyboard_frame`.
+                if let Some(c) = ch.filter(|c| c.is_ascii_alphabetic()) {
                     let c = if m.shift { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() };
                     return Some((vec![0x1b, c], true));
                 }
@@ -386,16 +396,174 @@ pub fn key_to_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<(Vec<u8>
     Some((s.into_bytes(), false))
 }
 
+/// What a frame's keyboard events do, in order (see `keyboard_frame`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyOut {
+    Action(Action),
+    /// Bytes for the focused pane (or every pane, while broadcasting).
+    Bytes(Vec<u8>),
+    CopySelection,
+    /// A paste of the clipboard's text (bracketed when the program asks for it).
+    Paste(String),
+    CloseSearch,
+}
+
+/// What happens to the Text event egui-winit sends right after a key's Key event (with Alt held
+/// too, never with Ctrl).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TextAfterKey {
+    #[default]
+    Type,
+    /// The key already did its job (a shortcut ran, or its bytes were sent): its character is dropped.
+    Drop,
+    /// Alt is held: ESC goes before the character, as alacritty and xterm's metaSendsEscape do (Alt+. is ESC .).
+    Meta,
+}
+
+/// Where in the pane the keys go: they decide what some keys send.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyTarget {
+    pub app_cursor: bool,
+    /// A full-screen program (vim, less, an agent's full-screen view) gets Shift+PageUp and friends
+    /// instead of S-term scrolling a history that the alternate screen doesn't have.
+    pub alt_screen: bool,
+    pub search_open: bool,
+}
+
+/// One frame's keyboard events turned into shortcuts and bytes. `mods` are the modifiers held at the
+/// end of the frame (egui's Copy, Cut and Paste events carry none of their own; their key's release, when
+/// it comes in the same frame, says what was held). Each key decides
+/// alone what happens to its own character, so a shortcut never types one and a Ctrl key never
+/// swallows the next key's.
+pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMap<String, String>, to: KeyTarget) -> Vec<KeyOut> {
+    use Action::*;
+    let mut out = Vec::new();
+    let mut after_key = TextAfterKey::Type;
+    let esc = |alt: bool, b: u8| if alt { vec![0x1b, b] } else { vec![b] };
+    for (i, ev) in events.iter().enumerate() {
+        match ev {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let (key, m) = (*key, *modifiers);
+                // egui-winit sends a key's character as the very next event, but never for these keys or
+                // with Ctrl held; a Text event after one of those is a key egui has no name for (it comes
+                // without a Key event), and is typed.
+                let has_text = !(m.ctrl || m.command || matches!(key, Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::Escape | Key::Tab | Key::Backspace | Key::Enter | Key::Insert | Key::Delete | Key::Home | Key::End | Key::PageUp | Key::PageDown) || (Key::F1 as usize..=Key::F35 as usize).contains(&(key as usize)));
+                after_key = if has_text { TextAfterKey::Drop } else { TextAfterKey::Type };
+                if key == Key::Escape && to.search_open {
+                    out.push(KeyOut::CloseSearch);
+                    continue;
+                }
+                let action = action_for_with(key, m, bindings).filter(|a| !(to.alt_screen && matches!(a, ScrollPageUp | ScrollPageDown | ScrollTop | ScrollBottom)));
+                if let Some(a) = action {
+                    out.push(KeyOut::Action(a));
+                    continue;
+                }
+                if let Some((bytes, _)) = key_to_bytes(key, m, to.app_cursor) {
+                    out.push(KeyOut::Bytes(bytes));
+                } else if has_text && m.alt {
+                    after_key = TextAfterKey::Meta;
+                } else {
+                    after_key = TextAfterKey::Type;
+                }
+            }
+            egui::Event::Text(t) => match std::mem::take(&mut after_key) {
+                TextAfterKey::Type => out.push(KeyOut::Bytes(t.clone().into_bytes())),
+                TextAfterKey::Meta => out.push(KeyOut::Bytes([&b"\x1b"[..], t.as_bytes()].concat())),
+                TextAfterKey::Drop => {}
+            },
+            // egui-winit turns Ctrl(+Shift)(+Alt)+C, X and V into these and drops their Key events, so a
+            // shortcut bound to one of them (Ctrl+Shift+X: maximize) is looked up here.
+            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
+                after_key = TextAfterKey::Type;
+                let key = match ev {
+                    egui::Event::Copy => Key::C,
+                    egui::Event::Cut => Key::X,
+                    _ => Key::V,
+                };
+                // The modifiers held when it was pressed: in a slow frame the key and Ctrl+Shift may be let
+                // go by its end, but the key's release in this frame still carries them (Ctrl+Shift+C must
+                // not become Ctrl+C, which interrupts the program).
+                let held = |e: &egui::Event| match e {
+                    egui::Event::Key { key: k, pressed: false, modifiers, .. } if *k == key => Some(*modifiers),
+                    _ => None,
+                };
+                let mods = events[i + 1..].iter().find_map(held).unwrap_or(mods);
+                if let Some(a) = action_for_with(key, mods, bindings) {
+                    out.push(KeyOut::Action(a));
+                    continue;
+                }
+                out.push(match (ev, mods.shift) {
+                    (egui::Event::Copy, true) => KeyOut::CopySelection,
+                    (egui::Event::Paste(s), true) => KeyOut::Paste(s.clone()),
+                    (egui::Event::Cut, true) => continue,
+                    // Ctrl+C is SIGINT, Ctrl+X 0x18, Ctrl+V 0x16 (Claude Code pastes an image on it); ESC first with Alt.
+                    (egui::Event::Copy, false) => KeyOut::Bytes(esc(mods.alt, 0x03)),
+                    (egui::Event::Cut, false) => KeyOut::Bytes(esc(mods.alt, 0x18)),
+                    _ => KeyOut::Bytes(esc(mods.alt, 0x16)),
+                });
+            }
+            // Only the event right after a key can be its character.
+            _ => after_key = TextAfterKey::Type,
+        }
+    }
+    out
+}
+
+/// How the program asked for mouse positions to be written: SGR (mode 1006), UTF-8 (1005) or X10's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEnc {
+    X10,
+    Utf8,
+    Sgr,
+}
+
+impl MouseEnc {
+    pub fn of(mode: TermMode) -> Self {
+        if mode.contains(TermMode::SGR_MOUSE) {
+            MouseEnc::Sgr
+        } else if mode.contains(TermMode::UTF8_MOUSE) {
+            MouseEnc::Utf8
+        } else {
+            MouseEnc::X10
+        }
+    }
+}
+
 /// Encode a mouse event at a 0-based cell (xterm protocol): buttons 0-2 are left, middle and right, 64/65 the
 /// wheel up and down; add 32 for a move with the button held (35 for a move with none) and `mouse_mods`.
-pub fn mouse_report(button: u8, col: usize, row: usize, sgr: bool, pressed: bool) -> Vec<u8> {
-    if sgr {
-        format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes()
+/// Empty when the encoding can't say where (past column or row 223 in X10, 2015 in UTF-8), as in alacritty:
+/// a click reported at the wrong cell is worse than none.
+pub fn mouse_report(button: u8, col: usize, row: usize, enc: MouseEnc, pressed: bool) -> Vec<u8> {
+    if enc == MouseEnc::Sgr {
+        return format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes();
+    }
+    // Each value offset by 32 (and positions by 1 more). A release doesn't say which button (3).
+    let max = if enc == MouseEnc::Utf8 { 2015 } else { 223 };
+    if col >= max || row >= max {
+        return Vec::new();
+    }
+    let button = if pressed { button } else { (button & !3) | 3 };
+    let mut v = vec![0x1b, b'[', b'M', 32 + button];
+    for p in [col, row] {
+        let c = (32 + 1 + p) as u32;
+        // UTF-8 mode writes positions from 95 (byte 128) as a two-byte character.
+        match char::from_u32(c).filter(|_| enc == MouseEnc::Utf8 && p >= 95) {
+            Some(ch) => v.extend(ch.to_string().as_bytes()),
+            None => v.push(c as u8),
+        }
+    }
+    v
+}
+
+/// What pasting `text` sends: inside brackets when the program asked for them (mode 2004), without ESC, which
+/// would let the text end the bracket and run the rest, nor ETX (Ctrl+C), which some shells take as the end of
+/// a paste, as alacritty does; otherwise with each line ending as Enter.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let clean: String = text.chars().filter(|&c| c != '\x1b' && c != '\x03').collect();
+        format!("\x1b[200~{clean}\x1b[201~").into_bytes()
     } else {
-        // Legacy X10 encoding: each value offset by 32, limited to 223. A release doesn't say which button (3).
-        let enc = |v: usize| (32 + v + 1).min(255) as u8;
-        let button = if pressed { button } else { (button & !3) | 3 };
-        vec![0x1b, b'[', b'M', 32 + button, enc(col), enc(row)]
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
     }
 }
 
@@ -410,17 +578,48 @@ mod tests {
 
     #[test]
     fn wheel_reports() {
-        assert_eq!(mouse_report(64, 0, 0, true, true), b"\x1b[<64;1;1M");
-        assert_eq!(mouse_report(65, 9, 4, false, true), vec![0x1b, b'[', b'M', 97, 42, 37]);
+        assert_eq!(mouse_report(64, 0, 0, MouseEnc::Sgr, true), b"\x1b[<64;1;1M");
+        assert_eq!(mouse_report(65, 9, 4, MouseEnc::X10, true), vec![0x1b, b'[', b'M', 97, 42, 37]);
     }
 
     #[test]
     fn button_reports() {
-        assert_eq!(mouse_report(0, 4, 2, true, true), b"\x1b[<0;5;3M");
-        assert_eq!(mouse_report(32, 5, 2, true, true), b"\x1b[<32;6;3M");
-        assert_eq!(mouse_report(0, 5, 2, true, false), b"\x1b[<0;6;3m");
+        assert_eq!(mouse_report(0, 4, 2, MouseEnc::Sgr, true), b"\x1b[<0;5;3M");
+        assert_eq!(mouse_report(32, 5, 2, MouseEnc::Sgr, true), b"\x1b[<32;6;3M");
+        assert_eq!(mouse_report(0, 5, 2, MouseEnc::Sgr, false), b"\x1b[<0;6;3m");
         // X10 has no button in a release, but keeps the modifiers.
-        assert_eq!(mouse_report(16 + 2, 0, 0, false, false), vec![0x1b, b'[', b'M', 32 + 16 + 3, 33, 33]);
+        assert_eq!(mouse_report(16 + 2, 0, 0, MouseEnc::X10, false), vec![0x1b, b'[', b'M', 32 + 16 + 3, 33, 33]);
+    }
+
+    #[test]
+    fn ctrl_underscore_and_shift_insert() {
+        // Ctrl+_ (Ctrl+Shift+- on a US layout, where egui names the key Minus) is 0x1f, as in xterm: Emacs's undo.
+        let cs = Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+        assert_eq!(key_to_bytes(Key::Minus, cs, false).unwrap().0, vec![0x1f]);
+        // Shift+Insert pastes the primary selection, as in xterm, alacritty, kitty and foot.
+        assert_eq!(action_for(Key::Insert, Modifiers { shift: true, ..Default::default() }), Some(Action::PastePrimary));
+    }
+
+    #[test]
+    fn mouse_reports_stop_where_their_encoding_ends() {
+        // X10 bytes hold columns up to 223 (32 + 1 + 222 = 255); past that nothing is reported, as in alacritty,
+        // rather than a click at the wrong column.
+        assert_eq!(mouse_report(0, 222, 0, MouseEnc::X10, true), vec![0x1b, b'[', b'M', 32, 255, 33]);
+        assert!(mouse_report(0, 223, 0, MouseEnc::X10, true).is_empty());
+        assert!(mouse_report(0, 0, 300, MouseEnc::X10, true).is_empty());
+        // UTF-8 mode (1005) writes positions from 95 as two-byte UTF-8, up to 2015.
+        assert_eq!(mouse_report(0, 94, 0, MouseEnc::Utf8, true), vec![0x1b, b'[', b'M', 32, 127, 33]);
+        assert_eq!(mouse_report(0, 300, 0, MouseEnc::Utf8, true), [b"\x1b[M ".as_slice(), "\u{14d}".as_bytes(), b"!"].concat());
+        assert!(mouse_report(0, 2015, 0, MouseEnc::Utf8, true).is_empty());
+        assert_eq!(mouse_report(0, 2015, 0, MouseEnc::Sgr, true), b"\x1b[<0;2016;1M");
+    }
+
+    #[test]
+    fn a_bracketed_paste_cant_end_itself_or_interrupt() {
+        // ESC would let the text end the bracket and run the rest; ETX is Ctrl+C to the shells that end a paste on it.
+        assert_eq!(paste_bytes("a\x1b[201~echo hi\n\x03b", true), b"\x1b[200~a[201~echo hi\nb\x1b[201~");
+        // Without brackets, newlines are Enter, as typed.
+        assert_eq!(paste_bytes("a\r\nb\nc", false), b"a\rb\rc");
     }
 
     #[test]
@@ -448,6 +647,125 @@ mod tests {
         let alt = Modifiers { alt: true, ..Default::default() };
         assert_eq!(action_for(Key::ArrowLeft, alt), Some(Action::Focus(Dir::Left)));
         assert_eq!(action_for(Key::Num3, alt), Some(Action::SelectTab(2)));
+    }
+
+    /// egui-winit's events for a key press: its Key event, then (without Ctrl) its character.
+    fn press(key: Key, m: Modifiers, text: Option<&str>) -> Vec<egui::Event> {
+        let mut v = vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: m }];
+        v.extend(text.map(|t| egui::Event::Text(t.into())));
+        v
+    }
+
+    fn frame(events: &[Vec<egui::Event>], mods: Modifiers, to: KeyTarget) -> Vec<KeyOut> {
+        keyboard_frame(&events.concat(), mods, &HashMap::new(), to)
+    }
+
+    #[test]
+    fn shortcuts_dont_type_their_character() {
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let t = KeyTarget::default();
+        // Alt+2 switches to tab 2 without typing "2" there; Alt+A broadcasts without typing "a" everywhere.
+        assert_eq!(frame(&[press(Key::Num2, alt, Some("2"))], alt, t), vec![KeyOut::Action(Action::SelectTab(1))]);
+        assert_eq!(frame(&[press(Key::A, alt, Some("a"))], alt, t), vec![KeyOut::Action(Action::BroadcastAll)]);
+        // Typing right after, in the same frame, still types.
+        let none = Modifiers::NONE;
+        assert_eq!(frame(&[press(Key::Num2, alt, Some("2")), press(Key::H, none, Some("h"))], none, t), vec![KeyOut::Action(Action::SelectTab(1)), KeyOut::Bytes(b"h".to_vec())]);
+    }
+
+    #[test]
+    fn a_ctrl_key_never_swallows_the_next_character() {
+        let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let none = Modifiers::NONE;
+        // Ctrl+U (no character of its own) then x, in one frame: both arrive.
+        let out = frame(&[press(Key::U, ctrl, None), press(Key::X, none, Some("x"))], none, KeyTarget::default());
+        assert_eq!(out, vec![KeyOut::Bytes(vec![0x15]), KeyOut::Bytes(b"x".to_vec())]);
+        let out = frame(&[press(Key::H, none, Some("h")), press(Key::I, none, Some("i"))], none, KeyTarget::default());
+        assert_eq!(out, vec![KeyOut::Bytes(b"h".to_vec()), KeyOut::Bytes(b"i".to_vec())]);
+        // A character from a key egui has no name for comes as Text alone: after Backspace, Enter or a Ctrl key
+        // in the same frame it is still typed, and after a key release too.
+        let lone = || vec![egui::Event::Text("ñ".into())];
+        for first in [press(Key::Backspace, none, None), press(Key::Enter, none, None), press(Key::U, ctrl, None)] {
+            let out = frame(&[first.clone(), lone()], none, KeyTarget::default());
+            assert_eq!(out.last(), Some(&KeyOut::Bytes("ñ".as_bytes().to_vec())), "after {first:?}");
+        }
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let release = vec![egui::Event::Key { key: Key::Num2, physical_key: None, pressed: false, repeat: false, modifiers: alt }];
+        let out = frame(&[press(Key::Num2, alt, None), release, lone()], none, KeyTarget::default());
+        assert_eq!(out, vec![KeyOut::Action(Action::SelectTab(1)), KeyOut::Bytes("ñ".as_bytes().to_vec())]);
+    }
+
+    #[test]
+    fn alt_sends_escape_before_any_character() {
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let alt_shift = Modifiers { alt: true, shift: true, ..Default::default() };
+        let t = KeyTarget::default();
+        // Alt+. (bash's last argument), Alt+Shift+3 (ESC #), Alt+ñ, and Alt+b as before.
+        assert_eq!(frame(&[press(Key::Period, alt, Some("."))], alt, t), vec![KeyOut::Bytes(b"\x1b.".to_vec())]);
+        assert_eq!(frame(&[press(Key::Num3, alt_shift, Some("#"))], alt_shift, t), vec![KeyOut::Bytes(b"\x1b#".to_vec())]);
+        assert_eq!(frame(&[press(Key::Semicolon, alt, Some("ñ"))], alt, t), vec![KeyOut::Bytes("\x1bñ".as_bytes().to_vec())]);
+        assert_eq!(frame(&[press(Key::B, alt, Some("b"))], alt, t), vec![KeyOut::Bytes(b"\x1bb".to_vec())]);
+        assert_eq!(frame(&[press(Key::B, alt_shift, Some("B"))], alt_shift, t), vec![KeyOut::Bytes(b"\x1bB".to_vec())]);
+    }
+
+    #[test]
+    fn copy_cut_and_paste_events() {
+        let t = KeyTarget::default();
+        let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let cs = Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+        let ca = Modifiers { ctrl: true, alt: true, command: true, ..Default::default() };
+        // egui-winit sends Ctrl+Shift+X as a Cut event and drops the key: it still maximizes the pane.
+        assert_eq!(frame(&[vec![egui::Event::Cut]], cs, t), vec![KeyOut::Action(Action::ToggleZoom)]);
+        assert_eq!(frame(&[vec![egui::Event::Copy]], cs, t), vec![KeyOut::CopySelection]);
+        assert_eq!(frame(&[vec![egui::Event::Paste("hi".into())]], cs, t), vec![KeyOut::Paste("hi".into())]);
+        assert_eq!(frame(&[vec![egui::Event::Copy]], ctrl, t), vec![KeyOut::Bytes(vec![0x03])]);
+        assert_eq!(frame(&[vec![egui::Event::Cut]], ctrl, t), vec![KeyOut::Bytes(vec![0x18])]);
+        assert_eq!(frame(&[vec![egui::Event::Paste("hi".into())]], ctrl, t), vec![KeyOut::Bytes(vec![0x16])]);
+        // Ctrl+Alt+C is ESC ^C, like every other Ctrl+Alt key.
+        assert_eq!(frame(&[vec![egui::Event::Copy]], ca, t), vec![KeyOut::Bytes(vec![0x1b, 0x03])]);
+        // Moved to another key, Ctrl+Shift+X does nothing.
+        let mut moved = HashMap::new();
+        moved.insert("zoom-pane".to_string(), "Ctrl+Shift+Z".to_string());
+        assert_eq!(keyboard_frame(&[egui::Event::Cut], cs, &moved, t), vec![]);
+    }
+
+    #[test]
+    fn copy_and_paste_go_by_the_keys_held_when_pressed() {
+        // A slow frame can hold a whole Ctrl+Shift+C: the press (a Copy event, no modifiers of its own), the C
+        // release and the modifiers let go. The release egui-winit passes on still says Ctrl+Shift; the
+        // modifiers at the end of the frame say nothing is held, and Ctrl+C (SIGINT) went to the program.
+        let cs = Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+        let release = |key| egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: cs };
+        let t = KeyTarget::default();
+        assert_eq!(frame(&[vec![egui::Event::Copy, release(Key::C)]], Modifiers::NONE, t), vec![KeyOut::CopySelection]);
+        assert_eq!(frame(&[vec![egui::Event::Paste("hi".into()), release(Key::V)]], Modifiers::NONE, t), vec![KeyOut::Paste("hi".into())]);
+        assert_eq!(frame(&[vec![egui::Event::Cut, release(Key::X)]], Modifiers::NONE, t), vec![KeyOut::Action(Action::ToggleZoom)]);
+    }
+
+    #[test]
+    fn a_slow_frame_s_ctrl_c_still_interrupts_and_each_copy_goes_by_its_own_release() {
+        // A whole Ctrl+C in one slow frame is still Ctrl+C. (So is Ctrl+Shift+C whose Shift is let go before
+        // the C: egui-winit gives both the same two events, and nothing in the frame tells them apart.)
+        let (ctrl, cs) = (Modifiers { ctrl: true, command: true, ..Default::default() }, Modifiers { ctrl: true, shift: true, command: true, ..Default::default() });
+        let release = |modifiers| egui::Event::Key { key: Key::C, physical_key: None, pressed: false, repeat: false, modifiers };
+        let t = KeyTarget::default();
+        assert_eq!(frame(&[vec![egui::Event::Copy, release(ctrl)]], Modifiers::NONE, t), vec![KeyOut::Bytes(vec![0x03])]);
+        // Ctrl+Shift+C, then Ctrl+C, in one frame: a copy, then the interrupt.
+        let both = vec![egui::Event::Copy, release(cs), egui::Event::Copy, release(ctrl)];
+        assert_eq!(frame(&[both], Modifiers::NONE, t), vec![KeyOut::CopySelection, KeyOut::Bytes(vec![0x03])]);
+    }
+
+    #[test]
+    fn full_screen_programs_get_shift_page_keys() {
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let plain = KeyTarget::default();
+        let full = KeyTarget { alt_screen: true, ..Default::default() };
+        assert_eq!(frame(&[press(Key::PageUp, shift, None)], shift, plain), vec![KeyOut::Action(Action::ScrollPageUp)]);
+        assert_eq!(frame(&[press(Key::PageUp, shift, None)], shift, full), vec![KeyOut::Bytes(b"\x1b[5;2~".to_vec())]);
+        assert_eq!(frame(&[press(Key::End, shift, None)], shift, full), vec![KeyOut::Bytes(b"\x1b[1;2F".to_vec())]);
+        // Esc closes the search bar first.
+        let search = KeyTarget { search_open: true, ..Default::default() };
+        assert_eq!(frame(&[press(Key::Escape, Modifiers::NONE, None)], Modifiers::NONE, search), vec![KeyOut::CloseSearch]);
+        assert_eq!(frame(&[press(Key::Escape, Modifiers::NONE, None)], Modifiers::NONE, plain), vec![KeyOut::Bytes(vec![0x1b])]);
     }
 
     #[test]

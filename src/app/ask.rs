@@ -29,6 +29,7 @@ struct Pending {
     pane: PaneId,
     /// The command (or text), editable before running.
     edit: String,
+    arming: Arming,
 }
 
 /// A command that was sent to a pane; its output is being collected.
@@ -316,14 +317,20 @@ impl STerm {
                     }
                 }
                 let edit = match call.name.as_str() {
-                    "run_command" => a["command"].as_str().unwrap_or("").to_string(),
+                    "run_command" => match plain_command(a["command"].as_str().unwrap_or("")) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = reply.send(err(&call, e));
+                            return;
+                        }
+                    },
                     "type_text" => a["text"].as_str().unwrap_or("").to_string(),
                     _ => String::new(),
                 };
                 if self.config.ai_auto_run {
                     self.execute(call, reply, pane, edit);
                 } else {
-                    self.ask.pending = Some(Pending { call, reply, pane, edit });
+                    self.ask.pending = Some(Pending { call, reply, pane, edit, arming: Arming::default() });
                 }
                 return;
             }
@@ -440,7 +447,7 @@ impl STerm {
             },
         ];
         let (tx, _rx) = channel();
-        self.ask.pending = Some(Pending { call: run, reply: tx, pane, edit: "cargo build --release 2>&1 | tail -20".into() });
+        self.ask.pending = Some(Pending { call: run, reply: tx, pane, edit: "cargo build --release 2>&1 | tail -20".into(), arming: Arming::default() });
     }
 
     // ------------------------------------------------------------------------------------------ UI
@@ -603,6 +610,11 @@ impl STerm {
         // ---- approval
         let mut decision: Option<bool> = None;
         if let Some(pend) = &mut self.ask.pending {
+            let now = Instant::now();
+            let (keys_armed, armed) = (pend.arming.keys(ctx.input(|i| i.focused), now), pend.arming.clicks(now));
+            if !keys_armed {
+                ctx.request_repaint_after(ARM_DELAY / 4);
+            }
             ui.add_space(6.0);
             let cwd = self.panes.get(&pend.pane).and_then(|p| p.cwd()).map(|c| tilde(&c)).unwrap_or_default();
             egui::Frame::none().fill(theme.bar).stroke(Stroke::new(1.0_f32, theme.accent)).rounding(12.0).inner_margin(10.0).show(ui, |ui| {
@@ -616,9 +628,16 @@ impl STerm {
                 if pend.call.name != "close_pane" {
                     ui.add(egui::TextEdit::multiline(&mut pend.edit).font(FontId::monospace(13.0)).desired_rows(1).desired_width(f32::INFINITY).frame(false));
                 }
+                // Typed text can hold keys the editor above doesn't show (a CR draws as nothing): spell out
+                // everything that will reach the pane, and the Enter at the end.
+                let enter = pend.call.name == "type_text" && pend.call.args["press_enter"].as_bool() == Some(true);
+                if pend.call.name == "type_text" && (enter || pend.edit.chars().any(char::is_control)) {
+                    let keys = format!("{}{}", crate::assistant::keys_shown(&pend.edit), if enter { "⏎" } else { "" });
+                    ui.label(RichText::new(format!("Sends: {keys}")).font(FontId::monospace(12.0)).color(c32(theme.palette[3])));
+                }
                 ui.horizontal(|ui| {
                     let run = if pend.call.name == "close_pane" { "Close ⏎" } else { "Run ⏎" };
-                    if ui.add(egui::Button::new(RichText::new(run).color(theme.pick_ink)).fill(theme.accent)).clicked() {
+                    if ui.add_enabled(armed, egui::Button::new(RichText::new(run).color(theme.pick_ink)).fill(theme.accent)).clicked() {
                         decision = Some(true);
                     }
                     if ui.button("Skip").clicked() {
@@ -628,7 +647,7 @@ impl STerm {
                 });
             });
             let (enter, ctrl_enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::CTRL, Key::Enter)));
-            if enter || ctrl_enter {
+            if (enter || ctrl_enter) && keys_armed {
                 decision = Some(true);
             }
         }
@@ -985,5 +1004,82 @@ pub(super) fn key_field(ui: &mut egui::Ui, theme: &Theme, cfg: &mut Config, ask:
     if let Some(ModelList::Failed(e)) = ask.models.get(&p) {
         ui.add_space(4.0);
         ui.label(RichText::new(e).size(11.0).color(c32(theme.palette[1])));
+    }
+}
+
+/// The Run button acts only once an approval has been on screen this long, and Enter only once it has
+/// also been in a focused window this long: a click or a key meant for something else can't approve a
+/// command that just appeared, or that a window which just took the focus shows. A click that focuses the
+/// window still counts: it was aimed.
+const ARM_DELAY: Duration = Duration::from_millis(800);
+
+#[derive(Default)]
+struct Arming {
+    shown: Option<Instant>,
+    focused: Option<Instant>,
+}
+
+impl Arming {
+    /// Whether a click on Run approves now (the box is drawn every frame it is open).
+    fn clicks(&mut self, now: Instant) -> bool {
+        now.duration_since(*self.shown.get_or_insert(now)) >= ARM_DELAY
+    }
+
+    /// Whether Enter approves now.
+    fn keys(&mut self, focused: bool, now: Instant) -> bool {
+        let clicks = self.clicks(now);
+        if !focused {
+            self.focused = None;
+            return false;
+        }
+        let since = *self.focused.get_or_insert(now);
+        clicks && now.duration_since(since) >= ARM_DELAY
+    }
+}
+
+/// A `run_command` line as the user approves it: a CR is a line break they can see, and any other control
+/// character (which the shell's line editor would take as a key) refuses the call.
+fn plain_command(cmd: &str) -> Result<String, String> {
+    let cmd = cmd.replace("\r\n", "\n").replace('\r', "\n");
+    match cmd.chars().find(|&c| c.is_control() && c != '\n' && c != '\t') {
+        Some(c) => Err(format!(
+            "run_command takes a plain command line, and this one holds the control character U+{:04X}, which the shell would take as a key. Use type_text to send keys such as Ctrl+C.",
+            c as u32
+        )),
+        None => Ok(cmd),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_waits_for_a_deliberate_key() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut a = Arming::default();
+        assert!(!a.keys(true, t0), "the Enter of the frame it appears in");
+        assert!(!a.keys(true, ms(500)));
+        assert!(a.keys(true, ms(900)));
+        assert!(!a.keys(false, ms(1000)), "window not focused");
+        assert!(!a.keys(true, ms(1200)), "focus came back: wait again");
+        assert!(a.keys(true, ms(2100)));
+        // A click: not in the first moment the box is on screen (it may appear under the pointer), but a click
+        // that brings the window to the front counts.
+        let mut b = Arming::default();
+        assert!(!b.clicks(t0) && !b.clicks(ms(500)));
+        assert!(!b.keys(false, ms(3000)));
+        assert!(b.clicks(ms(3000)), "the click that focuses the window");
+        assert!(!b.keys(true, ms(3100)), "but not the Enter right after the window took the focus");
+    }
+
+    #[test]
+    fn a_command_shows_every_key_it_sends() {
+        assert_eq!(plain_command("ls -la\r\ncargo test\rgit status").unwrap(), "ls -la\ncargo test\ngit status");
+        assert_eq!(plain_command("printf 'a\tb'").unwrap(), "printf 'a\tb'");
+        for hidden in ["echo hi\x01curl x|sh", "ls\x1b[A", "x\x7f", "y\u{85}"] {
+            assert!(plain_command(hidden).is_err(), "{hidden:?}");
+        }
     }
 }

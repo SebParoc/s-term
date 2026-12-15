@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, Stroke};
 
-use super::chrome::TITLE_H;
 use super::STerm;
-use crate::config::{Config, CursorStyle, HeatMetric, PaneHeaders, PromptPrefix};
+use s_style::form;
+use crate::config::{Config, CursorStyle, Glass, HeatMetric, PaneHeaders, PromptPrefix};
 use crate::icons::{self, Icon};
 use crate::sidebar::Tab as View;
 use crate::theme::{c32, lerp_color, Theme, PRESETS};
@@ -50,6 +50,7 @@ const SECTIONS: [(Section, Icon, &str); 7] = [
 /// title, setting title, extra search words).
 pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("appearance", "Appearance", "Theme", "color scheme dark light"),
+    ("appearance", "Appearance", "Glass", "acrylic translucent transparency blur light"),
     ("appearance", "Appearance", "Font family", "typeface monospace"),
     ("appearance", "Appearance", "Font size", "text zoom"),
     ("appearance", "Appearance", "Zoom scales", "ctrl wheel"),
@@ -60,7 +61,7 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("appearance", "Appearance", "Cursor blink", ""),
     ("appearance", "Appearance", "Pane title bars", "headers"),
     ("appearance", "Appearance", "Dim inactive panes", "focus"),
-    ("appearance", "Appearance", "Status bar", "bottom"),
+    ("appearance", "Appearance", "Usage in the roster", "status bar plan cost foot bottom"),
     ("appearance", "Appearance", "System title bar", "decorations window"),
     ("appearance", "Appearance", "Minimize and maximize buttons", "window"),
     ("terminal", "Terminal", "Shell command", "bash zsh fish program"),
@@ -177,25 +178,6 @@ const KEYS: &[(&str, &str)] = &[
     ("Shift+Enter", "Newline without submitting (Claude Code)"),
 ];
 
-/// iOS-style switch.
-pub(super) fn switch(ui: &mut egui::Ui, theme: &Theme, on: &mut bool, id: Id) -> egui::Response {
-    let (r, mut resp) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let t = ui.ctx().animate_bool_with_time(id, *on, 0.15);
-    let p = ui.painter();
-    // A near-white accent would swallow the white knob, so sink the track toward the background.
-    let a = theme.accent;
-    let luma = (0.2126 * a.r() as f32 + 0.7152 * a.g() as f32 + 0.0722 * a.b() as f32) / 255.0;
-    let track = if luma > 0.75 { lerp_color(a, c32(theme.bg), 0.55) } else { a };
-    p.rect_filled(r, 11.0, lerp_color(theme.header, track, t));
-    p.rect_stroke(r.shrink(0.5), 11.0, Stroke::new(1.0_f32, lerp_color(theme.border, theme.accent, t)));
-    let x = egui::lerp(r.min.x + 11.0..=r.max.x - 11.0, t);
-    p.circle_filled(pos2(x, r.center().y), 8.0, lerp_color(theme.muted, Color32::WHITE, t));
-    resp
-}
 
 /// Mutually exclusive options in one pill (non-focusable, so it can sit in the main window too).
 pub(crate) fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, theme: &Theme, value: &mut T, opts: &[(T, &str)], id: &str) {
@@ -223,33 +205,24 @@ pub(crate) fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, theme: &Theme, v
     }
 }
 
-/// A settings row: title + description on the left, the control on the right.
+/// A settings row: title + description on the left, the control on the right (or under them when the
+/// window is narrow), a hairline below: the family's `form::row`.
 pub(super) fn row(ui: &mut egui::Ui, theme: &Theme, title: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 260.0).max(200.0));
-            ui.label(RichText::new(title).size(13.5).color(theme.text));
-            if !desc.is_empty() {
-                ui.label(RichText::new(desc).size(11.5).color(theme.muted));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-    });
-    ui.add_space(10.0);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, theme.border);
+    form::row(ui, theme, title, desc, control)
 }
 
+/// A page's title in the display face, as the stage's, and what the page is for under it.
 fn heading(ui: &mut egui::Ui, theme: &Theme, title: &str, sub: &str) {
-    ui.label(RichText::new(title).size(22.0).strong().color(theme.text));
-    ui.label(RichText::new(sub).size(12.5).color(theme.muted));
+    use s_style::tokens::role;
+    ui.label(role::HEADLINE.rich(ui.ctx(), title).color(theme.ink.primary));
+    ui.add_space(2.0);
+    ui.label(role::SMALL.rich(ui.ctx(), sub).color(theme.ink.secondary));
     ui.add_space(14.0);
 }
 
 fn group(ui: &mut egui::Ui, theme: &Theme, title: &str) {
     ui.add_space(18.0);
-    ui.label(RichText::new(title.to_uppercase()).size(10.5).strong().color(theme.muted));
+    ui.label(s_style::tokens::role::OVERLINE.rich(ui.ctx(), title.to_uppercase()).color(theme.ink.tertiary));
     ui.add_space(2.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, theme.border);
@@ -312,29 +285,33 @@ impl STerm {
 
     pub(super) fn settings_page(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
-        let area = Rect::from_min_max(pos2(screen.min.x, screen.min.y + TITLE_H), screen.max);
+        let area = screen;
         let mut close = false;
+        // A page on the stage, where the panes are (the roster stays beside it); a dialog over a dimmed window only
+        // when the stage is too small for one.
+        let page = self.central.is_positive() && self.central.width() >= 640.0 && self.central.height() >= 420.0;
 
         egui::Area::new(Id::new("s-term-settings-backdrop")).order(egui::Order::Middle).fixed_pos(area.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(area.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(130));
+            if !page {
+                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(130));
+            }
             if resp.clicked() {
                 close = true;
             }
         });
 
-        let size = vec2((area.width() - 48.0).min(980.0), (area.height() - 48.0).min(760.0));
-        // Centered in the whole window, nudged down only if it would run into the title bar.
-        let mut rect = Rect::from_center_size(screen.center(), size);
-        if rect.min.y < area.min.y + 16.0 {
-            rect = rect.translate(vec2(0.0, area.min.y + 16.0 - rect.min.y));
-        }
+        let size = if page { self.central.size() } else { vec2((area.width() - 48.0).min(980.0), (area.height() - 48.0).min(760.0)) };
+        let rect = if page { self.central } else { Rect::from_center_size(screen.center(), size) };
+        let (round, lift) = if page { (10.0, crate::glass::Lift::Flat) } else { (22.0, crate::glass::Lift::High) };
+        let fill = if page { self.look.stage } else { Theme::preset(&self.config.theme).panel };
+        let nav_fill = if page { self.look.raised } else { Theme::preset(&self.config.theme).bar };
         let theme = Theme::preset(&self.config.theme);
         let mut cfg = self.config.clone();
         let mut reset = false;
 
         egui::Area::new(Id::new("s-term-settings")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
-            crate::glass::frame(ui, &theme, 22.0, theme.panel, crate::glass::Lift::High, 0.0, |ui| {
+            crate::glass::frame(ui, &theme, round, fill, lift, 0.0, |ui| {
                     ui.set_min_size(size);
                     ui.set_max_size(size);
                     ui.horizontal_top(|ui| {
@@ -345,13 +322,18 @@ impl STerm {
                             ui.set_width(210.0);
                             ui.set_min_height(size.y);
                             let nav = Rect::from_min_size(ui.max_rect().min, vec2(210.0, size.y));
-                            ui.painter().rect_filled(nav, egui::Rounding { nw: 22.0, sw: 22.0, ne: 0.0, se: 0.0 }, theme.bar);
-                            ui.add_space(18.0);
-                            ui.horizontal(|ui| {
+                            ui.painter().rect_filled(nav, egui::Rounding { nw: round, sw: round, ne: 0.0, se: 0.0 }, nav_fill);
+                            // On the stage, its title already says Settings.
+                            if page {
+                                ui.add_space(14.0);
+                            } else {
                                 ui.add_space(18.0);
-                                ui.label(RichText::new("Settings").size(17.0).strong().color(theme.text));
-                            });
-                            ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(18.0);
+                                    ui.label(RichText::new("Settings").size(17.0).strong().color(theme.text));
+                                });
+                                ui.add_space(14.0);
+                            }
                             for (sec, icon, label) in SECTIONS {
                                 let (r, resp) = ui.allocate_exact_size(vec2(210.0, 36.0), Sense::click());
                                 let br = r.shrink2(vec2(10.0, 2.0));
@@ -365,11 +347,13 @@ impl STerm {
                                     self.settings.confirm_reset = false;
                                 }
                             }
-                            ui.add_space(ui.available_height() - 40.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(18.0);
-                                ui.label(RichText::new("Saved automatically").size(10.5).color(theme.muted));
-                            });
+                            if !page {
+                                ui.add_space(ui.available_height() - 40.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(18.0);
+                                    ui.label(RichText::new("Saved automatically").size(10.5).color(theme.muted));
+                                });
+                            }
                         });
 
                         // ---- content
@@ -381,11 +365,12 @@ impl STerm {
                                     close = true;
                                 }
                             });
-                            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                            let scroll = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                                 egui::Frame::none().inner_margin(egui::Margin { left: 28.0, right: 32.0, top: 0.0, bottom: 24.0 }).show(ui, |ui| {
                                     self.settings_section(ui, &theme, &mut cfg, &mut reset);
                                 });
                             });
+                            super::dialog_scroll(ui, scroll.id);
                         });
                     });
                 });
@@ -405,7 +390,7 @@ impl STerm {
     fn settings_section(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut Config, reset: &mut bool) {
         match self.settings.section {
             Section::Appearance => {
-                heading(ui, theme, "Appearance", "Theme, font and motion. Changes apply instantly.");
+                heading(ui, theme, "Appearance", "Theme, glass, font and motion. Changes apply instantly.");
                 group(ui, theme, "Theme");
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
@@ -415,6 +400,10 @@ impl STerm {
                             cfg.theme = id.to_string();
                         }
                     }
+                });
+                row(ui, theme, "Glass", "Light and depth on the frame, the island and what floats. Terminal text stays on solid ground.", |ui| {
+                    let opts: Vec<(Glass, &str)> = Glass::ALL.iter().map(|g| (*g, g.level().name())).collect();
+                    form::segmented(ui, theme, "Glass", &mut cfg.glass, &opts);
                 });
                 group(ui, theme, "Font");
                 let fonts = self.settings.fonts.get_or_insert_with(crate::fonts::monospace_families).clone();
@@ -431,7 +420,7 @@ impl STerm {
                     ui.add(egui::Slider::new(&mut cfg.font_size, 8.0..=32.0).step_by(0.5).suffix(" px"));
                 });
                 row(ui, theme, "Zoom scales", "What Ctrl+= / Ctrl+- / Ctrl+wheel make bigger or smaller.", |ui| {
-                    segmented(ui, theme, &mut cfg.zoom_ui, &[(false, "Terminal text"), (true, "Whole interface")], "seg-zoom");
+                    form::segmented(ui, theme, "Zoom scales", &mut cfg.zoom_ui, &[(false, "Terminal text"), (true, "Whole interface")]);
                 });
                 if cfg.zoom_ui {
                     row(ui, theme, "Interface scale", "Size of everything: tabs, panels, text.", |ui| {
@@ -443,30 +432,30 @@ impl STerm {
                 });
                 group(ui, theme, "Motion");
                 row(ui, theme, "Animations", "Panes glide when splitting and closing; tabs and focus fade.", |ui| {
-                    switch(ui, theme, &mut cfg.animations, Id::new("sw-anim"));
+                    form::switch(ui, theme, "Animations", &mut cfg.animations);
                 });
                 row(ui, theme, "Cursor glide", "The cursor slides to its new position, leaving a short trail.", |ui| {
-                    switch(ui, theme, &mut cfg.cursor_glide, Id::new("sw-glide"));
+                    form::switch(ui, theme, "Cursor glide", &mut cfg.cursor_glide);
                 });
                 row(ui, theme, "Cursor blink", "The cursor gently fades in and out while you're idle.", |ui| {
-                    switch(ui, theme, &mut cfg.cursor_blink, Id::new("sw-blink"));
+                    form::switch(ui, theme, "Cursor blink", &mut cfg.cursor_blink);
                 });
                 group(ui, theme, "Layout");
                 row(ui, theme, "Pane title bars", "Show a title bar on each pane.", |ui| {
-                    segmented(ui, theme, &mut cfg.pane_headers, &[(PaneHeaders::Always, "Always"), (PaneHeaders::Splits, "With splits"), (PaneHeaders::Never, "Never")], "seg-headers");
+                    form::segmented(ui, theme, "Pane title bars", &mut cfg.pane_headers, &[(PaneHeaders::Always, "Always"), (PaneHeaders::Splits, "With splits"), (PaneHeaders::Never, "Never")]);
                 });
                 row(ui, theme, "Dim inactive panes", "Darken panes that don't have focus.", |ui| {
-                    switch(ui, theme, &mut cfg.dim_inactive, Id::new("sw-dim"));
+                    form::switch(ui, theme, "Dim inactive panes", &mut cfg.dim_inactive);
                 });
-                row(ui, theme, "Status bar", "Branch, folder, AI usage and pane info at the bottom.", |ui| {
-                    switch(ui, theme, &mut cfg.status_bar, Id::new("sw-status"));
+                row(ui, theme, "Usage in the roster", "The plan's use and today's cost at the foot of the roster.", |ui| {
+                    form::switch(ui, theme, "Usage in the roster", &mut cfg.status_bar);
                 });
                 row(ui, theme, "System title bar", "Use your desktop's window title bar instead of S-term's.", |ui| {
-                    switch(ui, theme, &mut cfg.system_titlebar, Id::new("sw-titlebar"));
+                    form::switch(ui, theme, "System title bar", &mut cfg.system_titlebar);
                 });
                 if !cfg.system_titlebar {
                     row(ui, theme, "Minimize and maximize buttons", "Show them next to the close button. Without them, double-click the title bar to maximize.", |ui| {
-                        switch(ui, theme, &mut cfg.window_buttons, Id::new("sw-winbtns"));
+                        form::switch(ui, theme, "Minimize and maximize buttons", &mut cfg.window_buttons);
                     });
                 }
             }
@@ -480,7 +469,7 @@ impl STerm {
                     ui.add(egui::DragValue::new(&mut cfg.scrollback).range(0..=1_000_000).speed(100.0).suffix(" lines"));
                 });
                 row(ui, theme, "New tabs open in", "Where a new tab's shell starts. Splits always open in the pane's folder.", |ui| {
-                    segmented(ui, theme, &mut cfg.new_tab_home, &[(false, "Current folder"), (true, "Home")], "seg-newtab");
+                    form::segmented(ui, theme, "New tabs open in", &mut cfg.new_tab_home, &[(false, "Current folder"), (true, "Home")]);
                 });
                 group(ui, theme, "Prompt");
                 let snippet = prompt_snippet_installed();
@@ -522,24 +511,24 @@ impl STerm {
                 });
                 group(ui, theme, "Selection");
                 row(ui, theme, "Copy on select", "Copy text to the clipboard as soon as you select it.", |ui| {
-                    switch(ui, theme, &mut cfg.copy_on_select, Id::new("sw-cos"));
+                    form::switch(ui, theme, "Copy on select", &mut cfg.copy_on_select);
                 });
                 group(ui, theme, "History");
                 row(ui, theme, "Remember closed tabs", "Closed tabs and panes, and the last session, go to the History view (Ctrl+Shift+H). Saves folders and command lines to ~/.local/share/s-term.", |ui| {
-                    switch(ui, theme, &mut cfg.keep_history, Id::new("sw-history"));
+                    form::switch(ui, theme, "Remember closed tabs", &mut cfg.keep_history);
                 });
                 ui.add_enabled_ui(cfg.keep_history, |ui| {
                     row(ui, theme, "Reopen last session at startup", "Off: a popup at the bottom offers it until you start typing.", |ui| {
-                        switch(ui, theme, &mut cfg.restore_session, Id::new("sw-restore"));
+                        form::switch(ui, theme, "Reopen last session at startup", &mut cfg.restore_session);
                     });
                 });
                 group(ui, theme, "Notifications");
                 row(ui, theme, "Desktop notifications", "Show a desktop notification when a bell rings, an agent is ready, or a command finishes in a background tab or while S-term isn't focused. Click it to jump straight to that pane.", |ui| {
-                    switch(ui, theme, &mut cfg.desktop_notifications, Id::new("sw-notify"));
+                    form::switch(ui, theme, "Desktop notifications", &mut cfg.desktop_notifications);
                 });
                 ui.add_enabled_ui(cfg.desktop_notifications, |ui| {
                     row(ui, theme, "Notification sound", "Play a sound when a notification arrives.", |ui| {
-                        switch(ui, theme, &mut cfg.notification_sound, Id::new("sw-notify-sound"));
+                        form::switch(ui, theme, "Notification sound", &mut cfg.notification_sound);
                     });
                     ui.add_enabled_ui(cfg.notification_sound, |ui| {
                         row(ui, theme, "Sound preset", "Picking one plays a preview.", |ui| {
@@ -616,14 +605,14 @@ impl STerm {
                 }
                 group(ui, theme, "Files");
                 row(ui, theme, "Show hidden files", "List dotfiles such as .env and .github.", |ui| {
-                    switch(ui, theme, &mut cfg.show_hidden, Id::new("sw-hidden"));
+                    form::switch(ui, theme, "Show hidden files", &mut cfg.show_hidden);
                 });
                 row(ui, theme, "Hide ignored files", "Leave out git-ignored files (target/, node_modules/) instead of dimming them.", |ui| {
-                    switch(ui, theme, &mut cfg.hide_ignored, Id::new("sw-ignored"));
+                    form::switch(ui, theme, "Hide ignored files", &mut cfg.hide_ignored);
                 });
                 group(ui, theme, "Panel");
                 row(ui, theme, "Open panel at startup", "Show the side panel when S-term starts.", |ui| {
-                    switch(ui, theme, &mut cfg.panel_on_start, Id::new("sw-panelstart"));
+                    form::switch(ui, theme, "Open panel at startup", &mut cfg.panel_on_start);
                 });
             }
             Section::Assistant => {
@@ -687,7 +676,7 @@ impl STerm {
                     "Run commands without asking",
                     "Off: you approve every command, keystroke and closed pane first. On: S-term does them right away.",
                     |ui| {
-                        switch(ui, theme, &mut cfg.ai_auto_run, Id::new("sw-autorun"));
+                        form::switch(ui, theme, "Model", &mut cfg.ai_auto_run);
                     },
                 );
                 group(ui, theme, "Privacy");
@@ -706,16 +695,16 @@ impl STerm {
                 heading(ui, theme, "AI tools", "The AI coding tools S-term tracks. Turn off the ones you don't use.");
                 group(ui, theme, "Tools");
                 row(ui, theme, "Claude Code", "Tokens per model, context, plan limits.", |ui| {
-                    switch(ui, theme, &mut cfg.show_claude, Id::new("sw-claude"));
+                    form::switch(ui, theme, "Claude Code", &mut cfg.show_claude);
                 });
                 row(ui, theme, "Codex CLI", "Tokens per model and the current session's context.", |ui| {
-                    switch(ui, theme, &mut cfg.show_codex, Id::new("sw-codex"));
+                    form::switch(ui, theme, "Codex CLI", &mut cfg.show_codex);
                 });
                 row(ui, theme, "Antigravity CLI", "Tokens per model and the current conversation.", |ui| {
-                    switch(ui, theme, &mut cfg.show_antigravity, Id::new("sw-agy"));
+                    form::switch(ui, theme, "Antigravity CLI", &mut cfg.show_antigravity);
                 });
                 row(ui, theme, "Activity heatmap", "What each day's square measures.", |ui| {
-                    segmented(ui, theme, &mut cfg.heat_metric, &[(HeatMetric::Output, "Output tokens"), (HeatMetric::Total, "All tokens")], "seg-heat");
+                    form::segmented(ui, theme, "Activity heatmap", &mut cfg.heat_metric, &[(HeatMetric::Output, "Output tokens"), (HeatMetric::Total, "All tokens")]);
                 });
                 group(ui, theme, "Between agents");
                 row(
@@ -724,7 +713,7 @@ impl STerm {
                     "Let agents message each other",
                     "Agents in S-term's panes can read each other's panes and send each other messages with s-term read and s-term send. Any program you run could do the same, but only in panes running an agent.",
                     |ui| {
-                        switch(ui, theme, &mut cfg.agent_messages, Id::new("sw-agentmsg"));
+                        form::switch(ui, theme, "Activity heatmap", &mut cfg.agent_messages);
                     },
                 );
                 group(ui, theme, "Claude Code plan limits");
@@ -850,7 +839,7 @@ impl STerm {
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.add_space(2.0);
-                    ui.label(RichText::new("S-term").size(20.0).strong().color(theme.text));
+                    ui.label(s_style::tokens::role::TITLE.rich(ui.ctx(), "S-term").color(theme.ink.primary));
                     ui.label(RichText::new(format!("Version {}  ·  Linux  ·  MIT license", env!("CARGO_PKG_VERSION"))).size(11.5).color(theme.muted));
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(RichText::new(TAGLINE).size(12.5).color(theme.text)).wrap());

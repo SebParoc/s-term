@@ -127,6 +127,8 @@ struct Draft {
     run_in: RunIn,
     /// Put the cursor in a field on the first frame.
     focus: bool,
+    /// What a newer S-term saved in the launcher it edits, written back unchanged.
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Draft {
@@ -136,7 +138,7 @@ impl Draft {
             n => n.to_string(),
         };
         let commands = self.commands.lines().map(str::trim_end).filter(|c| !c.trim().is_empty()).map(String::from).collect();
-        Launcher { id: self.id.unwrap_or(0), name, dir: self.dir.trim().to_string(), commands, run_in: self.run_in }
+        Launcher { id: self.id.unwrap_or(0), name, dir: self.dir.trim().to_string(), commands, run_in: self.run_in, extra: self.extra.clone() }
     }
 }
 
@@ -156,7 +158,7 @@ impl LaunchpadUi {
         // The home folder or `/` is rarely what a launcher is for.
         let dir = dir.filter(|d| d.parent().is_some() && home().as_deref() != Some(*d));
         let name = dir.and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.draft = Some(Draft { id: None, name, dir: dir.map(tilde).unwrap_or_default(), commands: String::new(), run_in: RunIn::Tab, focus: true });
+        self.draft = Some(Draft { id: None, name, dir: dir.map(tilde).unwrap_or_default(), commands: String::new(), run_in: RunIn::Tab, focus: true, extra: Default::default() });
     }
 
     pub fn editing_new(&self) -> bool {
@@ -168,7 +170,7 @@ impl LaunchpadUi {
     }
 
     fn edit(&mut self, l: &Launcher) {
-        self.draft = Some(Draft { id: Some(l.id), name: l.name.clone(), dir: l.dir.clone(), commands: l.commands.join("\n"), run_in: l.run_in, focus: true });
+        self.draft = Some(Draft { id: Some(l.id), name: l.name.clone(), dir: l.dir.clone(), commands: l.commands.join("\n"), run_in: l.run_in, focus: true, extra: l.extra.clone() });
     }
 }
 
@@ -343,7 +345,9 @@ fn row(ui: &mut egui::Ui, theme: &Theme, l: &Launcher, status: Option<&Status>, 
 
     let x = r.min.x + 48.0;
     let clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(er.min.x - 4.0, r.max.y)));
-    clip.text(pos2(x, r.min.y + 16.5), Align2::LEFT_CENTER, &l.name, FontId::proportional(13.5), theme.text);
+    let room = er.min.x - 6.0 - x;
+    let name_font = FontId::proportional(13.5);
+    clip.text(pos2(x, r.min.y + 16.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&clip, &l.name, &name_font, room), name_font, theme.text);
     let missing = expand(&l.dir).is_some_and(|d| !d.is_dir());
     let (sub, col) = match status {
         Some(Status { state: State::Starting, tab }) => (format!("starting in tab {tab}…"), theme.accent),
@@ -352,7 +356,8 @@ fn row(ui: &mut egui::Ui, theme: &Theme, l: &Launcher, status: Option<&Status>, 
         None if missing => (format!("folder not found: {}", l.dir.trim()), red),
         None => (steps(l).join("  →  "), theme.muted),
     };
-    clip.text(pos2(x, r.min.y + 33.0), Align2::LEFT_CENTER, sub, FontId::monospace(10.5), col);
+    let sub_font = FontId::monospace(10.5);
+    clip.text(pos2(x, r.min.y + 33.0), Align2::LEFT_CENTER, s_style::chrome::elide_title(&clip, &sub, &sub_font, room), sub_font, col);
 
     let tip = if busy { "Stop (Ctrl+C)" } else if status.is_some() { "Run again in its tab" } else { "Run" };
     if go.on_hover_text(tip).clicked() {
@@ -432,12 +437,15 @@ fn editor(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi) -> Option<Edit
         let title = if d.id.is_some() { "Edit launcher" } else { "New launcher" };
         ui.label(RichText::new(title).size(13.0).strong().color(theme.text));
         ui.add_space(6.0);
+        // Each field with room inside it, its label above it and its hint under it, readable.
         let label = |ui: &mut egui::Ui, text: &str| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(text).size(11.0).color(theme.muted));
+            ui.add_space(8.0);
+            ui.label(RichText::new(text).size(12.0).color(theme.ink.secondary));
+            ui.add_space(2.0);
         };
+        let pad = egui::Margin::symmetric(8.0, 6.0);
         label(ui, "Name");
-        let name = ui.add(egui::TextEdit::singleline(&mut d.name).id(ids[0]).hint_text("my-app").desired_width(f32::INFINITY));
+        let name = ui.add(egui::TextEdit::singleline(&mut d.name).id(ids[0]).hint_text("my-app").margin(pad).desired_width(f32::INFINITY));
         label(ui, "Folder");
         // Right to left: the button takes its size and the field gets exactly the rest (a field
         // sized by guessing the button's width overflows, and the side panel grows to fit it).
@@ -445,7 +453,7 @@ fn editor(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi) -> Option<Edit
             .horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     browse = ui.add(egui::Button::new("Browse…").sense(CLICK)).clicked();
-                    let field = egui::TextEdit::singleline(&mut d.dir).id(ids[1]).hint_text("the focused pane's").font(egui::TextStyle::Monospace);
+                    let field = egui::TextEdit::singleline(&mut d.dir).id(ids[1]).hint_text("the focused pane's").margin(pad).font(egui::TextStyle::Monospace);
                     ui.add(field.desired_width(ui.available_width()))
                 })
                 .inner
@@ -457,9 +465,10 @@ fn editor(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi) -> Option<Edit
         }
         label(ui, "Commands, one per line");
         let cmds = ui.add(
-            egui::TextEdit::multiline(&mut d.commands).id(ids[2]).font(egui::TextStyle::Monospace).desired_rows(4).desired_width(f32::INFINITY),
+            egui::TextEdit::multiline(&mut d.commands).id(ids[2]).margin(pad).font(egui::TextStyle::Monospace).desired_rows(4).desired_width(f32::INFINITY),
         );
-        ui.label(RichText::new("Each one runs only if the one before it succeeded.").size(10.5).color(theme.muted));
+        ui.add_space(2.0);
+        ui.label(RichText::new("Each one runs only if the one before it succeeded.").size(11.5).color(theme.ink.tertiary));
         label(ui, "Run in");
         crate::app::segmented(ui, theme, &mut d.run_in, &[(RunIn::Tab, "New tab"), (RunIn::Split, "Split"), (RunIn::Here, "This pane")], "s-term-launch-run-in");
         let where_ = match d.run_in {
@@ -467,7 +476,8 @@ fn editor(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi) -> Option<Edit
             RunIn::Split => "Opens a pane to the right of the focused one.",
             RunIn::Here => "Types into the focused pane when it's idle at a prompt; otherwise opens a new tab.",
         };
-        ui.label(RichText::new(where_).size(10.5).color(theme.muted));
+        ui.add_space(2.0);
+        ui.label(RichText::new(where_).size(11.5).color(theme.ink.tertiary));
 
         let l = d.launcher();
         let valid = !steps(&l).is_empty();
@@ -525,7 +535,7 @@ mod tests {
     use super::*;
 
     fn launcher(dir: &str, commands: &[&str]) -> Launcher {
-        Launcher { id: 1, name: "x".into(), dir: dir.into(), commands: commands.iter().map(|s| s.to_string()).collect(), run_in: RunIn::Tab }
+        Launcher { id: 1, name: "x".into(), dir: dir.into(), commands: commands.iter().map(|s| s.to_string()).collect(), run_in: RunIn::Tab, extra: Default::default() }
     }
 
     #[test]
@@ -565,7 +575,7 @@ mod tests {
 
     #[test]
     fn draft_names_itself_after_the_folder() {
-        let d = Draft { id: None, name: " ".into(), dir: "/srv/shop/".into(), commands: "make\n\n  \nmake test".into(), run_in: RunIn::Split, focus: false };
+        let d = Draft { id: None, name: " ".into(), dir: "/srv/shop/".into(), commands: "make\n\n  \nmake test".into(), run_in: RunIn::Split, focus: false, extra: Default::default() };
         let l = d.launcher();
         assert_eq!((l.name.as_str(), l.dir.as_str(), l.run_in), ("shop", "/srv/shop/", RunIn::Split));
         assert_eq!(l.commands, ["make", "make test"]);
@@ -639,5 +649,17 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| panel(ui, &theme, &mut st, &mut cfg, &Statuses::new(), None, &mut Vec::new()));
         });
         assert!(st.typing);
+    }
+
+    #[test]
+    fn editing_a_launcher_keeps_what_a_newer_version_saved_in_it() {
+        let mut l = launcher("~/shop", &["make"]);
+        l.extra.insert("env".into(), serde_json::json!({ "PORT": "3000" }));
+        let mut ui = LaunchpadUi::default();
+        ui.edit(&l);
+        let d = ui.draft.as_mut().unwrap();
+        d.commands = "make test".into();
+        let edited = d.launcher();
+        assert_eq!((edited.commands, edited.extra), (vec!["make test".to_string()], l.extra));
     }
 }

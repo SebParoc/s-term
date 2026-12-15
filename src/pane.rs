@@ -19,10 +19,34 @@ pub struct Listener {
     id: PaneId,
     tx: Sender<(PaneId, Event)>,
     ctx: egui::Context,
+    status: Arc<crate::status::Shared>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
+        match &event {
+            // Answers to the program's queries (device attributes, cursor position) go straight back from
+            // here, the pane's I/O thread, so a window that isn't drawn still answers them.
+            Event::PtyWrite(s) if self.status.write(s.as_bytes()) => return,
+            // In order with those: a colour query's answer before the DA1 sent after it (see `status::Colors`).
+            Event::ColorRequest(i, fmt) => {
+                if let Some(c) = self.status.color_answer(*i) {
+                    if self.status.write(fmt(c).as_bytes()) {
+                        return;
+                    }
+                }
+            }
+            Event::TextAreaSizeRequest(fmt) => {
+                if let Some(size) = self.status.size() {
+                    if self.status.write(fmt(size).as_bytes()) {
+                        return;
+                    }
+                }
+            }
+            Event::Title(t) => self.status.set_title(t),
+            Event::ResetTitle => self.status.set_title("shell"),
+            _ => {}
+        }
         let _ = self.tx.send((self.id, event));
         self.ctx.request_repaint();
     }
@@ -67,11 +91,19 @@ pub enum Attention {
     Done { program: String, secs: u64, exit_code: Option<i32> },
     /// An AI coding agent finished working and is ready for input.
     Agent(String),
+    /// A program reported (OSC 7501) that it waits for the user, finished or failed: `title` says
+    /// which, `msg` is its own line (the question it asks, say), `seq` which report it was.
+    Status { title: String, msg: Option<String>, waits: bool, error: bool, seq: u64 },
 }
 
 impl Attention {
     pub fn is_error(&self) -> bool {
-        matches!(self, Attention::Done { exit_code: Some(c), .. } if *c != 0)
+        matches!(self, Attention::Done { exit_code: Some(c), .. } if *c != 0) || matches!(self, Attention::Status { error: true, .. })
+    }
+
+    /// A program waits for the user's answer.
+    pub fn waits(&self) -> bool {
+        matches!(self, Attention::Status { waits: true, .. })
     }
 
     pub fn label(&self) -> String {
@@ -88,7 +120,25 @@ impl Attention {
                 }
             }
             Attention::Agent(msg) => msg.clone(),
+            Attention::Status { title, .. } => title.clone(),
         }
+    }
+
+    /// What a program's new state asks of the user, if anything: waiting, done or failed.
+    /// `program` is what runs in the pane's foreground, as `foreground_of` finds it (None at the shell).
+    pub fn from_status(s: &crate::status::Summary, program: Option<(Option<&str>, &str)>) -> Option<Self> {
+        use crate::status::{State, Wait};
+        let name = speaker(s.app.as_deref(), program);
+        let (title, waits, error) = match (s.state, s.wait) {
+            (State::Blocked, Some(Wait::Permission)) => (format!("{name} asks for permission"), true, false),
+            (State::Blocked, Some(Wait::Question)) => (format!("{name} asks a question"), true, false),
+            (State::Blocked, Some(Wait::Auth)) => (format!("{name} needs you to sign in"), true, false),
+            (State::Blocked, None) => (format!("{name} waits for you"), true, false),
+            (State::Done, _) => (format!("{name} is done"), false, false),
+            (State::Error, _) => (format!("{name} stopped with an error"), false, true),
+            (State::Working | State::Idle, _) => return None,
+        };
+        Some(Attention::Status { title, msg: s.msg.clone(), waits, error, seq: s.seq })
     }
 }
 
@@ -147,15 +197,23 @@ pub struct Pane {
     exit_file: Option<PathBuf>,
     /// Claude Code spinner tracking: when the current working turn started.
     agent_working_since: Option<std::time::Instant>,
+    /// When the program's run of `working` reports began, for the AI view.
+    reported_working_since: Option<std::time::Instant>,
     /// Recent PTY output burst tracking (for `agy` / `codex` turn completion).
     out_burst_start: Option<std::time::Instant>,
     out_last: Option<std::time::Instant>,
     out_events: u32,
     /// Last time a desktop notification was sent for this pane (rate limit).
     pub last_notified: Option<std::time::Instant>,
+    /// What the programs in this pane report about themselves (OSC 7501), read on its I/O thread.
+    pub status: Arc<crate::status::Shared>,
+    /// The status report `poll_activity` last looked at.
+    status_seq: u64,
 }
 
 impl Pane {
+    // One caller (`STerm::spawn_pane`), which has each of these at hand: a struct for them would only move them.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         id: PaneId,
         tx: Sender<(PaneId, Event)>,
@@ -165,9 +223,9 @@ impl Pane {
         cell: egui::Vec2,
         shell: &str,
         scrollback: usize,
+        desk: Arc<crate::status::Desk>,
     ) -> anyhow::Result<Self> {
-        let mut opts = tty::Options::default();
-        opts.working_directory = cwd;
+        let mut opts = tty::Options { working_directory: cwd, ..Default::default() };
         let mut words = shell.split_whitespace().map(String::from);
         if let Some(program) = words.next() {
             opts.shell = Some(tty::Shell::new(program, words.collect()));
@@ -185,7 +243,12 @@ impl Pane {
         let pty = tty::new(&opts, window_size(size, cell), id)?;
         let child_pid = pty.child().id();
 
-        let listener = Listener { id, tx, ctx };
+        // Programs report their state through this pane's PTY, read on its I/O thread.
+        let status = crate::status::Shared::new(ctx.clone(), id, desk);
+        status.set_shell(child_pid);
+        status.set_size(window_size(size, cell));
+        let pty = crate::status::ScanPty::new(pty, status.clone())?;
+        let listener = Listener { id, tx, ctx, status: status.clone() };
         let term = Arc::new(FairMutex::new(Term::new(Config {
                 scrolling_history: scrollback,
                 // Shown in "Auto" cursor mode when the program doesn't ask for a shape.
@@ -195,6 +258,7 @@ impl Pane {
 
         let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
         let notifier = Notifier(event_loop.channel());
+        status.set_reply(event_loop.channel());
         event_loop.spawn();
 
         Ok(Self {
@@ -216,15 +280,25 @@ impl Pane {
             pending_done: None,
             exit_file,
             agent_working_since: None,
+            reported_working_since: None,
             out_burst_start: None,
             out_last: None,
             out_events: 0,
             last_notified: None,
+            status,
+            status_seq: 0,
         })
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
         self.notifier.notify(bytes);
+    }
+
+    /// Tells the program it got or lost the keyboard (CSI I / CSI O), if it asked to know (mode 1004).
+    pub fn focus_changed(&self, focused: bool) {
+        if self.term.lock().mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT) {
+            self.write(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
+        }
     }
 
     /// What the control socket's threads need to read this pane and type into it.
@@ -242,6 +316,7 @@ impl Pane {
         }
         self.size = size;
         self.cell = cell;
+        self.status.set_size(window_size(size, cell));
         self.term.lock().resize(size);
         self.notifier.on_resize(window_size(size, cell));
     }
@@ -254,18 +329,7 @@ impl Pane {
     /// The program in the foreground of this pane: its name, and whether it is the shell itself
     /// (i.e. the pane is idle at a prompt).
     pub fn foreground(&self) -> (String, bool) {
-        let comm = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim_end().to_string()).unwrap_or_default();
-        match self.foreground_pgid() {
-            Some(pg) => {
-                let name = comm(pg);
-                if name.is_empty() {
-                    (comm(self.child_pid), true)
-                } else {
-                    (name, false)
-                }
-            }
-            None => (comm(self.child_pid), true),
-        }
+        foreground_of(self.child_pid)
     }
 
     /// The AI coding CLI in the foreground of this pane: `claude`, `codex` or `agy`. Tabs, pane headers
@@ -327,7 +391,24 @@ impl Pane {
         }
         self.last_fg = Some((fg_name, is_shell));
 
-        match self.ai_tool() {
+        if is_shell {
+            // For shells that don't mark their prompt (OSC 133): the program that reported is gone.
+            self.status.program_ended();
+        }
+        if let Some(s) = self.status.summary() {
+            if s.seq != self.status_seq {
+                self.status_seq = s.seq;
+                let (name, shell) = self.foreground();
+                let program = (!shell).then(|| (self.ai_tool(), name.as_str()));
+                if let Some(a) = Attention::from_status(&s, program) {
+                    out = Some(a);
+                }
+            }
+        }
+
+        // A program that reports its state is taken at its word; the guesses below are for the others.
+        let guess = if self.status.used() { None } else { self.ai_tool() };
+        match guess {
             // Claude Code prefixes its title with a Braille spinner while working and "✳ " when ready.
             Some("claude") => {
                 let first = self.title.chars().next();
@@ -364,6 +445,39 @@ impl Pane {
             }
         }
         out
+    }
+
+    /// What the program in this pane is doing, for the tab and the AI view: what it reports (OSC 7501) or,
+    /// for Claude Code before it does, its title's spinner. Done and error count only until the user has
+    /// seen the pane.
+    pub fn agent_state(&self) -> Option<crate::status::State> {
+        use crate::status::State;
+        if let Some(s) = self.status.summary() {
+            return match s.state {
+                State::Done | State::Error if !s.unseen => None,
+                State::Idle => None,
+                st => Some(st),
+            };
+        }
+        let spinner = self.title.chars().next().is_some_and(|c| ('\u{2800}'..='\u{28FF}').contains(&c));
+        (!self.status.used() && spinner && self.ai_tool() == Some("claude")).then_some(State::Working)
+    }
+
+    /// Since when the program has been in the state it reports, for the AI view; for Claude Code before it
+    /// reports, since its title's spinner began. Working keeps the start of the turn while the program says
+    /// what it's doing (each new line is a new report with its own time); a new question starts a new wait.
+    pub fn agent_since(&mut self) -> Option<std::time::Instant> {
+        use crate::status::State;
+        let Some(s) = self.status.summary() else {
+            self.reported_working_since = None;
+            return self.agent_working_since;
+        };
+        let start = match self.reported_working_since {
+            Some(t) if s.state == State::Working => t,
+            _ => s.at,
+        };
+        self.reported_working_since = (s.state == State::Working).then_some(start);
+        Some(start)
     }
 
     /// The process group in the foreground of the terminal when it isn't the shell's own: the
@@ -458,8 +572,6 @@ impl Pane {
     /// Extracts the plain text output of the most recent completed command (between the last two
     /// shell prompts), or `None` if fewer than two prompts exist.
     pub fn last_command_output(&self) -> Option<String> {
-        use alacritty_terminal::index::{Column, Line};
-        use alacritty_terminal::term::cell::Flags;
         let prompts = self.prompt_lines();
         if prompts.len() < 2 {
             return None;
@@ -469,66 +581,60 @@ impl Pane {
         if start >= end {
             return None;
         }
-        let term = self.term.lock();
-        let grid = term.grid();
-        let cols = grid.columns();
-        let mut lines: Vec<String> = Vec::new();
-        for l in start..end {
-            let row = &grid[Line(l)];
-            let mut s = String::with_capacity(cols);
-            for c in 0..cols {
-                let cell = &row[Column(c)];
-                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                s.push(cell.c);
-                if let Some(zw) = cell.zerowidth() {
-                    s.extend(zw);
-                }
-            }
-            let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-            let s = s.trim_end().to_string();
-            match lines.last_mut() {
-                Some(prev) if prev.ends_with('\u{0}') => {
-                    prev.pop();
-                    prev.push_str(&s);
-                }
-                _ => lines.push(s),
-            }
-            if wrapped {
-                if let Some(last) = lines.last_mut() {
-                    last.push('\u{0}');
-                }
-            }
-        }
-        for l in &mut lines {
-            if l.ends_with('\u{0}') {
-                l.pop();
-            }
-        }
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
+        let lines = lines_between(&self.term.lock(), start, end);
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 }
 
 /// `Pane::text_tail` of a terminal.
-pub fn text_tail_of(term: &Term<Listener>, max_lines: usize) -> String {
+pub fn text_tail_of<T>(term: &Term<T>, max_lines: usize) -> String {
     let lines = lines_from(term, -(term.grid().history_size() as i32));
-    lines[lines.len().saturating_sub(max_lines)..].join("\n")
+    let tail: Vec<String> = lines[lines.len().saturating_sub(max_lines)..].iter().map(|l| last_chars(l, TAIL_LINE)).collect();
+    last_chars(&tail.join("\n"), TAIL_TOTAL)
+}
+
+/// The most of one line, and of all of them, that `text_tail_of` gives: the assistant sends it with each
+/// step of a conversation, and a program can print a line of megabytes.
+const TAIL_LINE: usize = 2_000;
+const TAIL_TOTAL: usize = 32_000;
+
+/// The end of `s`, at most `max` characters, starting with "…" when cut.
+fn last_chars(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    std::iter::once('…').chain(s.chars().skip(n + 1 - max)).collect()
+}
+
+/// The longest title a program can give its pane. Titles go into tab labels, the window title, the
+/// sessions and History files, other windows (`peers`) and each message to the assistant.
+pub const MAX_TITLE: usize = 256;
+
+/// A title a program set (OSC 0/2), as S-term keeps it: no control characters, at most `MAX_TITLE`.
+pub fn title_from(t: String) -> String {
+    if t.len() <= MAX_TITLE && !t.chars().any(char::is_control) {
+        return t;
+    }
+    t.chars().filter(|c| !c.is_control()).take(MAX_TITLE).collect()
 }
 
 /// A terminal's lines from grid line `from` (0 is the top of the screen, below 0 is scrollback) to the
 /// bottom, as plain text: wrapped lines joined, trailing blank lines removed.
-pub fn lines_from(term: &Term<Listener>, from: i32) -> Vec<String> {
+pub fn lines_from<T>(term: &Term<T>, from: i32) -> Vec<String> {
+    lines_between(term, from, term.grid().screen_lines() as i32)
+}
+
+/// Grid lines `from..to` as plain text: wrapped lines joined, trailing blank lines removed. The end of
+/// a row is trimmed only where a line really ends: a row that wraps keeps its last spaces, which are
+/// part of the line ("aaaa bbbb cccc" wrapped after "bbbb " must not come back as "aaaa bbbbcccc").
+fn lines_between<T>(term: &Term<T>, from: i32, to: i32) -> Vec<String> {
     use alacritty_terminal::index::{Column, Line};
     use alacritty_terminal::term::cell::Flags;
     let grid = term.grid();
-    let screen = grid.screen_lines() as i32;
     let cols = grid.columns();
     let mut lines: Vec<String> = Vec::new();
-    for l in from..screen {
+    for l in from..to {
         let row = &grid[Line(l)];
         let mut s = String::with_capacity(cols);
         for c in 0..cols {
@@ -542,7 +648,7 @@ pub fn lines_from(term: &Term<Listener>, from: i32) -> Vec<String> {
             }
         }
         let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-        let s = s.trim_end().to_string();
+        let s = if wrapped { s } else { s.trim_end().to_string() };
         match lines.last_mut() {
             Some(prev) if prev.ends_with('\u{0}') => {
                 prev.pop();
@@ -568,6 +674,43 @@ pub fn lines_from(term: &Term<Listener>, from: i32) -> Vec<String> {
 }
 
 /// `Pane::foreground_pgid` of the shell `shell_pid`.
+/// The name of the program in the foreground of the shell `shell_pid` (from `/proc`), and whether that is
+/// the shell itself.
+pub fn foreground_of(shell_pid: u32) -> (String, bool) {
+    let comm = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim_end().to_string()).unwrap_or_default();
+    match foreground_pgid_of(shell_pid) {
+        Some(pg) => {
+            let name = comm(pg);
+            if name.is_empty() {
+                (comm(shell_pid), true)
+            } else {
+                (name, false)
+            }
+        }
+        None => (comm(shell_pid), true),
+    }
+}
+
+/// Who a status report speaks for, as notifications and the toast name it. A program names itself
+/// (`app=`), and any program can claim to be Claude Code: so the agent S-term finds in the foreground wins,
+/// and another program's claim comes with its real name ("Claude Code (cat) asks for permission").
+/// `program` is (the agent found, the foreground program's name), None while the shell is in front.
+pub fn speaker(app: Option<&str>, program: Option<(Option<&str>, &str)>) -> String {
+    let pretty = |n: &str| match n {
+        "claude" | "claude-code" => "Claude Code".to_string(),
+        "agy" | "antigravity" => "Antigravity".to_string(),
+        "codex" => "Codex".to_string(),
+        n => n.to_string(),
+    };
+    match (app, program) {
+        (_, Some((Some(agent), _))) => pretty(agent),
+        (Some(app), Some((None, prog))) if !prog.is_empty() && prog != app => format!("{} ({prog})", pretty(app)),
+        (Some(app), _) => pretty(app),
+        (None, Some((None, prog))) if !prog.is_empty() => prog.to_string(),
+        (None, _) => "The program".to_string(),
+    }
+}
+
 pub fn foreground_pgid_of(shell_pid: u32) -> Option<u32> {
     // /proc/<pid>/stat: "pid (comm) state ppid pgrp session tty_nr tpgid ..."; comm may contain spaces.
     let tpgid = std::fs::read_to_string(format!("/proc/{shell_pid}/stat"))
@@ -632,4 +775,113 @@ pub fn ai_tool_of(pid: u32) -> Option<&'static str> {
             None
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::term::Config;
+    use alacritty_terminal::vte::ansi::Processor;
+
+    fn term(cols: usize, rows: usize, input: &str) -> Term<VoidListener> {
+        struct Dims(usize, usize);
+        impl Dimensions for Dims {
+            fn total_lines(&self) -> usize { self.1 }
+            fn screen_lines(&self) -> usize { self.1 }
+            fn columns(&self) -> usize { self.0 }
+        }
+        let mut term = Term::new(Config::default(), &Dims(cols, rows), VoidListener);
+        let mut proc: Processor = Processor::new();
+        for &b in input.as_bytes() {
+            proc.advance(&mut term, b);
+        }
+        term
+    }
+
+    #[test]
+    fn focus_reports_reach_only_a_program_that_asked() {
+        // Real programs in real PTYs: one turns focus reporting (DECSET 1004) on, the other doesn't; each saves the
+        // first six bytes it reads.
+        let dir = std::env::temp_dir().join(format!("s-term-focus-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let pane = |id: PaneId, asks: bool| {
+            let (sh, out) = (dir.join(format!("{id}.sh")), dir.join(format!("{id}.out")));
+            let on = if asks { "printf '\\033[?1004h'\n" } else { "" };
+            std::fs::write(&sh, format!("stty raw -echo\n{on}printf ready\nexec dd bs=1 count=6 of='{}' 2>/dev/null\n", out.display())).unwrap();
+            let p = Pane::spawn(id, tx.clone(), egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), &format!("sh {}", sh.display()), 100, Default::default()).unwrap();
+            (p, out)
+        };
+        let ((asks, asks_out), (quiet, quiet_out)) = (pane(1, true), pane(2, false));
+        let ready = |p: &Pane| (0..500).any(|_| text_tail_of(&*p.term.lock(), 5).contains("ready") || { std::thread::sleep(std::time::Duration::from_millis(10)); false });
+        assert!(ready(&asks) && ready(&quiet), "the programs didn't start");
+        for p in [&asks, &quiet] {
+            p.focus_changed(true);
+            p.focus_changed(false);
+            p.write(b"zzzzzz".to_vec());
+        }
+        let read = |out: &std::path::Path| {
+            (0..500).find_map(|_| std::fs::read(out).ok().filter(|b| b.len() == 6).or_else(|| { std::thread::sleep(std::time::Duration::from_millis(10)); None })).unwrap_or_default()
+        };
+        assert_eq!(String::from_utf8_lossy(&read(&asks_out)), "\x1b[I\x1b[O", "CSI I on focus in, CSI O on focus out");
+        assert_eq!(String::from_utf8_lossy(&read(&quiet_out)), "zzzzzz", "nothing for a program that didn't ask");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_colour_query_is_answered_before_the_da1_that_follows_it() {
+        // A program asks for the background colour, then sends DA1 to know when to stop waiting (as programs that
+        // pick a light or dark look do), and saves what comes back. No UI runs here, as in a hidden window.
+        let dir = std::env::temp_dir().join(format!("s-term-fence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sh, out) = (dir.join("fence.sh"), dir.join("fence.out"));
+        let theme = crate::theme::Theme::preset(&crate::config::Config::default().theme);
+        let bg = theme.bg;
+        let answer = format!("\x1b]11;rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}\x07\x1b[?6c", bg.r, bg.g, bg.b);
+        std::fs::write(&sh, format!("stty raw -echo\nprintf '\\033]11;?\\007\\033[c'\nexec dd bs=1 count={} of='{}' 2>/dev/null\n", answer.len(), out.display())).unwrap();
+        let desk: Arc<crate::status::Desk> = Default::default();
+        desk.set_theme(&theme);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let _p = Pane::spawn(1, tx, egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), &format!("sh {}", sh.display()), 100, desk).unwrap();
+        let got = (0..300).find_map(|_| std::fs::read(&out).ok().filter(|b| b.len() == answer.len()).or_else(|| { std::thread::sleep(std::time::Duration::from_millis(10)); None }));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.map(|b| String::from_utf8_lossy(&b).into_owned()), Some(answer));
+    }
+
+    #[test]
+    fn wrapped_lines_keep_the_space_at_the_wrap() {
+        // 10 columns: "aaaa bbbb " fills the first row exactly, so the space before "cccc" ends it.
+        let t = term(10, 4, "aaaa bbbb cccc\r\nnext   \r\n");
+        assert_eq!(lines_between(&t, 0, 4), vec!["aaaa bbbb cccc", "next"]);
+        // A word cut by the wrap joins without a space, and a line that ends in spaces is still trimmed.
+        let t = term(10, 4, "abcdefghijklm  \r\n");
+        assert_eq!(lines_between(&t, 0, 4), vec!["abcdefghijklm"]);
+    }
+
+    #[test]
+    fn what_a_program_sends_is_capped() {
+        // One line of 300,000 characters (wrapped over thousands of rows) and many short ones: the
+        // assistant's view of the pane stays small, and ends with the newest output.
+        let big = "A".repeat(300_000);
+        let t = term(100, 30, &format!("{big}\r\n{}last line\r\n", "short\r\n".repeat(50)));
+        let tail = text_tail_of(&t, 40);
+        assert!(tail.chars().count() <= TAIL_TOTAL, "{}", tail.len());
+        assert!(tail.ends_with("short\nlast line"));
+        let t = term(100, 30, &format!("x{big}y\r\n"));
+        let tail = text_tail_of(&t, 40);
+        assert!(tail.chars().count() <= TAIL_LINE && tail.ends_with("Ay"), "{}", tail.len());
+        // A program that says it is Claude Code is named as what really runs, unless that is an agent.
+        assert_eq!(speaker(Some("claude-code"), Some((None, "cat"))), "Claude Code (cat)");
+        assert_eq!(speaker(Some("claude-code"), Some((Some("claude"), "claude"))), "Claude Code");
+        assert_eq!(speaker(Some("evil"), Some((Some("claude"), "node"))), "Claude Code");
+        assert_eq!(speaker(Some("claude-code"), None), "Claude Code", "done, back at the shell");
+        assert_eq!(speaker(None, Some((None, "cargo"))), "cargo");
+        assert_eq!(speaker(None, None), "The program");
+        // A title of 600,000 characters, and one with control characters.
+        assert_eq!(title_from("B".repeat(600_000)).chars().count(), MAX_TITLE);
+        assert_eq!(title_from("a\u{7f}b\u{9b}c".into()), "abc");
+        assert_eq!(title_from("✳ Claude Code".into()), "✳ Claude Code");
+    }
 }

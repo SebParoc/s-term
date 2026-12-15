@@ -1,0 +1,1134 @@
+//! What the programs in a pane say they are doing: the Program Status Protocol (OSC 7501, revision 0.4,
+//! https://www.superlogical.com/rex/docs/build/program-status). Claude Code (2.1.295 and later) and the
+//! Antigravity CLI report through it whether they're working, waiting on the user (for a permission, an
+//! answer or a login, with the question) or done, once the terminal answers their probe.
+//!
+//! `Scanner` reads a pane's output on its I/O thread, before alacritty parses it (alacritty ignores the
+//! sequence), so a window that isn't drawn still keeps its panes' state and answers the probe. `Records`
+//! keeps what the reports say, by the rules of the protocol: each report replaces its record, `clear`
+//! removes a record and those under it, working and blocked records end with the program or at the next
+//! shell prompt (OSC 133;A), and done and error ones stay until the user has seen them.
+//!
+//! Everything in a report comes from a program that already controls the screen: text is checked
+//! (base64, no control characters, no invisible formatting) and sizes are capped before anything is kept.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{OnResize, WindowSize};
+use alacritty_terminal::event_loop::{EventLoopSender, Msg};
+use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
+
+/// What the terminal answers to `OSC 7501 ; ?`. Nothing from any report is ever sent back.
+/// The answer to the probe. It lists the states and kinds (the spec allows it), so that it isn't itself a
+/// probe: a terminal line that echoes control characters raw (`stty -echoctl`) while a program sleeps
+/// sends the answer back as output, and a bare `?` was answered again, forever (15% of a core).
+pub const PROBE_REPLY: &[u8] = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+
+/// The longest sequence taken, OSC through ST, as the protocol caps it.
+const MAX_SEQUENCE: usize = 4096;
+/// Records kept per pane (the protocol asks for at least 64); past it the least recently updated goes.
+const MAX_RECORDS: usize = 64;
+
+// ------------------------------------------------------------------------------------------ scanner
+
+/// What the scanner found in a pane's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// `OSC 7501 ; ?`: a program asks whether the terminal takes reports.
+    Probe,
+    /// `OSC 7501 ; <body>`: a report (the body after `7501;`).
+    Report(String),
+    /// `OSC 133 ; A`: a new shell prompt begins.
+    Prompt,
+    /// `ESC c`: a full reset.
+    Reset,
+    /// OSC 4, 10, 11, 12, 104, 110, 111 or 112: a program sets, resets or asks for a colour (the OSC's body).
+    Colors(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum St {
+    #[default]
+    Ground,
+    /// After ESC.
+    Esc,
+    /// In an OSC whose start may still be `7501;` or `133;`: its bytes are kept.
+    Osc,
+    /// In an OSC we don't want, or a DCS, SOS, PM or APC string: skipped to its end.
+    Skip { bel_ends: bool },
+    SkipEsc,
+}
+
+/// Finds OSC 7501 and 133 sequences and full resets in a stream of output, read in pieces of any size.
+#[derive(Default)]
+pub struct Scanner {
+    st: St,
+    buf: Vec<u8>,
+}
+
+impl Scanner {
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Found>) {
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.st == St::Ground {
+                // Most output has no escape at all: jump to the next one.
+                match bytes[i..].iter().position(|&b| b == 0x1b) {
+                    Some(n) => {
+                        i += n + 1;
+                        self.st = St::Esc;
+                    }
+                    None => return,
+                }
+                continue;
+            }
+            let b = bytes[i];
+            i += 1;
+            self.st = match self.st {
+                St::Ground => unreachable!(),
+                St::Esc => match b {
+                    b']' => {
+                        self.buf.clear();
+                        St::Osc
+                    }
+                    b'P' | b'X' | b'^' | b'_' => St::Skip { bel_ends: false },
+                    b'c' => {
+                        out.push(Found::Reset);
+                        St::Ground
+                    }
+                    0x1b => St::Esc,
+                    _ => St::Ground,
+                },
+                St::Osc => match b {
+                    0x07 => {
+                        self.finish(out);
+                        St::Ground
+                    }
+                    // Any ESC ends the string, as in alacritty's parser (vte): `ESC \` is ST, and an ESC
+                    // followed by anything else starts the next sequence.
+                    0x1b => {
+                        self.finish(out);
+                        St::Esc
+                    }
+                    // CAN and SUB cancel a sequence.
+                    0x18 | 0x1a => St::Ground,
+                    _ => {
+                        self.buf.push(b);
+                        if self.wanted() {
+                            St::Osc
+                        } else {
+                            self.buf.clear();
+                            St::Skip { bel_ends: true }
+                        }
+                    }
+                },
+                St::Skip { bel_ends } => match b {
+                    0x07 if bel_ends => St::Ground,
+                    0x1b => St::SkipEsc,
+                    0x18 | 0x1a => St::Ground,
+                    _ => St::Skip { bel_ends },
+                },
+                St::SkipEsc => {
+                    if b == b'\\' {
+                        St::Ground
+                    } else {
+                        i -= 1;
+                        St::Esc
+                    }
+                }
+            };
+        }
+    }
+
+    /// The kept OSC can still be one we want: `7501;…` or `133;A…`, within the size cap.
+    fn wanted(&self) -> bool {
+        let b = &self.buf[..];
+        if b.len() > MAX_SEQUENCE - 4 {
+            return false;
+        }
+        let prefix = |p: &[u8]| b.len() <= p.len() && p.starts_with(b) || b.starts_with(p);
+        prefix(b"7501;") || (prefix(b"133;A") && b.len() <= 64) || COLOR_OSCS.iter().any(|c| prefix(c))
+    }
+
+    fn finish(&mut self, out: &mut Vec<Found>) {
+        let body = std::mem::take(&mut self.buf);
+        if let Some(rest) = body.strip_prefix(b"7501;") {
+            if rest == b"?" {
+                out.push(Found::Probe);
+            } else if rest.starts_with(b"?") {
+                // A terminal's answer to a probe (S-term's own, echoed back): neither a probe nor a report.
+            } else if let Ok(s) = String::from_utf8(rest.to_vec()) {
+                out.push(Found::Report(s));
+            }
+        } else if body.starts_with(b"133;A") && matches!(body.get(5), None | Some(b';')) {
+            out.push(Found::Prompt);
+        } else if matches!(body.split(|&b| b == b';').next(), Some(b"4" | b"10" | b"11" | b"12" | b"104" | b"110" | b"111" | b"112")) {
+            out.push(Found::Colors(body));
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ colours
+
+/// The starts of the OSCs that set, reset or ask for colours (the scanner keeps their bytes).
+const COLOR_OSCS: [&[u8]; 8] = [b"4;", b"10;", b"11;", b"12;", b"104", b"110", b"111", b"112"];
+
+/// The most answers kept for alacritty's colour requests: one per query, taken as soon as alacritty parses it.
+const MAX_ANSWERS: usize = 64;
+
+/// The colours a program sets and asks for, followed in the order it writes them. alacritty leaves a colour
+/// query's answer to the UI (`Event::ColorRequest`), which a hidden window never gives and a drawn one gives a
+/// frame late, after the answers alacritty writes at once (DA1). Programs that send DA1 after their colour query,
+/// to know when to stop waiting (those that pick a light or dark look do), took the colour as unsupported, and
+/// its answer arrived at the shell as typing. So the scanner works out each answer at its place in the output,
+/// with the program's own changes up to there, and the I/O thread sends it when alacritty asks: in order.
+#[derive(Default)]
+struct Colors {
+    /// The program's colours (OSC 4, 10, 11, 12) by alacritty's index: 0-255, then 256 (foreground),
+    /// 257 (background) and 258 (cursor).
+    set: std::collections::HashMap<usize, alacritty_terminal::vte::ansi::Rgb>,
+    /// One answer per query, oldest first: the index and the colour (None while the theme isn't known).
+    answers: std::collections::VecDeque<(usize, Option<alacritty_terminal::vte::ansi::Rgb>)>,
+}
+
+impl Colors {
+    /// Takes one OSC's body as alacritty's parser (vte 0.13) does: at most 16 parameters; OSC 4 as index and
+    /// colour pairs, or nothing at all when they don't pair up; OSC 10 going on to 11 and 12.
+    fn apply(&mut self, body: &[u8], theme: &dyn Fn(usize) -> Option<alacritty_terminal::vte::ansi::Rgb>) {
+        let params: Vec<&[u8]> = body.split(|&b| b == b';').take(16).collect();
+        let one = |c: &mut Self, i: usize, spec: &[u8]| {
+            if let Some(rgb) = xparse_color(spec) {
+                c.set.insert(i, rgb);
+            } else if spec == b"?" {
+                let rgb = c.set.get(&i).copied().or_else(|| theme(i));
+                if c.answers.len() >= MAX_ANSWERS {
+                    c.answers.pop_front();
+                }
+                c.answers.push_back((i, rgb));
+            }
+        };
+        match params[0] {
+            b"4" if params.len() > 1 && params.len() % 2 == 1 => {
+                for pair in params[1..].chunks(2) {
+                    if let Some(i) = osc_number(pair[0]) {
+                        one(self, i as usize, pair[1]);
+                    }
+                }
+            }
+            b"10" | b"11" | b"12" if params.len() >= 2 => {
+                let first = osc_number(params[0]).unwrap_or(10) as usize;
+                for (n, spec) in params[1..].iter().enumerate() {
+                    let i = 256 + first - 10 + n;
+                    if i > 258 {
+                        break;
+                    }
+                    one(self, i, spec);
+                }
+            }
+            b"104" if params.len() == 1 || params[1].is_empty() => self.set.retain(|&i, _| i > 255),
+            b"104" => {
+                for p in &params[1..] {
+                    if let Some(i) = osc_number(p) {
+                        self.set.remove(&(i as usize));
+                    }
+                }
+            }
+            b"110" | b"111" | b"112" => {
+                self.set.remove(&(256 + (params[0][2] - b'0') as usize));
+            }
+            _ => {}
+        }
+    }
+
+    /// The answer for alacritty's request for colour `i`: the oldest waiting, past any left over (None when
+    /// there is none, as when the scanner and the parser saw the output differently: the UI answers then).
+    fn answer(&mut self, i: usize) -> Option<Option<alacritty_terminal::vte::ansi::Rgb>> {
+        while let Some((j, rgb)) = self.answers.pop_front() {
+            if j == i {
+                return Some(rgb);
+            }
+        }
+        None
+    }
+}
+
+/// vte's `parse_number`: decimal digits that fit a byte.
+fn osc_number(s: &[u8]) -> Option<u8> {
+    if s.is_empty() {
+        return None;
+    }
+    s.iter().try_fold(0u8, |n, &c| if c.is_ascii_digit() { n.checked_mul(10)?.checked_add(c - b'0') } else { None })
+}
+
+/// vte's `xparse_color`: `rgb:r/g/b` with one to four hex digits each, scaled; or `#rgb` with one to four digits
+/// each, cut to two.
+fn xparse_color(c: &[u8]) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+    use alacritty_terminal::vte::ansi::Rgb;
+    let s = std::str::from_utf8(c).ok()?;
+    if let Some(hex) = s.strip_prefix('#') {
+        let n = hex.len() / 3;
+        let part = |p: &str| Some((usize::from_str_radix(p, 16).ok()? << 4 >> (4 * p.len().saturating_sub(1))) as u8);
+        Some(Rgb { r: part(hex.get(..n)?)?, g: part(hex.get(n..2 * n)?)?, b: part(hex.get(2 * n..)?)? })
+    } else if let Some(rgb) = s.strip_prefix("rgb:") {
+        let parts: Vec<&str> = rgb.split('/').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let scale = |p: &str| if p.len() > 4 { None } else { Some((255 * u32::from_str_radix(p, 16).ok()? / (16u32.pow(p.len() as u32) - 1)) as u8) };
+        Some(Rgb { r: scale(parts[0])?, g: scale(parts[1])?, b: scale(parts[2])? })
+    } else {
+        None
+    }
+}
+
+// ------------------------------------------------------------------------------------------ records
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+}
+
+impl State {
+    /// How much it wants the user: the record a pane shows is the one that wants them most.
+    fn urgency(self) -> u8 {
+        match self {
+            State::Blocked => 4,
+            State::Error => 3,
+            State::Done => 2,
+            State::Working => 1,
+            State::Idle => 0,
+        }
+    }
+}
+
+/// What a blocked program waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Wait {
+    /// Approval to do something.
+    Permission,
+    /// An answer to type.
+    Question,
+    /// A login, token or other credential.
+    Auth,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub state: State,
+    pub wait: Option<Wait>,
+    /// 0 to 100, while working or blocked; None is "busy, no percentage".
+    pub progress: Option<u8>,
+    /// The program's own stable name (`claude-code`, `cargo`), from the record or one above it.
+    pub app: Option<String>,
+    pub title: Option<String>,
+    /// One line: what it does, waits for or finished.
+    pub msg: Option<String>,
+    /// When the report came, and its order among this pane's reports.
+    pub at: Instant,
+    seq: u64,
+}
+
+/// A pane's records, by id ("" is the root record).
+#[derive(Default)]
+pub struct Records {
+    map: BTreeMap<String, Record>,
+    seq: u64,
+    /// Done and error records up to this report have been seen by the user.
+    seen: u64,
+    /// A program in this pane has used the protocol (its title glyphs, say, are then left out).
+    pub used: bool,
+}
+
+/// What a pane shows: its record that wants the user most.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub state: State,
+    pub wait: Option<Wait>,
+    pub progress: Option<u8>,
+    pub app: Option<String>,
+    pub msg: Option<String>,
+    pub at: Instant,
+    /// A done or error record the user hasn't looked at yet.
+    pub unseen: bool,
+    /// Changes whenever what's shown does (for noticing transitions).
+    pub seq: u64,
+}
+
+/// A report, checked: what it does to the records.
+#[derive(Debug, PartialEq)]
+enum Report {
+    Set(String, Record),
+    Clear(Option<String>),
+}
+
+impl Records {
+    /// Applies one report body (after `7501;`). Returns whether anything changed. A report that breaks a
+    /// rule of the protocol changes nothing.
+    pub fn apply(&mut self, body: &str) -> bool {
+        let Some(report) = parse(body, self.seq + 1, Instant::now()) else { return false };
+        self.used = true;
+        // The same report again (a program repeats its state as it redraws) is no news: the record keeps
+        // its time, so "waiting since" stays true and the user isn't told twice.
+        if let Report::Set(id, rec) = &report {
+            if self.map.get(id).is_some_and(|old| (old.state, old.wait, old.progress, &old.app, &old.title, &old.msg) == (rec.state, rec.wait, rec.progress, &rec.app, &rec.title, &rec.msg)) {
+                return false;
+            }
+        }
+        self.seq += 1;
+        match report {
+            Report::Set(id, rec) => {
+                if !self.map.contains_key(&id) && self.map.len() >= MAX_RECORDS {
+                    if let Some(oldest) = self.map.iter().min_by_key(|(_, r)| r.seq).map(|(k, _)| k.clone()) {
+                        self.map.remove(&oldest);
+                    }
+                }
+                self.map.insert(id, rec);
+            }
+            Report::Clear(None) => self.map.clear(),
+            Report::Clear(Some(id)) => {
+                let below = format!("{id}/");
+                self.map.retain(|k, _| *k != id && !k.starts_with(&below));
+            }
+        }
+        true
+    }
+
+    /// The program ended, or a new shell prompt began: working and blocked records end; done and error
+    /// ones stay for the user to find.
+    pub fn program_ended(&mut self) -> bool {
+        // The next program may never report: its title and output are read again.
+        self.used = false;
+        let before = self.map.len();
+        self.map.retain(|_, r| !matches!(r.state, State::Working | State::Blocked));
+        self.map.len() != before
+    }
+
+    /// A full reset (RIS) removes every record.
+    pub fn reset(&mut self) -> bool {
+        let had = !self.map.is_empty();
+        self.map.clear();
+        had
+    }
+
+    /// The user has looked at the pane: its done and error records are no longer news.
+    pub fn mark_seen(&mut self) {
+        self.seen = self.seq;
+    }
+
+    pub fn summary(&self) -> Option<Summary> {
+        let (id, r) = self.map.iter().max_by_key(|(_, r)| (r.state.urgency(), r.seq))?;
+        let app = r.app.clone().or_else(|| self.inherited_app(id));
+        let unseen = matches!(r.state, State::Done | State::Error) && r.seq > self.seen;
+        Some(Summary { state: r.state, wait: r.wait, progress: r.progress, app, msg: r.msg.clone(), at: r.at, unseen, seq: r.seq })
+    }
+
+    /// The `app` of the nearest record above `id` that has one.
+    fn inherited_app(&self, id: &str) -> Option<String> {
+        let mut id = id;
+        while !id.is_empty() {
+            id = id.rfind('/').map_or("", |i| &id[..i]);
+            if let Some(a) = self.map.get(id).and_then(|r| r.app.clone()) {
+                return Some(a);
+            }
+        }
+        None
+    }
+}
+
+fn parse(body: &str, seq: u64, at: Instant) -> Option<Report> {
+    let mut pairs: BTreeMap<&str, &str> = BTreeMap::new();
+    for pair in body.split(':') {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        let key_ok = !k.is_empty() && k.len() <= 16 && k.bytes().all(|b| b.is_ascii_lowercase());
+        let value_ok = v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.,+/=-".contains(&b));
+        if key_ok && value_ok {
+            pairs.insert(k, v); // the last of a repeated key wins
+        }
+    }
+    let id = match pairs.get("id") {
+        None => String::new(),
+        Some(id) if valid_id(id) => id.to_string(),
+        Some(_) => return None,
+    };
+    let state = match *pairs.get("state")? {
+        "idle" => State::Idle,
+        "working" => State::Working,
+        "done" => State::Done,
+        "blocked" => State::Blocked,
+        "error" => State::Error,
+        "clear" => return Some(Report::Clear(pairs.contains_key("id").then_some(id))),
+        _ => return None,
+    };
+    let text = |key: &str, max_encoded: usize, max_decoded: usize| -> Result<Option<String>, ()> {
+        let Some(v) = pairs.get(key) else { return Ok(None) };
+        if v.len() > max_encoded {
+            return Err(());
+        }
+        let bytes = base64(v).ok_or(())?;
+        if bytes.len() > max_decoded {
+            return Err(());
+        }
+        let s = String::from_utf8(bytes).map_err(|_| ())?;
+        if s.chars().any(char::is_control) {
+            return Err(());
+        }
+        // Text direction overrides and other invisible formatting could disguise it outside the grid.
+        let s: String = s.chars().filter(|c| !invisible(*c)).collect();
+        Ok(Some(s).filter(|s| !s.trim().is_empty()))
+    };
+    let (Ok(title), Ok(msg)) = (text("title", 256, 192), text("msg", 2732, 2048)) else { return None };
+    let wait = match (state, pairs.get("kind").copied()) {
+        (State::Blocked, Some("permission")) => Some(Wait::Permission),
+        (State::Blocked, Some("question")) => Some(Wait::Question),
+        (State::Blocked, Some("auth")) => Some(Wait::Auth),
+        _ => None,
+    };
+    let progress = match state {
+        State::Working | State::Blocked => pairs.get("progress").and_then(|p| p.parse::<u8>().ok()).filter(|p| *p <= 100 && !pairs["progress"].starts_with('+')),
+        _ => None,
+    };
+    let app = pairs.get("app").filter(|a| (1..=32).contains(&a.len()) && a.bytes().all(id_byte)).map(|a| a.to_string());
+    Some(Report::Set(id, Record { state, wait, progress, app, title, msg, at, seq }))
+}
+
+fn id_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"_.+-".contains(&b)
+}
+
+fn valid_id(id: &str) -> bool {
+    let segs: Vec<&str> = id.split('/').collect();
+    id.len() <= 128 && segs.len() <= 8 && segs.iter().all(|s| (1..=32).contains(&s.len()) && s.bytes().all(id_byte))
+}
+
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Standard base64, padding optional.
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=');
+    if s.contains('=') || s.len() % 4 == 1 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        Some(match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for chunk in s.as_bytes().chunks(4) {
+        let mut n = 0u32;
+        for (i, &b) in chunk.iter().enumerate() {
+            n |= val(b)? << (18 - 6 * i);
+        }
+        let bytes = n.to_be_bytes();
+        out.extend_from_slice(&bytes[1..chunk.len()]);
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------- pty
+
+/// What the panes' I/O threads need to send a desktop notification themselves, for a program that waits,
+/// finished or failed while the window isn't drawn (hidden, minimised). The UI keeps it current; None
+/// while notifications are off.
+#[derive(Default)]
+pub struct Desk {
+    send: Mutex<Option<DeskSend>>,
+    /// The window's colours, for the answers to programs' colour queries (`Colors`).
+    theme: Mutex<Option<crate::theme::Theme>>,
+}
+
+#[derive(Clone)]
+pub struct DeskSend {
+    pub sound: Option<crate::notify::Sound>,
+    pub focus_tx: Sender<crate::pane::PaneId>,
+    pub activator: Option<crate::notify::WaylandActivator>,
+}
+
+impl Desk {
+    pub fn set(&self, send: Option<DeskSend>) {
+        *self.send.lock().unwrap_or_else(|e| e.into_inner()) = send;
+    }
+
+    fn get(&self) -> Option<DeskSend> {
+        self.send.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_theme(&self, theme: &crate::theme::Theme) {
+        *self.theme.lock().unwrap_or_else(|e| e.into_inner()) = Some(theme.clone());
+    }
+
+    /// The theme's colour for alacritty's index `i`, as the UI would answer it.
+    fn theme_color(&self, i: usize) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+        use crate::theme::TermColors;
+        let c = self.theme.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.default_index(i);
+        Some(alacritty_terminal::vte::ansi::Rgb { r: c.r, g: c.g, b: c.b })
+    }
+}
+
+/// How long the UI has to show a new state before the I/O thread takes the window for hidden.
+const UI_GRACE: Duration = Duration::from_millis(1500);
+
+/// A pane's status records, shared by its I/O thread, which reads the reports, and the UI.
+pub struct Shared {
+    records: Mutex<Records>,
+    /// The pane's event loop, for the probe's answer (set once the loop exists).
+    reply: OnceLock<EventLoopSender>,
+    ctx: egui::Context,
+    pane: crate::pane::PaneId,
+    desk: Arc<Desk>,
+    /// The pane's title, kept here for a notification sent while the UI doesn't run.
+    title: Mutex<String>,
+    /// The newest report a desktop notification was sent for (by the UI or the I/O thread).
+    notified: AtomicU64,
+    /// A check for a hidden window is waiting.
+    checking: AtomicBool,
+    /// The pane's shell, to see from /proc what runs in front of it.
+    shell: OnceLock<u32>,
+    /// Desktop notifications the I/O thread sent since the user last looked at the pane.
+    unseen_notices: std::sync::atomic::AtomicU32,
+    /// The program's colours and the answers to its colour queries, in order.
+    colors: Mutex<Colors>,
+    /// The pane's size, for the answer to CSI 14 t.
+    size: Mutex<Option<WindowSize>>,
+}
+
+/// The most notifications the I/O thread sends for a pane the user hasn't looked at since: a program can
+/// report "waits" every second.
+const MAX_UNSEEN_NOTICES: u32 = 3;
+
+impl Shared {
+    pub fn new(ctx: egui::Context, pane: crate::pane::PaneId, desk: Arc<Desk>) -> Arc<Self> {
+        Arc::new(Self {
+            records: Mutex::default(),
+            reply: OnceLock::new(),
+            ctx,
+            pane,
+            desk,
+            title: Mutex::default(),
+            notified: AtomicU64::new(0),
+            checking: AtomicBool::new(false),
+            shell: OnceLock::new(),
+            unseen_notices: Default::default(),
+            colors: Mutex::default(),
+            size: Mutex::default(),
+        })
+    }
+
+    /// The answer to alacritty's request for colour `i` (see `Colors`), or None to leave it to the UI.
+    pub fn color_answer(&self, i: usize) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+        self.colors.lock().unwrap_or_else(|e| e.into_inner()).answer(i).flatten()
+    }
+
+    pub fn set_size(&self, size: WindowSize) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = Some(size);
+    }
+
+    pub fn size(&self) -> Option<WindowSize> {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_shell(&self, pid: u32) {
+        let _ = self.shell.set(pid);
+    }
+
+    /// One more notification from the I/O thread, unless `MAX_UNSEEN_NOTICES` went out since the user last
+    /// looked at the pane.
+    fn notice_allowed(&self) -> bool {
+        self.unseen_notices.fetch_add(1, Ordering::SeqCst) < MAX_UNSEEN_NOTICES
+    }
+
+    pub fn set_reply(&self, sender: EventLoopSender) {
+        let _ = self.reply.set(sender);
+    }
+
+    /// Writes to the program from the I/O thread (answers to its queries). False before the event loop exists.
+    pub fn write(&self, bytes: &[u8]) -> bool {
+        self.reply.get().is_some_and(|s| s.send(Msg::Input(bytes.to_vec().into())).is_ok())
+    }
+
+    pub fn set_title(&self, title: &str) {
+        *self.title.lock().unwrap_or_else(|e| e.into_inner()) = crate::pane::title_from(title.to_string());
+    }
+
+    /// Whether to send the desktop notification for report `seq`: yes once, to whichever of the UI and
+    /// the I/O thread asks first.
+    pub fn claim_notice(&self, seq: u64) -> bool {
+        self.notified.fetch_max(seq, Ordering::SeqCst) < seq
+    }
+
+    /// A desktop notification went out for report `seq` already (sent while the window was hidden).
+    pub fn notified(&self, seq: u64) -> bool {
+        self.notified.load(Ordering::SeqCst) >= seq
+    }
+
+    /// After a change: the UI shows it at its next frame. If no frame comes within `UI_GRACE`, the window
+    /// isn't drawn, and a program that now waits, finished or failed gets its notification from here.
+    fn watch(this: &Arc<Self>) {
+        let worth = |s: &Summary| s.state == State::Blocked || (matches!(s.state, State::Done | State::Error) && s.unseen);
+        if !this.summary().is_some_and(|s| worth(&s)) || this.desk.get().is_none() || this.checking.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let frames = |ctx: &egui::Context| ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        let (me, frame) = (this.clone(), frames(&this.ctx));
+        let spawned = std::thread::Builder::new().name("s-term-status".into()).spawn(move || {
+            std::thread::sleep(UI_GRACE);
+            me.checking.store(false, Ordering::SeqCst);
+            if frames(&me.ctx) != frame {
+                return; // the UI is drawing: it tells the user
+            }
+            // What runs in front: the UI ends a program's records when the shell is back, but it isn't
+            // running. A program that printed "waits" and quit (`cat` of a file) waits for nothing.
+            let front = me.shell.get().map(|&pid| crate::pane::foreground_of(pid));
+            if front.as_ref().is_some_and(|(_, shell)| *shell) {
+                me.with(Records::program_ended);
+            }
+            let program = me.shell.get().zip(front.as_ref()).filter(|(_, (_, shell))| !shell).map(|(&pid, (name, _))| (crate::pane::foreground_pgid_of(pid).and_then(crate::pane::ai_tool_of), name.as_str()));
+            let (Some(s), Some(send)) = (me.summary().filter(|s| worth(s)), me.desk.get()) else { return };
+            let Some(crate::pane::Attention::Status { title, msg, .. }) = crate::pane::Attention::from_status(&s, program) else { return };
+            if !me.claim_notice(s.seq) || !me.notice_allowed() {
+                return;
+            }
+            let place = me.title.lock().map(|t| crate::history::clean_title(&t)).ok().flatten().unwrap_or_else(|| "S-term".into());
+            let body = msg.map_or_else(|| place.clone(), |m| format!("{m}\n{place}"));
+            crate::notify::send(me.ctx.clone(), me.pane, title, body, send.sound, send.focus_tx, send.activator);
+        });
+        if spawned.is_err() {
+            this.checking.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Records) -> T) -> T {
+        f(&mut self.records.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn summary(&self) -> Option<Summary> {
+        self.with(|r| r.summary())
+    }
+
+    /// A program in the pane reports its state: S-term's guesses from the title and the output stay out.
+    pub fn used(&self) -> bool {
+        self.with(|r| r.used)
+    }
+
+    pub fn mark_seen(&self) {
+        self.unseen_notices.store(0, Ordering::SeqCst);
+        self.with(Records::mark_seen)
+    }
+
+    /// The shell is back in the foreground (for shells that don't mark their prompt with OSC 133).
+    pub fn program_ended(&self) {
+        if self.with(Records::program_ended) {
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// Takes what the scanner found; true when the records changed.
+    fn handle(&self, found: Found) -> bool {
+        let changed = match found {
+            Found::Probe => {
+                if let Some(s) = self.reply.get() {
+                    let _ = s.send(Msg::Input(PROBE_REPLY.into()));
+                }
+                false
+            }
+            Found::Report(body) => self.with(|r| r.apply(&body)),
+            Found::Prompt => self.with(|r| {
+                // The next program must report again before its state is trusted.
+                r.used = false;
+                r.program_ended()
+            }),
+            Found::Reset => {
+                // A full reset gives back the theme's colours, in alacritty too.
+                self.colors.lock().unwrap_or_else(|e| e.into_inner()).set.clear();
+                self.with(Records::reset)
+            }
+            Found::Colors(body) => {
+                let desk = &self.desk;
+                self.colors.lock().unwrap_or_else(|e| e.into_inner()).apply(&body, &|i| desk.theme_color(i));
+                false
+            }
+        };
+        if changed {
+            self.ctx.request_repaint();
+        }
+        changed
+    }
+}
+
+/// Reads what a pane's program prints and hands every byte on unchanged, after the scanner has seen it.
+pub struct ScanReader<R> {
+    inner: R,
+    scanner: Scanner,
+    found: Vec<Found>,
+    shared: Arc<Shared>,
+}
+
+impl<R: Read> Read for ScanReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.scanner.feed(&buf[..n], &mut self.found);
+        let mut changed = false;
+        for f in self.found.drain(..) {
+            changed |= self.shared.handle(f);
+        }
+        if changed {
+            Shared::watch(&self.shared);
+        }
+        Ok(n)
+    }
+}
+
+/// alacritty's PTY, read through a `ScanReader`: the scanning runs on the pane's I/O thread, before
+/// alacritty parses the bytes, so it works while the window isn't drawn and the probe's answer goes out
+/// ahead of the answers alacritty's parser leaves to the UI.
+pub struct ScanPty {
+    pty: tty::Pty,
+    reader: ScanReader<File>,
+}
+
+impl ScanPty {
+    pub fn new(pty: tty::Pty, shared: Arc<Shared>) -> io::Result<Self> {
+        // The same open file (and so the same non-blocking mode) as the one the event loop polls.
+        let file = pty.file().try_clone()?;
+        Ok(Self { pty, reader: ScanReader { inner: file, scanner: Scanner::default(), found: Vec::new(), shared } })
+    }
+}
+
+impl EventedReadWrite for ScanPty {
+    type Reader = ScanReader<File>;
+    type Writer = File;
+
+    unsafe fn register(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> io::Result<()> {
+        unsafe { self.pty.register(poll, interest, mode) }
+    }
+
+    fn reregister(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> io::Result<()> {
+        self.pty.reregister(poll, interest, mode)
+    }
+
+    fn deregister(&mut self, poll: &Arc<polling::Poller>) -> io::Result<()> {
+        self.pty.deregister(poll)
+    }
+
+    fn reader(&mut self) -> &mut Self::Reader {
+        &mut self.reader
+    }
+
+    fn writer(&mut self) -> &mut Self::Writer {
+        self.pty.writer()
+    }
+}
+
+impl OnResize for ScanPty {
+    fn on_resize(&mut self, size: WindowSize) {
+        self.pty.on_resize(size)
+    }
+}
+
+impl EventedPty for ScanPty {
+    fn next_child_event(&mut self) -> Option<ChildEvent> {
+        self.pty.next_child_event()
+    }
+}
+
+// -------------------------------------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn b64(s: &str) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in s.as_bytes().chunks(3) {
+            let n = c.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+            for i in 0..=c.len() {
+                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn scan(chunks: &[&[u8]]) -> Vec<Found> {
+        let mut s = Scanner::default();
+        let mut out = Vec::new();
+        for c in chunks {
+            s.feed(c, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn finds_probes_reports_prompts_and_resets_in_any_pieces() {
+        let stream = b"hello \x1b[1mbold\x1b[0m \x1b]7501;?\x1b\\\x1b[c\x1b]7501;state=working:app=claude-code\x07text\x1b]133;A\x07$ \x1b]0;title\x07\x1bc";
+        let want = vec![Found::Probe, Found::Report("state=working:app=claude-code".into()), Found::Prompt, Found::Reset];
+        assert_eq!(scan(&[stream]), want);
+        // Byte by byte, as a slow PTY could hand it over.
+        let bytes: Vec<&[u8]> = stream.chunks(1).collect();
+        assert_eq!(scan(&bytes), want);
+        // Split at every place in two.
+        for i in 0..stream.len() {
+            assert_eq!(scan(&[&stream[..i], &stream[i..]]), want, "split at {i}");
+        }
+    }
+
+    #[test]
+    fn other_sequences_are_left_alone() {
+        // OSC 52 with a large body, OSC 133;B/C/D, a DCS and an APC string holding report-like text, and a
+        // report cancelled by CAN.
+        let big = format!("\x1b]52;c;{}\x07", "A".repeat(100_000));
+        let s = format!("{big}\x1b]133;B\x07\x1b]133;D;0\x07\x1bP7501;state=done\x07\x1b\\\x1b_]7501;state=done\x1b\\\x1b]7501;state=done\x18");
+        assert_eq!(scan(&[s.as_bytes()]), vec![]);
+        // Too long: dropped whole.
+        let long = format!("\x1b]7501;state=working:msg={}\x07", "A".repeat(5000));
+        assert_eq!(scan(&[long.as_bytes()]), vec![]);
+    }
+
+    #[test]
+    fn an_esc_ends_a_string_as_in_alacritty() {
+        // vte dispatches an OSC at the ESC that ends it, whatever comes next, and an ESC inside a DCS ends
+        // the DCS: what tmux passes through with a doubled ESC reaches alacritty as a real OSC, so the
+        // scanner takes it too. It must see what alacritty sees.
+        assert_eq!(scan(&[b"\x1b]7501;state=done\x1b]7501;?\x07"]), vec![Found::Report("state=done".into()), Found::Probe]);
+        assert_eq!(scan(&[b"\x1bPtmux;\x1b\x1b]7501;state=done\x07\x1b\\"]), vec![Found::Report("state=done".into())]);
+    }
+
+    #[test]
+    fn reports_replace_their_record_and_the_most_wanted_shows() {
+        let mut r = Records::default();
+        assert!(r.summary().is_none());
+        assert!(r.apply(&format!("state=working:app=claude-code:msg={}", b64("Reading files"))));
+        let s = r.summary().unwrap();
+        assert_eq!((s.state, s.app.as_deref(), s.msg.as_deref()), (State::Working, Some("claude-code"), Some("Reading files")));
+        // A child record blocks while the root still works: the block shows, with the root's app.
+        r.apply(&format!("state=blocked:kind=permission:id=tool/bash:msg={}", b64("Allow Bash(cargo test)?")));
+        let s = r.summary().unwrap();
+        assert_eq!((s.state, s.wait, s.app.as_deref(), s.msg.as_deref()), (State::Blocked, Some(Wait::Permission), Some("claude-code"), Some("Allow Bash(cargo test)?")));
+        // Each report replaces its record whole: no msg now.
+        r.apply("state=working:id=tool/bash");
+        assert_eq!(r.summary().unwrap().state, State::Working);
+        r.apply("state=clear:id=tool");
+        assert_eq!(r.summary().unwrap().msg.as_deref(), Some("Reading files"));
+        r.apply("state=done:app=claude-code");
+        let s = r.summary().unwrap();
+        assert!(s.unseen && s.state == State::Done);
+        r.mark_seen();
+        assert!(!r.summary().unwrap().unseen);
+        r.apply("state=clear");
+        assert!(r.summary().is_none());
+    }
+
+    #[test]
+    fn the_same_report_again_is_no_news() {
+        let mut r = Records::default();
+        let ask = format!("state=blocked:kind=permission:msg={}", b64("Allow Bash(ls)?"));
+        assert!(r.apply(&ask));
+        let first = r.summary().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!r.apply(&ask), "a repeat changes nothing");
+        let again = r.summary().unwrap();
+        assert_eq!((again.seq, again.at), (first.seq, first.at));
+        // A different question is news.
+        assert!(r.apply(&format!("state=blocked:kind=permission:msg={}", b64("Allow Bash(rm x)?"))));
+        assert!(r.summary().unwrap().seq > first.seq);
+    }
+
+    #[test]
+    fn working_and_blocked_end_with_the_program_done_stays() {
+        let mut r = Records::default();
+        r.apply("state=working:id=a");
+        r.apply("state=blocked:id=b:kind=question");
+        r.apply("state=done:id=c");
+        assert!(r.program_ended());
+        assert_eq!(r.summary().unwrap().state, State::Done);
+        assert!(r.reset());
+        assert!(r.summary().is_none());
+    }
+
+    #[test]
+    fn broken_reports_change_nothing() {
+        let mut r = Records::default();
+        r.apply("state=working:app=cargo");
+        for bad in [
+            "state=sleeping".to_string(),                              // unknown state
+            "app=cargo".into(),                                        // no state
+            "state=done:id=a//b".into(),                               // bad id: not the root
+            format!("state=done:id={}", "a".repeat(33)),               // id segment too long
+            "state=done:msg=@@@".into(),                               // not base64 (and a bad byte: skipped pair)
+            "state=done:msg=QQ=Q".into(),                              // padding in the middle
+            format!("state=done:msg={}", b64("line one\nline two")),   // a control character
+            format!("state=done:title={}", b64(&"x".repeat(193))),     // title too long once decoded
+        ] {
+            assert!(!r.apply(&bad) || bad.contains("@@@"), "{bad}");
+        }
+        // The pair with a byte outside the value set is skipped, the rest applies.
+        assert_eq!(r.summary().unwrap().state, State::Done);
+        assert_eq!(r.summary().unwrap().msg, None);
+    }
+
+    #[test]
+    fn values_are_checked_and_cleaned() {
+        let mut r = Records::default();
+        // kind only counts with blocked; progress only with working or blocked; app must fit its set.
+        r.apply("state=done:kind=permission:progress=50:app=bad!app");
+        let s = r.summary().unwrap();
+        assert_eq!((s.wait, s.progress, s.app), (None, None, None));
+        r.apply("state=working:progress=101:id=x");
+        assert_eq!(r.summary().unwrap().progress, None);
+        r.apply("state=blocked:progress=40:kind=auth:id=y");
+        let s = r.summary().unwrap();
+        assert_eq!((s.progress, s.wait), (Some(40), Some(Wait::Auth)));
+        // A right-to-left override can't disguise the question shown in a notification.
+        r.apply(&format!("state=blocked:id=z:msg={}", b64("Allow rm -rf \u{202E}fdp.exe")));
+        assert_eq!(r.summary().unwrap().msg.as_deref(), Some("Allow rm -rf fdp.exe"));
+        // Whitespace around keys and values, and a repeated key (the last wins).
+        r.apply(" state = done : state = error : id = w ");
+        assert!(r.map.get("w").is_some_and(|w| w.state == State::Error));
+    }
+
+    #[test]
+    fn records_are_capped() {
+        let mut r = Records::default();
+        for i in 0..200 {
+            r.apply(&format!("state=working:id=r{i}"));
+        }
+        assert_eq!(r.map.len(), MAX_RECORDS);
+        assert!(r.map.contains_key("r199") && !r.map.contains_key("r0"));
+    }
+
+    #[test]
+    fn the_reader_hands_on_every_byte_and_keeps_the_state() {
+        let shared = Shared::new(egui::Context::default(), 1, Arc::default());
+        let stream = format!("out\x1b]7501;state=blocked:kind=question:msg={}\x07more\x1b]133;A\x07$ ", b64("Which branch?"));
+        let mut r = ScanReader { inner: io::Cursor::new(stream.clone().into_bytes()), scanner: Scanner::default(), found: Vec::new(), shared: shared.clone() };
+        let (mut got, mut checked) = (Vec::new(), false);
+        let mut buf = [0u8; 7];
+        let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        loop {
+            let n = r.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            // Blocked while the program runs, with its question.
+            if has(&got, b"more") && !has(&got, b"133;A\x07") {
+                let s = shared.summary().unwrap();
+                assert_eq!((s.state, s.wait, s.msg.as_deref()), (State::Blocked, Some(Wait::Question), Some("Which branch?")));
+                assert!(shared.used());
+                checked = true;
+            }
+        }
+        assert!(checked);
+        assert_eq!(got, stream.as_bytes(), "alacritty gets every byte");
+        // The shell's next prompt ended it.
+        assert!(shared.summary().is_none() && !shared.used());
+    }
+
+    #[test]
+    fn a_hidden_pane_notifies_three_times_until_looked_at() {
+        let shared = Shared::new(egui::Context::default(), 1, Arc::default());
+        assert!((0..3).all(|_| shared.notice_allowed()));
+        assert!(!shared.notice_allowed() && !shared.notice_allowed());
+        shared.mark_seen();
+        assert!(shared.notice_allowed());
+    }
+
+    #[test]
+    fn guesses_come_back_when_the_program_ends() {
+        // A shell without the prompt script never sends OSC 133: the end of the program that reported is
+        // the shell coming back to the foreground.
+        let mut r = Records::default();
+        assert!(r.apply("state=done:app=x"));
+        assert!(r.used);
+        r.program_ended();
+        assert!(!r.used);
+    }
+
+    #[test]
+    fn each_report_is_notified_once() {
+        let shared = Shared::new(egui::Context::default(), 1, Arc::default());
+        assert!(shared.claim_notice(3));
+        assert!(!shared.claim_notice(3), "the UI and the I/O thread don't both send it");
+        assert!(!shared.claim_notice(2), "nor an older one");
+        assert!(shared.claim_notice(4));
+    }
+
+    #[test]
+    fn the_answer_is_not_itself_a_probe() {
+        // A tty with `stty -echoctl` (a common bashrc line that hides ^C) echoes what S-term writes back while
+        // a program that doesn't read its input runs (`sleep`, `tail -f`). The answer is the probe byte for
+        // byte, so one probe in a log line keeps S-term answering its own echo for as long as that runs:
+        // measured, the pane's I/O thread at 15% of a core and the window at +60% CPU, with nothing on screen.
+        assert_eq!(scan(&[PROBE_REPLY]), vec![], "the scanner takes S-term's own answer for a new probe");
+    }
+
+    #[test]
+    fn base64_round_trips() {
+        for s in ["", "a", "ab", "abc", "abcd", "Allow Bash(cargo test)?", "ñandú ✳"] {
+            assert_eq!(base64(&b64(s)).as_deref(), Some(s.as_bytes()), "{s}");
+            assert_eq!(base64(&format!("{}==", b64(s)).trim_end_matches("===")).is_some(), true);
+        }
+        assert_eq!(base64("QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/").unwrap(), b"Apply 3 to add, 1 to change, 0 to destroy?");
+        assert!(base64("A").is_none());
+    }
+
+    #[test]
+    fn colour_answers_follow_the_program_s_own_changes_in_order() {
+        use alacritty_terminal::vte::ansi::Rgb;
+        let theme = |i: usize| Some(Rgb { r: i as u8, g: 0, b: 0 });
+        let mut c = Colors::default();
+        let ask = |c: &mut Colors, body: &[u8], i: usize| {
+            c.apply(body, &theme);
+            c.answer(i)
+        };
+        // The theme's colour until the program sets one; a query before a change in the same stream gets the old one.
+        assert_eq!(ask(&mut c, b"11;?", 257), Some(Some(Rgb { r: 1, g: 0, b: 0 })));
+        c.apply(b"11;?", &theme);
+        c.apply(b"11;rgb:12/34/56", &theme);
+        c.apply(b"11;?", &theme);
+        assert_eq!(c.answer(257), Some(Some(Rgb { r: 1, g: 0, b: 0 })));
+        assert_eq!(c.answer(257), Some(Some(Rgb { r: 0x12, g: 0x34, b: 0x56 })));
+        // OSC 10 chains on to 11 and 12; `#rgb` and four-digit `rgb:` forms; a reset goes back to the theme.
+        assert_eq!(ask(&mut c, b"10;#fff;?", 257), Some(Some(Rgb { r: 0x12, g: 0x34, b: 0x56 })));
+        c.apply(b"10;?", &theme);
+        assert_eq!(c.answer(256), Some(Some(Rgb { r: 0xf0, g: 0xf0, b: 0xf0 })));
+        c.apply(b"111", &theme);
+        assert_eq!(ask(&mut c, b"11;?", 257), Some(Some(Rgb { r: 1, g: 0, b: 0 })));
+        // OSC 4 takes index and colour pairs; 104 alone resets them all.
+        assert_eq!(ask(&mut c, b"4;1;rgb:ffff/0000/8080;1;?", 1), Some(Some(Rgb { r: 255, g: 0, b: 128 })));
+        c.apply(b"104", &theme);
+        assert_eq!(ask(&mut c, b"4;1;?", 1), Some(Some(Rgb { r: 1, g: 0, b: 0 })));
+        // As in alacritty's parser: an even count of OSC 4 parameters is ignored whole, so is all past the 16th.
+        c.apply(b"4;2;#000;3", &theme);
+        assert_eq!(ask(&mut c, b"4;2;?", 2), Some(Some(Rgb { r: 2, g: 0, b: 0 })));
+        // A request with no answer waiting for it (the scanner and the parser disagreed) is left to the UI.
+        assert_eq!(c.answer(5), None);
+        // Answers nobody takes don't pile up.
+        for _ in 0..1000 {
+            c.apply(b"11;?", &theme);
+        }
+        assert!(c.answers.len() <= MAX_ANSWERS);
+        // The scanner hands on exactly these OSCs.
+        let found = scan(&[b"\x1b]11;?\x07\x1b]4;1;?\x1b\\\x1b]104\x07\x1b]110\x07\x1b]2;title\x07\x1b]1104;x\x07"]);
+        assert_eq!(found, vec![Found::Colors(b"11;?".to_vec()), Found::Colors(b"4;1;?".to_vec()), Found::Colors(b"104".to_vec()), Found::Colors(b"110".to_vec())]);
+    }
+}

@@ -1,7 +1,11 @@
 //! The S-term window: tabs, the pane tree, input dispatch and the overall frame layout.
 //!
 //! Submodules split the UI by area:
-//! - `chrome`   : title bar (tabs, window controls), activity rail, status bar, frame resizing
+//! - `regions`  : where each part of the window goes (the one place that makes their containers)
+//! - `roster`   : the left column: who is in each pane, what waits for you, the plan (a rail when narrow)
+//! - `stage`    : the stage's head: the tab's name, the island, the inspector's views, the window buttons
+//! - `look`     : Roster's surfaces, inks and type, derived from the theme
+//! - `chrome`   : what the frame's clicks ask for (`Act`), tab names, the window's edge and resizing
 //! - `panes`    : the terminal panes (layout animation, mouse, painting)
 //! - `palette`  : the command palette (Ctrl+Shift+P)
 //! - `settings` : the settings page (Ctrl+,)
@@ -12,12 +16,17 @@ mod ask;
 mod chrome;
 mod devshot;
 mod history;
+mod ident;
 mod launch;
+mod look;
 mod palette;
 mod panes;
+mod regions;
+mod roster;
 mod search;
 mod settings;
 mod setup;
+mod stage;
 
 pub(crate) use settings::segmented;
 
@@ -71,6 +80,9 @@ pub struct STerm {
     config: Config,
     /// …and as last applied/saved.
     applied: Config,
+    /// config.json, which every window reads and writes, and when this window last looked at it.
+    config_file: crate::config::ConfigFile,
+    config_checked: Instant,
     tabs: Vec<Tab>,
     active: usize,
     panes: HashMap<PaneId, Pane>,
@@ -92,10 +104,6 @@ pub struct STerm {
     last_area: Rect,
     last_active: usize,
     tab_fade: f32,
-    /// The tab being dragged along the strip, and how far from its left edge it was grabbed.
-    tab_drag: Option<(PaneId, f32)>,
-    /// Left edges of the tabs on screen while a drag moves them; empty once they all sit in their slots.
-    tab_x: HashMap<PaneId, f32>,
     dragging_divider: bool,
     sidebar: Sidebar,
     /// Terminal area of the last frame (overlays float over it).
@@ -104,6 +112,8 @@ pub struct STerm {
     rects: Vec<(PaneId, Rect)>,
     /// The tab bar's "+" button from the last frame (a folder dropped on it opens a new tab there).
     plus_rect: Rect,
+    /// Where the island was drawn this frame: the palette and Ask open from it.
+    island_rect: Rect,
     window_title: String,
     palette: palette::Palette,
     ask: ask::Ask,
@@ -128,6 +138,8 @@ pub struct STerm {
     launch_checked: Option<Instant>,
     /// Closed tabs and the last session (the History view).
     hist: history::HistState,
+    /// Who is in each pane (name, project, branch, colour, state), made once a frame for the roster and pane headers.
+    idents: ident::Idents,
     /// The other S-term windows: their agents, and requests to show one of this window's panes.
     peers: crate::peers::Peers,
     /// A V press or a Paste event arrived since the last V release (see `handle_keyboard`).
@@ -141,18 +153,31 @@ pub struct STerm {
     notify_rx: Receiver<PaneId>,
     /// Wayland `xdg_activation_v1` handle so clicking a notification raises a hidden/unfocused window.
     activator: Option<crate::notify::WaylandActivator>,
+    /// The primary selection: set by selecting in a pane, pasted by middle-click and Shift+Insert.
+    primary: crate::primary::Primary,
+    /// The pane last told it has the keyboard (focus reporting, mode 1004); None while the window hasn't it.
+    focus_reported: Option<PaneId>,
+    /// What the panes' I/O threads need to notify while this window isn't drawn (`sync_desk`).
+    desk: std::sync::Arc<crate::status::Desk>,
     /// Floating in-app notification toasts (bottom-right, 5 s + smooth fade).
     toasts: Vec<Toast>,
     /// Inline tab rename state: `(tab_index, draft_text, focus_once)`.
     renaming_tab: Option<(usize, String, bool)>,
     /// True while a tab rename text field has keyboard focus.
     tab_typing: bool,
+    /// Roster's surfaces, inks and type for the theme in use (`regions` makes it again when the theme changes).
+    look: look::Look,
+    /// Screenshot mode's sample plan and cost for the roster's foot.
+    foot_demo: Option<roster::Foot>,
 }
 
 impl STerm {
-    pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, config: Config, config_file: crate::config::ConfigFile) -> Self {
         let ctx = cc.egui_ctx.clone();
         let theme = Theme::preset(&config.theme);
+        crate::glass::set_level(&ctx, config.glass.level());
+        // The frame holds terminals darker than the stage: its light and grain stay no lighter than them.
+        crate::glass::set_framing(&ctx, Some(theme.surface.content));
         theme.apply_visuals(&ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.style_mut(|s| {
@@ -169,6 +194,8 @@ impl STerm {
             ctx: ctx.clone(),
             theme,
             applied: config.clone(),
+            config_file,
+            config_checked: Instant::now(),
             glyphs: GlyphCache::new(config.font_size),
             config,
             tabs: Vec::new(),
@@ -187,13 +214,12 @@ impl STerm {
             last_area: Rect::NOTHING,
             last_active: 0,
             tab_fade: 0.0,
-            tab_drag: None,
-            tab_x: HashMap::new(),
             dragging_divider: false,
             sidebar: Sidebar::new(ctx.clone()),
             central: Rect::NOTHING,
             rects: Vec::new(),
             plus_rect: Rect::NOTHING,
+            island_rect: Rect::NOTHING,
             window_title: String::new(),
             palette: Default::default(),
             ask: Default::default(),
@@ -216,15 +242,24 @@ impl STerm {
             launch_status: Default::default(),
             launch_checked: None,
             hist: Default::default(),
+            idents: Default::default(),
             v_seen: false,
             search: Default::default(),
             hover_link: None,
             notify_tx,
             notify_rx,
             activator,
+            primary: crate::primary::Primary::new(ctx.clone(), {
+                use raw_window_handle::HasDisplayHandle;
+                cc.display_handle().ok().map(|d| d.as_raw())
+            }),
+            focus_reported: None,
+            desk: Default::default(),
             toasts: Vec::new(),
             renaming_tab: None,
             tab_typing: false,
+            look: Default::default(),
+            foot_demo: None,
         };
         if app.config.zoom_ui {
             ctx.set_zoom_factor(app.config.ui_scale);
@@ -233,6 +268,7 @@ impl STerm {
             app.config.write_prompt_flags();
         }
         app.sidebar.open = app.config.panel_on_start;
+        app.sync_desk();
         if !app.config.setup_done && app.devshot.is_none() {
             app.setup = Some(Default::default());
         }
@@ -248,9 +284,19 @@ impl STerm {
         if self.config == self.applied {
             return;
         }
+        // Screenshot runs (S_TERM_SCREENSHOT) must not touch the user's settings. The save takes what other
+        // windows saved meanwhile first, so the changes below cover those too.
+        if self.devshot.is_none() {
+            self.config_file.save(&mut self.config);
+        }
         let (new, old) = (&self.config, &self.applied);
         if new.theme != old.theme {
             self.theme = Theme::preset(&new.theme);
+            crate::glass::set_framing(ctx, Some(self.theme.surface.content));
+            self.theme.apply_visuals(ctx);
+        }
+        if new.glass != old.glass {
+            crate::glass::set_level(ctx, new.glass.level());
             self.theme.apply_visuals(ctx);
         }
         if new.font_family != old.font_family {
@@ -267,14 +313,30 @@ impl STerm {
         if new.system_titlebar != old.system_titlebar {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(new.system_titlebar));
         }
-        // Screenshot runs (S_TERM_SCREENSHOT) must not touch the user's settings.
-        if self.devshot.is_none() {
-            self.config.save();
-            if new.prompt != old.prompt {
-                self.config.write_prompt_flags();
-            }
+        if self.devshot.is_none() && new.prompt != old.prompt {
+            self.config.write_prompt_flags();
         }
         self.applied = self.config.clone();
+        self.sync_desk();
+    }
+
+    /// Hands the notification settings to the panes' I/O threads, which notify while the window isn't
+    /// drawn. Screenshot runs never notify.
+    fn sync_desk(&self) {
+        self.desk.set_theme(&self.theme);
+        let on = self.config.desktop_notifications && self.devshot.is_none();
+        let sound = self.config.notification_sound.then_some(crate::notify::Sound::Tone(self.config.notification_tone));
+        self.desk.set(on.then(|| crate::status::DeskSend { sound, focus_tx: self.notify_tx.clone(), activator: self.activator.clone() }));
+    }
+
+    /// Takes the settings another window saved (a launcher it added, a theme it picked), about once a
+    /// second, so that this window's next save doesn't put back what it had before.
+    fn follow_config_file(&mut self) {
+        if self.devshot.is_some() || self.config_checked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.config_checked = Instant::now();
+        self.config_file.follow(&mut self.config);
     }
 
     // ---------------------------------------------------------------- panes & tabs
@@ -284,7 +346,7 @@ impl STerm {
         self.next_id += 1;
         let size = GridSize { cols: 80, rows: 24 };
         let (shell, scrollback) = (self.config.shell.clone(), self.config.scrollback);
-        match Pane::spawn(id, self.tx.clone(), self.ctx.clone(), cwd, size, self.cell, &shell, scrollback) {
+        match Pane::spawn(id, self.tx.clone(), self.ctx.clone(), cwd, size, self.cell, &shell, scrollback, self.desk.clone()) {
             Ok(p) => {
                 self.peers.add_pane(id, p.handle());
                 self.panes.insert(id, p);
@@ -313,14 +375,25 @@ impl STerm {
     /// other S-term windows. The AI view lists them followed by the other windows' ones, and the
     /// usage worker looks up each one's conversation from its process group.
     fn track_agents(&mut self) {
+        // An instant as unix seconds, the same each time it's asked (it goes into the peers' file).
+        let unix = |t: Instant| std::time::SystemTime::now().checked_sub(t.elapsed()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
         let mut list = Vec::new();
         for (ti, tab) in self.tabs.iter().enumerate() {
             let mut leaves = Vec::new();
             tab.root.leaves(&mut leaves);
             for id in leaves {
-                let Some(p) = self.panes.get(&id) else { continue };
+                let Some(p) = self.panes.get_mut(&id) else { continue };
                 let (Some(tool), Some(pgid)) = (p.ai_tool(), p.foreground_pgid()) else { continue };
-                list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone() });
+                let since = p.agent_since().and_then(unix);
+                let s = p.status.summary();
+                let (state, wait, unseen) = s.as_ref().map_or((None, None, false), |s| (Some(s.state), s.wait, s.unseen));
+                let msg = s.and_then(|s| s.msg);
+                // What its question offers, read off the screen only while it says it waits.
+                let menu = (state == Some(crate::status::State::Blocked)).then(|| crate::ctl::menu(&crate::pane::lines_from(&p.term.lock(), 0))).flatten();
+                // Its colour: one no agent here or in another window wears yet, when there is one.
+                let others = self.peers.others();
+                let (hue, name) = (Some(self.idents.slot(id, others.iter().filter_map(|a| a.hue))), ident::agent_name(tool, &p.title));
+                list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone(), state, wait, msg, since, unseen, menu, hue, name });
             }
         }
         self.peers.set_mine(&list);
@@ -496,13 +569,44 @@ impl STerm {
     }
 
     fn paste(&mut self, text: &str) {
-        let bytes = if self.focused_mode().contains(TermMode::BRACKETED_PASTE) {
-            let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
-            format!("\x1b[200~{clean}\x1b[201~").into_bytes()
-        } else {
-            text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
-        };
+        let bytes = input::paste_bytes(text, self.focused_mode().contains(TermMode::BRACKETED_PASTE));
         self.send_input(bytes);
+    }
+
+    /// Pastes the primary selection into the focused pane once it arrives (`primary_tick`).
+    fn paste_primary(&mut self) {
+        if let Some(id) = self.tab().map(|t| t.focus) {
+            self.primary.request(id);
+        }
+    }
+
+    /// The primary selection asked for, into the pane it was asked for: through `paste` (and so to every pane
+    /// with broadcast on) while that pane still has the keyboard, else to it alone.
+    fn primary_tick(&mut self) {
+        let Some((id, text)) = self.primary.take() else { return };
+        if self.tab().map(|t| t.focus) == Some(id) {
+            self.paste(&text);
+        } else if let Some(p) = self.panes.get(&id) {
+            let bracketed = p.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+            p.write(input::paste_bytes(&text, bracketed));
+        }
+    }
+
+    /// Focus reporting (mode 1004): the pane with the keyboard, while the window has it, hears CSI I when it gets
+    /// it and CSI O when it loses it, as in xterm. Neovim's FocusGained (autoread), tmux's focus-events and
+    /// programs that only notify while unfocused go by these.
+    fn report_focus(&mut self, ctx: &egui::Context) {
+        let now = if ctx.input(|i| i.focused) { self.tab().map(|t| t.focus) } else { None };
+        if now == self.focus_reported {
+            return;
+        }
+        if let Some(p) = self.focus_reported.and_then(|id| self.panes.get(&id)) {
+            p.focus_changed(false);
+        }
+        if let Some(p) = now.and_then(|id| self.panes.get(&id)) {
+            p.focus_changed(true);
+        }
+        self.focus_reported = now;
     }
 
     fn copy_selection(&self, ctx: &egui::Context) {
@@ -646,6 +750,7 @@ impl STerm {
             Action::PrevPrompt => self.jump_prompt(-1),
             Action::NextPrompt => self.jump_prompt(1),
             Action::CopyLastOutput => self.copy_last_output(ctx),
+            Action::PastePrimary => self.paste_primary(),
             Action::BroadcastAll | Action::BroadcastOff => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.broadcast = action == Action::BroadcastAll;
@@ -653,6 +758,7 @@ impl STerm {
             }
             Action::ToggleSidebar => self.sidebar.toggle(),
             Action::ReopenClosed => self.reopen_last(),
+            Action::NextWaiting => self.next_waiting(),
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
             Action::Find => self.open_search(),
             Action::AskSelection => self.ask_about_selection(),
@@ -704,9 +810,9 @@ impl STerm {
         }
     }
 
-    /// Floating glass notification toasts (bottom-right of the terminal area): stay 5 s (paused on
+    /// Floating glass notification toasts, stacked up from the bottom-right of `area`: stay 5 s (paused on
     /// hover) with smooth slide/fade in and fade out. Click one to jump straight to that pane.
-    fn toasts_ui(&mut self, ctx: &egui::Context) {
+    fn toasts_ui(&mut self, ctx: &egui::Context, area: Rect) {
         if self.toasts.is_empty() {
             return;
         }
@@ -715,7 +821,6 @@ impl STerm {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
         let anim = self.config.animations;
         let theme = self.theme.clone();
-        let area = self.central;
         if !area.is_positive() {
             return;
         }
@@ -748,11 +853,7 @@ impl STerm {
             let rect = Rect::from_min_size(egui::pos2(area.max.x - w - 16.0, y_bottom - h + slide_y), vec2(w, h));
             y_bottom -= h + gap;
 
-            let dot_col = match &t.att {
-                crate::pane::Attention::Bell => theme.accent,
-                a if a.is_error() => crate::theme::c32(theme.palette[1]),
-                crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => crate::theme::c32(theme.palette[2]),
-            };
+            let dot_col = crate::app::chrome::attention_color(&t.att, &theme);
             let pane_id = t.pane;
             let summary = t.summary.clone();
             let body = t.body.clone();
@@ -772,7 +873,7 @@ impl STerm {
                     }
                     let p = ui.painter();
                     let fill = crate::theme::lerp_color(theme.panel, theme.header_focused, if hovered { 0.35 } else { 0.0 }).gamma_multiply(0.95 * alpha);
-                    crate::glass::paint(p, r, 12.0, fill, &theme, crate::glass::Lift::High);
+                    crate::glass::float(p, r, 12.0, fill, &theme);
                     p.rect_stroke(r.shrink(0.5), 12.0, egui::Stroke::new(1.0_f32, crate::theme::lerp_color(theme.border, dot_col, if hovered { 0.65 } else { 0.28 }).gamma_multiply(alpha)));
 
                     // Status dot
@@ -822,8 +923,8 @@ impl STerm {
         }
     }
 
-    /// Small pill showing the zoom level, fading out.
-    fn zoom_hud(&mut self, ctx: &egui::Context) {
+    /// Small pill showing the zoom level, fading out, in the middle of `area`.
+    fn zoom_hud(&mut self, ctx: &egui::Context, area: Rect) {
         let Some((label, at)) = &self.zoom_hud else { return };
         let age = at.elapsed().as_secs_f32();
         if age > 1.3 {
@@ -835,12 +936,25 @@ impl STerm {
         let theme = &self.theme;
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("s-term-zoom-hud")));
         let g = p.layout_no_wrap(label.clone(), FontId::proportional(15.0), theme.text.gamma_multiply(alpha));
-        let c = self.central.center();
+        let c = area.center();
         let r = Rect::from_center_size(c, g.size() + vec2(56.0, 22.0));
         p.rect_filled(r, 12.0, theme.elevated.gamma_multiply(0.96 * alpha));
         p.rect_stroke(r.shrink(0.5), 12.0, egui::Stroke::new(1.0_f32, theme.border.gamma_multiply(alpha)));
         crate::icons::draw(&p, crate::icons::Icon::Search, crate::icons::center_rect(egui::pos2(r.min.x + 22.0, c.y), 16.0), theme.accent.gamma_multiply(alpha));
         p.galley(egui::pos2(r.min.x + 40.0, c.y - g.size().y / 2.0), g, theme.text);
+    }
+
+    /// The layer of the dialog Tab goes round in, while Settings (not while it waits for a shortcut's key)
+    /// or the setup dialog is open.
+    fn dialog_layer(&self) -> Option<egui::LayerId> {
+        let id = if self.setup.is_some() {
+            "s-term-setup"
+        } else if self.settings_open && self.settings.capturing_key.is_none() {
+            "s-term-settings"
+        } else {
+            return None;
+        };
+        Some(egui::LayerId::new(egui::Order::Foreground, egui::Id::new(id)))
     }
 
     fn modal_open(&self) -> bool {
@@ -898,54 +1012,15 @@ impl STerm {
         if image_ctrl_v {
             self.send_input(vec![0x16]);
         }
-        let mut suppress_text = false;
-        for ev in events {
-            match ev {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                    if key == Key::Escape && self.search.open {
-                        self.search.close();
-                        continue;
-                    }
-                    if let Some(a) = input::action_for_with(key, modifiers, &self.config.keybindings) {
-                        self.do_action(a, ctx);
-                        continue;
-                    }
-                    // Ctrl(+Shift)+C/X/V come through as Copy/Cut/Paste events below.
-                    if modifiers.ctrl && matches!(key, Key::C | Key::X | Key::V) {
-                        continue;
-                    }
-                    let app_cursor = self.focused_mode().contains(TermMode::APP_CURSOR);
-                    if let Some((bytes, sup)) = input::key_to_bytes(key, modifiers, app_cursor) {
-                        suppress_text |= sup;
-                        self.send_input(bytes);
-                    }
-                }
-                egui::Event::Text(t) => {
-                    if std::mem::take(&mut suppress_text) {
-                        continue;
-                    }
-                    self.send_input(t.into_bytes());
-                }
-                egui::Event::Copy => {
-                    if mods.shift {
-                        self.copy_selection(ctx);
-                    } else {
-                        self.send_input(vec![0x03]); // Ctrl+C -> SIGINT
-                    }
-                }
-                egui::Event::Cut => {
-                    if !mods.shift {
-                        self.send_input(vec![0x18]);
-                    }
-                }
-                egui::Event::Paste(s) => {
-                    if mods.shift {
-                        self.paste(&s);
-                    } else {
-                        self.send_input(vec![0x16]); // Ctrl+V (e.g. image paste in Claude Code)
-                    }
-                }
-                _ => {}
+        let mode = self.focused_mode();
+        let to = input::KeyTarget { app_cursor: mode.contains(TermMode::APP_CURSOR), alt_screen: mode.contains(TermMode::ALT_SCREEN), search_open: self.search.open };
+        for out in input::keyboard_frame(&events, mods, &self.config.keybindings, to) {
+            match out {
+                input::KeyOut::Action(a) => self.do_action(a, ctx),
+                input::KeyOut::Bytes(b) => self.send_input(b),
+                input::KeyOut::CopySelection => self.copy_selection(ctx),
+                input::KeyOut::Paste(s) => self.paste(&s),
+                input::KeyOut::CloseSearch => self.search.close(),
             }
         }
     }
@@ -959,6 +1034,7 @@ impl STerm {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
             match ev {
                 TermEvent::Title(t) => {
+                    let t = crate::pane::title_from(t);
                     self.fallbacks.want_text(ctx, &t);
                     pane.title = t;
                 }
@@ -1004,25 +1080,34 @@ impl STerm {
         }
         let Some(pane) = self.panes.get_mut(&id) else { return };
         let title = chrome::tab_title(&pane.title).to_string();
+        let pane_status = pane.status.clone();
         if !is_active_pane || !win_focused {
             pane.attention = Some(att.clone());
         }
-        if (!win_focused || !is_active_tab) && self.config.desktop_notifications && self.devshot.is_none() {
-            let cooldown = Duration::from_secs(5);
+        // Told already, by the desktop notification its I/O thread sent while the window was hidden: the mark
+        // on its tab is enough, no second sound or toast once the window shows again.
+        let told = matches!(&att, crate::pane::Attention::Status { seq, .. } if pane_status.notified(*seq));
+        if (!win_focused || !is_active_tab) && self.config.desktop_notifications && self.devshot.is_none() && !told {
+            // A question gets through sooner, but a program can't flood the desktop with them either.
+            let cooldown = Duration::from_secs(if att.waits() { 2 } else { 5 });
             if pane.last_notified.is_none_or(|t| t.elapsed() >= cooldown) {
                 pane.last_notified = Some(Instant::now());
                 let summary = match &att {
                     crate::pane::Attention::Bell => format!("Bell in {title}"),
                     crate::pane::Attention::Done { .. } => att.label(),
                     crate::pane::Attention::Agent(msg) => msg.clone(),
+                    crate::pane::Attention::Status { title, .. } => title.clone(),
                 };
                 let body = match &att {
                     crate::pane::Attention::Bell => "A terminal pane is asking for attention.".into(),
                     crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => title,
+                    // Its own words first (the question it asks), then where it is.
+                    crate::pane::Attention::Status { msg: Some(m), .. } => format!("{m}\n{title}"),
+                    crate::pane::Attention::Status { msg: None, .. } => title,
                 };
                 let sound = self.config.notification_sound.then_some(match &att {
                     crate::pane::Attention::Bell => crate::notify::Sound::Bell,
-                    crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => crate::notify::Sound::Tone(self.config.notification_tone),
+                    _ => crate::notify::Sound::Tone(self.config.notification_tone),
                 });
                 if win_focused {
                     // Inside S-term (background tab): show a 5 s fading glass toast + play the sound.
@@ -1034,8 +1119,9 @@ impl STerm {
                     if self.toasts.len() > 3 {
                         self.toasts.remove(0);
                     }
-                } else {
-                    // Window unfocused/hidden: send a clickable OS desktop notification + sound.
+                } else if !matches!(&att, crate::pane::Attention::Status { seq, .. } if !pane_status.claim_notice(*seq)) {
+                    // Window unfocused/hidden: send a clickable OS desktop notification + sound (unless the
+                    // pane's I/O thread already sent this one while the window wasn't drawn).
                     crate::notify::send(ctx.clone(), id, summary, body, sound, self.notify_tx.clone(), self.activator.clone());
                 }
             }
@@ -1075,6 +1161,20 @@ impl STerm {
                     self.focus_pane(id);
                 }
                 UiAction::FocusPane(Some(window), id) => self.peers.focus(window, id),
+                UiAction::Answer(id, menu, pick) => {
+                    // Off the UI thread: each key waits until the screen shows the one before took. If the answer
+                    // can't be given (the question changed, or was answered in the pane), the pane comes into view.
+                    let (Some(pane), shown) = (self.panes.get(&id), self.notify_tx.clone()) else { continue };
+                    let handle = pane.handle();
+                    let ctx = ctx.clone();
+                    std::thread::Builder::new().name("s-term-answer".into()).spawn(move || {
+                        if let Err(e) = handle.choose(&menu, pick) {
+                            eprintln!("s-term: {e}");
+                            let _ = shown.send(id);
+                            ctx.request_repaint();
+                        }
+                    }).ok();
+                }
             }
         }
     }
@@ -1165,11 +1265,53 @@ impl STerm {
         self.metrics_for = key;
     }
 
+    /// Goes to the pane that most needs the user: a program that waits for an answer (the one that has
+    /// waited longest first), then one that failed, then one that finished or rang, unseen. The pane in
+    /// view is skipped, so pressing again moves on. With none here, another window's waiting agent.
+    fn next_waiting(&mut self) {
+        use crate::status::State;
+        let current = self.tab().map(|t| t.focus);
+        let mut found: Vec<(u8, Instant, PaneId)> = Vec::new();
+        for t in &self.tabs {
+            let mut ids = Vec::new();
+            t.root.leaves(&mut ids);
+            for id in ids {
+                let Some(p) = self.panes.get(&id) else { continue };
+                let s = p.status.summary();
+                let rank = match (s.as_ref().map(|s| s.state), &p.attention) {
+                    (Some(State::Blocked), _) => 0,
+                    (Some(State::Error), _) if s.as_ref().is_some_and(|s| s.unseen) => 1,
+                    (_, Some(a)) if a.is_error() => 1,
+                    (Some(State::Done), _) if s.as_ref().is_some_and(|s| s.unseen) => 2,
+                    (_, Some(_)) => 2,
+                    _ => continue,
+                };
+                found.push((rank, s.map_or_else(Instant::now, |s| s.at), id));
+            }
+        }
+        found.sort_by_key(|(rank, at, _)| (*rank, *at));
+        let order: Vec<PaneId> = found.iter().map(|&(.., id)| id).collect();
+        if let Some(id) = next_in_turn(&order, current) {
+            self.focus_pane(id);
+            return;
+        }
+        let other = self.sidebar.agents.iter().find(|a| a.window.is_some() && a.state == Some(State::Blocked));
+        if let Some((pid, pane)) = other.and_then(|a| Some((a.window?, a.pane))) {
+            self.peers.focus(pid, pane);
+            return;
+        }
+        let label = if found.is_empty() { "Nothing waits for you" } else { "Nothing else waits for you" };
+        self.zoom_hud = Some((label.into(), Instant::now()));
+    }
+
     fn update_title(&mut self, ctx: &egui::Context) {
+        // How many programs wait for an answer, first, so it shows in the window list and the dock.
+        let waiting = self.panes.values().filter(|p| p.agent_state() == Some(crate::status::State::Blocked)).count();
         let title = match self.focused() {
             Some(p) => format!("{} — S-term", p.title),
             None => "S-term".into(),
         };
+        let title = if waiting > 0 { format!("({waiting} waiting) {title}") } else { title };
         if title != self.window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -1177,10 +1319,86 @@ impl STerm {
     }
 }
 
+/// The pane `Ctrl+Shift+J` goes to among those that need the user (`order`, most urgent and longest waiting
+/// first): the one after the current pane, so that pressing it again reaches each in turn, or the first when
+/// the current pane isn't one of them. None when the current pane is the only one.
+fn next_in_turn(order: &[PaneId], current: Option<PaneId>) -> Option<PaneId> {
+    let next = match order.iter().position(|&id| Some(id) == current) {
+        Some(i) => order[(i + 1) % order.len()],
+        None => *order.first()?,
+    };
+    (Some(next) != current).then_some(next)
+}
+
+/// Tab, Space and Enter belong to the shell, so outside a dialog only a text field may hold egui's focus.
+/// egui gives it to the first focusable widget on Tab, and a widget with a context menu is one even with
+/// `CLICK`'s senses (`context_menu` adds egui's focusable click): s-style would ring it and scroll to it.
+/// Called after every widget, before s-style's ring. A text field is told by its saved state, which it has
+/// from the frame it is first drawn (so focus asked for after drawing it counts too).
+/// Tab and Shift+Tab in an open dialog go round the dialog's own controls (`layer`, as drawn in the last
+/// frame; not the area itself, which egui makes clickable to bring it to the front, nor a scroll area's
+/// drag surface or, if the dialog gave it to `dialog_scroll`, its bars, which egui 0.29 makes focusable). Left to egui 0.29,
+/// which has no modal layers, Tab goes to the first control of the frame, which is in the window behind.
+fn tab_in_dialog(ctx: &egui::Context, layer: egui::LayerId, raw: &mut egui::RawInput) {
+    let tab = |e: &egui::Event| match e {
+        egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } => Some(modifiers.shift),
+        _ => None,
+    };
+    // Each press is a step: key repeat while frames are slow can put two in one frame.
+    let steps: Vec<bool> = raw.events.iter().filter_map(tab).collect();
+    if steps.is_empty() {
+        return;
+    }
+    let bars = ctx.data(|d| d.get_temp::<egui::Id>(layer.id.with("scroll"))).map(|s| [s.with(0usize), s.with(1usize)]);
+    let stop = |w: &egui::WidgetRect| w.sense.focusable && !(w.sense.drag && !w.sense.click) && w.enabled && w.id != layer.id.with("move") && !bars.is_some_and(|b| b.contains(&w.id));
+    let stops: Vec<egui::Id> = ctx.viewport(|v| v.prev_pass.widgets.get_layer(layer).filter(|w| stop(w)).map(|w| w.id).collect());
+    if stops.is_empty() {
+        return;
+    }
+    raw.events.retain(|e| tab(e).is_none());
+    let n = stops.len();
+    let mut at = ctx.memory(|m| m.focused()).and_then(|f| stops.iter().position(|&s| s == f));
+    for back in steps {
+        at = Some(match (at, back) {
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+            (None, false) => 0,
+            (None, true) => n - 1,
+        });
+    }
+    if let Some(i) = at {
+        ctx.memory_mut(|m| m.request_focus(stops[i]));
+    }
+}
+
+/// Says which scroll area holds a dialog's content (`ScrollAreaOutput::id`), so Tab skips its bars.
+pub(super) fn dialog_scroll(ui: &egui::Ui, scroll: egui::Id) {
+    ui.ctx().data_mut(|d| d.insert_temp(ui.layer_id().id.with("scroll"), scroll));
+}
+
+fn drop_stray_focus(ctx: &egui::Context) {
+    let Some(id) = ctx.memory(|m| m.focused()) else { return };
+    if egui::TextEdit::load_state(ctx, id).is_none() {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
 impl eframe::App for STerm {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(d) = &mut self.devshot {
+            d.feed(raw);
+        }
+        if let Some(layer) = self.dialog_layer() {
+            tab_in_dialog(ctx, layer, raw);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.font_fallbacks(ctx);
+        self.follow_config_file();
         self.apply_config(ctx);
+        // s-style's springs (the rail's pick and hover) and egui's own animations follow the animations setting.
+        s_style::motion::set_reduced_motion(ctx, !self.config.animations);
         self.ensure_metrics(ctx);
         self.process_term_events(ctx);
         self.peer_requests(ctx);
@@ -1194,9 +1412,10 @@ impl eframe::App for STerm {
             self.last_follow = Instant::now();
             let cwd = self.focused_cwd();
             self.sidebar.follow(cwd);
-            self.sidebar.usage.set_agy_quota(self.config.show_antigravity);
+            // Not in screenshot mode: `agy -p /usage` without a login (an empty HOME) opens a browser to sign in.
+            self.sidebar.usage.set_agy_quota(self.config.show_antigravity && self.devshot.is_none());
             // Screenshots with `agents` show sample ones instead.
-            if !self.devshot.as_ref().is_some_and(|d| d.has("agents")) {
+            if !self.devshot.as_ref().is_some_and(|d| d.agents().is_some()) {
                 self.track_agents();
             }
             self.poll_pane_activity(ctx);
@@ -1205,55 +1424,21 @@ impl eframe::App for STerm {
             if let Some(id) = self.tab().map(|t| t.focus) {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.attention = None;
+                    p.status.mark_seen();
                 }
             }
         }
         self.search_tick();
 
-        self.frame_resize(ctx);
-        let scene = ctx.layer_painter(egui::LayerId::background());
-        crate::glass::backdrop(ctx, &scene, ctx.screen_rect(), self.window_rounding(ctx), &self.theme);
-        self.title_bar(ctx);
-        if self.tabs.is_empty() {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if !self.regions(ctx) {
             return;
         }
-        if self.config.status_bar {
-            self.status_bar(ctx);
-        }
-        self.rail(ctx);
-        self.sidebar.focused_pane = self.tab().map(|t| t.focus);
-        let actions = self.sidebar.show(ctx, &self.theme, &mut self.config, &self.launch_status, &self.hist.store);
-        self.run_sidebar_actions(ctx, actions);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none())
-            .show(ctx, |ui| self.panes_ui(ui));
-
-        self.search_bar_ui(ctx);
-        let actions = self.sidebar.show_viewer(ctx, &self.theme, self.central);
-        self.run_sidebar_actions(ctx, actions);
-        self.os_file_drops(ctx);
-        self.launch_tick(ctx);
-        self.history_tick(ctx);
-        self.restore_offer(ctx);
-        if self.settings_open {
-            self.settings_page(ctx);
-        }
-        self.ask_tick(ctx);
-        self.ask_keep_size(ctx);
-        if self.palette.open {
-            self.palette_ui(ctx);
-        } else {
-            self.palette.ask_shown = false;
-            self.palette.ask_windowed = false;
-        }
-        if self.setup.is_some() {
-            self.setup_ui(ctx);
-        }
-        self.toasts_ui(ctx);
-        self.zoom_hud(ctx);
-        self.window_border(ctx);
         self.update_title(ctx);
+        self.primary_tick();
+        self.report_focus(ctx);
+        if !self.modal_open() {
+            drop_stray_focus(ctx);
+        }
         self.devshot(ctx);
     }
 
@@ -1324,5 +1509,130 @@ mod tests {
         assert_eq!(resolve_self_exe(Some(gone), Some(OsString::from("./s-term"))), PathBuf::from("/proc/self/exe"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tab in the shell must not move egui's focus: `context_menu` gives its widget egui's focusable
+    /// click sense, so Tab focused the tab chip (s-style then ringed it); a text field keeps its focus,
+    /// also one asked for after it was drawn.
+    #[test]
+    fn tab_in_the_shell_leaves_widgets_alone_and_text_fields_keep_focus() {
+        use egui::{Event, Id, Key, RawInput};
+        let ctx = egui::Context::default();
+        let (chip, field) = (Id::new("chip"), Id::new("field"));
+        let mut text = String::new();
+        let mut frame = |keys: &[Key], focus_field_after: bool| {
+            let events = keys.iter().map(|&key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }).collect();
+            let _ = ctx.run(RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.interact(egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 30.0)), chip, super::CLICK_DRAG);
+                    r.context_menu(|ui| {
+                        ui.label("Close");
+                    });
+                    let f = ui.add(egui::TextEdit::singleline(&mut text).id(field));
+                    if focus_field_after {
+                        f.request_focus();
+                    }
+                });
+                super::drop_stray_focus(ctx);
+            });
+            ctx.memory(|m| m.focused())
+        };
+        frame(&[], false);
+        assert_eq!(frame(&[Key::Tab], false), None, "Tab gave a widget egui's focus");
+        assert_eq!(frame(&[], false), None);
+        assert_eq!(frame(&[], true), Some(field), "a text field asked for focus after it was drawn lost it");
+        assert_eq!(frame(&[], false), Some(field));
+        // Tab from the field moves focus on; it doesn't stay on a widget.
+        assert_eq!(frame(&[Key::Tab], false), None);
+        assert_eq!(frame(&[], false), None);
+    }
+
+    /// In a dialog (Settings, setup), Tab goes round the dialog's controls, Shift+Tab back, and nothing
+    /// behind it is reached. Before, Tab went to the tab chip behind the dialog (a context menu makes it
+    /// a Tab stop), which lost the focus a frame later: no control in Settings could be reached.
+    #[test]
+    fn tab_goes_round_the_open_dialog_and_never_behind_it() {
+        use egui::{Event, Id, Key, Modifiers, RawInput, Sense};
+        let ctx = egui::Context::default();
+        let layer = egui::LayerId::new(egui::Order::Foreground, Id::new("dialog"));
+        let (chip, a, b, c) = (Id::new("chip"), Id::new("a"), Id::new("b"), Id::new("c"));
+        let frame = |key: Option<(Key, Modifiers)>| {
+            let events = key.into_iter().map(|(key, modifiers)| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }).collect();
+            let mut raw = RawInput { events, ..Default::default() };
+            super::tab_in_dialog(&ctx, layer, &mut raw);
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.interact(egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 30.0)), chip, super::CLICK_DRAG).context_menu(|ui| {
+                        ui.label("Close");
+                    });
+                });
+                egui::Area::new(Id::new("dialog")).order(egui::Order::Foreground).fixed_pos(egui::pos2(200.0, 100.0)).show(ctx, |ui| {
+                    let scroll = egui::ScrollArea::vertical().max_height(50.0).show(ui, |ui| {
+                        // b takes keys only, as s-style's segmented choice does.
+                        for (id, sense) in [(a, Sense::click()), (b, Sense::focusable_noninteractive()), (c, Sense::click_and_drag())] {
+                            let r = ui.allocate_space(egui::vec2(40.0, 20.0)).1;
+                            ui.interact(r, id, sense);
+                        }
+                    });
+                    super::dialog_scroll(ui, scroll.id);
+                });
+            });
+            ctx.memory(|m| m.focused())
+        };
+        let tab = Some((Key::Tab, Modifiers::NONE));
+        // An area's first frame is egui's sizing pass, with its controls disabled.
+        frame(None);
+        frame(None);
+        assert_eq!(frame(tab), Some(a), "Tab didn't go into the dialog");
+        assert_eq!(frame(None), Some(a), "the dialog's control lost its focus");
+        assert_eq!(frame(tab), Some(b));
+        assert_eq!(frame(tab), Some(c));
+        assert_eq!(frame(tab), Some(a), "Tab didn't go round to the first control");
+        assert_eq!(frame(Some((Key::Tab, Modifiers::SHIFT))), Some(c), "Shift+Tab didn't go back");
+        assert_eq!(frame(None), Some(c));
+    }
+
+    /// Two Tabs in one frame (key repeat while a pane floods behind the dialog and frames take 40-80 ms)
+    /// are two steps: `tab_in_dialog` took the first Tab's direction and dropped every Tab, so one was lost.
+    #[test]
+    fn two_tabs_in_one_frame_move_two_stops() {
+        use egui::{Event, Id, Key, Modifiers, RawInput, Sense};
+        let ctx = egui::Context::default();
+        let layer = egui::LayerId::new(egui::Order::Foreground, Id::new("dialog"));
+        let ids = [Id::new("a"), Id::new("b"), Id::new("c")];
+        let frame = |tabs: usize| {
+            let events = (0..tabs).map(|_| Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE }).collect();
+            let mut raw = RawInput { events, ..Default::default() };
+            super::tab_in_dialog(&ctx, layer, &mut raw);
+            let _ = ctx.run(raw, |ctx| {
+                egui::Area::new(Id::new("dialog")).order(egui::Order::Foreground).fixed_pos(egui::pos2(200.0, 100.0)).show(ctx, |ui| {
+                    for id in ids {
+                        let r = ui.allocate_space(egui::vec2(40.0, 20.0)).1;
+                        ui.interact(r, id, Sense::click());
+                    }
+                });
+            });
+            ctx.memory(|m| m.focused())
+        };
+        frame(0);
+        frame(0);
+        assert_eq!(frame(1), Some(ids[0]));
+        assert_eq!(frame(2), Some(ids[2]), "the second Tab of the frame was lost");
+    }
+
+    #[test]
+    fn ctrl_shift_j_reaches_every_waiting_pane_in_turn() {
+        use super::next_in_turn;
+        let order = [11, 22, 33];
+        // From a pane that doesn't wait: the most urgent first.
+        assert_eq!(next_in_turn(&order, Some(99)), Some(11));
+        assert_eq!(next_in_turn(&order, None), Some(11));
+        // Then each in turn, and round again.
+        assert_eq!(next_in_turn(&order, Some(11)), Some(22));
+        assert_eq!(next_in_turn(&order, Some(22)), Some(33), "the third waiting pane was never reached");
+        assert_eq!(next_in_turn(&order, Some(33)), Some(11));
+        // Only the pane you are in: nowhere to go.
+        assert_eq!(next_in_turn(&[11], Some(11)), None);
+        assert_eq!(next_in_turn(&[], Some(11)), None);
     }
 }

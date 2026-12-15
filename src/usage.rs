@@ -37,6 +37,9 @@ pub struct Rec {
     pub cache_write: u64,
     /// What the request would cost on the model's API (None if its price isn't known).
     pub cost: Option<Cost>,
+    /// How many requests this stands for: 1, or more for an old transcript's requests added up
+    /// (`ClaudeFile::fold`).
+    pub n: u32,
 }
 
 impl Rec {
@@ -89,6 +92,8 @@ pub struct Live {
     pub totals: Vec<ModelTotal>,
     /// The live session belongs to the focused pane's folder.
     pub here: bool,
+    /// The files it edited or wrote (its subagents' too), the latest first.
+    pub changed: Vec<String>,
 }
 
 /// An AI CLI in a pane of any S-term window, as the UI reports it: the tool (`claude`, `codex` or
@@ -278,7 +283,7 @@ fn parse_ts(s: &str) -> Option<i64> {
     Some(days * 86400 + n(11, 13)? * 3600 + n(14, 16)? * 60 + n(17, 19)?)
 }
 
-fn local_offset(now: i64) -> i64 {
+pub fn local_offset(now: i64) -> i64 {
     // SAFETY: localtime_r only writes into the provided struct.
     unsafe {
         let t = now as libc::time_t;
@@ -320,7 +325,8 @@ pub fn weekday(day: i64) -> u32 {
 
 fn daily_from<'a>(recs: impl Iterator<Item = &'a Rec>) -> Daily {
     let mut d = Daily::new();
-    for r in recs {
+    // Requests added up over several days (`ClaudeFile::fold`) belong to no one day; the ledger has those days.
+    for r in recs.filter(|r| r.n == 1) {
         let e = d.entry(day_of(r.ts)).or_default().entry(r.model.to_string()).or_default();
         e.output += r.output;
         e.total += r.input + r.cache_write + r.cache_read + r.output;
@@ -328,10 +334,15 @@ fn daily_from<'a>(recs: impl Iterator<Item = &'a Rec>) -> Daily {
     d
 }
 
-/// Daily totals persisted in `~/.local/share/s-term/usage-daily.json`.
+/// Daily totals persisted in `~/.local/share/s-term/usage-daily.json`. They outlive the transcripts
+/// (Claude Code deletes those after 30 days), so the file is the only copy of older days: it is never
+/// written over unread. Every window keeps one and writes it; each write starts from the file as it is.
 struct Ledger {
     days: Daily,
     shared: Arc<Daily>,
+    path: PathBuf,
+    /// The file exists but couldn't be read: this window shows its days but never writes.
+    unreadable: bool,
 }
 
 impl Ledger {
@@ -340,8 +351,51 @@ impl Ledger {
     }
 
     fn load() -> Self {
-        let days: Daily = std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { shared: Arc::new(days.clone()), days }
+        Self::load_from(Self::path())
+    }
+
+    fn load_from(path: PathBuf) -> Self {
+        let (days, _, unreadable, _) = Self::read(&path);
+        Self { shared: Arc::new(days.clone()), days, path, unreadable }
+    }
+
+    /// The file's days, the entries this version can't read (kept as they are, to write back), whether the
+    /// file exists but couldn't be read, and the file as it was (for the fields a newer version adds to a day).
+    /// A file that isn't JSON is moved aside as `.bad-<time>`.
+    #[allow(clippy::type_complexity)]
+    fn read(path: &Path) -> (Daily, serde_json::Map<String, serde_json::Value>, bool, serde_json::Map<String, serde_json::Value>) {
+        let mut days = Daily::new();
+        let mut foreign = serde_json::Map::new();
+        let mut raw = serde_json::Map::new();
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return (days, foreign, true, raw),
+            Ok(_) => match crate::config::read_json(path) {
+                Some(serde_json::Value::Object(map)) => {
+                    raw = map.clone();
+                    for (key, v) in map {
+                        let models = key.parse::<i64>().ok().zip(v.as_object());
+                        let Some((day, models)) = models else {
+                            foreign.insert(key, v);
+                            continue;
+                        };
+                        let mut odd = serde_json::Map::new();
+                        for (m, st) in models {
+                            match serde_json::from_value::<DayStat>(st.clone()) {
+                                Ok(st) => _ = days.entry(day).or_default().insert(m.clone(), st),
+                                Err(_) => _ = odd.insert(m.clone(), st.clone()),
+                            }
+                        }
+                        if !odd.is_empty() {
+                            foreign.insert(key, serde_json::Value::Object(odd));
+                        }
+                    }
+                }
+                Some(_) => return (days, foreign, true, raw), // JSON, but not a ledger: leave it alone
+                None => {}                                    // not JSON: moved aside by read_json
+            },
+        }
+        (days, foreign, false, raw)
     }
 
     /// Takes the larger of the stored and freshly computed value for each day/model.
@@ -358,17 +412,58 @@ impl Ledger {
             }
         }
         if dirty {
+            self.save();
             self.shared = Arc::new(self.days.clone());
-            let p = Self::path();
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
+        }
+    }
+
+    /// Writes this window's days over the file as it is now: what other windows wrote since is kept (the
+    /// larger value of each day and model wins, as in `merge`), and so are entries this version can't read.
+    fn save(&mut self) {
+        if self.unreadable {
+            return;
+        }
+        let (theirs, foreign, unreadable, raw) = Self::read(&self.path);
+        if unreadable {
+            self.unreadable = true;
+            return;
+        }
+        for (day, models) in theirs {
+            let slot = self.days.entry(day).or_default();
+            for (m, st) in models {
+                let e = slot.entry(m).or_default();
+                *e = DayStat { output: st.output.max(e.output), total: st.total.max(e.total) };
             }
-            if let Ok(json) = serde_json::to_vec(&self.days) {
-                let tmp = p.with_extension("json.tmp");
-                if std::fs::write(&tmp, json).is_ok() {
-                    let _ = std::fs::rename(tmp, p);
+        }
+        let mut out = foreign;
+        for (day, models) in &self.days {
+            let mut m = serde_json::to_value(models).unwrap_or_default();
+            // What a newer S-term keeps for a day and model beside these two numbers stays as it wrote it.
+            if let (Some(file), Some(m)) = (raw.get(&day.to_string()).and_then(|v| v.as_object()), m.as_object_mut()) {
+                for (model, theirs) in file {
+                    if let (Some(Value::Object(ours)), Some(theirs)) = (m.get_mut(model), theirs.as_object()) {
+                        for (k, v) in theirs {
+                            ours.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
                 }
             }
+            // A model this version couldn't read, on a day it could: written back beside the others.
+            if let (Some(odd), Some(m)) = (out.get(&day.to_string()).and_then(|v| v.as_object()).cloned(), m.as_object_mut()) {
+                for (k, v) in odd {
+                    m.entry(k).or_insert(v);
+                }
+            }
+            out.insert(day.to_string(), m);
+        }
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let Ok(json) = serde_json::to_vec(&out) else { return };
+        let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
+        // A write cut short (a full disk) leaves no half file behind either.
+        if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -381,13 +476,13 @@ fn aggregate<'a>(recs: impl Iterator<Item = &'a Rec>) -> Vec<ModelTotal> {
         t.output += r.output;
         t.cache_read += r.cache_read;
         t.cache_write += r.cache_write;
-        t.requests += 1;
+        t.requests += r.n;
         if let Some(c) = r.cost {
             *t.cost.get_or_insert_with(Cost::default) += c;
         }
     }
     let mut v: Vec<_> = map.into_values().collect();
-    v.sort_by(|a, b| b.total().cmp(&a.total()));
+    v.sort_by_key(|t| std::cmp::Reverse(t.total()));
     v
 }
 
@@ -423,13 +518,161 @@ struct ClaudeFile {
     offset: u64,
     ids: HashMap<String, usize>,
     recs: Vec<Rec>,
+    /// The files its Edit, Write, MultiEdit and NotebookEdit calls named, with the time of the last, the
+    /// latest last (at most `MAX_CHANGED`).
+    changed: Vec<(String, i64)>,
+}
+
+const MAX_CHANGED: usize = 64;
+
+impl ClaudeFile {
+    /// Adds up the requests older than `cutoff`, per model, into one record each, so that the cache and the
+    /// memory hold a week of records rather than a year's (a conversation's cost still counts them all). The
+    /// newest record stays as it is: it is the conversation's model and context.
+    fn fold(&mut self, cutoff: i64) {
+        let Some(newest) = self.recs.iter().map(|r| r.ts).max() else { return };
+        let old = |r: &Rec| r.ts < cutoff && r.ts < newest;
+        if !self.recs.iter().any(old) {
+            return;
+        }
+        let (mut folded, mut keep): (Vec<Rec>, Vec<Rec>) = (Vec::new(), Vec::new());
+        let mut moved = vec![None; self.recs.len()];
+        for (i, r) in std::mem::take(&mut self.recs).into_iter().enumerate() {
+            if !old(&r) {
+                moved[i] = Some(keep.len());
+                keep.push(r);
+                continue;
+            }
+            match folded.iter_mut().find(|f| f.model == r.model) {
+                Some(f) => {
+                    (f.ts, f.n) = (f.ts.max(r.ts), f.n + r.n);
+                    (f.input, f.output, f.cache_read, f.cache_write) = (f.input + r.input, f.output + r.output, f.cache_read + r.cache_read, f.cache_write + r.cache_write);
+                    f.cost = match (f.cost, r.cost) {
+                        (Some(mut a), Some(b)) => {
+                            a += b;
+                            Some(a)
+                        }
+                        (a, b) => a.or(b),
+                    };
+                }
+                None => folded.push(r),
+            }
+        }
+        let n = folded.len();
+        self.ids = std::mem::take(&mut self.ids).into_iter().filter_map(|(k, i)| moved.get(i).copied().flatten().map(|j| (k, n + j))).collect();
+        folded.extend(keep);
+        self.recs = folded;
+    }
+}
+
+/// Records older than this (from the start of that day) are added up when the cache is written.
+const FOLD_SECS: i64 = 8 * 86400;
+const INDEX_VERSION: u32 = 2;
+
+/// `~/.cache/s-term/usage-claude.json`: how far each transcript was read and what it held, so that a new window
+/// reads only what was written since (Claude Code's transcripts run to gigabytes: reading them all again took
+/// 20 s and 16 s of CPU at every start). A cache: deleting it costs one full read.
+fn index_path() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".cache")).join("s-term/usage-claude.json")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IndexFile {
+    v: u32,
+    files: HashMap<String, IndexEntry>,
+}
+
+/// One transcript in the cache: which file it was (device and inode), how far it was read, a hash of the bytes
+/// just before that (a file written over in place is read again from the start), its records, and the message
+/// keys of the last ones (a message's next content block, written later, replaces its record).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IndexEntry {
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    tail: u64,
+    recs: Vec<IndexRec>,
+    keys: Vec<(String, usize)>,
+    changed: Vec<(String, i64)>,
+}
+
+/// A record: time, model, input, output, cache read, cache write, cost (input, cache write, cache read, output),
+/// and how many requests it stands for.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IndexRec(i64, String, u64, u64, u64, u64, Option<[f64; 4]>, u32);
+
+impl IndexRec {
+    fn of(r: &Rec) -> Self {
+        IndexRec(r.ts, r.model.to_string(), r.input, r.output, r.cache_read, r.cache_write, r.cost.map(|c| [c.input, c.cache_write, c.cache_read, c.output]), r.n)
+    }
+
+    fn rec(self, models: &mut HashMap<String, Arc<str>>) -> Rec {
+        let IndexRec(ts, model, input, output, cache_read, cache_write, cost, n) = self;
+        let model = models.entry(model.clone()).or_insert_with(|| Arc::from(model.as_str())).clone();
+        let cost = cost.map(|[input, cache_write, cache_read, output]| Cost { input, cache_write, cache_read, output });
+        Rec { ts, model, input, output, cache_read, cache_write, cost, n }
+    }
+}
+
+/// Writes a cache file whole or not at all (a temp file per process, then rename).
+fn write_cache(path: &Path, json: &[u8]) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// FNV-1a of the (up to) 64 bytes before `offset`.
+fn tail_hash(path: &Path, offset: u64) -> Option<u64> {
+    let start = offset.saturating_sub(64);
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0; (offset - start) as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)))
+}
+
+impl IndexEntry {
+    fn of(path: &Path, f: &ClaudeFile) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        let recs = f.recs.iter().map(IndexRec::of).collect();
+        let from = f.recs.len().saturating_sub(64);
+        let keys = f.ids.iter().filter(|(_, &i)| i >= from).map(|(k, &i)| (k.clone(), i)).collect();
+        Some(IndexEntry { dev: m.dev(), ino: m.ino(), offset: f.offset, tail: tail_hash(path, f.offset)?, recs, keys, changed: f.changed.clone() })
+    }
+
+    /// The file as the cache has it, if it is still the same file, grown or not.
+    fn restore(self, path: &Path, models: &mut HashMap<String, Arc<str>>) -> Option<ClaudeFile> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        if (m.dev(), m.ino()) != (self.dev, self.ino) || m.len() < self.offset || tail_hash(path, self.offset)? != self.tail {
+            return None;
+        }
+        let recs: Vec<Rec> = self.recs.into_iter().map(|r| r.rec(models)).collect();
+        let ids = self.keys.into_iter().filter(|(_, i)| *i < recs.len()).collect();
+        Some(ClaudeFile { offset: self.offset, ids, recs, changed: self.changed })
+    }
 }
 
 #[derive(Default)]
 struct ClaudeScanner {
     files: HashMap<PathBuf, ClaudeFile>,
     models: HashMap<String, Arc<str>>,
+    /// The cache (None: none), what it held for the files not seen yet, whether more was read since it was
+    /// written, and when that was.
+    index: Option<PathBuf>,
+    cached: HashMap<PathBuf, IndexEntry>,
+    dirty: bool,
+    saved: Option<Instant>,
+    /// How much of a file is read at once (0: 256 MiB): the memory a scan takes. A scan still reads each file to
+    /// its end, so that `s-term usage` and a window's first numbers count all of a long conversation.
+    chunk: u64,
 }
+
 
 fn find_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -449,13 +692,47 @@ impl ClaudeScanner {
         std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude")).join("projects")
     }
 
+    /// A scanner that starts from the cache at `index` (a damaged or older one counts as empty), if `trust`: the
+    /// cache adds up old requests that only the ledger has by day, so with no ledger it reads them all again.
+    fn with_index(index: PathBuf, trust: bool) -> Self {
+        let cached = std::fs::read(&index).ok().filter(|_| trust).and_then(|b| serde_json::from_slice::<IndexFile>(&b).ok()).filter(|f| f.v == INDEX_VERSION);
+        let cached = cached.map(|f| f.files.into_iter().map(|(k, v)| (PathBuf::from(k), v)).collect()).unwrap_or_default();
+        ClaudeScanner { index: Some(index), cached, ..Default::default() }
+    }
+
+    /// Writes what was read to the cache, after adding up the records older than `FOLD_SECS`: at most once a
+    /// minute unless `now_or_never`, and only when something new was read. Call it after the ledger has taken
+    /// this round's days (adding up leaves them out of `daily_from`).
+    fn save_index(&mut self, now: i64, now_or_never: bool) {
+        let Some(path) = self.index.clone() else { return };
+        if !self.dirty || (!now_or_never && self.saved.is_some_and(|t| t.elapsed() < Duration::from_secs(60))) {
+            return;
+        }
+        let from = now - FOLD_SECS;
+        let cutoff = from - (from + local_offset(from)).rem_euclid(86400);
+        let mut files = HashMap::new();
+        for (p, f) in &mut self.files {
+            f.fold(cutoff);
+            if let (Some(k), Some(e)) = (p.to_str(), IndexEntry::of(p, f)) {
+                files.insert(k.to_string(), e);
+            }
+        }
+        (self.saved, self.dirty) = (Some(Instant::now()), false);
+        let Ok(json) = serde_json::to_vec(&IndexFile { v: INDEX_VERSION, files }) else { return };
+        write_cache(&path, &json);
+    }
+
     fn scan(&mut self, now: i64) -> bool {
-        let root = Self::root();
+        self.scan_in(&Self::root(), now)
+    }
+
+    fn scan_in(&mut self, root: &Path, now: i64) -> bool {
         if !root.is_dir() {
             return false;
         }
+
         let mut found = Vec::new();
-        find_jsonl(&root, 3, &mut found);
+        find_jsonl(root, 3, &mut found);
         let mut seen = HashSet::new();
         for p in found {
             if mtime_secs(&p).is_some_and(|t| t >= now - KEEP_SECS) {
@@ -463,16 +740,25 @@ impl ClaudeScanner {
                 seen.insert(p);
             }
         }
+        let before = self.files.len();
         self.files.retain(|p, _| seen.contains(p));
+        self.dirty |= self.files.len() != before;
+        self.cached.clear();
         true
     }
 
     fn update(&mut self, path: &Path) {
-        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let f = self.files.entry(path.to_path_buf()).or_insert_with(|| ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new() });
-        if len < f.offset {
-            *f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new() };
+        if !self.files.contains_key(path) {
+            if let Some(f) = self.cached.remove(path).and_then(|e| e.restore(path, &mut self.models)) {
+                self.files.insert(path.to_path_buf(), f);
+            }
         }
+        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let f = self.files.entry(path.to_path_buf()).or_insert_with(|| ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new() });
+        if len < f.offset {
+            *f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new() };
+        }
+        self.dirty |= len != f.offset;
         if len == f.offset {
             return;
         }
@@ -480,16 +766,23 @@ impl ClaudeScanner {
         if file.seek(SeekFrom::Start(f.offset)).is_err() {
             return;
         }
+        let chunk = if self.chunk == 0 { 256 << 20 } else { self.chunk };
         let mut buf = Vec::new();
-        if file.take(256 * 1024 * 1024).read_to_end(&mut buf).is_err() {
-            return;
+        loop {
+            buf.clear();
+            if (&mut file).take(chunk).read_to_end(&mut buf).is_err() {
+                return;
+            }
+            // Only consume complete lines; a half-written last line is read next time.
+            let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return };
+            for line in buf[..end].split(|&b| b == b'\n') {
+                Self::line(&mut self.models, f, line);
+            }
+            f.offset += end as u64 + 1;
+            if (buf.len() as u64) < chunk || file.seek(SeekFrom::Start(f.offset)).is_err() {
+                return;
+            }
         }
-        // Only consume complete lines; a half-written last line is read next time.
-        let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return };
-        for line in buf[..end].split(|&b| b == b'\n') {
-            Self::line(&mut self.models, f, line);
-        }
-        f.offset += end as u64 + 1;
     }
 
     fn line(models: &mut HashMap<String, Arc<str>>, f: &mut ClaudeFile, line: &[u8]) {
@@ -513,12 +806,25 @@ impl ClaudeScanner {
             cache_read: g("cache_read_input_tokens"),
             cache_write: g("cache_creation_input_tokens"),
             cost: None,
+            n: 1,
         };
         // Claude Code writes its prompt cache for an hour, which costs more than 5 minutes; fast mode and
         // US-only inference cost more too.
         let mult = if u["speed"] == "fast" { pricing::FAST } else { 1.0 } * if u["inference_geo"] == "us" { pricing::US_ONLY } else { 1.0 };
         let rec = rec.priced(u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0), mult);
         // A message is logged once per content block with the same usage: keep one (the latest).
+        // The files it changes (a message's blocks come on lines of their own; the same file again moves last).
+        for c in msg["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use") {
+            let name = c["name"].as_str().unwrap_or("");
+            let path = &c["input"][if name == "NotebookEdit" { "notebook_path" } else { "file_path" }];
+            if let (true, Some(path)) = (["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(&name), path.as_str()) {
+                f.changed.retain(|(p, _)| p != path);
+                f.changed.push((path.to_string(), rec.ts));
+                if f.changed.len() > MAX_CHANGED {
+                    f.changed.remove(0);
+                }
+            }
+        }
         let key = format!("{}:{}", msg["id"].as_str().unwrap_or(""), v["requestId"].as_str().unwrap_or(""));
         match f.ids.get(&key) {
             Some(&i) => f.recs[i] = rec,
@@ -580,17 +886,27 @@ impl ClaudeScanner {
             context_size: cw.and_then(|c| c["context_window_size"].as_u64()),
             context_pct: cw.filter(|_| current).and_then(|c| c["used_percentage"].as_f64()).map(|x| x as f32),
             last_ts: latest.ts,
-            requests: f.recs.len() as u32,
+            requests: f.recs.iter().map(|r| r.n).sum(),
             totals: aggregate(f.recs.iter()),
             here,
+            changed: f.changed.iter().rev().map(|(p, _)| p.clone()).collect(),
         })
     }
 
     /// Session `id` (a transcript's file name), with its status line of any age: an idle session's
     /// last one still has its window size.
     fn session(&self, id: &str, status: &HashMap<String, (i64, Value)>) -> Option<Live> {
-        let (_, f) = self.files.iter().find(|(p, _)| p.file_stem().is_some_and(|s| s == id) && !p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "subagents"))?;
-        Self::live(f, status.get(id), String::new(), false)
+        let (path, f) = self.files.iter().find(|(p, _)| p.file_stem().is_some_and(|s| s == id) && !p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "subagents"))?;
+        let mut live = Self::live(f, status.get(id), String::new(), false)?;
+        // What its subagents (`<id>/subagents/*.jsonl` beside it) changed counts as its own.
+        let subs = path.with_extension("").join("subagents");
+        let mut changed: Vec<&(String, i64)> = self.files.iter().filter(|(p, _)| p.parent() == Some(subs.as_path())).flat_map(|(_, s)| s.changed.iter()).chain(f.changed.iter()).collect();
+        if changed.len() > f.changed.len() {
+            changed.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+            let mut seen = HashSet::new();
+            live.changed = changed.into_iter().filter(|(p, _)| seen.insert(p.as_str())).map(|(p, _)| p.clone()).take(MAX_CHANGED).collect();
+        }
+        Some(live)
     }
 }
 
@@ -598,7 +914,7 @@ impl ClaudeScanner {
 /// them; and whether any exist.
 fn read_status_files(now: i64) -> (HashMap<String, (i64, Value)>, Option<Limits>, bool) {
     let mut map = HashMap::new();
-    let mut reports: Vec<(i64, Value)> = Vec::new();
+    let mut reports: Vec<(i64, i64, Value)> = Vec::new();
     let mut any = false;
     if let Ok(rd) = std::fs::read_dir(status_dir()) {
         for e in rd.flatten() {
@@ -614,7 +930,8 @@ fn read_status_files(now: i64) -> (HashMap<String, (i64, Value)>, Option<Limits>
             }
             let Ok(v) = std::fs::read(&p).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ())) else { continue };
             if !v["rate_limits"].is_null() {
-                reports.push((t, v["rate_limits"].clone()));
+                let read_at = v[LIMITS_AT].as_i64().map_or(t, |r| r.min(t));
+                reports.push((read_at, t, v["rate_limits"].clone()));
             }
             if let Some(id) = v["session_id"].as_str() {
                 map.insert(id.to_string(), (t, v));
@@ -624,24 +941,51 @@ fn read_status_files(now: i64) -> (HashMap<String, (i64, Value)>, Option<Limits>
     (map, merge_limits(&reports), any)
 }
 
-/// Plan limits from every saved status line, as (file time, `rate_limits`). Each Claude Code session
-/// reports the limits from its own last reply, so an idle session can write an older reading after a
-/// newer one. Usage only grows within a window, so per window the latest one (by reset time) wins and,
-/// in it, the highest percentage. `updated` is the last report from those windows.
-fn merge_limits(reports: &[(i64, Value)]) -> Option<Limits> {
+/// Plan limits from every saved status line, as (time of the reading, file time, `rate_limits`). Each Claude Code
+/// session reports the limits from its own last reply, so an idle session rewrites an old reading long
+/// after it was true; `s-term statusline` keeps the time each session's reading last changed
+/// (`LIMITS_AT`), and the newest reading wins. It can be lower than an older one: a quota can be reset
+/// early without its reset time changing. A limit the newest reading leaves out isn't shown at all.
+/// Files without a reading time only have their file time, so a newer window (by reset time) still
+/// wins over an older one, whatever their times say. `updated` is the last time a status line showed
+/// the readings used (a reading that stays the same is still current).
+fn merge_limits(reports: &[(i64, i64, Value)]) -> Option<Limits> {
     let lim = |w: &Value| Some(Limit { pct: w["used_percentage"].as_f64()? as f32, resets_at: w["resets_at"].as_i64().or_else(|| w["resets_at"].as_f64().map(|x| x as i64)) });
+    let has = |v: &Value, key: &str| lim(&v[key]).is_some();
+    // A session before its first reply has no limits to report: it says nothing about them.
+    let newest = reports.iter().filter(|(_, _, v)| has(v, "five_hour") || has(v, "seven_day")).max_by_key(|(t, _, _)| *t)?;
     let pick = |key: &str| -> Option<(Limit, i64)> {
-        let all: Vec<(Limit, i64)> = reports.iter().filter_map(|(t, v)| lim(&v[key]).map(|l| (l, *t))).collect();
+        if !has(&newest.2, key) {
+            return None;
+        }
+        let all: Vec<(Limit, i64)> = reports.iter().filter_map(|(t, _, v)| lim(&v[key]).map(|l| (l, *t))).collect();
         let last = all.iter().filter_map(|(l, _)| l.resets_at).max();
         // Reset times of one window can differ by a few seconds between replies.
-        let current: Vec<(Limit, i64)> = all.into_iter().filter(|(l, _)| last.is_none_or(|m| l.resets_at.is_some_and(|r| r >= m - 600))).collect();
-        let updated = current.iter().map(|(_, t)| *t).max()?;
-        let top = current.into_iter().map(|(l, _)| l).max_by(|a, b| a.pct.total_cmp(&b.pct))?;
-        Some((top, updated))
+        let current = all.into_iter().filter(|(l, _)| last.is_none_or(|m| l.resets_at.is_some_and(|r| r >= m - 600)));
+        // The newest reading; of two at the same second, the higher.
+        current.max_by(|a, b| a.1.cmp(&b.1).then(a.0.pct.total_cmp(&b.0.pct)))
     };
     let (five, week) = (pick("five_hour"), pick("seven_day"));
-    let updated = five.map(|f| f.1).max(week.map(|w| w.1))?;
-    Some(Limits { five_hour: five.map(|f| f.0), seven_day: week.map(|w| w.0), updated })
+    let read = five.map(|f| f.1).max(week.map(|w| w.1))?;
+    let (five_hour, seven_day) = (five.map(|f| f.0), week.map(|w| w.0));
+    let same = |v: &Value| [("five_hour", five_hour), ("seven_day", seven_day)].iter().all(|(k, l)| lim(&v[*k]).map(|x| x.pct) == l.map(|l| l.pct));
+    let updated = reports.iter().filter(|(_, _, v)| same(v)).map(|(_, seen, _)| *seen).max().unwrap_or(read).max(read);
+    Some(Limits { five_hour, seven_day, updated })
+}
+
+/// The key `s-term statusline` adds to each saved status line: when that session's `rate_limits` last
+/// changed, in Unix seconds.
+const LIMITS_AT: &str = "s_term_limits_at";
+
+/// When the reading in `limits` was taken, given the session's previous saved status line (with its
+/// file time): `now` if the limits changed (or there is no earlier one), else the time the earlier one
+/// had. Claude Code repeats a session's last reading whenever it redraws the status line, so an
+/// unchanged reading is as old as the reply it came from.
+fn limits_read_at(previous: Option<(&Value, i64)>, limits: &Value, now: i64) -> i64 {
+    match previous {
+        Some((p, file_time)) if p["rate_limits"] == *limits => p[LIMITS_AT].as_i64().unwrap_or(file_time).min(now),
+        _ => now,
+    }
 }
 
 // -------------------------------------------------------------------------------- Antigravity CLI
@@ -707,7 +1051,8 @@ mod pb {
 }
 
 struct AgyConv {
-    stamp: (Option<i64>, Option<i64>),
+    /// `db_stamp` when it was read.
+    stamp: [u64; 6],
     recs: Vec<Rec>,
     /// Antigravity's own view of the context at the last generation: (tokens used, window size).
     context: Option<(u64, u64)>,
@@ -720,6 +1065,47 @@ struct AgyScanner {
     /// conversation id -> (title, workspace uris)
     meta: HashMap<String, (String, String)>,
     meta_stamp: Option<i64>,
+    /// Where the conversations' records are kept between runs (`usage-agy.json`; none: nowhere), the ones it had
+    /// that this run hasn't looked at yet, whether `convs` changed since the last save, and when that was.
+    cache: Option<PathBuf>,
+    cached: HashMap<PathBuf, AgyConv>,
+    dirty: bool,
+    saved: Option<Instant>,
+}
+
+/// The Antigravity cache: each conversation database's stamp, records and context, by path.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AgyCacheFile {
+    v: u32,
+    files: HashMap<String, AgyCacheEntry>,
+}
+
+/// One database in the cache: its stamp, its records and Antigravity's context (used, window).
+type AgyCacheEntry = ([u64; 6], Vec<IndexRec>, Option<(u64, u64)>);
+
+const AGY_CACHE_VERSION: u32 = 1;
+
+fn agy_cache_path() -> PathBuf {
+    index_path().with_file_name("usage-agy.json")
+}
+
+/// A database's stamp: its and its write-ahead log's modification time (ns) and size, SQLite's change counter
+/// (header bytes 24..28, which each commit outside WAL mode bumps) and the log's salt (bytes 16..20, new each
+/// time the log starts over), so a change shows even when a coarse clock keeps the time and pages the size.
+/// 0 for a file that isn't there.
+fn db_stamp(p: &Path) -> [u64; 6] {
+    use std::io::Read;
+    let m = |p: &Path, at: usize| -> [u64; 3] {
+        let Ok(f) = std::fs::File::open(p) else { return [0; 3] };
+        let meta = f.metadata().ok();
+        let time = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+        let mut head = Vec::new();
+        let _ = f.take(32).read_to_end(&mut head);
+        let word = head.get(at..at + 4).map_or(0, |w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]) as u64);
+        [time, meta.map_or(0, |m| m.len()), word]
+    };
+    let ([a, b, c], [d, e, f]) = (m(p, 24), m(&p.with_extension("db-wal"), 16));
+    [a, b, c, d, e, f]
 }
 
 impl AgyScanner {
@@ -774,12 +1160,39 @@ impl AgyScanner {
             let name = pb::int(u, 1).and_then(|id| names.get(&id).cloned()).or_else(|| fallback.clone()).unwrap_or_else(|| "gemini".into());
             raw.push((ts, name, g(2), g(3), g(5), g(4)));
         }
-        let recs = raw.into_iter().map(|(ts, name, input, output, cache_read, cache_write)| Rec { ts, model: self.intern(&name), input, output, cache_read, cache_write, cost: None }.priced(0, 1.0)).collect();
-        Some(AgyConv { stamp: (None, None), recs, context })
+        let recs = raw.into_iter().map(|(ts, name, input, output, cache_read, cache_write)| Rec { ts, model: self.intern(&name), input, output, cache_read, cache_write, cost: None, n: 1 }.priced(0, 1.0)).collect();
+        Some(AgyConv { stamp: [0; 6], recs, context })
+    }
+
+    /// A scanner that starts from what `cache` holds: a database whose stamp is the one there isn't read again.
+    fn with_cache(cache: PathBuf) -> Self {
+        let mut s = Self::default();
+        let file = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<AgyCacheFile>(&b).ok()).filter(|f| f.v == AGY_CACHE_VERSION);
+        for (p, (stamp, recs, context)) in file.map(|f| f.files).unwrap_or_default() {
+            let recs = recs.into_iter().map(|r| r.rec(&mut s.models)).collect();
+            s.cached.insert(PathBuf::from(p), AgyConv { stamp, recs, context });
+        }
+        s.cache = Some(cache);
+        s
+    }
+
+    /// Writes the cache if the conversations changed, at most once a minute unless `now_or_never`.
+    fn save_cache(&mut self, now_or_never: bool) {
+        let Some(path) = self.cache.clone() else { return };
+        if !self.dirty || (!now_or_never && self.saved.is_some_and(|t| t.elapsed() < Duration::from_secs(60))) {
+            return;
+        }
+        (self.saved, self.dirty) = (Some(Instant::now()), false);
+        let files = self.convs.iter().filter_map(|(p, c)| Some((p.to_str()?.to_string(), (c.stamp, c.recs.iter().map(IndexRec::of).collect(), c.context)))).collect();
+        let Ok(json) = serde_json::to_vec(&AgyCacheFile { v: AGY_CACHE_VERSION, files }) else { return };
+        write_cache(&path, &json);
     }
 
     fn scan(&mut self, now: i64) -> bool {
-        let root = Self::root();
+        self.scan_in(&Self::root(), now)
+    }
+
+    fn scan_in(&mut self, root: &Path, now: i64) -> bool {
         if !root.is_dir() {
             return false;
         }
@@ -792,20 +1205,31 @@ impl AgyScanner {
                     continue;
                 }
                 let wal = p.with_extension("db-wal");
-                let stamp = (mtime_secs(&p), mtime_secs(&wal));
-                if stamp.0.max(stamp.1).is_none_or(|t| t < now - KEEP_SECS) {
+                if mtime_secs(&p).max(mtime_secs(&wal)).is_none_or(|t| t < now - KEEP_SECS) {
                     continue;
                 }
                 seen.insert(p.clone());
+                let stamp = db_stamp(&p);
                 if self.convs.get(&p).is_some_and(|c| c.stamp == stamp) {
                     continue;
                 }
+                if let Some(c) = self.cached.remove(&p).filter(|c| c.stamp == stamp) {
+                    self.convs.insert(p, c);
+                    continue;
+                }
+                self.dirty = true;
                 if let Some(conv) = self.load(&p) {
                     self.convs.insert(p, AgyConv { stamp, ..conv });
+                } else {
+                    self.convs.remove(&p);
                 }
             }
         }
+        let before = self.convs.len();
         self.convs.retain(|p, _| seen.contains(p));
+        // Entries the cache had for databases that are gone go at the next save.
+        self.dirty |= self.convs.len() != before || !self.cached.is_empty();
+        self.cached.clear();
 
         let sdb = root.join("conversation_summaries.db");
         let stamp = mtime_secs(&sdb).max(mtime_secs(&sdb.with_extension("db-wal")));
@@ -859,6 +1283,7 @@ impl AgyScanner {
             requests: c.recs.len() as u32,
             totals: aggregate(c.recs.iter()),
             here,
+            changed: Vec::new(),
         })
     }
 
@@ -1078,6 +1503,7 @@ impl CodexScanner {
                     cache_read: cached,
                     cache_write: 0,
                     cost: None,
+                    n: 1,
                 }
                 .priced(0, 1.0));
             }
@@ -1119,6 +1545,7 @@ impl CodexScanner {
             requests: f.recs.len() as u32,
             totals: aggregate(f.recs.iter()),
             here,
+            changed: Vec::new(),
         })
     }
 
@@ -1172,10 +1599,10 @@ impl Usage {
         std::thread::Builder::new()
             .name("s-term-usage".into())
             .spawn(move || {
-                let mut claude = ClaudeScanner::default();
-                let mut agy = AgyScanner::default();
-                let mut codex = CodexScanner::default();
                 let mut ledger = Ledger::load();
+                let mut claude = ClaudeScanner::with_index(index_path(), !ledger.days.is_empty());
+                let mut agy = AgyScanner::with_cache(agy_cache_path());
+                let mut codex = CodexScanner::default();
                 let mut quota = AgyQuotaPoll::default();
                 loop {
                     let now = now_secs();
@@ -1203,6 +1630,8 @@ impl Usage {
                             .chain(codex.files.values().flat_map(|f| f.recs.iter())),
                     );
                     ledger.merge(&fresh);
+                    claude.save_index(now, false);
+                    agy.save_cache(false);
                     let agents = pane_agents(&in_panes, &claude, &codex, &agy, &status);
                     let snap = Snapshot {
                         now,
@@ -1256,13 +1685,19 @@ impl Usage {
 pub fn statusline_main() -> std::io::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
-    let Ok(v) = serde_json::from_slice::<Value>(&input) else { return Ok(()) };
+    let Ok(mut v) = serde_json::from_slice::<Value>(&input) else { return Ok(()) };
     let id: String = v["session_id"].as_str().unwrap_or("unknown").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let dir = status_dir();
     std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}.json"));
+    if v.is_object() && !v["rate_limits"].is_null() {
+        let previous = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let at = limits_read_at(previous.as_ref().zip(mtime_secs(&path)), &v["rate_limits"], now_secs());
+        v[LIMITS_AT] = at.into();
+    }
     let tmp = dir.join(format!(".{id}.tmp"));
-    std::fs::write(&tmp, &input)?;
-    std::fs::rename(&tmp, dir.join(format!("{id}.json")))?;
+    std::fs::write(&tmp, serde_json::to_vec(&v).unwrap_or(input))?;
+    std::fs::rename(&tmp, &path)?;
 
     let mut parts = Vec::new();
     if let Some(m) = v["model"]["display_name"].as_str() {
@@ -1286,14 +1721,19 @@ pub fn report_main() {
     let now = now_secs();
     let focus = std::env::current_dir().ok();
     let (status, limits, _) = read_status_files(now);
-    let mut claude = ClaudeScanner::default();
-    let mut agy = AgyScanner::default();
+    let mut ledger = Ledger::load();
+    let mut claude = ClaudeScanner::with_index(index_path(), !ledger.days.is_empty());
+    let mut agy = AgyScanner::with_cache(agy_cache_path());
     let mut codex = CodexScanner::default();
     let tools = [
         ("Claude Code", claude.scan(now).then(|| claude.stats(now, focus.as_deref(), &status))),
         ("Antigravity", agy.scan(now).then(|| agy.stats(now, focus.as_deref()))),
         ("Codex", codex.scan(now).then(|| codex.stats(now, focus.as_deref()))),
     ];
+    // As a window does: the ledger takes the days before the cache adds old records up.
+    ledger.merge(&daily_from(claude.files.values().flat_map(|f| f.recs.iter())));
+    claude.save_index(now, true);
+    agy.save_cache(true);
     for (name, st) in tools {
         let Some(st) = st else {
             println!("{name}: not found\n");
@@ -1331,6 +1771,86 @@ pub fn report_main() {
 mod tests {
     use super::*;
 
+    fn ledger_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("s-term-ledger-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn day(models: &[(&str, u64)]) -> BTreeMap<String, DayStat> {
+        models.iter().map(|(m, t)| (m.to_string(), DayStat { output: t / 10, total: *t })).collect()
+    }
+
+    #[test]
+    fn a_damaged_ledger_is_moved_aside_not_written_over() {
+        // The ledger keeps days whose transcripts are gone: a file cut short must not cost them.
+        let dir = ledger_dir("cut");
+        let p = dir.join("usage-daily.json");
+        let cut = br#"{"20000":{"opus":{"output":5,"total":50}},"20001":{"opus":{"outp"#;
+        std::fs::write(&p, cut).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        assert!(l.days.is_empty());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("usage-daily.json.bad-")).collect();
+        assert_eq!(aside.len(), 1, "moved aside");
+        assert_eq!(std::fs::read(aside[0].path()).unwrap(), cut);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_bad_day_costs_only_itself() {
+        // A newer version's shape, or a hand edit, in one entry: the other days load, and the entry is kept.
+        let dir = ledger_dir("entry");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50}},"20001":{"opus":"later"},"next":{"x":1},"20003":{"opus":{"output":1,"total":9},"sonnet":7}}"#).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        assert_eq!(l.days.get(&20000).map(|d| d["opus"].total), Some(50));
+        assert_eq!(l.days.get(&20003).map(|d| d["opus"].total), Some(9));
+        l.merge(&BTreeMap::from([(20004, day(&[("opus", 70)]))]));
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["20001"]["opus"], "later");
+        assert_eq!(v["next"]["x"], 1);
+        assert_eq!(v["20003"]["sonnet"], 7);
+        assert_eq!(v["20000"]["opus"]["total"], 50);
+        assert_eq!(v["20004"]["opus"]["total"], 70);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_add_to_each_other_s_ledger() {
+        // Each window is its own process with its own copy: a write keeps what another window wrote since.
+        let dir = ledger_dir("two");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50}}}"#).unwrap();
+        let (mut a, mut b) = (Ledger::load_from(p.clone()), Ledger::load_from(p.clone()));
+        b.merge(&BTreeMap::from([(20001, day(&[("opus", 60)]))]));
+        a.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        for d in ["20000", "20001", "20002"] {
+            assert!(v[d]["opus"]["total"].is_u64(), "{d} kept: {v}");
+        }
+        assert!(a.days.contains_key(&20001), "and the window shows it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_ledger_is_never_written() {
+        let dir = ledger_dir("locked");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50}}}"#).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        if std::fs::read(&p).is_ok() {
+            return; // running as root: nothing to show
+        }
+        let mut l = Ledger::load_from(p.clone());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"20000":{"opus":{"output":5,"total":50}}}"#);
+        assert_eq!(l.days.get(&20002).map(|d| d["opus"].total), Some(70), "still shown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn codex_token_counts() {
         let mut models = HashMap::new();
@@ -1356,19 +1876,60 @@ mod tests {
 
     #[test]
     fn claude_limits_merge() {
+        let merge_limits = |r: &[(i64, Value)]| merge_limits(&r.iter().map(|(t, v)| (*t, *t, v.clone())).collect::<Vec<_>>());
         let rl = |five: f64, five_reset: i64, week: f64, week_reset: i64| serde_json::json!({"five_hour": {"used_percentage": five, "resets_at": five_reset}, "seven_day": {"used_percentage": week, "resets_at": week_reset}});
-        // An idle session writes its older reading (8%) after a newer one (9%): the higher one stays.
-        let r = [(100, rl(9.0, 5000, 91.0, 9000)), (108, rl(8.0, 5000, 90.0, 9000))];
+        // An idle session rewrites its older reading (8%, read at 90) after a newer one (9%, read at 100): the newer one stays.
+        let r = [(100, rl(9.0, 5000, 91.0, 9000)), (90, rl(8.0, 5000, 90.0, 9000))];
         let l = merge_limits(&r).unwrap();
-        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (9.0, 91.0, 108));
-        // A new window wins over a fuller old one, even when the old one was written later.
+        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (9.0, 91.0, 100));
+        // The weekly quota was reset early and kept its reset time (87% at 00:54, 1% at 13:07): the newer reading wins.
+        let r = [(54, rl(40.0, 5000, 87.0, 9000)), (1307, rl(3.0, 5000, 1.0, 9000)), (60, rl(41.0, 5000, 87.0, 9000))];
+        let l = merge_limits(&r).unwrap();
+        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (3.0, 1.0, 1307));
+        // A new window wins over a fuller old one, even when the old one looks newer (a file from before readings had times).
         let r = [(200, rl(2.0, 20000, 1.0, 600000)), (300, rl(30.0, 5000, 93.0, 9000))];
         let l = merge_limits(&r).unwrap();
         assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (2.0, 1.0, 200));
         assert!(merge_limits(&[]).is_none());
+        // The newest reading has no 5-hour limit: say nothing about it rather than show an old window (or its 0%).
+        let week_only = serde_json::json!({"seven_day": {"used_percentage": 16, "resets_at": 9000}});
+        let r = [(100, rl(40.0, 5000, 12.0, 9000)), (200, week_only)];
+        let l = merge_limits(&r).unwrap();
+        assert!(l.five_hour.is_none());
+        assert_eq!((l.seven_day.unwrap().pct, l.updated), (16.0, 200));
+        // A report with neither limit (a session before its first reply) changes nothing.
+        let r = [(100, rl(40.0, 5000, 12.0, 9000)), (200, serde_json::json!({}))];
+        let l = merge_limits(&r).unwrap();
+        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (40.0, 12.0, 100));
+        // A reading redrawn later is still current, so `updated` is when it was last shown; an idle session's
+        // older, different reading written even later doesn't count.
+        let r = [(100, 500, rl(9.0, 5000, 20.0, 9000)), (50, 600, rl(5.0, 5000, 18.0, 9000))];
+        let l = super::merge_limits(&r).unwrap();
+        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (9.0, 20.0, 500));
         // Past its reset time a window reads 0%.
         let week = Limit { pct: 93.0, resets_at: Some(9000) };
         assert_eq!((week.at(8999).pct, week.at(9000).pct), (93.0, 0.0));
+    }
+
+    #[test]
+    fn statusline_keeps_the_time_of_each_reading() {
+        let limits = serde_json::json!({"seven_day": {"used_percentage": 87, "resets_at": 9000}});
+        let saved = |at: Option<i64>| {
+            let mut v = serde_json::json!({"session_id": "a", "rate_limits": limits.clone()});
+            if let Some(at) = at {
+                v[LIMITS_AT] = at.into();
+            }
+            v
+        };
+        // A first report, and a changed one, are read now.
+        assert_eq!(limits_read_at(None, &limits, 500), 500);
+        let lower = serde_json::json!({"seven_day": {"used_percentage": 1, "resets_at": 9000}});
+        assert_eq!(limits_read_at(Some((&saved(Some(54)), 400)), &lower, 500), 500);
+        // The same reading redrawn keeps its time: from the saved key, else (a file from before) the file's time.
+        assert_eq!(limits_read_at(Some((&saved(Some(54)), 400)), &limits, 500), 54);
+        assert_eq!(limits_read_at(Some((&saved(None), 400)), &limits, 500), 400);
+        // Never in the future, whatever the file says.
+        assert_eq!(limits_read_at(Some((&saved(Some(9999)), 400)), &limits, 500), 500);
     }
 
     #[test]
@@ -1429,7 +1990,7 @@ mod tests {
     #[test]
     fn claude_dedup() {
         let mut models = HashMap::new();
-        let mut f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new() };
+        let mut f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new() };
         let line = r#"{"type":"assistant","requestId":"r1","timestamp":"2026-11-23T17:41:45Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":530,"cache_read_input_tokens":100,"cache_creation_input_tokens":50}}}"#;
         ClaudeScanner::line(&mut models, &mut f, line.as_bytes());
         ClaudeScanner::line(&mut models, &mut f, line.as_bytes());
@@ -1459,5 +2020,273 @@ mod tests {
         assert_eq!(pb::int(u, 2), Some(3086));
         assert_eq!(pb::int(u, 3), Some(3479));
         assert_eq!(pb::int(u, 5), Some(502260));
+    }
+
+    #[test]
+    fn a_field_only_a_newer_version_writes_survives_this_one() {
+        // A newer S-term counts something more per day and model. This window's write must keep it: the
+        // ledger is the only copy of days whose transcripts are gone.
+        let dir = ledger_dir("newer-field");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50,"cache_read":900}}}"#).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(v["20002"]["opus"]["total"], 70);
+        assert_eq!(v["20000"]["opus"]["cache_read"], 900, "this window dropped what a newer one wrote: {v}");
+    }
+
+    #[test]
+    fn a_ledger_write_that_fails_half_way_leaves_nothing_behind() {
+        let dir = ledger_dir("full");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50}}}"#).unwrap();
+        // A full disk: the temp file's writes fail with "no space" (as /dev/full's do).
+        let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        let left = std::fs::symlink_metadata(&tmp).is_ok();
+        let file = std::fs::read_to_string(&p).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!left, "the half-written temp file was left");
+        assert_eq!(file, r#"{"20000":{"opus":{"output":5,"total":50}}}"#);
+    }
+
+    #[test]
+    fn a_ledger_that_is_json_but_not_an_object_is_never_written_over() {
+        let dir = ledger_dir("array");
+        let p = dir.join("usage-daily.json");
+        let body = r#"[{"20000":{"opus":{"output":5,"total":50}}}]"#;
+        std::fs::write(&p, body).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        // Left in place, or set aside whole.
+        let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|e| std::fs::read_to_string(e.path()).is_ok_and(|s| s == body));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(kept);
+    }
+
+    /// What the AI view shows from a Claude scanner: each window's totals, the hours, each conversation's model,
+    /// context and totals, and the days the cache keeps records for.
+    fn summary(s: &ClaudeScanner, now: i64) -> Vec<String> {
+        let t = |v: &[ModelTotal]| {
+            let mut v: Vec<String> = v.iter().map(|t| format!("{} {} {} {} {} {} {:.6}", t.model, t.input, t.output, t.cache_read, t.cache_write, t.requests, t.cost.map_or(0.0, |c| c.total()))).collect();
+            v.sort();
+            v.join("; ")
+        };
+        let st = tool_stats(s.files.values().map(|f| f.recs.as_slice()), now);
+        let mut out: Vec<String> = [Window::FiveHours, Window::Today, Window::Week].iter().map(|w| format!("{w:?}: {}", t(&st.windows[w]))).collect();
+        out.push(format!("hours {:?} {:?} last {:?} today {}", st.hourly, st.hourly_in, st.last_active, st.sessions_today));
+        let mut ids: Vec<String> = s.files.keys().filter_map(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).collect();
+        ids.sort();
+        for id in ids {
+            if let Some(l) = s.session(&id, &HashMap::new()) {
+                out.push(format!("{id}: {} {} {} {}", l.model, l.context_tokens, l.requests, t(&l.totals)));
+            }
+        }
+        let days = daily_from(s.files.values().flat_map(|f| f.recs.iter()));
+        out.push(format!("{:?}", days.range(day_of(now - FOLD_SECS) + 1..).collect::<Vec<_>>()));
+        out
+    }
+
+    #[test]
+    fn a_window_started_from_the_cache_counts_what_a_full_read_counts() {
+        let dir = std::env::temp_dir().join(format!("s-term-uscan-{}", std::process::id()));
+        let (root, index) = (dir.join("projects"), dir.join("cache/usage-claude.json"));
+        let proj = root.join("-home-x");
+        std::fs::create_dir_all(&proj).unwrap();
+        let now = parse_ts("2026-12-14T12:00:00Z").unwrap();
+        let (old, new) = ("2026-12-01T10:00:00Z", "2026-12-14T11:00:00Z");
+        let line = |id: &str, t: &str, model: &str, i: u64, o: u64| {
+            format!(r#"{{"type":"assistant","requestId":"r{id}","timestamp":"{t}","message":{{"id":"m{id}","model":"{model}","usage":{{"input_tokens":{i},"output_tokens":{o},"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}}}}"#) + "\n"
+        };
+        let write = |name: &str, s: &str| std::fs::write(proj.join(name), s).unwrap();
+        let append = |name: &str, s: &str| {
+            use std::io::Write;
+            std::fs::OpenOptions::new().append(true).open(proj.join(name)).unwrap().write_all(s.as_bytes()).unwrap()
+        };
+        let (opus, sonnet) = ("claude-opus-5-5", "claude-sonnet-5-5");
+        write("a.jsonl", &[line("1", "2026-11-30T10:00:00Z", opus, 10, 20), line("2", old, sonnet, 30, 40), line("3", old, opus, 50, 60), line("4", new, opus, 70, 80)].concat());
+        write("b.jsonl", &line("5", new, opus, 1, 2));
+        write("c.jsonl", &line("6", new, opus, 3, 4));
+        let mut first = ClaudeScanner::with_index(index.clone(), true);
+        first.scan_in(&root, now);
+        first.save_index(now, true);
+        // Then: a grows, with the next content block of its last message (which replaces its record) and a new
+        // reply; b is replaced by another file; c is deleted; d is new.
+        append("a.jsonl", &[line("4", new, opus, 71, 81), line("7", new, "claude-haiku-5-5", 5, 6)].concat());
+        std::fs::remove_file(proj.join("b.jsonl")).unwrap();
+        write("b.jsonl", &[line("8", new, opus, 9, 9), line("9", old, opus, 11, 12)].concat());
+        std::fs::remove_file(proj.join("c.jsonl")).unwrap();
+        write("d.jsonl", &line("10", new, sonnet, 13, 14));
+        let counts = |s: &mut ClaudeScanner| {
+            s.scan_in(&root, now);
+            summary(s, now)
+        };
+        let (mut warm, mut full) = (ClaudeScanner::with_index(index.clone(), true), ClaudeScanner::default());
+        let cold = counts(&mut full);
+        assert_eq!(counts(&mut warm), cold);
+        // One scan reads each file to its end, a piece at a time.
+        assert_eq!(counts(&mut ClaudeScanner { chunk: 300, ..Default::default() }), cold);
+        assert!(warm.files[&proj.join("a.jsonl")].recs.len() < 5, "the old replies weren't added up");
+        // Replies added up over two days belong to neither: no day may count more than a full read gives it (the
+        // ledger takes the larger, and keeps those days from before).
+        let (dw, df) = (daily_from(warm.files.values().flat_map(|f| f.recs.iter())), daily_from(full.files.values().flat_map(|f| f.recs.iter())));
+        assert!(dw.iter().all(|(d, ms)| ms.iter().all(|(m, st)| st.total <= df[d][m].total)), "{dw:?}");
+        warm.save_index(now, true);
+        // The cache is what a new window starts from: a's earlier bytes, changed in place here (the bytes the cache
+        // checks left as they were), aren't read again...
+        let a = std::fs::read_to_string(proj.join("a.jsonl")).unwrap();
+        write("a.jsonl", &a.replacen("\"output_tokens\":20", "\"output_tokens\":29", 1));
+        assert_eq!(counts(&mut ClaudeScanner::with_index(index.clone(), true)), cold);
+        assert_ne!(counts(&mut ClaudeScanner::default()), cold);
+        // ...but a change in those bytes reads the whole file again.
+        let a = std::fs::read_to_string(proj.join("a.jsonl")).unwrap();
+        let at = a.rfind("\"cache_creation_input_tokens\":3").unwrap();
+        write("a.jsonl", &format!("{}\"cache_creation_input_tokens\":4{}", &a[..at], &a[at + 31..]));
+        let cold = counts(&mut ClaudeScanner::default());
+        assert_eq!(counts(&mut ClaudeScanner::with_index(index.clone(), true)), cold);
+        // With no ledger, the days the cache added up must be read again.
+        assert!(ClaudeScanner::with_index(index.clone(), false).cached.is_empty());
+        assert!(!ClaudeScanner::with_index(index.clone(), true).cached.is_empty());
+        // A damaged cache counts as none.
+        std::fs::write(&index, "{not json").unwrap();
+        assert_eq!(counts(&mut ClaudeScanner::with_index(index.clone(), true)), cold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_session_lists_the_files_it_and_its_subagents_changed_latest_first() {
+        let dir = std::env::temp_dir().join(format!("s-term-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, index) = (dir.join("projects"), dir.join("cache/usage-claude.json"));
+        let proj = root.join("-home-x-repo");
+        std::fs::create_dir_all(proj.join("s1/subagents")).unwrap();
+        let line = |id: &str, t: &str, tool: &str, input: serde_json::Value| {
+            let content = serde_json::json!([{"type": "tool_use", "id": format!("t{id}"), "name": tool, "input": input}]);
+            serde_json::json!({"type": "assistant", "requestId": format!("r{id}"), "timestamp": t, "cwd": "/home/x/repo",
+                "message": {"id": format!("m{id}"), "model": "claude-opus-5-5", "content": content, "usage": {"input_tokens": 1, "output_tokens": 2}}})
+            .to_string() + "\n"
+        };
+        let edit = |f: &str| serde_json::json!({"file_path": format!("/home/x/repo/{f}"), "old_string": "a", "new_string": "b"});
+        std::fs::write(proj.join("s1.jsonl"), [
+            line("1", "2026-12-14T10:00:00Z", "Edit", edit("a.rs")),
+            line("2", "2026-12-14T10:02:00Z", "Write", edit("b.rs")),
+            line("3", "2026-12-14T10:03:00Z", "Bash", serde_json::json!({"command": "cargo test"})),
+            line("4", "2026-12-14T10:04:00Z", "Edit", edit("a.rs")),
+            line("5", "2026-12-14T10:05:00Z", "NotebookEdit", serde_json::json!({"notebook_path": "/home/x/repo/n.ipynb", "new_source": "x"})),
+        ].concat()).unwrap();
+        std::fs::write(proj.join("s1/subagents/agent-1.jsonl"), line("6", "2026-12-14T10:03:30Z", "MultiEdit", edit("c.rs"))).unwrap();
+        // Another agent in the same repo, without subagents, edits d.rs twice.
+        std::fs::write(proj.join("s2.jsonl"), [
+            line("7", "2026-12-14T10:01:00Z", "Edit", edit("d.rs")),
+            line("8", "2026-12-14T10:01:30Z", "Write", edit("e.rs")),
+            line("9", "2026-12-14T10:02:00Z", "Edit", edit("d.rs")),
+        ].concat()).unwrap();
+        let now = parse_ts("2026-12-14T12:00:00Z").unwrap();
+        let changed = |s: &ClaudeScanner, id: &str| s.session(id, &HashMap::new()).map(|l| l.changed.iter().map(|p| p.rsplit('/').next().unwrap_or("").to_string()).collect::<Vec<_>>());
+        let mut cold = ClaudeScanner::with_index(index.clone(), true);
+        cold.scan_in(&root, now);
+        let s1 = Some(["n.ipynb", "a.rs", "c.rs", "b.rs"].map(String::from).to_vec());
+        assert_eq!(changed(&cold, "s1"), s1);
+        assert_eq!(changed(&cold, "s2"), Some(["d.rs", "e.rs"].map(String::from).to_vec()));
+        // A window started from the cache knows them too.
+        cold.save_index(now, true);
+        let mut warm = ClaudeScanner::with_index(index, true);
+        warm.scan_in(&root, now);
+        assert_eq!(changed(&warm, "s1"), s1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Antigravity's conversations are SQLite databases (about 670 on this PC, 885 MB) that every window read
+    /// in full at start. Started from the cache, a window counts what a full read counts without opening a
+    /// database it already knows, reads one that changed, and drops one that is gone.
+    #[test]
+    fn a_window_started_from_the_antigravity_cache_counts_the_same_without_reading_a_known_database() {
+        fn varint(mut v: u64, o: &mut Vec<u8>) {
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    o.push(b);
+                    break;
+                }
+                o.push(b | 0x80);
+            }
+        }
+        fn int(f: u64, v: u64) -> Vec<u8> {
+            let mut o = Vec::new();
+            varint(f << 3, &mut o);
+            varint(v, &mut o);
+            o
+        }
+        fn msg(f: u64, body: &[u8]) -> Vec<u8> {
+            let mut o = Vec::new();
+            varint(f << 3 | 2, &mut o);
+            varint(body.len() as u64, &mut o);
+            o.extend_from_slice(body);
+            o
+        }
+        let dir = std::env::temp_dir().join(format!("s-term-agycache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, cache) = (dir.join("agy"), dir.join("cache/usage-agy.json"));
+        std::fs::create_dir_all(root.join("conversations")).unwrap();
+        let now = now_secs();
+        let db = |name: &str, steps: &[(i64, u64, u64)]| {
+            let p = root.join(format!("conversations/{name}.db"));
+            let _ = std::fs::remove_file(&p);
+            let c = rusqlite::Connection::open(&p).unwrap();
+            c.execute_batch("create table gen_metadata(idx integer, data blob); create table steps(idx integer, metadata blob);").unwrap();
+            let gen = [msg(1, &msg(4, &int(1, 7))), msg(3, &msg(28, b"gemini-test"))].concat();
+            c.execute("insert into gen_metadata values (0, ?1)", [&gen]).unwrap();
+            for (i, &(ts, input, output)) in steps.iter().enumerate() {
+                let m = [msg(1, &int(1, ts as u64)), msg(9, &[int(1, 7), int(2, input), int(3, output)].concat())].concat();
+                c.execute("insert into steps values (?1, ?2)", rusqlite::params![i as i64, m]).unwrap();
+            }
+            p
+        };
+        let week = |s: &AgyScanner| {
+            let st = tool_stats(s.convs.values().map(|c| c.recs.as_slice()), now);
+            st.windows[&Window::Week].iter().map(|t| format!("{} {} {} {}", t.model, t.requests, t.input, t.output)).collect::<Vec<_>>().join("; ")
+        };
+        let a = db("a", &[(now - 100, 10, 1), (now - 50, 20, 2)]);
+        db("b", &[(now - 30, 5, 1)]);
+        let mut first = AgyScanner::with_cache(cache.clone());
+        assert!(first.scan_in(&root, now));
+        let want = week(&first);
+        assert_eq!(want, "gemini-test 3 35 4");
+        first.save_cache(true);
+
+        // `a` now can't be read (all but SQLite's 100-byte header zeroed), but it has the stamp the cache knows:
+        // the cache must answer for it.
+        let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&a).unwrap();
+        bytes[100..].fill(0);
+        std::fs::write(&a, bytes).unwrap();
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(modified).unwrap();
+        let mut warm = AgyScanner::with_cache(cache.clone());
+        assert!(warm.scan_in(&root, now));
+        assert_eq!(week(&warm), want, "a database the cache knew was read again");
+        warm.save_cache(true);
+
+        // `b` grew, in the same tick of a coarse clock (its time put back): read again, by its size.
+        let b_time = std::fs::metadata(root.join("conversations/b.db")).unwrap().modified().unwrap();
+        let b = db("b", &[(now - 30, 5, 1), (now - 10, 7, 3)]);
+        std::fs::File::options().write(true).open(&b).unwrap().set_modified(b_time).unwrap();
+        let mut grown = AgyScanner::with_cache(cache.clone());
+        grown.scan_in(&root, now);
+        assert_eq!(week(&grown), "gemini-test 4 42 7", "a database that changed wasn't read again");
+        grown.save_cache(true);
+        // Then it's gone: not counted, by the window that had it or by a new one.
+        std::fs::remove_file(&b).unwrap();
+        grown.scan_in(&root, now);
+        assert_eq!(week(&grown), "gemini-test 2 30 3", "a database that is gone was still counted");
+        grown.save_cache(true);
+        let mut gone = AgyScanner::with_cache(cache.clone());
+        gone.scan_in(&root, now);
+        assert_eq!(week(&gone), "gemini-test 2 30 3");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
