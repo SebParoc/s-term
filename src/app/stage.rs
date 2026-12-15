@@ -81,16 +81,37 @@ impl STerm {
         let seg = Rect::from_min_max(pos2(right - seg_w, cy - 16.0), pos2(right, cy + 16.0));
         p.rect_filled(seg, 10.0, look.sunk);
         let mut x = seg.min.x + 2.0;
+        let rects: Vec<Rect> = widths
+            .iter()
+            .map(|w| {
+                let r = Rect::from_min_size(pos2(x, seg.min.y + 2.0), vec2(*w, 28.0));
+                x += w + 2.0;
+                r
+            })
+            .collect();
+        // The open view's pill slides to the segment picked, and fades out where it was when the inspector closes.
+        let pid = Id::new("s-term-seg-pill");
+        let target = VIEWS.iter().position(|(v, ..)| open == Some(*v)).map(|i| rects[i]);
+        if let Some(t) = target {
+            ui.ctx().data_mut(|d| d.insert_temp(pid.with("last"), t));
+        }
+        let at = target.or_else(|| ui.ctx().data(|d| d.get_temp::<Rect>(pid.with("last"))));
+        let t = if self.config.animations { 0.18 } else { 0.0 };
+        let shown = ui.ctx().animate_bool_with_time(pid.with("a"), target.is_some(), t);
+        if let Some(at) = at {
+            let x0 = ui.ctx().animate_value_with_time(pid.with("x0"), at.min.x, t);
+            let x1 = ui.ctx().animate_value_with_time(pid.with("x1"), at.max.x, t);
+            if shown > 0.0 {
+                p.rect_filled(Rect::from_min_max(pos2(x0, at.min.y), pos2(x1, at.max.y)), 8.0, look.raised2.gamma_multiply(shown));
+            }
+        }
         for (i, (view, name, icon)) in VIEWS.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(x, seg.min.y + 2.0), vec2(widths[i], 28.0));
-            x += widths[i] + 2.0;
+            let r = rects[i];
             let id = Id::new(("s-term-seg", i));
             let resp = ui.interact(r, id, CLICK);
             let on = open == Some(*view);
             let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
-            if on {
-                p.rect_filled(r, 8.0, look.raised2);
-            } else if hot > 0.0 {
+            if !on && hot > 0.0 {
                 p.rect_filled(r, 8.0, look.raised.gamma_multiply(hot));
             }
             let ink = if on { look.ink1 } else { crate::theme::lerp_color(look.ink2, look.ink1, hot) };
