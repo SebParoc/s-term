@@ -437,12 +437,15 @@ fn editor(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi) -> Option<Edit
         let title = if d.id.is_some() { "Edit launcher" } else { "New launcher" };
         ui.label(RichText::new(title).size(13.0).strong().color(theme.text));
         ui.add_space(6.0);
+        // Each field with room inside it, its label above it and its hint under it, readable.
         let label = |ui: &mut egui::Ui, text: &str| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(text).size(11.0).color(theme.muted));
+            ui.add_space(8.0);
+            ui.label(RichText::new(text).size(12.0).color(theme.ink.secondary));
+            ui.add_space(2.0);
         };
+        let pad = egui::Margin::symmetric(8.0, 6.0);
         label(ui, "Name");
-        let name = ui.add(egui::TextEdit::singleline(&mut d.name).id(ids[0]).hint_text("my-app").desired_width(f32::INFINITY));
+        let name = ui.add(egui::TextEdit::singleline(&mut d.name).id(ids[0]).hint_text("my-app").margin(pad).desired_width(f32::INFINITY));
         label(ui, "Folder");
         // Right to left: the button takes its size and the field gets exactly the rest (a field
         // sized by guessing the button's width overflows, and the side panel grows to fit it).
@@ -450,7 +453,7 @@ fn editor(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi) -> Option<Edit
             .horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     browse = ui.add(egui::Button::new("Browse…").sense(CLICK)).clicked();
-                    let field = egui::TextEdit::singleline(&mut d.dir).id(ids[1]).hint_text("the focused pane's").font(egui::TextStyle::Monospace);
+                    let field = egui::TextEdit::singleline(&mut d.dir).id(ids[1]).hint_text("the focused pane's").margin(pad).font(egui::TextStyle::Monospace);
                     ui.add(field.desired_width(ui.available_width()))
                 })
                 .inner
@@ -462,9 +465,10 @@ fn editor(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi) -> Option<Edit
         }
         label(ui, "Commands, one per line");
         let cmds = ui.add(
-            egui::TextEdit::multiline(&mut d.commands).id(ids[2]).font(egui::TextStyle::Monospace).desired_rows(4).desired_width(f32::INFINITY),
+            egui::TextEdit::multiline(&mut d.commands).id(ids[2]).margin(pad).font(egui::TextStyle::Monospace).desired_rows(4).desired_width(f32::INFINITY),
         );
-        ui.label(RichText::new("Each one runs only if the one before it succeeded.").size(10.5).color(theme.muted));
+        ui.add_space(2.0);
+        ui.label(RichText::new("Each one runs only if the one before it succeeded.").size(11.5).color(theme.ink.tertiary));
         label(ui, "Run in");
         crate::app::segmented(ui, theme, &mut d.run_in, &[(RunIn::Tab, "New tab"), (RunIn::Split, "Split"), (RunIn::Here, "This pane")], "s-term-launch-run-in");
         let where_ = match d.run_in {
@@ -472,7 +476,8 @@ fn editor(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi) -> Option<Edit
             RunIn::Split => "Opens a pane to the right of the focused one.",
             RunIn::Here => "Types into the focused pane when it's idle at a prompt; otherwise opens a new tab.",
         };
-        ui.label(RichText::new(where_).size(10.5).color(theme.muted));
+        ui.add_space(2.0);
+        ui.label(RichText::new(where_).size(11.5).color(theme.ink.tertiary));
 
         let l = d.launcher();
         let valid = !steps(&l).is_empty();
