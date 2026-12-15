@@ -77,6 +77,13 @@ impl Look {
         }
     }
 
+    /// `ink` made to read at 4.5:1 on a card of `tone` (its tint, and the brighter one under the pointer) over
+    /// `ground`.
+    pub fn on_tint(ink: Color32, tone: Color32, ground: Color32) -> Color32 {
+        let on = |k: f32| s_style::color::over(Self::tint(tone).gamma_multiply(k), rgb_of(ground));
+        c32(reach(rgb_of(ink), &[on(1.0), on(1.4)], 4.5, true))
+    }
+
     /// A tone as a tint over the surface under it (14 %).
     pub fn tint(c: Color32) -> Color32 {
         c.gamma_multiply(0.14)

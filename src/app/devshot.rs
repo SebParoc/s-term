@@ -332,6 +332,10 @@ impl STerm {
                     s if s.starts_with("view=") => self.sidebar.open_preview(PathBuf::from(&s[5..])),
                     s if s.starts_with("folder=") => crate::sidebar::Sidebar::add_folder(&mut self.config, PathBuf::from(&s[7..])),
                     s if s.starts_with("theme=") => self.config.theme = s[6..].to_string(),
+                    s if s.starts_with("glass=") => {
+                        let level = s_style::glass::Level::from_id(&s[6..]).unwrap_or_default();
+                        self.config.glass = crate::config::Glass::ALL.into_iter().find(|g| g.level() == level).unwrap_or_default();
+                    }
                     s if s.starts_with("section=") => self.settings_section_by_name(&s[8..]),
                     // The window's size in points, e.g. `size=1100x1300` to see all of a long panel.
                     s if s.starts_with("size=") => {

@@ -7,6 +7,33 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// How much glass the chrome has: s-style's `glass::Level`, stored by its ids ("off", "touch", "middle", "rich"),
+/// which S-browser reads from this file too. The frame, the stage's head, the island and what floats take it; the
+/// panes, where you read and type, stay solid at every strength.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Glass {
+    Off,
+    Touch,
+    #[default]
+    Middle,
+    Rich,
+}
+
+impl Glass {
+    pub const ALL: [Glass; 4] = [Glass::Off, Glass::Touch, Glass::Middle, Glass::Rich];
+
+    pub fn level(self) -> s_style::glass::Level {
+        use s_style::glass::Level;
+        match self {
+            Glass::Off => Level::Off,
+            Glass::Touch => Level::Touch,
+            Glass::Middle => Level::Middle,
+            Glass::Rich => Level::Rich,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub enum PaneHeaders {
@@ -148,6 +175,7 @@ pub struct Config {
     /// The cursor fades in and out while idle.
     pub cursor_blink: bool,
     pub animations: bool,
+    pub glass: Glass,
     pub pane_headers: PaneHeaders,
     pub dim_inactive: bool,
     pub system_titlebar: bool,
@@ -230,6 +258,7 @@ impl Default for Config {
             cursor_glide: true,
             cursor_blink: true,
             animations: true,
+            glass: Glass::Middle,
             pane_headers: PaneHeaders::Splits,
             dim_inactive: true,
             system_titlebar: false,
@@ -673,6 +702,21 @@ pub fn read_json(path: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The glass is stored by s-style's own ids, so S-browser and the other apps that read this file agree; a value
+    /// this version doesn't know (a newer S-term's) reads as the default and is not written over.
+    #[test]
+    fn glass_is_stored_by_s_styles_ids() {
+        for g in [Glass::Off, Glass::Touch, Glass::Middle, Glass::Rich] {
+            assert_eq!(serde_json::to_value(g).unwrap(), serde_json::json!(g.level().id()));
+            assert_eq!(s_style::glass::Level::from_id(g.level().id()), Some(g.level()));
+        }
+        assert_eq!(Config::default().glass, Glass::Middle);
+        assert_eq!(Config::from_json(serde_json::json!({ "glass": "touch" })).glass, Glass::Touch);
+        let (c, odd) = Config::from_json_parts(serde_json::json!({ "glass": "prism", "theme": "nord" }));
+        assert_eq!((c.glass, c.theme.as_str()), (Glass::Middle, "nord"));
+        assert!(odd.contains("glass"));
+    }
 
     #[test]
     fn partial_config_fills_defaults() {

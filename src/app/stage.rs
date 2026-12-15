@@ -203,12 +203,9 @@ impl STerm {
         let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered() || self.palette.open, 0.12);
         let p = ui.painter();
         let round = r.height() / 2.0;
-        for (y, blur, a) in [(8.0, 24.0, 0.35), (1.0, 2.0, 0.40)] {
-            let s = egui::epaint::Shadow { offset: vec2(0.0, y), blur, spread: 0.0, color: Color32::from_black_alpha((a * 255.0) as u8) };
-            p.add(s.as_shape(r, round));
-        }
-        p.rect_filled(r, round, crate::theme::lerp_color(look.raised2, look.line, 0.35 * hot));
-        p.rect_stroke(r.shrink(0.5), round, Stroke::new(1.0_f32, look.line));
+        // What floats over the head band: s-style's float (its shadow, and with glass the band's light through it,
+        // the sheen and the rim).
+        crate::glass::float(p, r, round, crate::theme::lerp_color(look.raised2, look.line, 0.35 * hot), &self.theme);
         let can_ask = self.ask.has_key(self.config.ai_provider) || !self.ask.history.is_empty() || self.ask.busy();
         let (said, ink) = if self.ask.needs_attention() {
             ("S-term is waiting for your OK", look.warn)

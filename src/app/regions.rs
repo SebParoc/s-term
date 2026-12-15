@@ -12,8 +12,6 @@ use crate::theme::c32;
 
 /// The stage's distance from the window's edges (its left edge is the roster's), and the panes' from the stage's.
 const INSET: f32 = 8.0;
-/// The stage's corners, and the panes' area's.
-const STAGE_ROUND: f32 = 14.0;
 /// The inspector: its width at first and the range it can be dragged to (egui keeps it under the panel's id).
 const INSPECTOR_W: f32 = 360.0;
 
@@ -31,7 +29,8 @@ impl STerm {
         // ---- the window: its edges resize it (frameless), and the frame colour every region sits on
         self.frame_resize(ctx);
         let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::background()).rect_filled(screen, self.window_rounding(ctx), self.look.frame);
+        // The frame's colour and, with glass (Settings → Appearance), its light and grain: s-style's, never our own.
+        crate::glass::backdrop(ctx, &ctx.layer_painter(egui::LayerId::background()), screen, self.window_rounding(ctx), &self.theme);
 
         // ---- the roster: the window's left edge, full height; a rail of discs and icons when the window is narrow
         self.ai_view_fallback();
@@ -57,7 +56,12 @@ impl STerm {
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let stage = Rect::from_min_max(pos2(ui.max_rect().min.x, screen.min.y + INSET), screen.max - vec2(INSET, INSET));
-                ui.painter().rect_filled(stage, STAGE_ROUND, self.look.stage);
+                // The stage: solid where the panes are; with glass its head band is glass over the frame's light.
+                // s-style paints it, in Roster's stage colour for this app (`Look::stage`, a step lighter than the
+                // family's token here); the frame's light stays bounded by the token, under the panes' ground.
+                let mut sheet = self.theme.clone();
+                sheet.surface.stage = self.look.stage;
+                s_style::stage::paint(ui.painter(), &sheet, stage);
                 let head = Rect::from_min_size(stage.min, vec2(stage.width(), HEAD_H));
                 let acts = self.stage_head(ui, head);
                 let body = Rect::from_min_max(pos2(stage.min.x + INSET, head.max.y + INSET), stage.max - vec2(INSET, INSET));

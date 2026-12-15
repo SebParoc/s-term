@@ -399,6 +399,13 @@ impl STerm {
         let r = Rect::from_min_size(pos2(x0, slot.min.y), vec2(w, h));
         let resp = ui.interact(r, id, CLICK);
         let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
+        // A card is solid: with glass its tint lies on a raised surface, never on the frame's light (which would lift
+        // the tint, and its ink, past their contrast); matte, on the frame. Its quiet inks keep 4.5:1 on the tint.
+        let ground = if crate::glass::level(ui.ctx()) == crate::glass::Level::Off { look.frame } else { look.raised };
+        if ground != look.frame {
+            p.rect_filled(r, 10.0, ground);
+        }
+        let (ink2, ink3) = (Look::on_tint(look.ink2, tone, ground), Look::on_tint(look.ink3, tone, ground));
         p.rect_filled(r, 10.0, Look::tint(tone).gamma_multiply(1.0 + 0.4 * hot));
         p.rect_stroke(r.shrink(0.5), 10.0, Stroke::new(1.0_f32, tone.gamma_multiply(0.6)));
         let top = r.min.y + 10.0 + 12.0;
@@ -407,7 +414,7 @@ impl STerm {
         // Where it works, when there is room for more than a few letters of it.
         let room = r.max.x - 36.0 - nr.max.x - 8.0;
         if let Some(pl) = c.place.as_ref().filter(|_| room >= 56.0) {
-            look::place_cut(&p, pos2(nr.max.x + 8.0, top + 0.5), pl, look::ui(12.0, W::Regular), look.ink2, room);
+            look::place_cut(&p, pos2(nr.max.x + 8.0, top + 0.5), pl, look::ui(12.0, W::Regular), ink2, room);
         }
         if c.failed {
             look::state_mark(&p, look, pos2(r.max.x - 18.0, top), Some(State::Error), c.hue, None);
@@ -437,7 +444,7 @@ impl STerm {
         }
         if let Some(t) = &c.waited {
             let at = if lines.is_empty() || time_own_line { pos2(r.max.x - 10.0, r.max.y - 10.0 - 8.5) } else { pos2(r.max.x - 10.0, y + 12.0) };
-            p.text(at, Align2::RIGHT_CENTER, t, look::ui(12.0, W::Regular), look.ink3);
+            p.text(at, Align2::RIGHT_CENTER, t, look::ui(12.0, W::Regular), ink3);
         }
         let tip = if c.failed { format!("{}: {}\nClick to go to its pane", c.name, c.said) } else { format!("{} waits: {}\nClick to go to its pane", c.name, c.said) };
         match (picked, &c.menu) {
@@ -546,6 +553,7 @@ impl STerm {
         let p = ui.painter().clone();
         if row.focused {
             p.rect_filled(r, 8.0, look.raised);
+            lit_edge(&p, r, 8.0, &self.theme);
         } else if hot > 0.0 {
             p.rect_filled(r, 8.0, look.stage.gamma_multiply(hot));
         }
@@ -749,6 +757,7 @@ impl STerm {
                 let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
                 if row.focused {
                     p.rect_filled(r, 10.0, look.raised);
+                    lit_edge(&p, r, 10.0, &self.theme);
                 } else if hot > 0.0 {
                     p.rect_filled(r, 10.0, look.stage.gamma_multiply(hot));
                 }
@@ -911,5 +920,14 @@ mod arrival_tests {
         assert!(!settled(10.2, 10.0, 10.0));
         assert!(settled(10.0 + SETTLE_S, 10.0, 10.0));
         assert!(!settled(20.0, 10.0, 19.8), "moved a moment ago");
+    }
+}
+
+/// On glass the frame's light comes near the raised fill, so the current row keeps an edge and catches the light
+/// (as s-style's sidebar does); matte, nothing.
+fn lit_edge(p: &egui::Painter, r: Rect, round: f32, theme: &crate::theme::Theme) {
+    if crate::glass::level(p.ctx()) != crate::glass::Level::Off {
+        p.rect_stroke(r.shrink(0.5), round, Stroke::new(1.0_f32, theme.line.subtle));
+        crate::glass::paint_rim(p, r, round, theme, 1.0);
     }
 }

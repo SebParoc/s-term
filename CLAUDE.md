@@ -43,7 +43,7 @@ S_TERM_SCREENSHOT=target/shots/x.png S_TERM_DEMO=split,ai ./target/release/s-ter
 
 Steps, comma-separated: `ai` `changes` `files` `settings` `section=<name>` `palette` `commands` `ask` (a sample
 conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split` `splitdown` `tab` `zoom`
-`theme=<id>` `folder=<dir>` `view=<file>` `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
+`theme=<id>` `glass=<off|touch|middle|rich>` `folder=<dir>` `view=<file>` `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
@@ -83,11 +83,15 @@ on the left (who is in each pane, what waits for you, the plan) and one lighter 
 head across the top, the inspector (the side panel's views) at its right when open, and the panes in what is left.
 Colours are `look::Look`, derived from the theme once per theme (frame 12 % darker than the terminal ground, stage
 +4.5 % toward the ink, raised +8.5 %, raised 2 +13 %, sunk 30 % darker; `ink3` made to read at 4.5:1); agents'
-colours are `ident::HUES`; `look::display` is the one place the display face (Red Hat Display, later) is chosen.
+colours are `s_style::sidebar::agent_color` of the slot `Idents::slot` picks (free of other windows' too); `look::display` is the one place the display face (Red Hat Display, later) is chosen.
+The chrome's glass is s-style's, never S-term's own: `glass::backdrop` under everything, `s_style::stage::paint` for
+the stage (handed a theme whose `surface.stage` is `Look::stage`), `glass::float` for the island and toasts,
+`glass::frame` for the other floats; its strength is `Config::glass`, given to s-style with `glass::set_level`
+before `apply_visuals`. Panes and cards stay solid at every strength.
 
 | Region | Container today | Draws it | Reads | Gives back |
 |---|---|---|---|---|
-| Window | `frame_resize` (edge resizing) and the frame colour on the background layer, first | | `config.system_titlebar` | `frame_resizing`, which the heads read so a resize from the top edge isn't also a window drag |
+| Window | `frame_resize` (edge resizing) and `glass::backdrop` (the frame colour, and with glass its light and grain) on the background layer, first | | `config.system_titlebar` | `frame_resizing`, which the heads read so a resize from the top edge isn't also a window drag |
 | Roster | `SidePanel::left("s-term-roster")`, `ROSTER_W` (272), or `RAIL_W` (56) when the window is under `NARROW` (1180) | `roster(ui)` / `roster_rail(ui)` (`roster.rs`): head (a drag surface), Needs you cards with the answer buttons, a group per tab and a row per pane, other windows' agents, New session, the foot (plan, today's cost, gear) | tabs, `idents.by_pane`, `sidebar.agents` (every window), launchers, attention, usage, `foot_demo` | `Vec<Act>`; sets `plus_rect` (New session) |
 | Stage | `CentralPanel` with no frame; the sheet is painted inset `INSET` from the window, its left edge at the roster | | | |
 | Stage head | the stage's top `HEAD_H` (56) | `stage_head(ui, head)` (`stage.rs`): window drag, the tab's name (or the rename field), the island (the palette and Ask), the segmented views, window buttons | the tab, the Ask's state, `palette.open`, changes and launches for the segment marks, `renaming_tab` | `Vec<Act>`; sets `tab_typing` |

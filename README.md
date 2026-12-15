@@ -391,7 +391,7 @@ controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change 
 
 | Section | What's in it |
 |---|---|
-| Appearance | Theme (Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
+| Appearance | Theme (Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon), glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
 | Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, remembering closed tabs, reopening the last session at startup, desktop notifications |
 | Explorer | Extra folders, hidden files, git-ignored files, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |

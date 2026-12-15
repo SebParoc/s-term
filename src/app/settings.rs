@@ -7,7 +7,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, Strok
 
 use super::STerm;
 use s_style::form;
-use crate::config::{Config, CursorStyle, HeatMetric, PaneHeaders, PromptPrefix};
+use crate::config::{Config, CursorStyle, Glass, HeatMetric, PaneHeaders, PromptPrefix};
 use crate::icons::{self, Icon};
 use crate::sidebar::Tab as View;
 use crate::theme::{c32, lerp_color, Theme, PRESETS};
@@ -50,6 +50,7 @@ const SECTIONS: [(Section, Icon, &str); 7] = [
 /// title, setting title, extra search words).
 pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("appearance", "Appearance", "Theme", "color scheme dark light"),
+    ("appearance", "Appearance", "Glass", "acrylic translucent transparency blur light"),
     ("appearance", "Appearance", "Font family", "typeface monospace"),
     ("appearance", "Appearance", "Font size", "text zoom"),
     ("appearance", "Appearance", "Zoom scales", "ctrl wheel"),
@@ -389,7 +390,7 @@ impl STerm {
     fn settings_section(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut Config, reset: &mut bool) {
         match self.settings.section {
             Section::Appearance => {
-                heading(ui, theme, "Appearance", "Theme, font and motion. Changes apply instantly.");
+                heading(ui, theme, "Appearance", "Theme, glass, font and motion. Changes apply instantly.");
                 group(ui, theme, "Theme");
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
@@ -399,6 +400,10 @@ impl STerm {
                             cfg.theme = id.to_string();
                         }
                     }
+                });
+                row(ui, theme, "Glass", "Light and depth on the frame, the island and what floats. Terminal text stays on solid ground.", |ui| {
+                    let opts: Vec<(Glass, &str)> = Glass::ALL.iter().map(|g| (*g, g.level().name())).collect();
+                    form::segmented(ui, theme, "Glass", &mut cfg.glass, &opts);
                 });
                 group(ui, theme, "Font");
                 let fonts = self.settings.fonts.get_or_insert_with(crate::fonts::monospace_families).clone();

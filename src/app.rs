@@ -175,6 +175,7 @@ impl STerm {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config, config_file: crate::config::ConfigFile) -> Self {
         let ctx = cc.egui_ctx.clone();
         let theme = Theme::preset(&config.theme);
+        crate::glass::set_level(&ctx, config.glass.level());
         theme.apply_visuals(&ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.style_mut(|s| {
@@ -289,6 +290,10 @@ impl STerm {
         let (new, old) = (&self.config, &self.applied);
         if new.theme != old.theme {
             self.theme = Theme::preset(&new.theme);
+            self.theme.apply_visuals(ctx);
+        }
+        if new.glass != old.glass {
+            crate::glass::set_level(ctx, new.glass.level());
             self.theme.apply_visuals(ctx);
         }
         if new.font_family != old.font_family {
@@ -865,7 +870,7 @@ impl STerm {
                     }
                     let p = ui.painter();
                     let fill = crate::theme::lerp_color(theme.panel, theme.header_focused, if hovered { 0.35 } else { 0.0 }).gamma_multiply(0.95 * alpha);
-                    crate::glass::paint(p, r, 12.0, fill, &theme, crate::glass::Lift::High);
+                    crate::glass::float(p, r, 12.0, fill, &theme);
                     p.rect_stroke(r.shrink(0.5), 12.0, egui::Stroke::new(1.0_f32, crate::theme::lerp_color(theme.border, dot_col, if hovered { 0.65 } else { 0.28 }).gamma_multiply(alpha)));
 
                     // Status dot
