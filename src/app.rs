@@ -1347,6 +1347,8 @@ impl eframe::App for STerm {
         self.font_fallbacks(ctx);
         self.follow_config_file();
         self.apply_config(ctx);
+        // s-style's springs (the rail's pick and hover) and egui's own animations follow the animations setting.
+        s_style::motion::set_reduced_motion(ctx, !self.config.animations);
         self.ensure_metrics(ctx);
         self.process_term_events(ctx);
         self.peer_requests(ctx);
