@@ -409,6 +409,10 @@ Goals:
   permission"), could sit over buttons for another command. The card shows the screen's question unless the line
   names it as Bash(cmd); no question rows, no buttons. GOALS.md says why the card may answer at all.
 
+- 06:38 Merged 59faf65 (headq): the waiting pane's header names the same question as its card. README updated
+  (8f735d4). Told style the card's two safety rules (stand still before a click; show the screen's question) for
+  the family's Ask card, which Scorpius uses too, and what S-term still draws itself.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
