@@ -110,15 +110,10 @@ impl Attention {
     }
 
     /// What a program's new state asks of the user, if anything: waiting, done or failed.
-    pub fn from_status(s: &crate::status::Summary, tool: Option<&str>) -> Option<Self> {
+    /// `program` is what runs in the pane's foreground, as `foreground_of` finds it (None at the shell).
+    pub fn from_status(s: &crate::status::Summary, program: Option<(Option<&str>, &str)>) -> Option<Self> {
         use crate::status::{State, Wait};
-        let name = match s.app.as_deref().or(tool) {
-            Some("claude" | "claude-code") => "Claude Code".to_string(),
-            Some("agy" | "antigravity") => "Antigravity".to_string(),
-            Some("codex") => "Codex".to_string(),
-            Some(app) => app.to_string(),
-            None => "The program".to_string(),
-        };
+        let name = speaker(s.app.as_deref(), program);
         let (title, waits, error) = match (s.state, s.wait) {
             (State::Blocked, Some(Wait::Permission)) => (format!("{name} asks for permission"), true, false),
             (State::Blocked, Some(Wait::Question)) => (format!("{name} asks a question"), true, false),
@@ -233,6 +228,7 @@ impl Pane {
 
         // Programs report their state through this pane's PTY, read on its I/O thread.
         let status = crate::status::Shared::new(ctx.clone(), id, desk);
+        status.set_shell(child_pid);
         let pty = crate::status::ScanPty::new(pty, status.clone())?;
         let listener = Listener { id, tx, ctx, status: status.clone() };
         let term = Arc::new(FairMutex::new(Term::new(Config {
@@ -306,18 +302,7 @@ impl Pane {
     /// The program in the foreground of this pane: its name, and whether it is the shell itself
     /// (i.e. the pane is idle at a prompt).
     pub fn foreground(&self) -> (String, bool) {
-        let comm = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim_end().to_string()).unwrap_or_default();
-        match self.foreground_pgid() {
-            Some(pg) => {
-                let name = comm(pg);
-                if name.is_empty() {
-                    (comm(self.child_pid), true)
-                } else {
-                    (name, false)
-                }
-            }
-            None => (comm(self.child_pid), true),
-        }
+        foreground_of(self.child_pid)
     }
 
     /// The AI coding CLI in the foreground of this pane: `claude`, `codex` or `agy`. Tabs, pane headers
@@ -386,7 +371,9 @@ impl Pane {
         if let Some(s) = self.status.summary() {
             if s.seq != self.status_seq {
                 self.status_seq = s.seq;
-                if let Some(a) = Attention::from_status(&s, self.ai_tool()) {
+                let (name, shell) = self.foreground();
+                let program = (!shell).then(|| (self.ai_tool(), name.as_str()));
+                if let Some(a) = Attention::from_status(&s, program) {
                     out = Some(a);
                 }
             }
@@ -643,6 +630,43 @@ fn lines_between<T>(term: &Term<T>, from: i32, to: i32) -> Vec<String> {
 }
 
 /// `Pane::foreground_pgid` of the shell `shell_pid`.
+/// The name of the program in the foreground of the shell `shell_pid` (from `/proc`), and whether that is
+/// the shell itself.
+pub fn foreground_of(shell_pid: u32) -> (String, bool) {
+    let comm = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim_end().to_string()).unwrap_or_default();
+    match foreground_pgid_of(shell_pid) {
+        Some(pg) => {
+            let name = comm(pg);
+            if name.is_empty() {
+                (comm(shell_pid), true)
+            } else {
+                (name, false)
+            }
+        }
+        None => (comm(shell_pid), true),
+    }
+}
+
+/// Who a status report speaks for, as notifications and the toast name it. A program names itself
+/// (`app=`), and any program can claim to be Claude Code: so the agent S-term finds in the foreground wins,
+/// and another program's claim comes with its real name ("Claude Code (cat) asks for permission").
+/// `program` is (the agent found, the foreground program's name), None while the shell is in front.
+pub fn speaker(app: Option<&str>, program: Option<(Option<&str>, &str)>) -> String {
+    let pretty = |n: &str| match n {
+        "claude" | "claude-code" => "Claude Code".to_string(),
+        "agy" | "antigravity" => "Antigravity".to_string(),
+        "codex" => "Codex".to_string(),
+        n => n.to_string(),
+    };
+    match (app, program) {
+        (_, Some((Some(agent), _))) => pretty(agent),
+        (Some(app), Some((None, prog))) if !prog.is_empty() && prog != app => format!("{} ({prog})", pretty(app)),
+        (Some(app), _) => pretty(app),
+        (None, Some((None, prog))) if !prog.is_empty() => prog.to_string(),
+        (None, _) => "The program".to_string(),
+    }
+}
+
 pub fn foreground_pgid_of(shell_pid: u32) -> Option<u32> {
     // /proc/<pid>/stat: "pid (comm) state ppid pgrp session tty_nr tpgid ..."; comm may contain spaces.
     let tpgid = std::fs::read_to_string(format!("/proc/{shell_pid}/stat"))
@@ -754,6 +778,13 @@ mod tests {
         let t = term(100, 30, &format!("x{big}y\r\n"));
         let tail = text_tail_of(&t, 40);
         assert!(tail.chars().count() <= TAIL_LINE && tail.ends_with("Ay"), "{}", tail.len());
+        // A program that says it is Claude Code is named as what really runs, unless that is an agent.
+        assert_eq!(speaker(Some("claude-code"), Some((None, "cat"))), "Claude Code (cat)");
+        assert_eq!(speaker(Some("claude-code"), Some((Some("claude"), "claude"))), "Claude Code");
+        assert_eq!(speaker(Some("evil"), Some((Some("claude"), "node"))), "Claude Code");
+        assert_eq!(speaker(Some("claude-code"), None), "Claude Code", "done, back at the shell");
+        assert_eq!(speaker(None, Some((None, "cargo"))), "cargo");
+        assert_eq!(speaker(None, None), "The program");
         // A title of 600,000 characters, and one with control characters.
         assert_eq!(title_from("B".repeat(600_000)).chars().count(), MAX_TITLE);
         assert_eq!(title_from("a\u{7f}b\u{9b}c".into()), "abc");

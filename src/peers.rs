@@ -31,10 +31,16 @@ struct Wire {
     pgid: u32,
     tab: usize,
     title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_state")]
     state: Option<crate::status::State>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     msg: Option<String>,
+}
+
+/// A state this version doesn't know (a newer window's) reads as none, rather than hiding the whole window.
+fn lenient_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::status::State>, D::Error> {
+    let v: Option<serde_json::Value> = serde::Deserialize::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 impl Wire {
@@ -325,5 +331,9 @@ mod tests {
         let a = back[0].pane_of(7).unwrap();
         assert_eq!((a.window, a.pane, a.tool, a.pgid, a.tab), (Some(7), 4, "claude", 99, 1));
         assert!(Wire { tool: "vim".into(), ..w }.pane_of(7).is_none());
+        // A newer window's state this version doesn't know: the window still shows, without it.
+        let newer: Vec<Wire> = serde_json::from_str(r#"[{"pane":4,"tool":"claude","pgid":99,"tab":1,"title":"x","state":"reviewing","msg":"m"}]"#).unwrap();
+        assert_eq!(newer[0].state, None);
+        assert_eq!(newer[0].msg.as_deref(), Some("m"));
     }
 }

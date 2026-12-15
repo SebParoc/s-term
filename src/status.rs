@@ -25,7 +25,10 @@ use alacritty_terminal::event_loop::{EventLoopSender, Msg};
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
 
 /// What the terminal answers to `OSC 7501 ; ?`. Nothing from any report is ever sent back.
-pub const PROBE_REPLY: &[u8] = b"\x1b]7501;?\x1b\\";
+/// The answer to the probe. It lists the states and kinds (the spec allows it), so that it isn't itself a
+/// probe: a terminal line that echoes control characters raw (`stty -echoctl`) while a program sleeps
+/// sends the answer back as output, and a bare `?` was answered again, forever (15% of a core).
+pub const PROBE_REPLY: &[u8] = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
 /// The longest sequence taken, OSC through ST, as the protocol caps it.
 const MAX_SEQUENCE: usize = 4096;
@@ -155,6 +158,8 @@ impl Scanner {
         if let Some(rest) = body.strip_prefix(b"7501;") {
             if rest == b"?" {
                 out.push(Found::Probe);
+            } else if rest.starts_with(b"?") {
+                // A terminal's answer to a probe (S-term's own, echoed back): neither a probe nor a report.
             } else if let Ok(s) = String::from_utf8(rest.to_vec()) {
                 out.push(Found::Report(s));
             }
@@ -285,6 +290,8 @@ impl Records {
     /// The program ended, or a new shell prompt began: working and blocked records end; done and error
     /// ones stay for the user to find.
     pub fn program_ended(&mut self) -> bool {
+        // The next program may never report: its title and output are read again.
+        self.used = false;
         let before = self.map.len();
         self.map.retain(|_, r| !matches!(r.state, State::Working | State::Blocked));
         self.map.len() != before
@@ -389,7 +396,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn invisible(c: char) -> bool {
-    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}')
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}' | '\u{E0000}'..='\u{E007F}')
 }
 
 /// Standard base64, padding optional.
@@ -464,11 +471,40 @@ pub struct Shared {
     notified: AtomicU64,
     /// A check for a hidden window is waiting.
     checking: AtomicBool,
+    /// The pane's shell, to see from /proc what runs in front of it.
+    shell: OnceLock<u32>,
+    /// Desktop notifications the I/O thread sent since the user last looked at the pane.
+    unseen_notices: std::sync::atomic::AtomicU32,
 }
+
+/// The most notifications the I/O thread sends for a pane the user hasn't looked at since: a program can
+/// report "waits" every second.
+const MAX_UNSEEN_NOTICES: u32 = 3;
 
 impl Shared {
     pub fn new(ctx: egui::Context, pane: crate::pane::PaneId, desk: Arc<Desk>) -> Arc<Self> {
-        Arc::new(Self { records: Mutex::default(), reply: OnceLock::new(), ctx, pane, desk, title: Mutex::default(), notified: AtomicU64::new(0), checking: AtomicBool::new(false) })
+        Arc::new(Self {
+            records: Mutex::default(),
+            reply: OnceLock::new(),
+            ctx,
+            pane,
+            desk,
+            title: Mutex::default(),
+            notified: AtomicU64::new(0),
+            checking: AtomicBool::new(false),
+            shell: OnceLock::new(),
+            unseen_notices: Default::default(),
+        })
+    }
+
+    pub fn set_shell(&self, pid: u32) {
+        let _ = self.shell.set(pid);
+    }
+
+    /// One more notification from the I/O thread, unless `MAX_UNSEEN_NOTICES` went out since the user last
+    /// looked at the pane.
+    fn notice_allowed(&self) -> bool {
+        self.unseen_notices.fetch_add(1, Ordering::SeqCst) < MAX_UNSEEN_NOTICES
     }
 
     pub fn set_reply(&self, sender: EventLoopSender) {
@@ -510,9 +546,16 @@ impl Shared {
             if frames(&me.ctx) != frame {
                 return; // the UI is drawing: it tells the user
             }
+            // What runs in front: the UI ends a program's records when the shell is back, but it isn't
+            // running. A program that printed "waits" and quit (`cat` of a file) waits for nothing.
+            let front = me.shell.get().map(|&pid| crate::pane::foreground_of(pid));
+            if front.as_ref().is_some_and(|(_, shell)| *shell) {
+                me.with(Records::program_ended);
+            }
+            let program = me.shell.get().zip(front.as_ref()).filter(|(_, (_, shell))| !shell).map(|(&pid, (name, _))| (crate::pane::foreground_pgid_of(pid).and_then(crate::pane::ai_tool_of), name.as_str()));
             let (Some(s), Some(send)) = (me.summary().filter(|s| worth(s)), me.desk.get()) else { return };
-            let Some(crate::pane::Attention::Status { title, msg, .. }) = crate::pane::Attention::from_status(&s, None) else { return };
-            if !me.claim_notice(s.seq) {
+            let Some(crate::pane::Attention::Status { title, msg, .. }) = crate::pane::Attention::from_status(&s, program) else { return };
+            if !me.claim_notice(s.seq) || !me.notice_allowed() {
                 return;
             }
             let place = me.title.lock().map(|t| crate::history::clean_title(&t)).ok().flatten().unwrap_or_else(|| "S-term".into());
@@ -538,6 +581,7 @@ impl Shared {
     }
 
     pub fn mark_seen(&self) {
+        self.unseen_notices.store(0, Ordering::SeqCst);
         self.with(Records::mark_seen)
     }
 
@@ -839,6 +883,26 @@ mod tests {
         assert_eq!(got, stream.as_bytes(), "alacritty gets every byte");
         // The shell's next prompt ended it.
         assert!(shared.summary().is_none() && !shared.used());
+    }
+
+    #[test]
+    fn a_hidden_pane_notifies_three_times_until_looked_at() {
+        let shared = Shared::new(egui::Context::default(), 1, Arc::default());
+        assert!((0..3).all(|_| shared.notice_allowed()));
+        assert!(!shared.notice_allowed() && !shared.notice_allowed());
+        shared.mark_seen();
+        assert!(shared.notice_allowed());
+    }
+
+    #[test]
+    fn guesses_come_back_when_the_program_ends() {
+        // A shell without the prompt script never sends OSC 133: the end of the program that reported is
+        // the shell coming back to the foreground.
+        let mut r = Records::default();
+        assert!(r.apply("state=done:app=x"));
+        assert!(r.used);
+        r.program_ended();
+        assert!(!r.used);
     }
 
     #[test]
