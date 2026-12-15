@@ -132,7 +132,11 @@ impl STerm {
                 hue,
                 state: agent.and_then(|a| a.state),
                 since: agent.and_then(|a| a.since),
-                msg: agent.and_then(|a| a.msg.clone()),
+                // What it asks, as its card says it: the question on its screen when it shows a menu.
+                msg: agent.and_then(|a| match a.menu.as_ref().filter(|m| !m.question.is_empty()) {
+                    Some(m) => Some(crate::ctl::shown_question(a.msg.as_deref(), m)),
+                    None => a.msg.clone(),
+                }),
                 cost: agent.and_then(|a| self.sidebar.agent_cost(usage.as_deref(), a)),
             });
         }
