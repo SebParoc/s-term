@@ -55,6 +55,10 @@ Goals:
 16. P: review of the 1 December work: security covered ctl.rs and the prompt scripts (fine but finding 7 of theirs:
    the "from another agent" label is added by the sender). syntax.rs not reviewed.
 17. A (breaker N4-N11, terminal 10, security 8-9): smaller notes, in the audit files.
+18. brk2 leftovers: coarse-mtime follow; a symlinked config.json becomes a plain file; a failed ledger write leaves its
+   temp file; one bad shortcut entry drops them all. (Ctrl+Shift+C released out of order in one slow frame: MORNING.)
+19. Every process start reads all of Antigravity's databases again: 4 s and ~270 MB peak for `s-term usage` with no
+   Claude transcripts at all (out/uscan/bench-rest.time).
 
 ## Log
 
@@ -191,13 +195,37 @@ Goals:
   at a time, each caught (out/logs/term1-mutate.log). The app starts with the primary thread on the hidden
   screen (out/pictures/term1/start.png). Not tested: a real middle-click/Shift+Insert (drive.py still has no
   frames), X11 (no xclip or xsel on this PC). Check scripts now also isolate XDG_RUNTIME_DIR and TMPDIR.
+- 21:47 Status: week 54%, even 41%: PACE far ahead. No subagents and no Fable: alone, one thing, status after each.
+- 21:48 Merged 7da8252 (night-fence, 133 tests): a colour query (OSC 4/10/11/12 `?`) is answered on the I/O
+  thread, so before the DA1 that follows it and also in a hidden window. The scanner follows the program's own
+  colour changes (sets and OSC 104/110-112 resets, by vte's rules) so the answer is the one alacritty would give.
+  A regression of 9f8724c: DA1's answer went first and the colour answer leaked onto the prompt
+  (out/pictures/fence/before.png, after.png). Four mutations caught.
+- 21:58 Status: week 55%, even 42%: still alone.
+- 22:04 Merged 6baeb0f (night-cfg2, 146 tests) with the breaker's tests (brk2): a launcher keeps the fields a newer
+  S-term saved in it (also through the editor); a reset shortcut is written out; a config.json that is there but
+  unreadable is never written over by `follow`; saves take config.lock, so two windows saving at once keep every
+  change (2 threads x 300 saves); the ledger keeps unknown per-model fields. Six mutations caught
+  (out/logs/cfg2-mutate.log). brk2 findings left (backlog 18): Ctrl+Shift+C with Shift let go before C in the same
+  slow frame still sends ^C (egui-winit can't tell: MORNING); mtime-only follow on coarse filesystems; a
+  symlinked config.json becomes a plain file; a failed ledger write leaves its temp file; one bad shortcut entry
+  drops them all.
+- 22:28 Merged e10d14c (night-uscan, 147 tests): backlog 12. `~/.cache/s-term/usage-claude.json` keeps, per
+  transcript, inode, offset, a hash of the 64 bytes before it, the records and the last 64 message keys; requests
+  older than 8 days fold into one record per model (`Rec::n`), left out of `daily_from` (the ledger has those
+  days; with an empty ledger the cache is ignored). Also: a scan read at most 256 MB of a file, so `s-term usage`
+  stopped short in the three 270-870 MB transcripts and a window's first numbers were short for ~10 s; now each
+  scan reads to the end, 256 MB at a time. `slot bench` of `s-term usage` on a frozen reflink copy of the
+  transcripts (out/uscan/bench.sh): cold 20.4 s wall, 16 s CPU; from the cache 4.0 s wall, 0.9 s CPU, and the
+  same numbers printed, twice over. The remaining 4 s and ~270 MB peak are Antigravity's databases (backlog 19).
+  Seven mutations caught (out/logs/uscan-mutate.log). Every test and shot script now isolates XDG_CACHE_HOME too.
 
 ## Awaiting a breaker
 
-Reviewed by a breaker or security engineer in round 2: limits, History, config, keys, notify, OSC 7501, harden
-(findings fixed in fix2/cfgfix). Breaker running (21:30, wt-brk2): settings sync (6acdc6f), Ctrl+Shift+C
-(bebe711), ledger (697d6ae). Still to review: the fixes of fix2 (1e37659, 01fe6d3), Ask approvals (dfd4134), the
-Now list (e596a29), terminal input (b497c42).
+Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
+fixed in fix2/cfgfix); settings sync, Ctrl+Shift+C and the ledger (brk2, round 3, fixed in cfg2). Still to review
+(no subagents while the pace says so): the fixes of fix2 (1e37659, 01fe6d3), Ask approvals (dfd4134), the Now list
+(e596a29), terminal input (b497c42), the colour-query fence (7da8252), cfg2 (6baeb0f), the usage cache (e10d14c).
 
 ## Decisions
 
