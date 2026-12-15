@@ -394,7 +394,7 @@ Goals:
 - 06:22 Retook the seven after pictures with 6f495e9 (frozen in redesign/s-term/after/bin/); pairs rebuilt; the
   8601bbf ones kept in after/8601bbf/. Told style for the board.
 
-- 06:36 Merged 23a2832 (answere2e): the answer buttons checked end to end. `answer=<n>` sends the card's action
+- 06:28 Merged 23a2832 (answere2e): the answer buttons checked end to end. `answer=<n>` sends the card's action
   once track_agents has read a menu off a pane; out/answer-e2e/bin/claude draws Claude Code's permission menu and
   takes keys as it does. `BIN=… out/answer-e2e/run.sh`: asked 1, 2, 3 → the program got "1 ENTER", "2 ESC[B
   ENTER", "3 ESC[B ESC[B ENTER". `ONLY=3 SWAP=1 … run2.sh` (another question with the same options after the
@@ -408,7 +408,9 @@ fixed in fix2/cfgfix); settings sync, Ctrl+Shift+C and the ledger (brk2, round 3
 (e596a29), terminal input (b497c42), the colour-query fence (7da8252), cfg2 (6baeb0f), the usage cache (e10d14c),
 Tab focus (d46c776), cfg3 (1a856a1), edited files (6fb7a69), Ctrl+Shift+J in turn (651b33c), Ask's cut stream and
 timeout (47adf94), Tab in dialogs and the form controls (b9ecd16), style's frame patch (589461f; also wants a blind
-verdict on style's pairs, out/pictures/shell).
+verdict on style's pairs, out/pictures/shell), the Roster frame (8601bbf) and its follow-ups (the hue slot in the
+peers file 9807c15, the card guard f3254d0). The answer buttons (3f9a46b, e02b698) I broke myself instead: see
+06:28 (end to end, with a question swapped mid-answer).
 
 ## Decisions
 
