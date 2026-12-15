@@ -33,6 +33,7 @@ mod pane;
 mod status;
 mod peers;
 mod pricing;
+mod primary;
 mod render;
 mod search;
 mod sidebar;

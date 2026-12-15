@@ -213,6 +213,7 @@ fn entries(app: &STerm) -> Vec<Entry> {
         e("Find in scrollback", "Terminal", "Ctrl+Shift+F", Icon::Search, Cmd::Act(Action::Find)),
         e("Ask S-term about selection", "Assistant", "Ctrl+Shift+A", Icon::Sparkle, Cmd::Act(Action::AskSelection)),
         e("Copy last command output", "Terminal", "Ctrl+Shift+L", Icon::Text, Cmd::Act(Action::CopyLastOutput)),
+        e("Paste the primary selection", "Terminal", "Shift+Insert", Icon::Text, Cmd::Act(Action::PastePrimary)),
         e("Jump to previous prompt", "Terminal", "Ctrl+Alt+↑", Icon::ArrowUp, Cmd::Act(Action::PrevPrompt)),
         e("Jump to next prompt", "Terminal", "Ctrl+Alt+↓", Icon::ArrowDown, Cmd::Act(Action::NextPrompt)),
         e("Clear scrollback", "Terminal", "", Icon::Text, Cmd::ClearScrollback),

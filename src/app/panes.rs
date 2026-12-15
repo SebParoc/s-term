@@ -144,6 +144,9 @@ impl STerm {
         let press_origin = ui.input(|i| i.pointer.press_origin());
         let snap_px = |p: Pos2| pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
         let mut copy_text = None;
+        // A selection just made (the primary selection), and a pane middle-clicked to paste it into.
+        let mut selected_text = None;
+        let mut middle_paste = None;
         let mut open_link: Option<crate::links::LinkTarget> = None;
         let mut link_hint: Option<(Rect, String)> = None;
         let mut ctx_action: Option<(crate::pane::PaneId, &'static str)> = None;
@@ -205,7 +208,7 @@ impl STerm {
                 let term = pane.term.lock();
                 let mode = *term.mode();
                 let mods = ui.input(|i| i.modifiers);
-                let sgr = mode.contains(TermMode::SGR_MOUSE);
+                let sgr = input::MouseEnc::of(mode);
                 let app_mouse = mode.intersects(TermMode::MOUSE_MODE);
                 let offset = term.grid().display_offset();
                 let at = |pos| grid_point(pos, origin, cell, size, offset);
@@ -278,6 +281,10 @@ impl STerm {
                         let (anchor, side) = at(pos);
                         Press::Select { anchor, side, started: false }
                     } else {
+                        // A middle-click the program didn't take pastes the primary selection, as in xterm.
+                        if ui.input(|i| i.pointer.middle_down()) && body.contains(pos) {
+                            middle_paste = Some(id);
+                        }
                         Press::Link
                     });
                 }
@@ -324,8 +331,11 @@ impl STerm {
                             }
                         }
                         let made = (!down && (started || resp.drag_stopped())) || resp.double_clicked() || resp.triple_clicked();
-                        if self.config.copy_on_select && made {
-                            copy_text = term.selection_to_string().filter(|s| !s.is_empty());
+                        if made {
+                            selected_text = term.selection_to_string().filter(|s| !s.is_empty());
+                            if self.config.copy_on_select {
+                                copy_text = selected_text.clone();
+                            }
                         }
                     }
                     None => {
@@ -581,6 +591,9 @@ impl STerm {
         if let Some(s) = copy_text {
             ctx.output_mut(|o| o.copied_text = s);
         }
+        if let Some(s) = selected_text {
+            self.primary.set(s);
+        }
         if let Some((body, label)) = link_hint {
             let lp = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("s-term-link-hint")));
             let g = lp.layout_no_wrap(label, FontId::monospace(11.5), theme.text);
@@ -646,8 +659,11 @@ impl STerm {
         for (path, ratio) in ratio_updates {
             tab.root.set_ratio_at(&path, ratio);
         }
-        if let Some(f) = new_focus {
+        if let Some(f) = new_focus.or(middle_paste) {
             tab.focus = f;
+        }
+        if middle_paste.is_some() {
+            self.paste_primary();
         }
         self.rects = targets;
         if let Some((pid, act)) = ctx_action {

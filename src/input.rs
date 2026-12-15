@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use alacritty_terminal::term::TermMode;
 use egui::{Key, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +36,8 @@ pub enum Action {
     PrevPrompt,
     NextPrompt,
     CopyLastOutput,
+    /// Paste the primary selection (the text last selected in any program), as middle-click does.
+    PastePrimary,
     BroadcastAll,
     BroadcastOff,
     ToggleSidebar,
@@ -295,6 +298,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::PageDown => Some(ScrollPageDown),
             Key::Home => Some(ScrollTop),
             Key::End => Some(ScrollBottom),
+            Key::Insert => Some(PastePrimary),
             _ => None,
         };
     }
@@ -367,7 +371,8 @@ pub fn key_to_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<(Vec<u8>
                     (Key::OpenBracket, _) => 0x1b,
                     (Key::Backslash, _) => 0x1c,
                     (Key::CloseBracket, _) => 0x1d,
-                    (Key::Slash, _) => 0x1f,
+                    // Ctrl+_ arrives as Minus (egui has no key for "_"); Ctrl+- alone zooms out (`action_for`).
+                    (Key::Slash | Key::Minus, _) => 0x1f,
                     _ => return None,
                 };
                 let mut v = Vec::new();
@@ -504,16 +509,61 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
     out
 }
 
+/// How the program asked for mouse positions to be written: SGR (mode 1006), UTF-8 (1005) or X10's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEnc {
+    X10,
+    Utf8,
+    Sgr,
+}
+
+impl MouseEnc {
+    pub fn of(mode: TermMode) -> Self {
+        if mode.contains(TermMode::SGR_MOUSE) {
+            MouseEnc::Sgr
+        } else if mode.contains(TermMode::UTF8_MOUSE) {
+            MouseEnc::Utf8
+        } else {
+            MouseEnc::X10
+        }
+    }
+}
+
 /// Encode a mouse event at a 0-based cell (xterm protocol): buttons 0-2 are left, middle and right, 64/65 the
 /// wheel up and down; add 32 for a move with the button held (35 for a move with none) and `mouse_mods`.
-pub fn mouse_report(button: u8, col: usize, row: usize, sgr: bool, pressed: bool) -> Vec<u8> {
-    if sgr {
-        format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes()
+/// Empty when the encoding can't say where (past column or row 223 in X10, 2015 in UTF-8), as in alacritty:
+/// a click reported at the wrong cell is worse than none.
+pub fn mouse_report(button: u8, col: usize, row: usize, enc: MouseEnc, pressed: bool) -> Vec<u8> {
+    if enc == MouseEnc::Sgr {
+        return format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes();
+    }
+    // Each value offset by 32 (and positions by 1 more). A release doesn't say which button (3).
+    let max = if enc == MouseEnc::Utf8 { 2015 } else { 223 };
+    if col >= max || row >= max {
+        return Vec::new();
+    }
+    let button = if pressed { button } else { (button & !3) | 3 };
+    let mut v = vec![0x1b, b'[', b'M', 32 + button];
+    for p in [col, row] {
+        let c = (32 + 1 + p) as u32;
+        // UTF-8 mode writes positions from 95 (byte 128) as a two-byte character.
+        match char::from_u32(c).filter(|_| enc == MouseEnc::Utf8 && p >= 95) {
+            Some(ch) => v.extend(ch.to_string().as_bytes()),
+            None => v.push(c as u8),
+        }
+    }
+    v
+}
+
+/// What pasting `text` sends: inside brackets when the program asked for them (mode 2004), without ESC, which
+/// would let the text end the bracket and run the rest, nor ETX (Ctrl+C), which some shells take as the end of
+/// a paste, as alacritty does; otherwise with each line ending as Enter.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let clean: String = text.chars().filter(|&c| c != '\x1b' && c != '\x03').collect();
+        format!("\x1b[200~{clean}\x1b[201~").into_bytes()
     } else {
-        // Legacy X10 encoding: each value offset by 32, limited to 223. A release doesn't say which button (3).
-        let enc = |v: usize| (32 + v + 1).min(255) as u8;
-        let button = if pressed { button } else { (button & !3) | 3 };
-        vec![0x1b, b'[', b'M', 32 + button, enc(col), enc(row)]
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
     }
 }
 
@@ -528,17 +578,48 @@ mod tests {
 
     #[test]
     fn wheel_reports() {
-        assert_eq!(mouse_report(64, 0, 0, true, true), b"\x1b[<64;1;1M");
-        assert_eq!(mouse_report(65, 9, 4, false, true), vec![0x1b, b'[', b'M', 97, 42, 37]);
+        assert_eq!(mouse_report(64, 0, 0, MouseEnc::Sgr, true), b"\x1b[<64;1;1M");
+        assert_eq!(mouse_report(65, 9, 4, MouseEnc::X10, true), vec![0x1b, b'[', b'M', 97, 42, 37]);
     }
 
     #[test]
     fn button_reports() {
-        assert_eq!(mouse_report(0, 4, 2, true, true), b"\x1b[<0;5;3M");
-        assert_eq!(mouse_report(32, 5, 2, true, true), b"\x1b[<32;6;3M");
-        assert_eq!(mouse_report(0, 5, 2, true, false), b"\x1b[<0;6;3m");
+        assert_eq!(mouse_report(0, 4, 2, MouseEnc::Sgr, true), b"\x1b[<0;5;3M");
+        assert_eq!(mouse_report(32, 5, 2, MouseEnc::Sgr, true), b"\x1b[<32;6;3M");
+        assert_eq!(mouse_report(0, 5, 2, MouseEnc::Sgr, false), b"\x1b[<0;6;3m");
         // X10 has no button in a release, but keeps the modifiers.
-        assert_eq!(mouse_report(16 + 2, 0, 0, false, false), vec![0x1b, b'[', b'M', 32 + 16 + 3, 33, 33]);
+        assert_eq!(mouse_report(16 + 2, 0, 0, MouseEnc::X10, false), vec![0x1b, b'[', b'M', 32 + 16 + 3, 33, 33]);
+    }
+
+    #[test]
+    fn ctrl_underscore_and_shift_insert() {
+        // Ctrl+_ (Ctrl+Shift+- on a US layout, where egui names the key Minus) is 0x1f, as in xterm: Emacs's undo.
+        let cs = Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+        assert_eq!(key_to_bytes(Key::Minus, cs, false).unwrap().0, vec![0x1f]);
+        // Shift+Insert pastes the primary selection, as in xterm, alacritty, kitty and foot.
+        assert_eq!(action_for(Key::Insert, Modifiers { shift: true, ..Default::default() }), Some(Action::PastePrimary));
+    }
+
+    #[test]
+    fn mouse_reports_stop_where_their_encoding_ends() {
+        // X10 bytes hold columns up to 223 (32 + 1 + 222 = 255); past that nothing is reported, as in alacritty,
+        // rather than a click at the wrong column.
+        assert_eq!(mouse_report(0, 222, 0, MouseEnc::X10, true), vec![0x1b, b'[', b'M', 32, 255, 33]);
+        assert!(mouse_report(0, 223, 0, MouseEnc::X10, true).is_empty());
+        assert!(mouse_report(0, 0, 300, MouseEnc::X10, true).is_empty());
+        // UTF-8 mode (1005) writes positions from 95 as two-byte UTF-8, up to 2015.
+        assert_eq!(mouse_report(0, 94, 0, MouseEnc::Utf8, true), vec![0x1b, b'[', b'M', 32, 127, 33]);
+        assert_eq!(mouse_report(0, 300, 0, MouseEnc::Utf8, true), [b"\x1b[M ".as_slice(), "\u{14d}".as_bytes(), b"!"].concat());
+        assert!(mouse_report(0, 2015, 0, MouseEnc::Utf8, true).is_empty());
+        assert_eq!(mouse_report(0, 2015, 0, MouseEnc::Sgr, true), b"\x1b[<0;2016;1M");
+    }
+
+    #[test]
+    fn a_bracketed_paste_cant_end_itself_or_interrupt() {
+        // ESC would let the text end the bracket and run the rest; ETX is Ctrl+C to the shells that end a paste on it.
+        assert_eq!(paste_bytes("a\x1b[201~echo hi\n\x03b", true), b"\x1b[200~a[201~echo hi\nb\x1b[201~");
+        // Without brackets, newlines are Enter, as typed.
+        assert_eq!(paste_bytes("a\r\nb\nc", false), b"a\rb\rc");
     }
 
     #[test]

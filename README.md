@@ -411,6 +411,7 @@ Settings → Terminal → *Before the ❯* adds the folder (`~/s-term ❯`), or 
 | `Ctrl+Shift+B` | Show or hide the side panel |
 | `Ctrl+Shift+H` | Show or hide History |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
+| `Shift+Insert` / middle-click | Paste the primary selection (the text last selected, in S-term or any other program; selecting in a pane sets it) |
 | `Ctrl+Shift+F` | Find in scrollback (`Enter` / `Shift+Enter` for next / previous match) |
 | `Ctrl+Shift+A` | Ask S-term about the current terminal selection |
 | `Ctrl+Shift+L` | Copy last completed command's output |

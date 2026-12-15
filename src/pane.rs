@@ -278,6 +278,13 @@ impl Pane {
         self.notifier.notify(bytes);
     }
 
+    /// Tells the program it got or lost the keyboard (CSI I / CSI O), if it asked to know (mode 1004).
+    pub fn focus_changed(&self, focused: bool) {
+        if self.term.lock().mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT) {
+            self.write(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
+        }
+    }
+
     /// What the control socket's threads need to read this pane and type into it.
     pub fn handle(&self) -> crate::ctl::Handle {
         crate::ctl::Handle::new(self.term.clone(), self.notifier.0.clone(), self.child_pid)
@@ -774,6 +781,36 @@ mod tests {
             proc.advance(&mut term, b);
         }
         term
+    }
+
+    #[test]
+    fn focus_reports_reach_only_a_program_that_asked() {
+        // Real programs in real PTYs: one turns focus reporting (DECSET 1004) on, the other doesn't; each saves the
+        // first six bytes it reads.
+        let dir = std::env::temp_dir().join(format!("s-term-focus-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let pane = |id: PaneId, asks: bool| {
+            let (sh, out) = (dir.join(format!("{id}.sh")), dir.join(format!("{id}.out")));
+            let on = if asks { "printf '\\033[?1004h'\n" } else { "" };
+            std::fs::write(&sh, format!("stty raw -echo\n{on}printf ready\nexec dd bs=1 count=6 of='{}' 2>/dev/null\n", out.display())).unwrap();
+            let p = Pane::spawn(id, tx.clone(), egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), &format!("sh {}", sh.display()), 100, Default::default()).unwrap();
+            (p, out)
+        };
+        let ((asks, asks_out), (quiet, quiet_out)) = (pane(1, true), pane(2, false));
+        let ready = |p: &Pane| (0..500).any(|_| text_tail_of(&*p.term.lock(), 5).contains("ready") || { std::thread::sleep(std::time::Duration::from_millis(10)); false });
+        assert!(ready(&asks) && ready(&quiet), "the programs didn't start");
+        for p in [&asks, &quiet] {
+            p.focus_changed(true);
+            p.focus_changed(false);
+            p.write(b"zzzzzz".to_vec());
+        }
+        let read = |out: &std::path::Path| {
+            (0..500).find_map(|_| std::fs::read(out).ok().filter(|b| b.len() == 6).or_else(|| { std::thread::sleep(std::time::Duration::from_millis(10)); None })).unwrap_or_default()
+        };
+        assert_eq!(String::from_utf8_lossy(&read(&asks_out)), "\x1b[I\x1b[O", "CSI I on focus in, CSI O on focus out");
+        assert_eq!(String::from_utf8_lossy(&read(&quiet_out)), "zzzzzz", "nothing for a program that didn't ask");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

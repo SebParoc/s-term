@@ -144,6 +144,10 @@ pub struct STerm {
     notify_rx: Receiver<PaneId>,
     /// Wayland `xdg_activation_v1` handle so clicking a notification raises a hidden/unfocused window.
     activator: Option<crate::notify::WaylandActivator>,
+    /// The primary selection: set by selecting in a pane, pasted by middle-click and Shift+Insert.
+    primary: crate::primary::Primary,
+    /// The pane last told it has the keyboard (focus reporting, mode 1004); None while the window hasn't it.
+    focus_reported: Option<PaneId>,
     /// What the panes' I/O threads need to notify while this window isn't drawn (`sync_desk`).
     desk: std::sync::Arc<crate::status::Desk>,
     /// Floating in-app notification toasts (bottom-right, 5 s + smooth fade).
@@ -229,6 +233,11 @@ impl STerm {
             notify_tx,
             notify_rx,
             activator,
+            primary: crate::primary::Primary::new(ctx.clone(), {
+                use raw_window_handle::HasDisplayHandle;
+                cc.display_handle().ok().map(|d| d.as_raw())
+            }),
+            focus_reported: None,
             desk: Default::default(),
             toasts: Vec::new(),
             renaming_tab: None,
@@ -531,13 +540,44 @@ impl STerm {
     }
 
     fn paste(&mut self, text: &str) {
-        let bytes = if self.focused_mode().contains(TermMode::BRACKETED_PASTE) {
-            let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
-            format!("\x1b[200~{clean}\x1b[201~").into_bytes()
-        } else {
-            text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
-        };
+        let bytes = input::paste_bytes(text, self.focused_mode().contains(TermMode::BRACKETED_PASTE));
         self.send_input(bytes);
+    }
+
+    /// Pastes the primary selection into the focused pane once it arrives (`primary_tick`).
+    fn paste_primary(&mut self) {
+        if let Some(id) = self.tab().map(|t| t.focus) {
+            self.primary.request(id);
+        }
+    }
+
+    /// The primary selection asked for, into the pane it was asked for: through `paste` (and so to every pane
+    /// with broadcast on) while that pane still has the keyboard, else to it alone.
+    fn primary_tick(&mut self) {
+        let Some((id, text)) = self.primary.take() else { return };
+        if self.tab().map(|t| t.focus) == Some(id) {
+            self.paste(&text);
+        } else if let Some(p) = self.panes.get(&id) {
+            let bracketed = p.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+            p.write(input::paste_bytes(&text, bracketed));
+        }
+    }
+
+    /// Focus reporting (mode 1004): the pane with the keyboard, while the window has it, hears CSI I when it gets
+    /// it and CSI O when it loses it, as in xterm. Neovim's FocusGained (autoread), tmux's focus-events and
+    /// programs that only notify while unfocused go by these.
+    fn report_focus(&mut self, ctx: &egui::Context) {
+        let now = if ctx.input(|i| i.focused) { self.tab().map(|t| t.focus) } else { None };
+        if now == self.focus_reported {
+            return;
+        }
+        if let Some(p) = self.focus_reported.and_then(|id| self.panes.get(&id)) {
+            p.focus_changed(false);
+        }
+        if let Some(p) = now.and_then(|id| self.panes.get(&id)) {
+            p.focus_changed(true);
+        }
+        self.focus_reported = now;
     }
 
     fn copy_selection(&self, ctx: &egui::Context) {
@@ -681,6 +721,7 @@ impl STerm {
             Action::PrevPrompt => self.jump_prompt(-1),
             Action::NextPrompt => self.jump_prompt(1),
             Action::CopyLastOutput => self.copy_last_output(ctx),
+            Action::PastePrimary => self.paste_primary(),
             Action::BroadcastAll | Action::BroadcastOff => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.broadcast = action == Action::BroadcastAll;
@@ -1302,6 +1343,8 @@ impl eframe::App for STerm {
         self.zoom_hud(ctx);
         self.window_border(ctx);
         self.update_title(ctx);
+        self.primary_tick();
+        self.report_focus(ctx);
         self.devshot(ctx);
     }
 
