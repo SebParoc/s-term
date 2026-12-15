@@ -434,7 +434,11 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
         match ev {
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let (key, m) = (*key, *modifiers);
-                after_key = TextAfterKey::Drop;
+                // egui-winit sends a key's character as the very next event, but never for these keys or
+                // with Ctrl held; a Text event after one of those is a key egui has no name for (it comes
+                // without a Key event), and is typed.
+                let has_text = !(m.ctrl || m.command || matches!(key, Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::Escape | Key::Tab | Key::Backspace | Key::Enter | Key::Insert | Key::Delete | Key::Home | Key::End | Key::PageUp | Key::PageDown) || (Key::F1 as usize..=Key::F35 as usize).contains(&(key as usize)));
+                after_key = if has_text { TextAfterKey::Drop } else { TextAfterKey::Type };
                 if key == Key::Escape && to.search_open {
                     out.push(KeyOut::CloseSearch);
                     continue;
@@ -446,7 +450,7 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
                 }
                 if let Some((bytes, _)) = key_to_bytes(key, m, to.app_cursor) {
                     out.push(KeyOut::Bytes(bytes));
-                } else if m.alt && !m.ctrl {
+                } else if has_text && m.alt {
                     after_key = TextAfterKey::Meta;
                 } else {
                     after_key = TextAfterKey::Type;
@@ -460,7 +464,7 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
             // egui-winit turns Ctrl(+Shift)(+Alt)+C, X and V into these and drops their Key events, so a
             // shortcut bound to one of them (Ctrl+Shift+X: maximize) is looked up here.
             egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
-                after_key = TextAfterKey::Drop;
+                after_key = TextAfterKey::Type;
                 let key = match ev {
                     egui::Event::Copy => Key::C,
                     egui::Event::Cut => Key::X,
@@ -480,7 +484,8 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
                     _ => KeyOut::Bytes(esc(mods.alt, 0x16)),
                 });
             }
-            _ => {}
+            // Only the event right after a key can be its character.
+            _ => after_key = TextAfterKey::Type,
         }
     }
     out
@@ -582,6 +587,17 @@ mod tests {
         assert_eq!(out, vec![KeyOut::Bytes(vec![0x15]), KeyOut::Bytes(b"x".to_vec())]);
         let out = frame(&[press(Key::H, none, Some("h")), press(Key::I, none, Some("i"))], none, KeyTarget::default());
         assert_eq!(out, vec![KeyOut::Bytes(b"h".to_vec()), KeyOut::Bytes(b"i".to_vec())]);
+        // A character from a key egui has no name for comes as Text alone: after Backspace, Enter or a Ctrl key
+        // in the same frame it is still typed, and after a key release too.
+        let lone = || vec![egui::Event::Text("ñ".into())];
+        for first in [press(Key::Backspace, none, None), press(Key::Enter, none, None), press(Key::U, ctrl, None)] {
+            let out = frame(&[first.clone(), lone()], none, KeyTarget::default());
+            assert_eq!(out.last(), Some(&KeyOut::Bytes("ñ".as_bytes().to_vec())), "after {first:?}");
+        }
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let release = vec![egui::Event::Key { key: Key::Num2, physical_key: None, pressed: false, repeat: false, modifiers: alt }];
+        let out = frame(&[press(Key::Num2, alt, None), release, lone()], none, KeyTarget::default());
+        assert_eq!(out, vec![KeyOut::Action(Action::SelectTab(1)), KeyOut::Bytes("ñ".as_bytes().to_vec())]);
     }
 
     #[test]
