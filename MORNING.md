@@ -68,7 +68,7 @@ Not tested: X11 (Wayland only), the live provider tests, a real login to Codex o
 - Text that arrived before a cut-off Ask reply is still dropped.
 - The frame is not quite at the terminals' darkness yet: a strip above the stage's top-left corner is 1.015:1
   lighter than the panes (Neon, Middle), where s-style's own model says it shouldn't be. Reported to style with the
-  numbers (15:01); a fix there needs no change in S-term.
+  numbers (15:00); a fix there needs no change in S-term.
 
 ## 6. How the goals changed, and the next three
 
@@ -81,4 +81,4 @@ type; (2) the Ask conversation and the viewer as stage pages; (3) move the frame
 (`c2ccd24`), the floats' glass and the frame held to the terminals (`ed40d0f`). Not started, since the finish takes
 only what was under way: the blind "same app or new?" check, and breakers for the list in NIGHT.md.
 
-_Last update: 15:02._
+_Last update: 15:00._
