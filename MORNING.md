@@ -12,7 +12,7 @@ This page is updated as the night goes on; the last update is at the bottom.
    question. The island at the top is the command field. Under 1180 px the roster folds to a rail of discs.
    Before/after of the same scenes: `~/overnight/redesign/s-term/pairs/` (01 is the main screen). It costs no
    speed (frames while a pane floods: the same p50 and p95) and uses 37 MB less memory (277 vs 314 MB).
-2. **Glass, your middle point** (`c2ccd24`, undo `git revert -m 1 c2ccd24`): s-style's glass on the chrome, Roster's
+2. **Glass, your middle point** (`c2ccd24`, undo `git revert c2ccd24`): s-style's glass on the chrome, Roster's
    structure kept. The frame takes a soft light and grain, the stage's head band and the island are glass over it,
    and the current row catches the light. Panes and cards stay solid, and the cards' small text keeps 4.5:1.
    **Settings → Appearance → Glass**: Off (Roster exactly), A touch, Middle (the default), Rich. It costs no speed
