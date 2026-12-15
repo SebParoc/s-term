@@ -108,11 +108,23 @@ Goals:
   question in the notification, guesses only for panes that never reported. Pictures
   (out/pictures/status/): the probe's answer arrives before DA1; a report from a pane in an inactive tab
   marks that tab.
+- 19:58 Merged 9096d0a (notify-send `--` and escaped body: security 6) and 9f8724c (OSC 7501: tab icon, arc
+  while working, amber dot while waiting even on the active tab, "(N waiting)" title, question in the
+  notification, Ctrl+Shift+J next waiting across tabs and windows, AI view row "waits for you: <question>",
+  hidden window answers queries from the I/O thread and notifies when no frame shows a new state within
+  1.5 s). 101 tests, clippy clean, release build; pictures blocked/done/working/probe in
+  out/pictures/status/. My breaker pass found: a repeated report re-notified and reset "waiting since"; my
+  scanner test assumed DCS hides its content, but vte ends a DCS at any ESC (tmux passthrough reaches
+  alacritty), so the scanner now ends strings exactly as vte does; uncovering a hidden window would have
+  alerted twice. Each fixed with a test.
+  Not verified: real Claude Code's reports (running it needs the user's login: not allowed). Built from the
+  spec and the binary's strings; the fake agent in out/e2e/status/bin/claude follows the spec.
 
 ## Awaiting a breaker
 
 Merged after my own review only (the pace allowed no subagents): limits (fb5df31), History (827f3ac, dfee1cd),
-config (e80cbc3, 842dd95), keys (b6402a3, 7b50c41). One breaker can take all four diffs: `git diff 8746e8b 7b50c41`.
+config (e80cbc3, 842dd95), keys (b6402a3, 7b50c41), notify (9096d0a), OSC 7501 (9f8724c: the biggest; a
+security engineer should look at what a hostile program can do with reports). One breaker can take all four diffs: `git diff 8746e8b 7b50c41`.
 
 ## Decisions
 
