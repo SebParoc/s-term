@@ -12,7 +12,8 @@ This page is updated as the night goes on; the last update is at the bottom.
    question. The island at the top is the command field. Under 1180 px the roster folds to a rail of discs.
    Before/after of the same scenes: `~/overnight/redesign/s-term/pairs/` (01 is the main screen).
 2. **Answer an agent from S-term** (`3f9a46b`): the buttons read the agent's own menu off the screen and press the keys a
-   person would, one at a time, checking each took; nothing is pressed if the question changed.
+   person would, one at a time, checking each took; nothing is pressed if the question changed, even for another
+   question with the same options (`e02b698`).
 3. **Settings is a page on the stage** (`49a7d61`), and works from the keyboard: Tab goes round it, Space and Enter
    use its controls (`b9ecd16`, `d524228`). The palette opens from the island and no longer matches scattered letters
    (`4f3162e`).
@@ -20,7 +21,9 @@ This page is updated as the night goes on; the last update is at the bottom.
 5. **Ask S-term** no longer takes a cut-off reply for an answer, nor stops a long one at 5 minutes (`47adf94`).
 6. **Faster AI usage**: a new window reads Claude's and Antigravity's history from a cache (`e10d14c`, `6fd6350`):
    Antigravity's scan went from 1.05 s / 54 MB to 0.01 s / 10 MB.
-7. **Settings shared between windows without losses**, terminal input fixes (focus reports, primary paste, colour
+7. **Smaller things that were wrong**: a wide Markdown file pushed the viewer over the window (`e909b6f`), an empty
+   folder showed a blank Explorer (`a5e4054`), long lines were cut mid-letter (`fb02997`), History named rows after
+   the folder instead of what ran (`a953f9f`). Also: **settings shared between windows without losses**, terminal input fixes (focus reports, primary paste, colour
    queries in hidden windows), and hardening against hostile file names, repositories and program output (round 2).
 
 ## 2. For you to decide
@@ -57,4 +60,4 @@ came first from then on. Next: (1) the inspector's views (Files, Changes, Histor
 type; (2) the Ask conversation and the viewer as stage pages; (3) move the frame onto `s_style::stage` and
 `s_style::sidebar` as style publishes them, so the family shares it.
 
-_Last update: 04:50._
+_Last update: 05:48._

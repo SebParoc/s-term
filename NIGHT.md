@@ -366,6 +366,13 @@ Goals:
   04:31, 04:52) are not adopted: S-term's frame already draws the same picture, and moving 1,000 lines onto them
   isn't worth the quota left (week 94 % at 05:21, "no subagents"). Written down as next goal 3.
 
+- 05:27 Merged 0fe9cbb (tree): the Explorer's names in the interface face and the theme's ink.
+- 05:33 Merged fb02997 (ellip): long lines end in "…" in Changes, Launchpad and History (s-style's elide_title).
+- 05:34 Week 95 %. RULES: a low quota doesn't end the work; MORNING.md is kept current so a stop finds it done.
+- 05:47 Merged e02b698 (samequestion), from breaking my own answer buttons (no breaker allowed): two questions
+  can offer the same options, and the card is up to 0.5 s old, so a click could approve a question the user
+  never saw. The menu keeps the rows above its options and choose presses nothing unless they match too.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
