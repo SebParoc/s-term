@@ -219,6 +219,7 @@ impl STerm {
             let menu = (wait == Some(Wait::Permission) && window.is_none()).then(|| crate::ctl::Menu {
                 options: ["Yes", "Yes, and don't ask again for cargo test commands in ~/code/app", "No, and tell Claude what to do differently (esc)"].map(String::from).to_vec(),
                 selected: 0,
+                question: vec!["Bash command".into(), "cargo test --workspace".into(), "Do you want to proceed?".into()],
             });
             let (hue, name) = (Some(i), super::ident::agent_name(tool, title));
             list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state, wait, msg: msg.map(str::to_string), since, unseen, menu, hue, name });

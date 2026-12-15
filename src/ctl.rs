@@ -95,7 +95,7 @@ impl Handle {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let name = tool_name(self.agent()?.1);
         let gone = || format!("{name}'s question changed or went away, so nothing more was pressed.");
-        let now = || menu(&pane::lines_from(&self.term.lock(), 0)).filter(|m| m.options == seen.options);
+        let now = || menu(&pane::lines_from(&self.term.lock(), 0)).filter(|m| m.same_question(seen));
         if pick >= seen.options.len() {
             return Err(gone());
         }
@@ -133,6 +133,15 @@ impl Handle {
 pub struct Menu {
     pub options: Vec<String>,
     pub selected: usize,
+    /// The rows just above the options, which ask the question (the command, the file): at most six, up to a rule.
+    pub question: Vec<String>,
+}
+
+impl Menu {
+    /// The same question and options, wherever the selection is.
+    pub fn same_question(&self, other: &Menu) -> bool {
+        self.options == other.options && self.question == other.question
+    }
 }
 
 /// The menu at the bottom of the screen: the last rows numbered from 1 one after another ("❯ 1. Yes", "  2. No"),
@@ -151,25 +160,39 @@ pub fn menu(rows: &[String]) -> Option<Menu> {
     };
     // Each row of a run: whether the prompt character is on it, and its words.
     type Run = Vec<(bool, String)>;
-    let (mut last, mut run): (Run, Run) = (Vec::new(), Vec::new());
-    for r in rows {
+    // The runs and the row each began on.
+    let (mut last, mut run): ((Run, usize), (Run, usize)) = ((Vec::new(), 0), (Vec::new(), 0));
+    for (i, r) in rows.iter().enumerate() {
         match item(r) {
-            Some((n, mark, label)) if n == run.len() + 1 => run.push((mark, label)),
+            Some((n, mark, label)) if n == run.0.len() + 1 => {
+                if run.0.is_empty() {
+                    run.1 = i;
+                }
+                run.0.push((mark, label));
+            }
             other => {
-                if !run.is_empty() {
-                    last = std::mem::take(&mut run);
+                if !run.0.is_empty() {
+                    last = (std::mem::take(&mut run.0), run.1);
                 }
                 if let Some((1, mark, label)) = other {
-                    run.push((mark, label));
+                    run = (vec![(mark, label)], i);
                 }
             }
         }
     }
-    if !run.is_empty() {
+    if !run.0.is_empty() {
         last = run;
     }
+    let (last, at) = last;
     let marked: Vec<usize> = last.iter().enumerate().filter(|(_, (m, _))| *m).map(|(i, _)| i).collect();
-    (last.len() >= 2 && marked.len() == 1).then(|| Menu { selected: marked[0], options: last.into_iter().map(|(_, l)| l).collect() })
+    if last.len() < 2 || marked.len() != 1 {
+        return None;
+    }
+    let trim = |r: &String| r.trim_matches(|c: char| c.is_whitespace() || "│┃|".contains(c)).to_string();
+    let rule = |r: &str| !r.is_empty() && r.chars().all(|c| "─━-═╭╮╰╯┌┐└┘ ".contains(c));
+    let mut question: Vec<String> = rows[..at].iter().rev().map(trim).take_while(|r| !rule(r)).filter(|r| !r.is_empty()).take(6).collect();
+    question.reverse();
+    Some(Menu { selected: marked[0], options: last.into_iter().map(|(_, l)| l).collect(), question })
 }
 
 /// What a button says for a menu option: "Allow", "Always for cargo test", "Deny", or the option's own words,
@@ -409,6 +432,27 @@ mod tests {
         assert_eq!(menu(&rows("❯ 1. Yes\n  3. No")), None);
         assert_eq!(menu(&rows("❯ 1. Yes\n❯ 2. No")), None);
         assert_eq!(menu(&[]), None);
+    }
+
+    /// A click answers the question the card showed: two questions can offer the same options (two files to edit),
+    /// so the rows above the options must match too. The selection may differ: choosing moves it.
+    #[test]
+    fn an_answer_is_for_the_question_it_was_given_for() {
+        let claude = menu(&rows(" Bash command\n\n   cargo test --locked usage::\n   Run the usage tests\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No")).unwrap();
+        assert_eq!(claude.question, ["Bash command", "cargo test --locked usage::", "Run the usage tests", "Do you want to proceed?"]);
+        let edit = |file: &str, sel: usize| {
+            let opts = ["Yes", "Yes, allow all edits during this session (shift+tab)", "No, and tell Claude what to do differently (esc)"];
+            let list: Vec<String> = opts.iter().enumerate().map(|(i, o)| format!("{} {}. {o}", if i == sel { "❯" } else { " " }, i + 1)).collect();
+            menu(&rows(&format!("● Earlier output\n────────────\n Edit file\n {file}\n Do you want to make this edit to {file}?\n{}", list.join("\n")))).unwrap()
+        };
+        let (a, b) = (edit("src/a.rs", 0), edit("src/b.rs", 0));
+        assert_eq!(a.options, b.options);
+        assert_eq!(a.question, ["Edit file", "src/a.rs", "Do you want to make this edit to src/a.rs?"]);
+        assert!(!a.same_question(&b));
+        assert!(a.same_question(&edit("src/a.rs", 2)));
+        // At most six rows are taken, the nearest ones.
+        let long = menu(&rows("1\n2\n3\n4\n5\n6\n7\n8\n❯ 1. Yes\n  2. No")).unwrap();
+        assert_eq!(long.question, ["3", "4", "5", "6", "7", "8"]);
     }
 
     #[test]
