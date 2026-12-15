@@ -357,7 +357,8 @@ impl STerm {
                 t.root.leaves(&mut leaves);
             }
             let focus = self.tab().map(|t| t.focus);
-            eprintln!("s-term key: tab {} pane @{}", self.active + 1, leaves.iter().position(|id| Some(*id) == focus).map_or(-1, |i| i as i64));
+            let widget = ctx.memory(|m| m.focused()).map(|id| ctx.read_response(id).map_or_else(|| format!("{id:?}"), |r| format!("at {:.0?}", r.rect)));
+            eprintln!("s-term key: tab {} pane @{}, widget {}", self.active + 1, leaves.iter().position(|id| Some(*id) == focus).map_or(-1, |i| i as i64), widget.unwrap_or_else(|| "none".into()));
         }
         if let (Some(s), true) = (&mut d.stats, d.typed_at > 0 && !d.requested) {
             let now = std::time::Instant::now();

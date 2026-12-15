@@ -3,7 +3,8 @@
 
 use egui::{pos2, vec2, Color32, Id, RichText, Sense};
 
-use super::settings::{row, switch};
+use super::settings::row;
+use s_style::form;
 use super::STerm;
 use crate::theme::Theme;
 
@@ -92,13 +93,13 @@ impl STerm {
                         ui.add_space(6.0);
                         let tag = |f: bool| if f { "Found on this computer." } else { "Not found on this computer." };
                         row(ui, &theme, "Claude Code", &format!("Context, 5-hour and weekly limits, tokens per model. {}", tag(has_claude)), |ui| {
-                            switch(ui, &theme, &mut cfg.show_claude, Id::new("setup-claude"));
+                            form::switch(ui, &theme, "Claude Code", &mut cfg.show_claude);
                         });
                         row(ui, &theme, "Codex CLI", &format!("Context and tokens per model. {}", tag(has_codex)), |ui| {
-                            switch(ui, &theme, &mut cfg.show_codex, Id::new("setup-codex"));
+                            form::switch(ui, &theme, "Codex CLI", &mut cfg.show_codex);
                         });
                         row(ui, &theme, "Antigravity CLI", &format!("The current conversation and tokens per model. {}", tag(has_agy)), |ui| {
-                            switch(ui, &theme, &mut cfg.show_antigravity, Id::new("setup-agy"));
+                            form::switch(ui, &theme, "Antigravity CLI", &mut cfg.show_antigravity);
                         });
                     }
                     _ => {
@@ -112,7 +113,7 @@ impl STerm {
                         super::ask::key_editor(ui, &theme, &mut cfg, &mut self.ask);
                         ui.add_space(4.0);
                         row(ui, &theme, "Run commands without asking", "Off: you approve each command first. Recommended.", |ui| {
-                            switch(ui, &theme, &mut cfg.ai_auto_run, Id::new("setup-autorun"));
+                            form::switch(ui, &theme, "Run commands without asking", &mut cfg.ai_auto_run);
                         });
                     }
                 }

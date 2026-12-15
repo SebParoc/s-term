@@ -917,6 +917,19 @@ impl STerm {
         p.galley(egui::pos2(r.min.x + 40.0, c.y - g.size().y / 2.0), g, theme.text);
     }
 
+    /// The layer of the dialog Tab goes round in, while Settings (not while it waits for a shortcut's key)
+    /// or the setup dialog is open.
+    fn dialog_layer(&self) -> Option<egui::LayerId> {
+        let id = if self.setup.is_some() {
+            "s-term-setup"
+        } else if self.settings_open && self.settings.capturing_key.is_none() {
+            "s-term-settings"
+        } else {
+            return None;
+        };
+        Some(egui::LayerId::new(egui::Order::Foreground, egui::Id::new(id)))
+    }
+
     fn modal_open(&self) -> bool {
         // The Ask popup in its own window leaves the terminal usable.
         let ask_floating = self.palette.mode == palette::Mode::Ask && self.palette.ask_windowed;
@@ -1281,6 +1294,38 @@ fn next_in_turn(order: &[PaneId], current: Option<PaneId>) -> Option<PaneId> {
 /// `CLICK`'s senses (`context_menu` adds egui's focusable click): s-style would ring it and scroll to it.
 /// Called after every widget, before s-style's ring. A text field is told by its saved state, which it has
 /// from the frame it is first drawn (so focus asked for after drawing it counts too).
+/// Tab and Shift+Tab in an open dialog go round the dialog's own controls (`layer`, as drawn in the last
+/// frame; not the area itself, which egui makes clickable to bring it to the front, nor a scroll area's
+/// drag surface or, if the dialog gave it to `dialog_scroll`, its bars, which egui 0.29 makes focusable). Left to egui 0.29,
+/// which has no modal layers, Tab goes to the first control of the frame, which is in the window behind.
+fn tab_in_dialog(ctx: &egui::Context, layer: egui::LayerId, raw: &mut egui::RawInput) {
+    let tab = |e: &egui::Event| match e {
+        egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } => Some(modifiers.shift),
+        _ => None,
+    };
+    let Some(back) = raw.events.iter().find_map(tab) else { return };
+    let bars = ctx.data(|d| d.get_temp::<egui::Id>(layer.id.with("scroll"))).map(|s| [s.with(0usize), s.with(1usize)]);
+    let stop = |w: &egui::WidgetRect| w.sense.focusable && !(w.sense.drag && !w.sense.click) && w.enabled && w.id != layer.id.with("move") && !bars.is_some_and(|b| b.contains(&w.id));
+    let stops: Vec<egui::Id> = ctx.viewport(|v| v.prev_pass.widgets.get_layer(layer).filter(|w| stop(w)).map(|w| w.id).collect());
+    if stops.is_empty() {
+        return;
+    }
+    raw.events.retain(|e| tab(e).is_none());
+    let n = stops.len();
+    let next = match (ctx.memory(|m| m.focused()).and_then(|f| stops.iter().position(|&s| s == f)), back) {
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+        (None, false) => 0,
+        (None, true) => n - 1,
+    };
+    ctx.memory_mut(|m| m.request_focus(stops[next]));
+}
+
+/// Says which scroll area holds a dialog's content (`ScrollAreaOutput::id`), so Tab skips its bars.
+pub(super) fn dialog_scroll(ui: &egui::Ui, scroll: egui::Id) {
+    ui.ctx().data_mut(|d| d.insert_temp(ui.layer_id().id.with("scroll"), scroll));
+}
+
 fn drop_stray_focus(ctx: &egui::Context) {
     let Some(id) = ctx.memory(|m| m.focused()) else { return };
     if egui::TextEdit::load_state(ctx, id).is_none() {
@@ -1289,9 +1334,12 @@ fn drop_stray_focus(ctx: &egui::Context) {
 }
 
 impl eframe::App for STerm {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(d) = &mut self.devshot {
             d.feed(raw);
+        }
+        if let Some(layer) = self.dialog_layer() {
+            tab_in_dialog(ctx, layer, raw);
         }
     }
 
@@ -1485,6 +1533,51 @@ mod tests {
         // Tab from the field moves focus on; it doesn't stay on a widget.
         assert_eq!(frame(&[Key::Tab], false), None);
         assert_eq!(frame(&[], false), None);
+    }
+
+    /// In a dialog (Settings, setup), Tab goes round the dialog's controls, Shift+Tab back, and nothing
+    /// behind it is reached. Before, Tab went to the tab chip behind the dialog (a context menu makes it
+    /// a Tab stop), which lost the focus a frame later: no control in Settings could be reached.
+    #[test]
+    fn tab_goes_round_the_open_dialog_and_never_behind_it() {
+        use egui::{Event, Id, Key, Modifiers, RawInput, Sense};
+        let ctx = egui::Context::default();
+        let layer = egui::LayerId::new(egui::Order::Foreground, Id::new("dialog"));
+        let (chip, a, b, c) = (Id::new("chip"), Id::new("a"), Id::new("b"), Id::new("c"));
+        let frame = |key: Option<(Key, Modifiers)>| {
+            let events = key.into_iter().map(|(key, modifiers)| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }).collect();
+            let mut raw = RawInput { events, ..Default::default() };
+            super::tab_in_dialog(&ctx, layer, &mut raw);
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.interact(egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 30.0)), chip, super::CLICK_DRAG).context_menu(|ui| {
+                        ui.label("Close");
+                    });
+                });
+                egui::Area::new(Id::new("dialog")).order(egui::Order::Foreground).fixed_pos(egui::pos2(200.0, 100.0)).show(ctx, |ui| {
+                    let scroll = egui::ScrollArea::vertical().max_height(50.0).show(ui, |ui| {
+                        // b takes keys only, as s-style's segmented choice does.
+                        for (id, sense) in [(a, Sense::click()), (b, Sense::focusable_noninteractive()), (c, Sense::click_and_drag())] {
+                            let r = ui.allocate_space(egui::vec2(40.0, 20.0)).1;
+                            ui.interact(r, id, sense);
+                        }
+                    });
+                    super::dialog_scroll(ui, scroll.id);
+                });
+            });
+            ctx.memory(|m| m.focused())
+        };
+        let tab = Some((Key::Tab, Modifiers::NONE));
+        // An area's first frame is egui's sizing pass, with its controls disabled.
+        frame(None);
+        frame(None);
+        assert_eq!(frame(tab), Some(a), "Tab didn't go into the dialog");
+        assert_eq!(frame(None), Some(a), "the dialog's control lost its focus");
+        assert_eq!(frame(tab), Some(b));
+        assert_eq!(frame(tab), Some(c));
+        assert_eq!(frame(tab), Some(a), "Tab didn't go round to the first control");
+        assert_eq!(frame(Some((Key::Tab, Modifiers::SHIFT))), Some(c), "Shift+Tab didn't go back");
+        assert_eq!(frame(None), Some(c));
     }
 
     #[test]

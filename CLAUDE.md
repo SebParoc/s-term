@@ -50,7 +50,8 @@ conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split`
 "reopen your last session?" popup) `search=<text>` (open scrollback search bar with query) `attention` (mark an
 inactive tab/pane with an attention dot) `key=<name>` (a real key press and release, as egui-winit sends them, one
 every 10 frames from frame 10 and after the `S_TERM_RUN` lines, through `raw_input_hook`: `key=Tab`,
-`key=ctrl+shift+C`; egui's key names; with `S_TERM_STATS=1` each prints the tab and pane it left the focus in). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
+`key=ctrl+shift+C`; egui's key names; with `S_TERM_STATS=1` each prints the tab and pane it left the focus in, and
+the rect of the widget egui's focus is on). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
 forces a font. `S_TERM_RUN` holds command lines, one per line, typed into the focused pane one at a time (each once the
 shell is back at a prompt); the shot waits until they have run, so `S_TERM_RUN=$'printf "\\e[1mbold\\n"\nls'` shows
 real program output. A line starting with `@N ` goes to the window's Nth pane instead (from 0, tab by tab, in layout
@@ -105,6 +106,10 @@ shell.
   `Sense::click()` for anything that sits in the main window. A `context_menu` adds it anyway (egui 0.29), so at the
   end of each frame outside dialogs `drop_stray_focus` takes egui's focus from anything but a text field; otherwise
   Tab in the shell focused the tab chip and s-style drew its focus ring there.
+- Dialogs (Settings, setup) are the other way round: their controls are s-style's `form` ones, which take focus, and
+  `tab_in_dialog` (from `raw_input_hook`) sends Tab and Shift+Tab round the controls of the layer `dialog_layer`
+  names, because egui 0.29 has no modal layers and gives Tab to the first control of the frame, behind the dialog.
+  A new dialog needs its layer there, and its `ScrollArea` output passed to `dialog_scroll` so the bars aren't stops.
 
 ### Settings
 

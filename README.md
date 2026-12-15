@@ -362,7 +362,8 @@ Type a question instead and the top row asks S-term, as long as you've added an 
 ## Settings
 
 Open Settings with `Ctrl+,` or the gear at the bottom of the rail. Changes apply immediately and are saved to
-`~/.config/s-term/config.json`.
+`~/.config/s-term/config.json`. It works from the keyboard too: `Tab` and `Shift+Tab` go round its sections and
+controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change a choice.
 
 | Section | What's in it |
 |---|---|
