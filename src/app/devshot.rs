@@ -1,5 +1,6 @@
 //! Developer aid: `S_TERM_SCREENSHOT=out.png [S_TERM_DEMO=ai,split,settings,palette,files,launch,folder=/some/dir] s-term`
-//! sets up the requested views, saves a screenshot of the window as PNG and exits.
+//! sets up the requested views, saves a screenshot of the window as PNG and exits. `S_TERM_RUN` holds
+//! command lines, one per line, typed into the focused pane before the shot.
 
 use std::path::PathBuf;
 
@@ -15,6 +16,11 @@ pub struct DevShot {
     /// data such as usage can arrive first.
     shot_at: u32,
     requested: bool,
+    /// Command lines from `S_TERM_RUN` (one per line), typed into the focused pane one at a time,
+    /// each once the shell is back at an empty prompt.
+    run: std::collections::VecDeque<String>,
+    /// The frame the last line was typed at, so the next waits for its output.
+    typed_at: u32,
 }
 
 impl DevShot {
@@ -23,7 +29,8 @@ impl DevShot {
         let demo = std::env::var("S_TERM_DEMO").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let demo: Vec<String> = demo;
         let shot_at = demo.iter().find_map(|s| s.strip_prefix("wait=")?.parse::<u32>().ok()).map_or(90, |s| 90 + s * 60);
-        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false })
+        let run = std::env::var("S_TERM_RUN").unwrap_or_default().lines().map(str::to_string).filter(|l| !l.trim().is_empty()).collect();
+        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0 })
     }
 
     /// The demo includes `step`.
@@ -219,6 +226,19 @@ impl STerm {
                     _ => {}
                 }
             }
+        }
+        // Type the next `S_TERM_RUN` line once the shell shows its prompt again, and hold the
+        // screenshot (for up to 30 s) until every line has been typed and has had a second to run.
+        if d.frame > 3 && d.frame >= d.typed_at + 30 {
+            if let Some(p) = self.tab().and_then(|t| self.panes.get(&t.focus)).filter(|p| p.at_empty_prompt()) {
+                if let Some(line) = d.run.pop_front() {
+                    p.write(format!("{line}\r").into_bytes());
+                    d.typed_at = d.frame;
+                }
+            }
+        }
+        if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60) && d.frame < 1800 {
+            d.shot_at += 1;
         }
         if d.frame == d.shot_at && !d.requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);

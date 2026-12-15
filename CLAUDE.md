@@ -49,7 +49,9 @@ conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split`
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries) `restoreoffer` (the startup
 "reopen your last session?" popup) `search=<text>` (open scrollback search bar with query) `attention` (mark an
 inactive tab/pane with an attention dot). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
-forces a font.
+forces a font. `S_TERM_RUN` holds command lines, one per line, typed into the focused pane one at a time (each once the
+shell is back at a prompt); the shot waits until they have run, so `S_TERM_RUN=$'printf "\\e[1mbold\\n"\nls'` shows
+real program output.
 
 ## Architecture
 
