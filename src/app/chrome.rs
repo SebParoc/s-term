@@ -191,8 +191,18 @@ impl STerm {
 
 impl STerm {
     /// A tab's name, as its group in the roster and the stage's title give it: the name the user gave it, the launcher
-    /// running there, else where its focused pane works ("s-term · night"), else that pane's title.
+    /// running there, else where its focused pane works ("s-term · night"), else that pane's title. Tabs that would
+    /// share a name are told apart by number ("main · night", "main · night 2").
     pub(super) fn tab_name(&self, i: usize) -> String {
+        let name = self.base_tab_name(i);
+        if self.tabs.get(i).is_some_and(|t| t.custom_title.is_some()) {
+            return name;
+        }
+        let same = (0..i).filter(|&j| self.tabs[j].custom_title.is_none() && self.base_tab_name(j) == name).count();
+        if same > 0 { format!("{name} {}", same + 1) } else { name }
+    }
+
+    fn base_tab_name(&self, i: usize) -> String {
         let Some(t) = self.tabs.get(i) else { return String::new() };
         if let Some(n) = &t.custom_title {
             return n.clone();

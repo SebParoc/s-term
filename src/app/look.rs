@@ -139,6 +139,19 @@ pub(super) fn text_cut(p: &Painter, at: Pos2, s: &str, font: FontId, color: Colo
     r
 }
 
+/// Where an agent works, "project ⎇ branch", with s-style's branch icon in place of the sign (the fonts draw it
+/// badly), cut with "…" to `max_w`; any other place as text. Returns its rect.
+pub(super) fn place_cut(p: &Painter, at: Pos2, s: &str, font: FontId, color: Color32, max_w: f32) -> Rect {
+    let Some((project, branch)) = s.split_once(" ⎇ ") else { return text_cut(p, at, s, font, color, max_w) };
+    let a = text_cut(p, at, project, font.clone(), color, max_w);
+    let left = at.x + max_w - a.max.x - 18.0;
+    if left < 24.0 {
+        return a;
+    }
+    icons::draw(p, Icon::Git, icons::center_rect(pos2(a.max.x + 9.0, at.y), 12.0), color);
+    a.union(text_cut(p, pos2(a.max.x + 18.0, at.y), branch, font, color, left))
+}
+
 /// A section's overline: 11 SemiBold capitals, tracked, in the quiet ink. Returns its rect.
 pub(super) fn overline(p: &Painter, at: Pos2, s: &str, color: Color32, max_w: f32) -> Rect {
     let mut job = egui::text::LayoutJob::default();
