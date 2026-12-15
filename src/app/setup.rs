@@ -69,16 +69,17 @@ impl STerm {
                             ui.painter().rect_filled(r, 14.0, theme.bar);
                             super::chrome::paint_logo(ui.painter(), self.logo.id(), r.shrink(6.0), &theme);
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("Welcome to S-term").size(22.0).strong().color(theme.text));
-                                ui.label(RichText::new("A modern terminal, written in Rust.").size(13.0).color(theme.muted));
+                                ui.label(s_style::tokens::role::TITLE.rich(ui.ctx(), "Welcome to S-term").color(theme.ink.primary));
+                                ui.label(RichText::new("A terminal for working with AI coding agents, written in Rust.").size(13.0).color(theme.ink.secondary));
                             });
                         });
                         ui.add_space(14.0);
                         for (title, desc) in [
+                            ("The roster", "On the left: who is in each pane and what each agent waits for. Answer an agent from its card, or Ctrl+Shift+J goes to it."),
                             ("Splits and tabs", "Ctrl+Shift+E splits to the right, Ctrl+Shift+O splits down, Ctrl+Shift+T opens a tab."),
-                            ("Your repo at a glance", "Ctrl+Shift+B opens the side panel: changes, diffs and the file tree of the folder you're in."),
-                            ("AI usage", "Context, plan limits and tokens for the AI coding tools you use."),
-                            ("Ask S-term", "An assistant in the top bar that can read your panes, open new ones and run commands for you."),
+                            ("Your repo at a glance", "Files, Changes, History and Launchpad open beside the panes, from the top right or Ctrl+Shift+B."),
+                            ("AI usage", "Context, plan limits and cost for the AI coding tools you use, at the roster's foot."),
+                            ("Ask S-term", "An assistant in the island at the top that can read your panes, open new ones and run commands for you."),
                         ] {
                             ui.add_space(6.0);
                             ui.label(RichText::new(title).size(13.5).strong().color(theme.text));
@@ -88,7 +89,7 @@ impl STerm {
                         ui.label(RichText::new("Two quick choices and you're set. You can change both later in Settings.").size(12.0).color(theme.muted));
                     }
                     1 => {
-                        ui.label(RichText::new("Which AI tools do you use?").size(20.0).strong().color(theme.text));
+                        ui.label(s_style::tokens::role::TITLE.rich(ui.ctx(), "Which AI tools do you use?").color(theme.ink.primary));
                         ui.label(RichText::new("S-term shows their usage in the roster and its AI view. Everything is read locally.").size(12.5).color(theme.muted));
                         ui.add_space(6.0);
                         let tag = |f: bool| if f { "Found on this computer." } else { "Not found on this computer." };
@@ -103,9 +104,9 @@ impl STerm {
                         });
                     }
                     _ => {
-                        ui.label(RichText::new("Ask S-term").size(20.0).strong().color(theme.text));
+                        ui.label(s_style::tokens::role::TITLE.rich(ui.ctx(), "Ask S-term").color(theme.ink.primary));
                         ui.label(
-                            RichText::new("Pick a provider and add an API key to use the assistant in the top bar. It's optional: skip this and add a key later in Settings → Assistant.")
+                            RichText::new("Pick a provider and add an API key to use the assistant in the island at the top. It's optional: skip this and add a key later in Settings → Assistant.")
                                 .size(12.5)
                                 .color(theme.muted),
                         );
