@@ -1481,10 +1481,10 @@ impl Sidebar {
                 let text_clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(x - 4.0, r.max.y)));
                 // The name keeps what room there is, cut with "…"; its folder takes what is left, losing its start.
                 let room = x - 4.0 - (badge.max.x + 8.0);
-                let name = s_style::chrome::elide_title(&p, &name, &font, room);
+                let name = s_style::chrome::elide_title(p, &name, &font, room);
                 let nr = text_clip.text(pos2(badge.max.x + 8.0, r.center().y), Align2::LEFT_CENTER, name, font.clone(), theme.text);
                 if !dir.is_empty() && x - 4.0 - (nr.max.x + 6.0) > 24.0 {
-                    let dir = s_style::chrome::elide_title(&p, &format!("/{dir}"), &small, x - 4.0 - (nr.max.x + 6.0));
+                    let dir = s_style::chrome::elide_title(p, &format!("/{dir}"), &small, x - 4.0 - (nr.max.x + 6.0));
                     text_clip.text(pos2(nr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, dir.strip_prefix('/').unwrap_or(&dir), small.clone(), theme.muted);
                 }
                 if recent > 0.0 {
