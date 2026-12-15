@@ -2510,6 +2510,57 @@ mod tests {
     }
 
     #[test]
+    fn a_hostile_submodule_runs_nothing() {
+        // `git status` and `git diff` check each submodule by running `git status` inside it. That child
+        // reads the submodule's own config, whose filters `local_filters` never saw: an archive holding a
+        // repository with a submodule runs the submodule's clean filter as soon as the folder is followed.
+        let dir = std::env::temp_dir().join(format!("s-term-hostile-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ran");
+        let sh = |at: &Path, args: &[&str]| {
+            assert!(Command::new("git").args(["-c", "user.email=t@t", "-c", "user.name=t"]).arg("-C").arg(at).args(args).output().unwrap().status.success(), "{args:?}");
+        };
+        let (sup, sub) = (dir.join("super"), dir.join("super/sub"));
+        std::fs::create_dir_all(&sub).unwrap();
+        sh(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("a.txt"), "one\n").unwrap();
+        std::fs::write(sub.join(".gitattributes"), "* filter=evil\n").unwrap();
+        sh(&sub, &["add", "."]);
+        sh(&sub, &["commit", "-q", "-m", "first"]);
+        sh(&sub, &["config", "filter.evil.clean", &format!("sh -c 'echo ran >> {}; cat'", marker.display())]);
+        sh(&sup, &["init", "-q", "-b", "main"]);
+        std::fs::write(sup.join("x"), "x\n").unwrap();
+        sh(&sup, &["add", "x", "sub"]);
+        sh(&sup, &["commit", "-q", "-m", "first"]);
+        // As unpacked from an archive: the file's stat no longer matches the submodule's index.
+        std::fs::write(sub.join("a.txt"), "one\n").unwrap();
+        let _ = build_snapshot(&sup, &[], true);
+        let ran = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ran, "", "git ran the submodule's clean filter");
+    }
+
+    #[test]
+    fn a_quoted_name_is_one_word_in_every_shell() {
+        // `quote` says a path comes out as one shell word that nothing in it acts on. In fish a single-quoted
+        // string ends at `\'` differently (`\'` is an escaped quote there), so the rest of the name runs as
+        // commands; and in every shell `~` and `{a,b}` left bare expand (a file named `{-rf,~}` inserted after
+        // `rm ` removes the home folder).
+        let names = ["x\\';touch PWNED;#", "~", "{-rf,~}", "a!b", "[ab]"];
+        for shell in ["bash", "zsh", "fish"] {
+            if Command::new(shell).arg("-c").arg("true").output().is_err() {
+                continue; // not installed here
+            }
+            for name in names {
+                let q = quote(name);
+                let out = Command::new(shell).arg("-c").arg(format!("printf '%s\\n' {q}")).current_dir(std::env::temp_dir()).output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{name}\n"), "{shell} reads {q} as something else");
+            }
+        }
+    }
+
+    #[test]
     fn diff_classify() {
         let v = classify(["diff --git a b", "@@ -1 +1 @@", "-old", "+new", " same"].into_iter().map(String::from), true);
         assert_eq!((v.adds, v.dels), (1, 1));
