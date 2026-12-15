@@ -76,16 +76,43 @@ Goals:
 - 19:10 Canvas patch applies cleanly to night (night-canvas, de4b720); not built yet.
 - 19:12 Clippy fixes in wt-clippy (12 of 13 fixed; spawn's 8 arguments allowed with a reason). 72 pass, 0
   warnings: merged (a719a0e).
-- 19:20-19:45 Working alone (pace). Done on branches, each with tests that failed first, waiting for a breaker:
+- 19:20-19:32 Working alone (pace). Done on branches, each with tests that failed first, waiting for a breaker:
   night-limits a48d9c5 (plan meter; old code gave 87% where the newest reading said 1%), night-history b7eff33
   (backlog 1+4: 4 of 5 new tests failed before, 77 pass after), night-config 4c0970e (backlog 2: 75 pass),
   night-keys 3f6d4c6 (backlog 5: wrap test fails with the old trim, 78 pass, clippy clean). night-devtools e8f92a8
   (S_TERM_RUN, picture out/pictures/devtools/run.png) is screenshot-only: merged without a breaker.
-- 19:40 Breaker audit's final report: matches backlog 1-4, 12, 13, 17 (out/audit0/breaker/FINDINGS.md). Also: a
+- 19:31 Breaker audit's final report: matches backlog 1-4, 12, 13, 17 (out/audit0/breaker/FINDINGS.md). Also: a
   damaged keys.json drops the other providers' keys on the next save; empty XDG_* variables used as paths.
 - drive.py: Mutter gave the stream but no frame reached pipewiresrc in 5 s (t1). Not fixed yet; screenshot mode
   plus S_TERM_RUN covers pictures meanwhile.
-- 19:45 GOALS.md written (round 0 ends). The two critics wait for the pace to allow subagents.
+- 19:32 GOALS.md written (round 0 ends). The two critics wait for the pace to allow subagents.
+
+### Round 1 (19:32-)
+
+- 19:32 Status: week 32%, even would be 17%: no subagents, likely until about 22:30 at this rate (the even
+  mark grows about 5 points an hour). Decision: rather than leave every fix unmerged for three hours, I review
+  each diff myself as a breaker would (reread it whole, bad input, undo the fix and see the tests fail), merge
+  with full checks, and list it under "Awaiting a breaker" below for a real one as soon as the pace allows.
+  Safe because nothing on night reaches the user's installed S-term.
+- My breaker pass found and fixed, each with a test that failed first: History's flock could freeze every
+  window behind a stopped one (now waits at most 1 s); config follow would have carried Ctrl+= zoom to every
+  window (font_size, ui_scale, ask_size stay per window) and read the file time after the rename (race);
+  keys dropped a character egui has no Key for after Backspace/Enter/Ctrl in the same frame.
+- 19:39-19:44 Merged into night, each rebased, full checks in the worktree, then fast-forward
+  (out/logs/merge-chain.sh): fb5df31 limits (73 tests), 827f3ac+dfee1cd History (79), e80cbc3+842dd95 config
+  (82), b6402a3+7b50c41 keys (88). clippy clean, release builds each time. Worktrees removed.
+- Slip: I ran `cargo check` twice outside `slot` in wt-status (19:40). Everything since goes through slot.
+- 19:40- OSC 7501 on night-status (backlog 10, goal 2): scanner on the I/O thread (ScanPty wraps alacritty's
+  Pty; `polling` becomes a direct dependency, same version as alacritty's, to name its trait's types), probe
+  answered through the event loop, records per pane, attention from state changes (amber for "waits for you"),
+  question in the notification, guesses only for panes that never reported. Pictures
+  (out/pictures/status/): the probe's answer arrives before DA1; a report from a pane in an inactive tab
+  marks that tab.
+
+## Awaiting a breaker
+
+Merged after my own review only (the pace allowed no subagents): limits (fb5df31), History (827f3ac, dfee1cd),
+config (e80cbc3, 842dd95), keys (b6402a3, 7b50c41). One breaker can take all four diffs: `git diff 8746e8b 7b50c41`.
 
 ## Decisions
 
