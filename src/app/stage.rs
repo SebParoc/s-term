@@ -175,6 +175,7 @@ impl STerm {
     /// on). Says what the assistant is doing when it is, and the palette's keys. True when clicked.
     fn island(&mut self, ui: &mut egui::Ui, look: &Look, r: Rect) -> bool {
         let id = Id::new("s-term-island");
+        self.island_rect = r;
         let resp = ui.interact(r, id, CLICK);
         let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered() || self.palette.open, 0.12);
         let p = ui.painter();

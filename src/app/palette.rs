@@ -169,12 +169,27 @@ pub fn fuzzy(query: &str, text: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let lower = text.to_lowercase();
+    let t: Vec<char> = lower.chars().collect();
+    let starts = |i: usize| i == 0 || !t[i - 1].is_alphanumeric();
+    // A piece of a word as typed ("olou" in "colour") is a match, below the word starts.
+    let piece = || {
+        let q = query.trim().to_lowercase();
+        lower.find(&q).map(|at| 5 * q.chars().count() as i32 - lower[..at].chars().count() as i32 / 8 - t.len() as i32 / 8)
+    };
     let mut score = 0;
     let mut ti = 0;
     let mut prev: Option<usize> = None;
     for qc in query.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
-        let found = (ti..t.len()).find(|&i| t[i] == qc)?;
+        // Each letter goes on from the one before or starts a word: letters scattered inside words ("split" in
+        // "Quit S-term") aren't a match.
+        let found = match prev {
+            Some(p) if t.get(p + 1) == Some(&qc) => p + 1,
+            _ => match (ti..t.len()).find(|&i| t[i] == qc && starts(i)) {
+                Some(i) => i,
+                None => return piece(),
+            },
+        };
         score += 10;
         if prev.is_some_and(|p| p + 1 == found) {
             score += 15; // consecutive
@@ -464,7 +479,7 @@ impl STerm {
         let size = self.ask_panel_size(room);
         // Centered, plus wherever it was dragged; kept on screen so the header can always be
         // grabbed again.
-        let mut pos = pos2(screen.center().x - size.x / 2.0, screen.min.y + 64.0) + self.palette.ask_offset;
+        let mut pos = self.island_pos(screen, size.x) + self.palette.ask_offset;
         pos.x = pos.x.clamp(screen.min.x + 80.0 - size.x, (screen.max.x - 80.0).max(screen.min.x));
         pos.y = pos.y.clamp(screen.min.y, (screen.max.y - 48.0).max(screen.min.y));
         let mut close = false;
@@ -504,6 +519,17 @@ impl STerm {
         }
         if close {
             self.palette.open = false;
+        }
+    }
+
+    /// Where a popup `width` wide opens: the island grown, its search row over the island's (centred on it, kept on
+    /// screen); without an island, near the top of the window.
+    fn island_pos(&self, screen: Rect, width: f32) -> egui::Pos2 {
+        let x = |c: f32| (c - width / 2.0).clamp(screen.min.x + 20.0, (screen.max.x - 20.0 - width).max(screen.min.x + 20.0));
+        if self.island_rect.is_positive() && screen.contains_rect(self.island_rect) {
+            pos2(x(self.island_rect.center().x), (self.island_rect.center().y - 24.0).max(screen.min.y + 4.0))
+        } else {
+            pos2(x(screen.center().x), screen.min.y + 64.0)
         }
     }
 
@@ -562,7 +588,7 @@ impl STerm {
         let theme = &self.theme;
         let screen = ctx.screen_rect();
         let width = (screen.width() - 40.0).min(620.0);
-        let pos = pos2(screen.center().x - width / 2.0, screen.min.y + 64.0);
+        let pos = self.island_pos(screen, width);
         let mut close = false;
 
         egui::Area::new(Id::new("s-term-palette-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
@@ -573,7 +599,7 @@ impl STerm {
             }
         });
         egui::Area::new(Id::new("s-term-palette")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-            crate::glass::frame(ui, theme, 22.0, theme.elevated, crate::glass::Lift::High, 10.0, |ui| {
+            crate::glass::frame(ui, theme, 18.0, theme.elevated, crate::glass::Lift::High, 10.0, |ui| {
                     ui.set_width(width - 20.0);
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(22.0, 28.0), Sense::hover());
@@ -715,5 +741,13 @@ mod tests {
         assert!(fuzzy("xyz", "New tab").is_none());
         assert!(fuzzy("", "anything").is_some());
         assert!(fuzzy("theme mid", "Theme: Midnight").is_some());
+        // Letters scattered inside words aren't a match: "split" isn't in "Quit S-term" nor in "Sound preset".
+        assert!(fuzzy("split", "Quit S-term Terminal").is_none());
+        assert!(fuzzy("split", "Sound preset Appearance notification").is_none());
+        assert!(fuzzy("split", "Split right Terminal").is_some());
+        // Word starts ("sr" for Split right) and plain pieces of a word still are.
+        assert!(fuzzy("sr", "Split right").is_some());
+        assert!(fuzzy("olor", "Cursor colour").is_none());
+        assert!(fuzzy("olou", "Cursor colour").is_some());
     }
 }

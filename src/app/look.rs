@@ -108,10 +108,10 @@ pub(super) fn ui(size: f32, w: W) -> FontId {
     FontId::new(size, family)
 }
 
-/// The display face, for the app's name and the stage's title: Red Hat Display Bold once s-style bundles it; until
-/// then Inter SemiBold. The one place to swap it.
+/// The display face, for the app's name and the stage's title: Red Hat Display Bold (s-style's, installed by
+/// `add_weights`).
 pub(super) fn display(size: f32) -> FontId {
-    ui(size, W::SemiBold)
+    FontId::new(size, FontFamily::Name(s_style::fonts::DISPLAY.into()))
 }
 
 /// Numbers, times, keys and code.
@@ -137,6 +137,19 @@ pub(super) fn text_cut(p: &Painter, at: Pos2, s: &str, font: FontId, color: Colo
     let r = Align2::LEFT_CENTER.anchor_size(at, g.size());
     p.galley(r.min, g, color);
     r
+}
+
+/// Where an agent works, "project ⎇ branch", with s-style's branch icon in place of the sign (the fonts draw it
+/// badly), cut with "…" to `max_w`; any other place as text. Returns its rect.
+pub(super) fn place_cut(p: &Painter, at: Pos2, s: &str, font: FontId, color: Color32, max_w: f32) -> Rect {
+    let Some((project, branch)) = s.split_once(" ⎇ ") else { return text_cut(p, at, s, font, color, max_w) };
+    let a = text_cut(p, at, project, font.clone(), color, max_w);
+    let left = at.x + max_w - a.max.x - 18.0;
+    if left < 24.0 {
+        return a;
+    }
+    icons::draw(p, Icon::Git, icons::center_rect(pos2(a.max.x + 9.0, at.y), 12.0), color);
+    a.union(text_cut(p, pos2(a.max.x + 18.0, at.y), branch, font, color, left))
 }
 
 /// A section's overline: 11 SemiBold capitals, tracked, in the quiet ink. Returns its rect.

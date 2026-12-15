@@ -375,7 +375,7 @@ impl STerm {
         // Where it works, when there is room for more than a few letters of it.
         let room = r.max.x - 36.0 - nr.max.x - 8.0;
         if let Some(pl) = c.place.as_ref().filter(|_| room >= 56.0) {
-            look::text_cut(&p, pos2(nr.max.x + 8.0, top + 0.5), pl, look::ui(12.0, W::Regular), look.ink2, room);
+            look::place_cut(&p, pos2(nr.max.x + 8.0, top + 0.5), pl, look::ui(12.0, W::Regular), look.ink2, room);
         }
         if c.failed {
             look::state_mark(&p, look, pos2(r.max.x - 18.0, top), Some(State::Error), c.hue, None);
