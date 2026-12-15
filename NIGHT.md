@@ -12,14 +12,49 @@ The coordinator's notebook: backlog, log and decisions. Read it again after a co
 
 ## Backlog
 
-(P = from the prompt; A = from an audit, checked; G = for a goal in GOALS.md)
+(P = from the prompt; A = round-0 audit, checked by me in the code unless marked; G = for a goal in GOALS.md.
+Audit files: out/audit0/<expert>/.)
 
-1. P: Plan-limit meter keeps the highest weekly % within a window, so an early reset (87% -> 1%, same resets_at) is
-   hidden. `five_hour` missing from new reports: the meter must say nothing, not 0%.
-2. P: Canvas (`Ctrl+Shift+M`), two old attempts in ~/s-term-canvas and ~/s-term-canvas-e2e (uncommitted, on top of
-   679e8f6 plus a pre-1-Dec state). Bring up to date on `night-canvas`, finish, test, pictures. Don't merge.
-3. P: Review the work since 1 December (ctl.rs, syntax.rs, prompt scripts for zsh and fish) as a stranger.
-4. P: The 13 clippy warnings, where the fix makes the code better.
+Lost data first:
+1. A (breaker M1, checked): one unreadable value in history.json (a newer S-term's enum, a NaN ratio, a cut file)
+   loads as an empty History, and the next close writes that over the file: 60 entries, 46 resumable conversations.
+2. A (breaker M2, checked): config.json is parsed in one go, so one bad or newer field resets every setting (and
+   launchers) to defaults, which the next change saves; and each window saves its whole in-memory config, so
+   window A drops the launcher window B just added. Shared config.json.tmp name.
+3. A (breaker M3): usage-daily.json the same as 1: on a parse error the days older than the transcripts are lost.
+4. A (breaker M4): History read-edit-write has no lock: windows quitting together lose sessions.
+Wrong keys and wrong results (branch night-keys, in progress):
+5. A (terminal 1-6, checked in egui-winit 0.29.1): Alt+1..9/Alt+A/Alt+O type their character after the shortcut;
+   a Ctrl key can swallow the next character in the same frame; Alt+punctuation sends no ESC; Ctrl+Shift+X never
+   fires (egui makes it a Cut); Shift+PgUp/PgDn/Home/End never reach full-screen programs; copied text loses the
+   space at a wrap (copy-last-output, History scrollback, `s-term read`, Ask).
+6. P (done on night-limits, a48d9c5, unreviewed): plan meter: newest reading wins; missing 5h shows nothing.
+   Branches done and waiting for a breaker: night-limits, night-history (1, 4), night-config (2), night-keys (5).
+Security (small, reachable):
+7. A (security 1): inserting a path (middle-click, Insert path, folder drop) types control characters from the file
+   name: a hostile file name can run a command. Strip controls; go through paste().
+8. A (security 2, reproduced with git by the expert): S-term runs git in every folder the focused pane enters, and
+   git obeys the repo's config (core.fsmonitor in a hidden bare repo runs a command). Pass
+   -c core.fsmonitor=false -c safe.bareRepository=explicit (+ hooks off, no textconv/ext-diff).
+9. A (security 3-5): Ask S-term: a stray Enter approves the pending command (no delay, no focus check); approved text
+   can hold a hidden CR; no size cap on titles/scrollback sent. (6) notify-send without `--`.
+Goals:
+10. G (designer, verified in the claude 2.1.347 binary: it probes `OSC 7501 ; ?`): Program Status Protocol, OSC
+   7501 (spec rev 0.4, superlogical.com/rex/docs/build/program-status, saved in out/research/psp.txt). Answer the
+   probe and keep a state record per pane (idle/working/done/blocked+kind+msg/error), scanned on the I/O thread so
+   hidden windows work. Foundation of "who needs you": tab and pane badges, notifications with the question, a
+   key to the next agent that waits, the AI view grouped by state. Keep today's title/burst heuristics until a
+   pane's first report. Caveat (designer): once answered, Claude Code may stop putting its glyph in the title.
+11. A (designer 2, terminal 9): attention, notifications and PTY replies run only in update(): a hidden window
+   neither notifies nor answers DA/DSR queries. Move to the I/O thread / listener.
+12. A (breaker N1, measured): every window rescans all of ~/.claude/projects at start (9.2 GB, 28 s, 292 MB),
+   even with AI tools off.
+13. A (breaker N2/N3): Ask: a cut stream is taken as complete; replies over 5 min always fail and lose their text.
+14. A (terminal 7, 8): no focus reporting (DECSET 1004); no middle-click / Shift+Insert paste or primary selection.
+15. P: canvas on night-canvas (patch applied, de4b720; not built).
+16. P: review of the 1 December work: security covered ctl.rs and the prompt scripts (fine but finding 7 of theirs:
+   the "from another agent" label is added by the sender). syntax.rs not reviewed.
+17. A (breaker N4-N11, terminal 10, security 8-9): smaller notes, in the audit files.
 
 ## Log
 
@@ -39,7 +74,18 @@ The coordinator's notebook: backlog, log and decisions. Read it again after a co
   later with drive.py). 19:16 week 28%, PACE far ahead, "no subagents": asked the other four audits to wrap up with
   what they have, rather than throw away what they had spent. From here I work alone until the pace allows more.
 - 19:10 Canvas patch applies cleanly to night (night-canvas, de4b720); not built yet.
-- 19:12 Clippy fixes in wt-clippy (12 of 13 fixed; spawn's 8 arguments allowed with a reason). Check queued.
+- 19:12 Clippy fixes in wt-clippy (12 of 13 fixed; spawn's 8 arguments allowed with a reason). 72 pass, 0
+  warnings: merged (a719a0e).
+- 19:20-19:45 Working alone (pace). Done on branches, each with tests that failed first, waiting for a breaker:
+  night-limits a48d9c5 (plan meter; old code gave 87% where the newest reading said 1%), night-history b7eff33
+  (backlog 1+4: 4 of 5 new tests failed before, 77 pass after), night-config 4c0970e (backlog 2: 75 pass),
+  night-keys 3f6d4c6 (backlog 5: wrap test fails with the old trim, 78 pass, clippy clean). night-devtools e8f92a8
+  (S_TERM_RUN, picture out/pictures/devtools/run.png) is screenshot-only: merged without a breaker.
+- 19:40 Breaker audit's final report: matches backlog 1-4, 12, 13, 17 (out/audit0/breaker/FINDINGS.md). Also: a
+  damaged keys.json drops the other providers' keys on the next save; empty XDG_* variables used as paths.
+- drive.py: Mutter gave the stream but no frame reached pipewiresrc in 5 s (t1). Not fixed yet; screenshot mode
+  plus S_TERM_RUN covers pictures meanwhile.
+- 19:45 GOALS.md written (round 0 ends). The two critics wait for the pace to allow subagents.
 
 ## Decisions
 
