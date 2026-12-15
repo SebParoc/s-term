@@ -45,7 +45,8 @@ Steps, comma-separated: `ai` `changes` `files` `settings` `section=<name>` `pale
 conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split` `splitdown` `tab` `zoom`
 `theme=<id>` `folder=<dir>` `view=<file>` `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
-`agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
+`answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
+action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries) `restoreoffer` (the startup
 "reopen your last session?" popup) `search=<text>` (open scrollback search bar with query) `attention` (mark an
 inactive tab/pane with an attention dot) `key=<name>` (a real key press and release, as egui-winit sends them, one

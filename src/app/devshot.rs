@@ -31,6 +31,10 @@ pub struct DevShot {
     /// last one (tessellation, painting and presenting included), from the first `S_TERM_RUN` line typed to
     /// the shot, printed with the memory when the shot is taken.
     stats: Option<Stats>,
+    /// `answer=<n>`: the option (from 1) to answer the first of this window's agents to show a menu with, as a
+    /// click on its card's button would, once it does; and the frame it was sent at.
+    answer: Option<usize>,
+    answered_at: u32,
 }
 
 #[derive(Default)]
@@ -64,7 +68,8 @@ impl DevShot {
         let run = std::env::var("S_TERM_RUN").unwrap_or_default().lines().map(str::to_string).filter(|l| !l.trim().is_empty()).collect();
         let keys = demo.iter().filter_map(|s| s.strip_prefix("key=")).filter_map(parse_key).collect();
         let stats = std::env::var_os("S_TERM_STATS").map(|_| Stats::default());
-        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0, keys, key_at: 0, held: None, stats })
+        let answer = demo.iter().find_map(|s| s.strip_prefix("answer=")?.parse::<usize>().ok()).filter(|&n| n > 0);
+        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0, keys, key_at: 0, held: None, stats, answer, answered_at: 0 })
     }
 
     /// Puts the next `key=` press, or the release of the last, into this frame's input, as egui-winit
@@ -359,7 +364,18 @@ impl STerm {
                 }
             }
         }
-        if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60 || !d.keys.is_empty() || d.frame < d.key_at + 30) && d.frame < 1800 {
+        // `answer=<n>`: the agent's menu is read off its screen (`track_agents`) and answered through the same action a
+        // click on the card sends, so the keys are pressed by `Handle::choose` as in use.
+        if let Some(n) = d.answer {
+            if let Some((pane, menu)) = self.sidebar.agents.iter().filter(|a| a.window.is_none()).find_map(|a| Some((a.pane, a.menu.clone()?))) {
+                eprintln!("s-term answer: option {n} of {:?}", menu.options);
+                let act = crate::sidebar::UiAction::Answer(pane, menu, n - 1);
+                (d.answer, d.answered_at) = (None, d.frame);
+                self.run_sidebar_actions(ctx, vec![act]);
+            }
+        }
+        let answering = d.answer.is_some() || (d.answered_at > 0 && d.frame < d.answered_at + 90);
+        if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60 || !d.keys.is_empty() || d.frame < d.key_at + 30 || answering) && d.frame < 1800 {
             d.shot_at += 1;
         }
         // Where each key left the focus: the tab, and the pane as `@N` counts them.
