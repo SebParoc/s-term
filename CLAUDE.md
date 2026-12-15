@@ -88,7 +88,7 @@ move without changes inside them.
 | Side panel | `SidePanel::left`, resizable 240 to 900 (egui keeps the width under its id), `show_animated` on `sidebar.open`, `SIDE_MARGIN`; the container draws the divider on its right edge | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |
 | Panes | `CentralPanel` with no frame: what the panels leave | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
 | Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
-| Viewer | over the terminal area: a dimming backdrop and a card inset 5 % | `Sidebar::show_viewer(ctx, theme, area)` | the loaded file or diff | `Vec<UiAction>` |
+| Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)`, after `take_loaded` | the loaded file or diff, `snap` for Insert path | `UiAction`s, and true to close |
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
 | Settings, setup | centred on the window (settings below the title band) | `settings_page(ctx)`, `setup_ui(ctx)` | `config` | |
 | Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`, `ask.rs`) | | |
@@ -118,7 +118,8 @@ To move or replace one:
   Keep them after the `CentralPanel` and in that order.
 - Keyboard: a text field in a region must set a flag that `handle_keyboard` checks (`Sidebar::typing()`,
   `tab_typing`, `search.typing`), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
-  id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`), and `modal_open` lists what takes the keyboard.
+  id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`), and `modal_open` lists what takes the keyboard. The
+  viewer is in that list: docked beside the panes instead of over them, it would still take every key from the shell.
 - With a frameless window, the title band's empty space is what moves and maximizes it (`shell::title_drag`, made
   before the band's widgets so they win). A layout without the band needs another drag surface.
 - A hidden window runs no `update()`, so nothing in `regions` runs; what must work hidden lives on the I/O threads.

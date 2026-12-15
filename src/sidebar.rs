@@ -1212,10 +1212,7 @@ impl Sidebar {
     pub fn begin(&mut self, ctx: &egui::Context, theme: &Theme, cfg: &crate::config::Config) {
         self.typing = false;
         self.launchpad.typing = false;
-        let loaded = lock(&self.loaded_view).take();
-        if let Some(v) = loaded {
-            self.set_view(v);
-        }
+        self.take_loaded();
         self.drag_chip(ctx, theme);
         self.sync_settings(cfg);
         self.shown = self.snapshot();
@@ -2025,114 +2022,82 @@ impl Sidebar {
 
     // ------------------------------------------------------------------------------ viewer UI
 
-    /// Diff / file viewer floating over the terminal area.
-    pub fn show_viewer(&mut self, ctx: &egui::Context, theme: &Theme, area: Rect) -> Vec<UiAction> {
-        let mut actions = Vec::new();
+    /// Takes a file or diff the worker has loaded for the viewer.
+    pub fn take_loaded(&mut self) {
         let loaded = lock(&self.loaded_view).take();
         if let Some(v) = loaded {
             self.set_view(v);
         }
-        if !self.viewer_active() {
-            return actions;
-        }
-        let mut close = false;
+    }
 
-        egui::Area::new(Id::new("s-term-viewer-backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(area.min)
-            .show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(area.size(), CLICK);
-                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(140));
-                if resp.clicked() {
+    /// The viewer's contents in `ui`, sized by its container: the kind, the title and the buttons, then the file, diff,
+    /// image or Markdown. Clicks the app carries out go to `actions`. Returns true when it asks to be closed.
+    pub fn viewer_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, actions: &mut Vec<UiAction>) -> bool {
+        let mut close = false;
+        let Some(v) = &self.viewer else {
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
+            return false;
+        };
+        ui.horizontal(|ui| {
+            let kind = if v.is_diff { "DIFF" } else if v.image.is_some() { "IMAGE" } else { "FILE" };
+            ui.label(RichText::new(format!(" {kind} ")).monospace().size(11.0).color(theme.bar).background_color(theme.accent));
+            ui.label(RichText::new(&v.title).monospace().strong().size(13.5).color(Color32::WHITE));
+            if v.is_diff {
+                ui.label(RichText::new(format!("+{}", v.adds)).monospace().color(c32(theme.palette[2])));
+                ui.label(RichText::new(format!("−{}", v.dels)).monospace().color(c32(theme.palette[1])));
+            }
+            if v.markdown.is_some() {
+                ui.add_space(8.0);
+                if ui.selectable_label(self.md_rendered, "Preview").on_hover_text("Show the Markdown formatted").clicked() {
+                    self.md_rendered = true;
+                }
+                if ui.selectable_label(!self.md_rendered, "Source").on_hover_text("Show the raw Markdown").clicked() {
+                    self.md_rendered = false;
+                    self.viewer_sel = None;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("✕  Esc").clicked() {
+                    close = true;
+                }
+                if v.image.is_none() {
+                    let rendered = v.markdown.is_some() && self.md_rendered;
+                    let sel = if rendered { None } else { sel_text(v, self.viewer_sel) };
+                    let label = if sel.is_some() { "Copy selection" } else { "Copy all" };
+                    if ui.button(label).on_hover_text("Copy the text to the clipboard").clicked() {
+                        let all = || v.markdown.clone().unwrap_or_else(|| v.lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
+                        actions.push(UiAction::Copy(sel.unwrap_or_else(all)));
+                    }
+                }
+                if ui.button("Open").on_hover_text("Open with the default app").clicked() {
+                    actions.push(UiAction::OpenExternal(v.abs.clone()));
+                }
+                if ui.button("Copy path").clicked() {
+                    actions.push(UiAction::Copy(v.abs.to_string_lossy().into_owned()));
+                }
+                if ui.button("Insert path").on_hover_text("Type the path into the focused terminal").clicked() {
+                    if let Some(s) = lock(&self.snap).clone() {
+                        actions.push(UiAction::Insert(Self::insert_text(&s.dir, &v.abs)));
+                    }
                     close = true;
                 }
             });
-
-        let rect = area.shrink2(vec2((area.width() * 0.05).max(16.0), (area.height() * 0.05).max(16.0)));
-        egui::Area::new(Id::new("s-term-viewer"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(rect.min)
-            .show(ctx, |ui| {
-                egui::Frame::none()
-                    .fill(c32(theme.bg))
-                    .rounding(18.0)
-                    .stroke(egui::Stroke::new(1.0_f32, theme.rim))
-                    .shadow(egui::epaint::Shadow { offset: vec2(0.0, 8.0), blur: 30.0, spread: 0.0, color: Color32::from_black_alpha(160) })
-                    .inner_margin(12.0)
-                    .show(ui, |ui| {
-                        let inner = rect.size() - vec2(24.0, 24.0);
-                        ui.set_min_size(inner);
-                        ui.set_max_size(inner);
-                        let Some(v) = &self.viewer else {
-                            ui.centered_and_justified(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
-                            return;
-                        };
-                        ui.horizontal(|ui| {
-                            let kind = if v.is_diff { "DIFF" } else if v.image.is_some() { "IMAGE" } else { "FILE" };
-                            ui.label(RichText::new(format!(" {kind} ")).monospace().size(11.0).color(theme.bar).background_color(theme.accent));
-                            ui.label(RichText::new(&v.title).monospace().strong().size(13.5).color(Color32::WHITE));
-                            if v.is_diff {
-                                ui.label(RichText::new(format!("+{}", v.adds)).monospace().color(c32(theme.palette[2])));
-                                ui.label(RichText::new(format!("−{}", v.dels)).monospace().color(c32(theme.palette[1])));
-                            }
-                            if v.markdown.is_some() {
-                                ui.add_space(8.0);
-                                if ui.selectable_label(self.md_rendered, "Preview").on_hover_text("Show the Markdown formatted").clicked() {
-                                    self.md_rendered = true;
-                                }
-                                if ui.selectable_label(!self.md_rendered, "Source").on_hover_text("Show the raw Markdown").clicked() {
-                                    self.md_rendered = false;
-                                    self.viewer_sel = None;
-                                }
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("✕  Esc").clicked() {
-                                    close = true;
-                                }
-                                if v.image.is_none() {
-                                    let rendered = v.markdown.is_some() && self.md_rendered;
-                                    let sel = if rendered { None } else { sel_text(v, self.viewer_sel) };
-                                    let label = if sel.is_some() { "Copy selection" } else { "Copy all" };
-                                    if ui.button(label).on_hover_text("Copy the text to the clipboard").clicked() {
-                                        let all = || v.markdown.clone().unwrap_or_else(|| v.lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
-                                        actions.push(UiAction::Copy(sel.unwrap_or_else(all)));
-                                    }
-                                }
-                                if ui.button("Open").on_hover_text("Open with the default app").clicked() {
-                                    actions.push(UiAction::OpenExternal(v.abs.clone()));
-                                }
-                                if ui.button("Copy path").clicked() {
-                                    actions.push(UiAction::Copy(v.abs.to_string_lossy().into_owned()));
-                                }
-                                if ui.button("Insert path").on_hover_text("Type the path into the focused terminal").clicked() {
-                                    if let Some(s) = lock(&self.snap).clone() {
-                                        actions.push(UiAction::Insert(Self::insert_text(&s.dir, &v.abs)));
-                                    }
-                                    close = true;
-                                }
-                            });
-                        });
-                        ui.add_space(6.0);
-                        if let Some(n) = &v.note {
-                            ui.label(RichText::new(n).color(theme.muted));
-                        }
-                        if let Some(img) = &v.image {
-                            let tex = self.viewer_tex.get_or_insert_with(|| {
-                                ui.ctx().load_texture("s-term-viewer-image", img.clone(), egui::TextureOptions::LINEAR)
-                            });
-                            Self::image(ui, theme, tex);
-                        } else if let (Some(md), true) = (&v.markdown, self.md_rendered) {
-                            Self::markdown(ui, &mut self.md_cache, md);
-                        } else if let Some(t) = Self::lines(ui, theme, v, &mut self.viewer_sel, &mut self.viewer_jump_line, self.viewer_highlight_line) {
-                            actions.push(UiAction::Copy(t));
-                        }
-                    });
-            });
-
-        if close {
-            self.close_viewer();
+        });
+        ui.add_space(6.0);
+        if let Some(n) = &v.note {
+            ui.label(RichText::new(n).color(theme.muted));
         }
-        actions
+        if let Some(img) = &v.image {
+            let tex = self.viewer_tex.get_or_insert_with(|| {
+                ui.ctx().load_texture("s-term-viewer-image", img.clone(), egui::TextureOptions::LINEAR)
+            });
+            Self::image(ui, theme, tex);
+        } else if let (Some(md), true) = (&v.markdown, self.md_rendered) {
+            Self::markdown(ui, &mut self.md_cache, md);
+        } else if let Some(t) = Self::lines(ui, theme, v, &mut self.viewer_sel, &mut self.viewer_jump_line, self.viewer_highlight_line) {
+            actions.push(UiAction::Copy(t));
+        }
+        close
     }
 
     /// Image fitted into the remaining space (never upscaled past 2×), on a checkerboard.

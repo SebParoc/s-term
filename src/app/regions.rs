@@ -3,11 +3,12 @@
 //! other. What a region draws is a method that takes the `Ui` (or the rect) it is given and returns its clicks; the
 //! "Regions" section of CLAUDE.md lists them and says how to move or replace one.
 
-use egui::ViewportCommand;
+use egui::{vec2, Color32, Id, ViewportCommand};
 use s_style::chrome::{RAIL_W, STATUS_H, TITLE_H};
 use s_style::shell;
 
-use super::STerm;
+use super::{STerm, CLICK};
+use crate::theme::c32;
 
 /// The side panel's margin inside its container. Its divider is drawn on the container's own edge, outside the margin.
 const SIDE_MARGIN: egui::Margin = egui::Margin { left: 12.0, right: 12.0, top: 10.0, bottom: 8.0 };
@@ -16,7 +17,7 @@ impl STerm {
     /// Lays the window out and draws it, after the keyboard (`handle_keyboard`) and before the focus rules at the end of
     /// `update`. egui's panels take their space in the order they are made: the title band across the top, the status
     /// band across the bottom, then the rail and the side panel from the left, and the panes get what is left. What
-    /// floats over the panes follows, each above the last within its egui `Order`. Returns false once the last tab has
+    /// floats over the panes follows; its egui `Order` decides what is on top. Returns false once the last tab has
     /// closed: the window is closing, and nothing more is drawn.
     pub(super) fn regions(&mut self, ctx: &egui::Context) -> bool {
         // ---- the window: its edges resize it (frameless), and the backdrop every region sits on
@@ -83,8 +84,35 @@ impl STerm {
 
         // ---- over the panes. The search bar follows its pane (`self.rects`); settings and setup are centred on the window.
         self.search_bar_ui(ctx);
-        let actions = self.sidebar.show_viewer(ctx, &self.theme, terminal);
-        self.run_sidebar_actions(ctx, actions);
+        // The file and diff viewer: a card over the terminal area, which dims; a click beside the card closes it.
+        self.sidebar.take_loaded();
+        if self.sidebar.viewer_active() {
+            let (mut close, mut actions) = (false, Vec::new());
+            egui::Area::new(Id::new("s-term-viewer-backdrop")).order(egui::Order::Middle).fixed_pos(terminal.min).show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(terminal.size(), CLICK);
+                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(140));
+                close = resp.clicked();
+            });
+            let card = terminal.shrink2(vec2((terminal.width() * 0.05).max(16.0), (terminal.height() * 0.05).max(16.0)));
+            egui::Area::new(Id::new("s-term-viewer")).order(egui::Order::Foreground).fixed_pos(card.min).show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(c32(self.theme.bg))
+                    .rounding(18.0)
+                    .stroke(egui::Stroke::new(1.0_f32, self.theme.rim))
+                    .shadow(egui::epaint::Shadow { offset: vec2(0.0, 8.0), blur: 30.0, spread: 0.0, color: Color32::from_black_alpha(160) })
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        let inner = card.size() - vec2(24.0, 24.0);
+                        ui.set_min_size(inner);
+                        ui.set_max_size(inner);
+                        close |= self.sidebar.viewer_ui(ui, &self.theme, &mut actions);
+                    });
+            });
+            if close {
+                self.sidebar.close_viewer();
+            }
+            self.run_sidebar_actions(ctx, actions);
+        }
         // Not regions, but their place in the order counts: they act on this frame's pane rects, and the popups below
         // show what they did in the same frame.
         self.os_file_drops(ctx);
