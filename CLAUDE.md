@@ -127,8 +127,9 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   bytes only), Codex's `~/.codex/sessions`, and Antigravity's SQLite databases (read-only, protobuf blobs). It keeps
   its own `~/.local/share/s-term/usage-daily.json`. The data of other tools is read-only: never write to it.
   Antigravity's plan quota isn't on disk: `AgyQuotaPoll` runs `agy -p /usage --output-format json` as a background
-  child (every minute while `agy` runs, every 10 minutes otherwise, only while Antigravity is on in Settings). Don't
-  read its login from the keyring instead.
+  child (every minute while `agy` runs, every 10 minutes otherwise, only while Antigravity is on in Settings, and
+  never in screenshot mode: without a login, `agy` opens a browser to sign in). Don't read its login from the
+  keyring instead.
   `usage_ui.rs` draws the AI view and the status-bar meter.
 - **Peers** (`peers.rs`, thread `s-term-peers`): each window is its own process. It writes its agent panes (from
   `track_agents`, every 500 ms) to `$XDG_RUNTIME_DIR/s-term/windows/<pid>.json`, reads the other windows' files every

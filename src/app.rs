@@ -1240,7 +1240,8 @@ impl eframe::App for STerm {
             self.last_follow = Instant::now();
             let cwd = self.focused_cwd();
             self.sidebar.follow(cwd);
-            self.sidebar.usage.set_agy_quota(self.config.show_antigravity);
+            // Not in screenshot mode: `agy -p /usage` without a login (an empty HOME) opens a browser to sign in.
+            self.sidebar.usage.set_agy_quota(self.config.show_antigravity && self.devshot.is_none());
             // Screenshots with `agents` show sample ones instead.
             if !self.devshot.as_ref().is_some_and(|d| d.agents().is_some()) {
                 self.track_agents();
