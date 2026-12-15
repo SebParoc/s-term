@@ -101,7 +101,7 @@ should talk to. Both are optional, and you can change them later in Settings.
   Antigravity. Drag empty space to move the window, and double-click it to maximize. Settings → Appearance → *System
   title bar* uses your desktop's title bar instead.
 - **Activity rail** (left edge): Explorer, Source control (with the number of changed files), Launchpad (a green dot
-  while a launcher runs), History, and AI usage (the number of agents waiting for you, in amber; otherwise a dot that goes green, yellow or
+  while a launcher runs), History, and AI usage (the number of agents that need you, in amber: waiting, or failed and not looked at yet; otherwise a dot that goes green, yellow or
   red with Claude Code's context).
   Click an icon to open its view in the side panel, and click it again to close it. Settings is the gear at the bottom.
 - **Status bar:** branch and changes, the folder, the AI usage meter, the broadcast indicator, the number of panes in

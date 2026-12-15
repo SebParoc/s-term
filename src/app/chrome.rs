@@ -577,13 +577,19 @@ impl STerm {
         // With no AI tools tracked, the AI usage view has nothing to show.
         let ai_tools = self.config.any_ai_tool();
         let launching = self.any_launch_busy();
-        // Agents waiting for the user, in any window, of the tools the AI view lists: its Needs you group.
+        // Agents that need the user, in any window, of the tools the AI view lists: its Needs you group (those
+        // waiting, and failures not looked at yet).
         let shown = |t: &str| match t {
             "claude" => self.config.show_claude,
             "codex" => self.config.show_codex,
             _ => self.config.show_antigravity,
         };
-        let waiting = self.sidebar.agents.iter().filter(|a| a.state == Some(crate::status::State::Blocked) && shown(a.tool)).count();
+        let needs = |a: &crate::usage_ui::AgentPane| match a.state {
+            Some(crate::status::State::Blocked) => true,
+            Some(crate::status::State::Error) => a.unseen,
+            _ => false,
+        };
+        let waiting = self.sidebar.agents.iter().filter(|a| needs(a) && shown(a.tool)).count();
         if !ai_tools && self.sidebar.view() == View::Ai {
             let open = self.sidebar.open;
             self.sidebar.show_view(View::Files);
@@ -632,7 +638,7 @@ impl STerm {
                 for (view, icon, label) in items {
                     let active = self.sidebar.open && self.sidebar.view() == view;
                     let tip = match waiting {
-                        n if view == View::Ai && n > 0 => format!("{label}: {n} agent{} waiting for you", if n == 1 { "" } else { "s" }),
+                        n if view == View::Ai && n > 0 => format!("{label}: {n} agent{} need{} you", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }),
                         _ => label.to_string(),
                     };
                     let resp = item(icon, active, &tip, label, y);
