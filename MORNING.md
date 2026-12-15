@@ -26,7 +26,8 @@ This page is updated as the night goes on; the last update is at the bottom.
    Antigravity's scan went from 1.05 s / 54 MB to 0.01 s / 10 MB.
 7. **Smaller things that were wrong**: a wide Markdown file pushed the viewer over the window (`e909b6f`), an empty
    folder showed a blank Explorer (`a5e4054`), long lines were cut mid-letter (`fb02997`), History named rows after
-   the folder instead of what ran (`a953f9f`). Also: **settings shared between windows without losses**, terminal input fixes (focus reports, primary paste, colour
+   the folder instead of what ran (`a953f9f`), and setup's welcome still described the old app (`e60d29c`, pictures:
+   `~/overnight/redesign/s-term/pairs/50-setup-1-welcome.jpg` and 51, 52). Also: **settings shared between windows without losses**, terminal input fixes (focus reports, primary paste, colour
    queries in hidden windows), and hardening against hostile file names, repositories and program output (round 2).
 
 ## 2. For you to decide
@@ -63,9 +64,9 @@ came first from then on. Next: (1) the inspector's views (Files, Changes, Histor
 type; (2) the Ask conversation and the viewer as stage pages; (3) move the frame onto `s_style::stage` and
 `s_style::sidebar` as style publishes them, so the family shares it.
 
-**Stopped at 06:40 by you (week 97 %).** Nothing in progress, nothing uncommitted. Next, not started: the setup
-welcome still says Ask is "in the top bar" and doesn't mention the roster (`src/app/setup.rs:72-81`), and its titles
-should take s-style's roles as Settings' do; the blind "same app or new?" check; breakers for the list in
-NIGHT.md. Final checks (section 4) were last run at the 06:38 merge: 173 tests pass, clippy clean, release builds.
+**Stopped at 06:40 by you (week 97 %), finishing from 12:35.** Done since: setup's welcome (`e60d29c`). In hand:
+glass, your "middle point" (REDESIGN.md), which S-term takes from s-style once style publishes it. Left over, not
+started (the finish takes only what was under way): the blind "same app or new?" check; breakers for the list in
+NIGHT.md.
 
-_Last update: 06:41. `night status` says STOP (06:40): paused by you so the quota goes to the other projects; it picks up from here._
+_Last update: 12:40._

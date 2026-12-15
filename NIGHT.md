@@ -413,6 +413,10 @@ Goals:
   (8f735d4). Told style the card's two safety rules (stand still before a click; show the screen's question) for
   the family's Ask card, which Scorpius uses too, and what S-term still draws itself.
 
+- 12:35 FINISH (the user, 12:30): not a loop any more; finish what was in hand, with glass from s-style.
+- 12:38 Merged e60d29c (setupcopy): setup's welcome introduces the roster, the inspector's views and Ask in the
+  island; titles in the TITLE role. Pairs 50-52 in redesign/s-term/pairs/. Waiting for style's glass.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
