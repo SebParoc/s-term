@@ -300,6 +300,7 @@ impl STerm {
     /// Hands the notification settings to the panes' I/O threads, which notify while the window isn't
     /// drawn. Screenshot runs never notify.
     fn sync_desk(&self) {
+        self.desk.set_theme(&self.theme);
         let on = self.config.desktop_notifications && self.devshot.is_none();
         let sound = self.config.notification_sound.then_some(crate::notify::Sound::Tone(self.config.notification_tone));
         self.desk.set(on.then(|| crate::status::DeskSend { sound, focus_tx: self.notify_tx.clone(), activator: self.activator.clone() }));

@@ -28,6 +28,21 @@ impl EventListener for Listener {
             // Answers to the program's queries (device attributes, cursor position) go straight back from
             // here, the pane's I/O thread, so a window that isn't drawn still answers them.
             Event::PtyWrite(s) if self.status.write(s.as_bytes()) => return,
+            // In order with those: a colour query's answer before the DA1 sent after it (see `status::Colors`).
+            Event::ColorRequest(i, fmt) => {
+                if let Some(c) = self.status.color_answer(*i) {
+                    if self.status.write(fmt(c).as_bytes()) {
+                        return;
+                    }
+                }
+            }
+            Event::TextAreaSizeRequest(fmt) => {
+                if let Some(size) = self.status.size() {
+                    if self.status.write(fmt(size).as_bytes()) {
+                        return;
+                    }
+                }
+            }
             Event::Title(t) => self.status.set_title(t),
             Event::ResetTitle => self.status.set_title("shell"),
             _ => {}
@@ -231,6 +246,7 @@ impl Pane {
         // Programs report their state through this pane's PTY, read on its I/O thread.
         let status = crate::status::Shared::new(ctx.clone(), id, desk);
         status.set_shell(child_pid);
+        status.set_size(window_size(size, cell));
         let pty = crate::status::ScanPty::new(pty, status.clone())?;
         let listener = Listener { id, tx, ctx, status: status.clone() };
         let term = Arc::new(FairMutex::new(Term::new(Config {
@@ -300,6 +316,7 @@ impl Pane {
         }
         self.size = size;
         self.cell = cell;
+        self.status.set_size(window_size(size, cell));
         self.term.lock().resize(size);
         self.notifier.on_resize(window_size(size, cell));
     }
@@ -811,6 +828,26 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&read(&asks_out)), "\x1b[I\x1b[O", "CSI I on focus in, CSI O on focus out");
         assert_eq!(String::from_utf8_lossy(&read(&quiet_out)), "zzzzzz", "nothing for a program that didn't ask");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_colour_query_is_answered_before_the_da1_that_follows_it() {
+        // A program asks for the background colour, then sends DA1 to know when to stop waiting (as programs that
+        // pick a light or dark look do), and saves what comes back. No UI runs here, as in a hidden window.
+        let dir = std::env::temp_dir().join(format!("s-term-fence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sh, out) = (dir.join("fence.sh"), dir.join("fence.out"));
+        let theme = crate::theme::Theme::preset(&crate::config::Config::default().theme);
+        let bg = theme.bg;
+        let answer = format!("\x1b]11;rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}\x07\x1b[?6c", bg.r, bg.g, bg.b);
+        std::fs::write(&sh, format!("stty raw -echo\nprintf '\\033]11;?\\007\\033[c'\nexec dd bs=1 count={} of='{}' 2>/dev/null\n", answer.len(), out.display())).unwrap();
+        let desk: Arc<crate::status::Desk> = Default::default();
+        desk.set_theme(&theme);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let _p = Pane::spawn(1, tx, egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), &format!("sh {}", sh.display()), 100, desk).unwrap();
+        let got = (0..300).find_map(|_| std::fs::read(&out).ok().filter(|b| b.len() == answer.len()).or_else(|| { std::thread::sleep(std::time::Duration::from_millis(10)); None }));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.map(|b| String::from_utf8_lossy(&b).into_owned()), Some(answer));
     }
 
     #[test]

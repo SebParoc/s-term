@@ -48,6 +48,8 @@ pub enum Found {
     Prompt,
     /// `ESC c`: a full reset.
     Reset,
+    /// OSC 4, 10, 11, 12, 104, 110, 111 or 112: a program sets, resets or asks for a colour (the OSC's body).
+    Colors(Vec<u8>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -150,7 +152,7 @@ impl Scanner {
             return false;
         }
         let prefix = |p: &[u8]| b.len() <= p.len() && p.starts_with(b) || b.starts_with(p);
-        prefix(b"7501;") || (prefix(b"133;A") && b.len() <= 64)
+        prefix(b"7501;") || (prefix(b"133;A") && b.len() <= 64) || COLOR_OSCS.iter().any(|c| prefix(c))
     }
 
     fn finish(&mut self, out: &mut Vec<Found>) {
@@ -165,7 +167,122 @@ impl Scanner {
             }
         } else if body.starts_with(b"133;A") && matches!(body.get(5), None | Some(b';')) {
             out.push(Found::Prompt);
+        } else if matches!(body.split(|&b| b == b';').next(), Some(b"4" | b"10" | b"11" | b"12" | b"104" | b"110" | b"111" | b"112")) {
+            out.push(Found::Colors(body));
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ colours
+
+/// The starts of the OSCs that set, reset or ask for colours (the scanner keeps their bytes).
+const COLOR_OSCS: [&[u8]; 8] = [b"4;", b"10;", b"11;", b"12;", b"104", b"110", b"111", b"112"];
+
+/// The most answers kept for alacritty's colour requests: one per query, taken as soon as alacritty parses it.
+const MAX_ANSWERS: usize = 64;
+
+/// The colours a program sets and asks for, followed in the order it writes them. alacritty leaves a colour
+/// query's answer to the UI (`Event::ColorRequest`), which a hidden window never gives and a drawn one gives a
+/// frame late, after the answers alacritty writes at once (DA1). Programs that send DA1 after their colour query,
+/// to know when to stop waiting (those that pick a light or dark look do), took the colour as unsupported, and
+/// its answer arrived at the shell as typing. So the scanner works out each answer at its place in the output,
+/// with the program's own changes up to there, and the I/O thread sends it when alacritty asks: in order.
+#[derive(Default)]
+struct Colors {
+    /// The program's colours (OSC 4, 10, 11, 12) by alacritty's index: 0-255, then 256 (foreground),
+    /// 257 (background) and 258 (cursor).
+    set: std::collections::HashMap<usize, alacritty_terminal::vte::ansi::Rgb>,
+    /// One answer per query, oldest first: the index and the colour (None while the theme isn't known).
+    answers: std::collections::VecDeque<(usize, Option<alacritty_terminal::vte::ansi::Rgb>)>,
+}
+
+impl Colors {
+    /// Takes one OSC's body as alacritty's parser (vte 0.13) does: at most 16 parameters; OSC 4 as index and
+    /// colour pairs, or nothing at all when they don't pair up; OSC 10 going on to 11 and 12.
+    fn apply(&mut self, body: &[u8], theme: &dyn Fn(usize) -> Option<alacritty_terminal::vte::ansi::Rgb>) {
+        let params: Vec<&[u8]> = body.split(|&b| b == b';').take(16).collect();
+        let one = |c: &mut Self, i: usize, spec: &[u8]| {
+            if let Some(rgb) = xparse_color(spec) {
+                c.set.insert(i, rgb);
+            } else if spec == b"?" {
+                let rgb = c.set.get(&i).copied().or_else(|| theme(i));
+                if c.answers.len() >= MAX_ANSWERS {
+                    c.answers.pop_front();
+                }
+                c.answers.push_back((i, rgb));
+            }
+        };
+        match params[0] {
+            b"4" if params.len() > 1 && params.len() % 2 == 1 => {
+                for pair in params[1..].chunks(2) {
+                    if let Some(i) = osc_number(pair[0]) {
+                        one(self, i as usize, pair[1]);
+                    }
+                }
+            }
+            b"10" | b"11" | b"12" if params.len() >= 2 => {
+                let first = osc_number(params[0]).unwrap_or(10) as usize;
+                for (n, spec) in params[1..].iter().enumerate() {
+                    let i = 256 + first - 10 + n;
+                    if i > 258 {
+                        break;
+                    }
+                    one(self, i, spec);
+                }
+            }
+            b"104" if params.len() == 1 || params[1].is_empty() => self.set.retain(|&i, _| i > 255),
+            b"104" => {
+                for p in &params[1..] {
+                    if let Some(i) = osc_number(p) {
+                        self.set.remove(&(i as usize));
+                    }
+                }
+            }
+            b"110" | b"111" | b"112" => {
+                self.set.remove(&(256 + (params[0][2] - b'0') as usize));
+            }
+            _ => {}
+        }
+    }
+
+    /// The answer for alacritty's request for colour `i`: the oldest waiting, past any left over (None when
+    /// there is none, as when the scanner and the parser saw the output differently: the UI answers then).
+    fn answer(&mut self, i: usize) -> Option<Option<alacritty_terminal::vte::ansi::Rgb>> {
+        while let Some((j, rgb)) = self.answers.pop_front() {
+            if j == i {
+                return Some(rgb);
+            }
+        }
+        None
+    }
+}
+
+/// vte's `parse_number`: decimal digits that fit a byte.
+fn osc_number(s: &[u8]) -> Option<u8> {
+    if s.is_empty() {
+        return None;
+    }
+    s.iter().try_fold(0u8, |n, &c| if c.is_ascii_digit() { n.checked_mul(10)?.checked_add(c - b'0') } else { None })
+}
+
+/// vte's `xparse_color`: `rgb:r/g/b` with one to four hex digits each, scaled; or `#rgb` with one to four digits
+/// each, cut to two.
+fn xparse_color(c: &[u8]) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+    use alacritty_terminal::vte::ansi::Rgb;
+    let s = std::str::from_utf8(c).ok()?;
+    if let Some(hex) = s.strip_prefix('#') {
+        let n = hex.len() / 3;
+        let part = |p: &str| Some((usize::from_str_radix(p, 16).ok()? << 4 >> (4 * p.len().saturating_sub(1))) as u8);
+        Some(Rgb { r: part(hex.get(..n)?)?, g: part(hex.get(n..2 * n)?)?, b: part(hex.get(2 * n..)?)? })
+    } else if let Some(rgb) = s.strip_prefix("rgb:") {
+        let parts: Vec<&str> = rgb.split('/').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let scale = |p: &str| if p.len() > 4 { None } else { Some((255 * u32::from_str_radix(p, 16).ok()? / (16u32.pow(p.len() as u32) - 1)) as u8) };
+        Some(Rgb { r: scale(parts[0])?, g: scale(parts[1])?, b: scale(parts[2])? })
+    } else {
+        None
     }
 }
 
@@ -435,6 +552,8 @@ fn base64(s: &str) -> Option<Vec<u8>> {
 #[derive(Default)]
 pub struct Desk {
     send: Mutex<Option<DeskSend>>,
+    /// The window's colours, for the answers to programs' colour queries (`Colors`).
+    theme: Mutex<Option<crate::theme::Theme>>,
 }
 
 #[derive(Clone)]
@@ -451,6 +570,17 @@ impl Desk {
 
     fn get(&self) -> Option<DeskSend> {
         self.send.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_theme(&self, theme: &crate::theme::Theme) {
+        *self.theme.lock().unwrap_or_else(|e| e.into_inner()) = Some(theme.clone());
+    }
+
+    /// The theme's colour for alacritty's index `i`, as the UI would answer it.
+    fn theme_color(&self, i: usize) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+        use crate::theme::TermColors;
+        let c = self.theme.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.default_index(i);
+        Some(alacritty_terminal::vte::ansi::Rgb { r: c.r, g: c.g, b: c.b })
     }
 }
 
@@ -475,6 +605,10 @@ pub struct Shared {
     shell: OnceLock<u32>,
     /// Desktop notifications the I/O thread sent since the user last looked at the pane.
     unseen_notices: std::sync::atomic::AtomicU32,
+    /// The program's colours and the answers to its colour queries, in order.
+    colors: Mutex<Colors>,
+    /// The pane's size, for the answer to CSI 14 t.
+    size: Mutex<Option<WindowSize>>,
 }
 
 /// The most notifications the I/O thread sends for a pane the user hasn't looked at since: a program can
@@ -494,7 +628,22 @@ impl Shared {
             checking: AtomicBool::new(false),
             shell: OnceLock::new(),
             unseen_notices: Default::default(),
+            colors: Mutex::default(),
+            size: Mutex::default(),
         })
+    }
+
+    /// The answer to alacritty's request for colour `i` (see `Colors`), or None to leave it to the UI.
+    pub fn color_answer(&self, i: usize) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+        self.colors.lock().unwrap_or_else(|e| e.into_inner()).answer(i).flatten()
+    }
+
+    pub fn set_size(&self, size: WindowSize) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = Some(size);
+    }
+
+    pub fn size(&self) -> Option<WindowSize> {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_shell(&self, pid: u32) {
@@ -607,7 +756,16 @@ impl Shared {
                 r.used = false;
                 r.program_ended()
             }),
-            Found::Reset => self.with(Records::reset),
+            Found::Reset => {
+                // A full reset gives back the theme's colours, in alacritty too.
+                self.colors.lock().unwrap_or_else(|e| e.into_inner()).set.clear();
+                self.with(Records::reset)
+            }
+            Found::Colors(body) => {
+                let desk = &self.desk;
+                self.colors.lock().unwrap_or_else(|e| e.into_inner()).apply(&body, &|i| desk.theme_color(i));
+                false
+            }
         };
         if changed {
             self.ctx.request_repaint();
@@ -931,5 +1089,46 @@ mod tests {
         }
         assert_eq!(base64("QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/").unwrap(), b"Apply 3 to add, 1 to change, 0 to destroy?");
         assert!(base64("A").is_none());
+    }
+
+    #[test]
+    fn colour_answers_follow_the_program_s_own_changes_in_order() {
+        use alacritty_terminal::vte::ansi::Rgb;
+        let theme = |i: usize| Some(Rgb { r: i as u8, g: 0, b: 0 });
+        let mut c = Colors::default();
+        let ask = |c: &mut Colors, body: &[u8], i: usize| {
+            c.apply(body, &theme);
+            c.answer(i)
+        };
+        // The theme's colour until the program sets one; a query before a change in the same stream gets the old one.
+        assert_eq!(ask(&mut c, b"11;?", 257), Some(Some(Rgb { r: 1, g: 0, b: 0 })));
+        c.apply(b"11;?", &theme);
+        c.apply(b"11;rgb:12/34/56", &theme);
+        c.apply(b"11;?", &theme);
+        assert_eq!(c.answer(257), Some(Some(Rgb { r: 1, g: 0, b: 0 })));
+        assert_eq!(c.answer(257), Some(Some(Rgb { r: 0x12, g: 0x34, b: 0x56 })));
+        // OSC 10 chains on to 11 and 12; `#rgb` and four-digit `rgb:` forms; a reset goes back to the theme.
+        assert_eq!(ask(&mut c, b"10;#fff;?", 257), Some(Some(Rgb { r: 0x12, g: 0x34, b: 0x56 })));
+        c.apply(b"10;?", &theme);
+        assert_eq!(c.answer(256), Some(Some(Rgb { r: 0xf0, g: 0xf0, b: 0xf0 })));
+        c.apply(b"111", &theme);
+        assert_eq!(ask(&mut c, b"11;?", 257), Some(Some(Rgb { r: 1, g: 0, b: 0 })));
+        // OSC 4 takes index and colour pairs; 104 alone resets them all.
+        assert_eq!(ask(&mut c, b"4;1;rgb:ffff/0000/8080;1;?", 1), Some(Some(Rgb { r: 255, g: 0, b: 128 })));
+        c.apply(b"104", &theme);
+        assert_eq!(ask(&mut c, b"4;1;?", 1), Some(Some(Rgb { r: 1, g: 0, b: 0 })));
+        // As in alacritty's parser: an even count of OSC 4 parameters is ignored whole, so is all past the 16th.
+        c.apply(b"4;2;#000;3", &theme);
+        assert_eq!(ask(&mut c, b"4;2;?", 2), Some(Some(Rgb { r: 2, g: 0, b: 0 })));
+        // A request with no answer waiting for it (the scanner and the parser disagreed) is left to the UI.
+        assert_eq!(c.answer(5), None);
+        // Answers nobody takes don't pile up.
+        for _ in 0..1000 {
+            c.apply(b"11;?", &theme);
+        }
+        assert!(c.answers.len() <= MAX_ANSWERS);
+        // The scanner hands on exactly these OSCs.
+        let found = scan(&[b"\x1b]11;?\x07\x1b]4;1;?\x1b\\\x1b]104\x07\x1b]110\x07\x1b]2;title\x07\x1b]1104;x\x07"]);
+        assert_eq!(found, vec![Found::Colors(b"11;?".to_vec()), Found::Colors(b"4;1;?".to_vec()), Found::Colors(b"104".to_vec()), Found::Colors(b"110".to_vec())]);
     }
 }
