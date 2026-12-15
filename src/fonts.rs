@@ -218,6 +218,8 @@ pub fn install(ctx: &egui::Context, preferred: &str, fallbacks: &Fallbacks) -> I
     ui.extend(mono);
     ui.dedup();
     defs.families.insert(FontFamily::Proportional, ui);
+    // Inter Regular and SemiBold, for the type roles (`s_style::tokens::Role`, the roster's names and labels).
+    s_style::fonts::add_weights(&mut defs);
     ctx.set_fonts(defs);
     Installed { faux_bold }
 }

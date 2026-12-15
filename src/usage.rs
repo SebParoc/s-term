@@ -283,7 +283,7 @@ fn parse_ts(s: &str) -> Option<i64> {
     Some(days * 86400 + n(11, 13)? * 3600 + n(14, 16)? * 60 + n(17, 19)?)
 }
 
-fn local_offset(now: i64) -> i64 {
+pub fn local_offset(now: i64) -> i64 {
     // SAFETY: localtime_r only writes into the provided struct.
     unsafe {
         let t = now as libc::time_t;

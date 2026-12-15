@@ -1037,7 +1037,15 @@ impl Sidebar {
         self.usage_ui.demo = Some(data);
     }
 
-    /// Latest git/files snapshot of the followed folder (also used by the status bar).
+    /// What an agent's conversation has cost so far, from the usage snapshot `snap` (or screenshot mode's samples).
+    pub fn agent_cost(&self, snap: Option<&crate::usage::Snapshot>, a: &crate::usage_ui::AgentPane) -> Option<String> {
+        match &self.usage_ui.demo {
+            Some(d) => crate::usage_ui::cost_in(d, a),
+            None => crate::usage_ui::cost_in(&snap?.agents, a),
+        }
+    }
+
+    /// Latest git/files snapshot of the followed folder (also used by the stage head's Changes count).
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         lock(&self.snap).clone().filter(|s| Some(&s.dir) == self.watching.as_ref())
     }

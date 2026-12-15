@@ -3,39 +3,45 @@
 //! other. What a region draws is a method that takes the `Ui` (or the rect) it is given and returns its clicks; the
 //! "Regions" section of CLAUDE.md lists them and says how to move or replace one.
 
-use egui::{vec2, Color32, Id, ViewportCommand};
-use s_style::chrome::{RAIL_W, STATUS_H, TITLE_H};
-use s_style::shell;
+use egui::{pos2, vec2, Color32, Id, Rect, ViewportCommand};
 
+use super::roster::{NARROW, RAIL_W, ROSTER_W};
+use super::stage::HEAD_H;
 use super::{STerm, CLICK};
 use crate::theme::c32;
 
-/// The side panel's margin inside its container. Its divider is drawn on the container's own edge, outside the margin.
-const SIDE_MARGIN: egui::Margin = egui::Margin { left: 12.0, right: 12.0, top: 10.0, bottom: 8.0 };
+/// The stage's distance from the window's edges (its left edge is the roster's), and the panes' from the stage's.
+const INSET: f32 = 8.0;
+/// The stage's corners, and the panes' area's.
+const STAGE_ROUND: f32 = 14.0;
+/// The inspector: its width at first and the range it can be dragged to (egui keeps it under the panel's id).
+const INSPECTOR_W: f32 = 360.0;
 
 impl STerm {
     /// Lays the window out and draws it, after the keyboard (`handle_keyboard`) and before the focus rules at the end of
-    /// `update`. egui's panels take their space in the order they are made: the title band across the top, the status
-    /// band across the bottom, then the rail and the side panel from the left, and the panes get what is left. What
-    /// floats over the panes follows; its egui `Order` decides what is on top. Returns false once the last tab has
-    /// closed: the window is closing, and nothing more is drawn.
+    /// `update`. The window is the frame colour; the roster takes its left edge (a rail when the window is narrow), and
+    /// the stage, one lighter sheet inset from the window, takes the rest: its head across the top, the inspector at
+    /// its right when open, the panes in what is left. What floats over the panes follows; its egui `Order` decides
+    /// what is on top. Returns false once the last tab has closed: the window is closing, and nothing more is drawn.
     pub(super) fn regions(&mut self, ctx: &egui::Context) -> bool {
         self.idents();
-        // ---- the window: its edges resize it (frameless), and the backdrop every region sits on
+        if self.look.id != self.theme.id {
+            self.look = super::look::Look::of(&self.theme);
+        }
+        // ---- the window: its edges resize it (frameless), and the frame colour every region sits on
         self.frame_resize(ctx);
-        let scene = ctx.layer_painter(egui::LayerId::background());
-        crate::glass::backdrop(ctx, &scene, ctx.screen_rect(), self.window_rounding(ctx), &self.theme);
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::background()).rect_filled(screen, self.window_rounding(ctx), self.look.frame);
 
-        // ---- title band: across the top, with the tab strip in the slot it leaves between the logo and the omnibox
-        let acts = egui::TopBottomPanel::top("s-term-title")
-            .exact_height(TITLE_H)
+        // ---- the roster: the window's left edge, full height; a rail of discs and icons when the window is narrow
+        self.ai_view_fallback();
+        let narrow = screen.width() < NARROW;
+        let acts = egui::SidePanel::left("s-term-roster")
+            .exact_width(if narrow { RAIL_W } else { ROSTER_W })
+            .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::none())
-            .show(ctx, |ui| {
-                let (mut acts, slot) = self.title_band(ui);
-                acts.extend(self.tab_strip(ui, slot));
-                acts
-            })
+            .show(ctx, |ui| if narrow { self.roster_rail(ui) } else { self.roster(ui) })
             .inner;
         self.apply_acts(acts);
         if self.tabs.is_empty() {
@@ -43,44 +49,41 @@ impl STerm {
             return false;
         }
 
-        // ---- status band: across the bottom, when it's on
-        if self.config.status_bar {
-            let acts = egui::TopBottomPanel::bottom("s-term-status")
-                .exact_height(STATUS_H)
-                .show_separator_line(false)
-                .frame(egui::Frame::none().inner_margin(shell::status_margin()))
-                .show(ctx, |ui| self.status_band(ui))
-                .inner;
-            self.apply_acts(acts);
-        }
-
-        // ---- rail: the left edge, between the bands
-        self.ai_view_fallback();
-        let acts = egui::SidePanel::left("s-term-rail").exact_width(RAIL_W).resizable(false).show_separator_line(false).frame(egui::Frame::none()).show(ctx, |ui| self.rail_column(ui)).inner;
-        self.apply_acts(acts);
-
-        // ---- side panel: right of the rail, its width dragged by its edge (egui keeps it), sliding open and shut
+        // ---- the stage: the rest of the window, inset; its head, then the inspector and the panes inside it
         self.sidebar.focused_pane = self.tab().map(|t| t.focus);
         self.sidebar.begin(ctx, &self.theme, &self.config);
         let mut actions = Vec::new();
-        egui::SidePanel::left("s-term-sidebar")
-            .resizable(true)
-            .default_width(340.0)
-            .width_range(240.0..=900.0)
-            .show_separator_line(false)
-            // No fill: the panel sits on the same backdrop as the title bar and rail, so there are
-            // no hard edges where they meet. A soft divider fades in from both ends on its right.
-            .frame(egui::Frame::none().inner_margin(SIDE_MARGIN))
-            .show_animated(ctx, self.sidebar.open, |ui| {
-                let edge = ui.max_rect() + SIDE_MARGIN;
-                crate::glass::fade_line_v(ui.painter(), edge.max.x - 0.5, edge.min.y + 8.0, edge.max.y - 8.0, self.theme.border);
-                self.sidebar.panel_ui(ui, &self.theme, &mut self.config, &self.launch_status, &self.hist.store, &mut actions);
-            });
+        let acts = egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                let stage = Rect::from_min_max(pos2(ui.max_rect().min.x, screen.min.y + INSET), screen.max - vec2(INSET, INSET));
+                ui.painter().rect_filled(stage, STAGE_ROUND, self.look.stage);
+                let head = Rect::from_min_size(stage.min, vec2(stage.width(), HEAD_H));
+                let acts = self.stage_head(ui, head);
+                let body = Rect::from_min_max(pos2(stage.min.x + INSET, head.max.y + INSET), stage.max - vec2(INSET, INSET));
+                let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body));
+                // The inspector: the side panel's views as a sheet at the stage's right, its width dragged by its
+                // left edge (in the gap before the panes) and kept by egui.
+                let look = self.look.clone();
+                egui::SidePanel::right("s-term-sidebar")
+                    .resizable(true)
+                    .default_width(INSPECTOR_W)
+                    .width_range(280.0..=900.0_f32.min(body.width() * 0.7).max(280.0))
+                    .show_separator_line(false)
+                    .frame(egui::Frame::none().fill(look.raised).rounding(10.0).inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 10.0 }).outer_margin(egui::Margin { left: INSET, ..Default::default() }))
+                    .show_animated_inside(&mut body_ui, self.sidebar.open, |ui| {
+                        self.sidebar.panel_ui(ui, &self.theme, &mut self.config, &self.launch_status, &self.hist.store, &mut actions);
+                    });
+                // ---- panes: what the inspector leaves (`panes_ui` keeps the rect as `self.central`)
+                let rest = Rect::from_min_max(body.min, pos2(body_ui.available_rect_before_wrap().max.x, body.max.y));
+                let mut panes_ui = ui.new_child(egui::UiBuilder::new().max_rect(rest));
+                self.panes_ui(&mut panes_ui);
+                acts
+            })
+            .inner;
         self.sidebar.end(ctx);
+        self.apply_acts(acts);
         self.run_sidebar_actions(ctx, actions);
-
-        // ---- panes: the rest of the window (`panes_ui` keeps the rect as `self.central`)
-        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| self.panes_ui(ui));
         let terminal = self.central;
 
         // ---- over the panes. The search bar follows its pane (`self.rects`); settings and setup are centred on the window.

@@ -16,8 +16,10 @@ panes and runs commands once you say OK. All of that is optional.
 - **History**: reopen closed tabs, panes and your last session with their folders, splits and recent scrollback. Claude
   Code, Codex and Antigravity conversations resume.
 - **Command palette**: every action, view, theme, setting and launcher, a few keystrokes away
-- **Seven themes**, glass surfaces, its own title bar, and settings that apply as you change them
-- **Ask S-term** (optional): an assistant in the title bar that reads your panes, opens new ones and runs commands with
+- **A roster of who is in each pane**: every agent with its colour, what it does, for how long and what it has
+  cost, and a card with the answer buttons for each one that waits for you
+- **Seven themes**, a matte frame and stage of its own, and settings that apply as you change them
+- **Ask S-term** (optional): an assistant in the island at the top that reads your panes, opens new ones and runs commands with
   your approval. Bring your own Anthropic, OpenAI or Gemini API key.
 - **AI usage** (optional): live context, plan limits, tokens per model and an activity heatmap for Claude Code, the
   Codex CLI and the Antigravity CLI
@@ -94,18 +96,33 @@ should talk to. Both are optional, and you can change them later in Settings.
 
 ## The window
 
-- **Title bar:** your tabs, **+** for a new tab, the **Ask S-term** box and the close button (minimize and maximize
-  are optional). Drag a tab to reorder it, double-click it to rename it, middle-click it to close it, and right-click
-  it to rename, duplicate or close other tabs. A tab's icon shows when it has splits, when it's broadcasting, when a
-  launcher runs in it (the tab then takes the launcher's name), and which AI CLI runs in its pane: Claude Code, Codex or
-  Antigravity. Drag empty space to move the window, and double-click it to maximize. Settings → Appearance → *System
-  title bar* uses your desktop's title bar instead.
-- **Activity rail** (left edge): Explorer, Source control (with the number of changed files), Launchpad (a green dot
-  while a launcher runs), History, and AI usage (the number of agents that need you, in amber: waiting, or failed and not looked at yet; otherwise a dot that goes green, yellow or
-  red with Claude Code's context).
-  Click an icon to open its view in the side panel, and click it again to close it. Settings is the gear at the bottom.
-- **Status bar:** branch and changes, the folder, the AI usage meter, the broadcast indicator, the number of panes in
-  the tab, the grid size, and the theme and font size. Click an item to open the matching view.
+Two surfaces: a darker frame with the **roster** down its left side, and one lighter sheet, the **stage**, that holds
+the panes. There is no title bar, tab strip or status bar.
+
+- **The roster** says who is in each pane and what waits for you.
+  - **Needs you:** a card for each agent that waits on a question (or failed while you weren't looking), in any S-term
+    window: its colour and name, its project and branch, the question, and how long it has waited. When the question
+    is on screen in this window, the card has its answers as buttons (*Allow*, *Deny*, *Always for cargo test*…);
+    click elsewhere on the card to go to the pane. `Ctrl+Shift+J` goes to them in turn.
+  - **Sessions:** a group per tab, in tab order (`Alt+1`…`Alt+9`), named after the tab (the name you gave it, else
+    the project and branch it works in). Each pane is a row: an agent (Claude Code, Codex, Antigravity) with its
+    colour and initial, what it does, for how long and what it has cost so far, and a mark for its state (a turning
+    arc while it works, a tick when it's done, an amber disc while it waits); a shell with its folder. The focused pane
+    is raised; a dot marks a pane with something you haven't seen (a bell, a command that ended). Click a row to go to
+    that pane. Click a group's name to show its tab, double-click it to rename it, middle-click or × to close it, and
+    right-click it to rename, duplicate, move, close it or close the others. Agents in other S-term windows follow in
+    their own group.
+  - **New session** (`Ctrl+Shift+T`) opens a tab. Drop folders or files on it to open a tab in each.
+  - **The foot:** your plan's 5-hour use and when it resets, over a thin bar, and what today has cost at API prices
+    (with the focused agent's context, or the week's use). Click it for the AI usage view. The gear opens Settings.
+  - Under 1180 px wide the roster becomes a rail of discs and icons, with the names in tooltips.
+- **The stage's head:** the tab's name and how many panes it has (double-click to rename), the **island** in the
+  middle (click it, or `Ctrl+Shift+P`, to search commands and settings or ask S-term; it says when S-term is working
+  or waiting for your OK), **Files · Changes · History · Launchpad**, which open the inspector (Changes shows how many
+  files changed, Launchpad a green dot while a launcher runs), and the window buttons (close; minimize and maximize
+  are optional). Drag the head's empty space to move the window, and double-click it to maximize. Settings →
+  Appearance → *System title bar* uses your desktop's title bar instead.
+- **The inspector:** the side panel's views as a sheet at the stage's right. Drag its left edge to resize it.
 
 ## Panes and tabs
 
@@ -153,7 +170,7 @@ without focus can be dimmed. Both are in Settings → Appearance.
 
 ## Ask S-term
 
-Click **Ask S-term** in the title bar and type a question or a task, like "why did my build fail?", "what's using
+Click the island at the top of the stage and type a question or a task, like "why did my build fail?", "what's using
 port 8080?" or "open a pane on the right and start the dev server". The same box searches commands, so it doubles as
 the [command palette](#command-palette). The conversation opens in its own small window that stays on top and can be
 moved anywhere, so you can keep using the terminal while the assistant works. Drag its header to move it, and drag an
@@ -183,7 +200,8 @@ it uses is listed in the conversation.
 
 ## Side panel
 
-`Ctrl+Shift+B` shows or hides the side panel, and the rail icons switch between its views. The panel follows the
+`Ctrl+Shift+B` shows or hides the side panel (the inspector at the stage's right), and the stage head's Files ·
+Changes · History · Launchpad switch between its views (the roster's foot opens AI usage). The panel follows the
 focused pane's folder and refreshes about once a second on a background thread. It never takes git's index lock, so
 it won't get in the way of git commands an agent is running.
 
@@ -316,10 +334,10 @@ and turns on the ones it finds. You can change them in Settings → AI tools. Th
 - **Activity:** a calendar heatmap of daily tokens (output tokens or all tokens, see Settings → AI tools). Pick a
   model to see only that model, and hover a day for its details.
 
-The meter in the status bar follows the tool running in the focused pane (or, when that pane runs none, whichever is
+The roster's foot follows the tool running in the focused pane (or, when that pane runs none, whichever is
 running: Claude Code, then Codex, then Antigravity). It shows the tool's context and its 5-hour and weekly limits: Claude
 Code's plan limits, Antigravity's for the model group of the conversation in use, and for Codex the tokens of the last
-5 hours and 7 days. Click it to open the AI view.
+5 hours and 7 days, with today's cost; hover it for each figure, and click it to open the AI view.
 
 Token counts come from Claude Code's transcripts in `~/.claude/projects`, Codex's session logs in `~/.codex/sessions`
 and Antigravity's conversation databases in `~/.gemini/antigravity-cli/conversations`, all read-only. S-term also
@@ -350,11 +368,11 @@ Settings → AI tools stops it.
 
 ## Command palette
 
-`Ctrl+Shift+P`, or a click on the box in the title bar, opens a fuzzy search over:
+`Ctrl+Shift+P`, or a click on the island, opens a fuzzy search over:
 
 - every action, with its shortcut
 - the side panel's views, and actions such as *Explorer: add folder…* and *Launchpad: new launcher…*
-- themes (*Theme: Ember*) and quick toggles (animations, cursor glide, status bar, title bars, the prompt…)
+- themes (*Theme: Ember*) and quick toggles (animations, cursor glide, usage in the roster, title bars, the prompt…)
 - every setting, which opens Settings at the right section
 - your launchers (*Run: name*)
 
@@ -362,13 +380,13 @@ Type a question instead and the top row asks S-term, as long as you've added an 
 
 ## Settings
 
-Open Settings with `Ctrl+,` or the gear at the bottom of the rail. Changes apply immediately and are saved to
+Open Settings with `Ctrl+,` or the gear at the foot of the roster. Changes apply immediately and are saved to
 `~/.config/s-term/config.json`. It works from the keyboard too: `Tab` and `Shift+Tab` go round its sections and
 controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change a choice.
 
 | Section | What's in it |
 |---|---|
-| Appearance | Theme (Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, dimming inactive panes, the status bar, the system title bar, minimize and maximize buttons |
+| Appearance | Theme (Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
 | Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, remembering closed tabs, reopening the last session at startup, desktop notifications |
 | Explorer | Extra folders, hidden files, git-ignored files, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |
@@ -413,7 +431,7 @@ Settings → Terminal → *Before the ❯* adds the folder (`~/s-term ❯`), or 
 |---|---|
 | `Ctrl+Shift+P` | Command palette (type a question to ask S-term) |
 | `Ctrl+,` | Settings |
-| `Ctrl+Shift+B` | Show or hide the side panel |
+| `Ctrl+Shift+B` | Show or hide the inspector (the side panel at the stage's right) |
 | `Ctrl+Shift+H` | Show or hide History |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Shift+Insert` / middle-click | Paste the primary selection (the text last selected, in S-term or any other program; selecting in a pane sets it) |
@@ -508,7 +526,11 @@ glibc as new as yours.
 | `src/ctl.rs` | `s-term agents`, `read` and `send`: agents in different panes reading and messaging each other |
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
-| `src/app/chrome.rs` | What the title bar, activity rail and status bar draw, and window resizing |
+| `src/app/roster.rs` | The roster: Needs you cards with answer buttons, a group per tab and a row per pane, the foot; the rail when narrow |
+| `src/app/stage.rs` | The stage's head: the tab's name, the island, the inspector's views, the window buttons |
+| `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the discs, badges, key hints and buttons it draws with |
+| `src/app/ident.rs` | Who is in each pane: a name, project, branch, colour, state and cost |
+| `src/app/chrome.rs` | What the frame's clicks ask for, tab names, the window's edge and resizing |
 | `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
 | `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`) |
 | `src/app/palette.rs` | Command palette and the Ask S-term popup |

@@ -151,8 +151,10 @@ pub struct Config {
     pub pane_headers: PaneHeaders,
     pub dim_inactive: bool,
     pub system_titlebar: bool,
-    /// Minimize and maximize buttons next to close in S-term's own title bar.
+    /// Minimize and maximize buttons next to close in the stage's head.
     pub window_buttons: bool,
+    /// The plan's use and today's cost at the foot of the roster (it was the status bar's; the name stays, so old
+    /// files keep the choice).
     pub status_bar: bool,
     pub copy_on_select: bool,
     pub scrollback: usize,

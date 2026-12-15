@@ -235,6 +235,11 @@ impl STerm {
             data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live });
         }
         self.sidebar.agents_demo(list, data);
+        // The roster's foot: a plan at 41 % that resets at the next noon, and a day's cost.
+        let local = now + crate::usage::local_offset(now);
+        let noon = local - local.rem_euclid(86400) + 12 * 3600;
+        let noon = if noon <= local { noon + 86400 } else { noon };
+        self.foot_demo = Some(super::roster::Foot { plan: Some((41.0, Some(noon - (local - now)))), week: Some(12.0), today: Some(1.04), ..Default::default() });
     }
 
     pub(super) fn devshot(&mut self, ctx: &egui::Context) {

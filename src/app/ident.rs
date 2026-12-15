@@ -38,6 +38,8 @@ pub(super) struct Ident {
     pub since: Option<i64>,
     /// Its own line for that state: the question it waits on, what it finished.
     pub msg: Option<String>,
+    /// What an agent's conversation has cost so far ("$0.31", or its tokens when no price is known).
+    pub cost: Option<String>,
 }
 
 impl Ident {
@@ -78,18 +80,21 @@ impl STerm {
         ids.hues.retain(|id, _| self.panes.contains_key(id));
         ids.repos.retain(|_, (_, at)| at.elapsed() < BRANCH_FOR * 30);
         let mut by_pane = HashMap::new();
+        let usage = self.sidebar.usage.snapshot();
         for (&id, p) in &self.panes {
             let live = self.hist.live.get(&id);
             let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id);
             let tool = agent.map(|a| a.tool);
-            let title = super::chrome::tab_title(&p.title).trim();
+            // The agent's title is the pane's when it was tracked (screenshot mode's samples have their own).
+            let title = super::chrome::tab_title(agent.map_or(&p.title, |a| &a.title)).trim();
             let name = match (tool, live.and_then(|l| l.command.first())) {
                 (Some(t), _) if title.is_empty() || title.eq_ignore_ascii_case(t) || title == "Claude Code" => tool_name(t).to_string(),
                 (Some(_), _) => title.to_string(),
                 (None, Some(cmd)) => Path::new(cmd).file_name().map_or_else(|| cmd.clone(), |n| n.to_string_lossy().into_owned()),
                 (None, None) => shell.clone(),
             };
-            let cwd = live.and_then(|l| l.cwd.clone());
+            // A pane the History hasn't read yet (it reads every 2 s) is asked once a frame until it has.
+            let cwd = live.map_or_else(|| p.cwd(), |l| l.cwd.clone());
             let repo = cwd.as_ref().and_then(|d| {
                 let (found, at) = ids.repos.entry(d.clone()).or_insert_with(|| (repo_of(d), Instant::now()));
                 if at.elapsed() > BRANCH_FOR {
@@ -115,13 +120,14 @@ impl STerm {
                 state: agent.and_then(|a| a.state),
                 since: agent.and_then(|a| a.since),
                 msg: agent.and_then(|a| a.msg.clone()),
+                cost: agent.and_then(|a| self.sidebar.agent_cost(usage.as_deref(), a)),
             });
         }
         ids.by_pane = by_pane;
     }
 }
 
-fn tool_name(tool: &str) -> &'static str {
+pub(super) fn tool_name(tool: &str) -> &'static str {
     match tool {
         "claude" => "Claude Code",
         "codex" => "Codex",

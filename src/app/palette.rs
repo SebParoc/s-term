@@ -234,7 +234,7 @@ fn entries(app: &STerm) -> Vec<Entry> {
         e(&format!("Toggle animations ({})", on_off(c.animations)), "Preferences", "", Icon::Sparkle, Cmd::ToggleAnimations),
         e(&format!("Toggle cursor glide ({})", on_off(c.cursor_glide)), "Preferences", "", Icon::Text, Cmd::ToggleCursorGlide),
         e(&format!("Toggle cursor blink ({})", on_off(c.cursor_blink)), "Preferences", "", Icon::Text, Cmd::ToggleCursorBlink),
-        e(&format!("Toggle status bar ({})", on_off(c.status_bar)), "Preferences", "", Icon::Panel, Cmd::ToggleStatusBar),
+        e(&format!("Toggle usage in the roster ({})", on_off(c.status_bar)), "Preferences", "status bar plan cost foot", Icon::Panel, Cmd::ToggleStatusBar),
         e(&format!("Toggle system title bar ({})", on_off(c.system_titlebar)), "Preferences", "", Icon::Maximize, Cmd::ToggleTitlebar),
         e(&format!("Toggle dim inactive panes ({})", on_off(c.dim_inactive)), "Preferences", "", Icon::SplitRight, Cmd::ToggleDim),
         e(&format!("Toggle desktop notifications ({})", on_off(c.desktop_notifications)), "Preferences", "", Icon::Info, Cmd::ToggleNotifications),
