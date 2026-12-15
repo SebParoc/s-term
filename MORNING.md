@@ -14,7 +14,7 @@ This page is updated as the night goes on; the last update is at the bottom.
    speed (frames while a pane floods: the same p50 and p95) and uses 37 MB less memory (277 vs 314 MB).
 2. **Answer an agent from S-term** (`3f9a46b`): the buttons read the agent's own menu off the screen and press the keys a
    person would, one at a time, checking each took; nothing is pressed if the question changed, even for another
-   question with the same options (`e02b698`).
+   question with the same options (`e02b698`), nor while the card is still moving into place (`f3254d0`).
 3. **Settings is a page on the stage** (`49a7d61`), and works from the keyboard: Tab goes round it, Space and Enter
    use its controls (`b9ecd16`, `d524228`). The palette opens from the island and no longer matches scattered letters
    (`4f3162e`).
@@ -61,4 +61,4 @@ came first from then on. Next: (1) the inspector's views (Files, Changes, Histor
 type; (2) the Ask conversation and the viewer as stage pages; (3) move the frame onto `s_style::stage` and
 `s_style::sidebar` as style publishes them, so the family shares it.
 
-_Last update: 05:57._
+_Last update: 06:14._

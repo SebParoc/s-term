@@ -381,6 +381,12 @@ Goals:
   vs 18.4-20.7 ms; VmHWM 314 vs 277 MB. The new frame costs nothing and uses 37 MB less (the glass is gone).
   Key trace with split, tab, agents and Tab/Shift+Tab/Ctrl+Shift+J/Alt+1: egui's focus stayed on no widget.
 
+- 06:01 Merged 878d95a (pathcut): a folder that doesn't fit loses its start at a slash ("…/s-term/main").
+- 06:09 Merged f3254d0 (arrive): a new Needs-you card grows in (0.28 s, ease-out) and fades in. Found while doing
+  it: cards sliding under the pointer could turn a click into another agent's "Allow"; answers now take a click
+  only after the card has stood still 0.5 s. Tested as pure functions (arrival, settled).
+- 06:13 Merged 9852a51 (segslide): the segmented control's pill slides between views (Animations setting).
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
