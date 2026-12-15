@@ -763,6 +763,8 @@ pub struct Sidebar {
     /// Folders the Explorer showed before each "up", most recent last ("down" returns to them).
     up_stack: Vec<PathBuf>,
     watched_root: Option<PathBuf>,
+    /// The snapshot this frame's panel shows, taken in `begin`.
+    shown: Option<Arc<Snapshot>>,
     last_follow: Instant,
     tx: Sender<Req>,
     snap: Arc<Mutex<Option<Arc<Snapshot>>>>,
@@ -969,6 +971,7 @@ impl Sidebar {
             cwd: None,
             up_stack: Vec::new(),
             watched_root: None,
+            shown: None,
             last_follow: Instant::now() - Duration::from_secs(10),
             tx,
             snap,
@@ -1203,10 +1206,10 @@ impl Sidebar {
 
     // ------------------------------------------------------------------------------- panel UI
 
-    /// The panel. `runs` is what each Launchpad launcher's pane is doing; `hist` is the History.
-    pub fn show(&mut self, ctx: &egui::Context, theme: &Theme, cfg: &mut crate::config::Config, runs: &crate::launchpad::Statuses, hist: &crate::history::History) -> Vec<UiAction> {
-        let mut actions = Vec::new();
-        // Set again below by whichever field has the keyboard.
+    /// Every frame, before the panel's contents and whether or not a layout shows them: a file the worker loaded for the
+    /// viewer, the chip of a file being dragged, the settings the panel follows, and a new project's tree starting
+    /// collapsed. `typing` is set again by whichever of the panel's fields has the keyboard.
+    pub fn begin(&mut self, ctx: &egui::Context, theme: &Theme, cfg: &crate::config::Config) {
         self.typing = false;
         self.launchpad.typing = false;
         let loaded = lock(&self.loaded_view).take();
@@ -1215,145 +1218,140 @@ impl Sidebar {
         }
         self.drag_chip(ctx, theme);
         self.sync_settings(cfg);
-        let snap = self.snapshot();
-        if let Some(s) = &snap {
+        self.shown = self.snapshot();
+        if let Some(s) = &self.shown {
             if self.watched_root.as_ref() != Some(&s.root) {
                 // New project: start with a collapsed tree.
                 self.watched_root = Some(s.root.clone());
                 self.expanded.clear();
             }
         }
+    }
 
-        egui::SidePanel::left("s-term-sidebar")
-            .resizable(true)
-            .default_width(340.0)
-            .width_range(240.0..=900.0)
-            .show_separator_line(false)
-            // No fill: the panel sits on the same backdrop as the title bar and rail, so there are
-            // no hard edges where they meet. A soft divider fades in from both ends on its right.
-            .frame(egui::Frame::none().inner_margin(egui::Margin { left: 12.0, right: 12.0, top: 10.0, bottom: 8.0 }))
-            .show_animated(ctx, self.open, |ui| {
-                let edge = ui.max_rect() + egui::Margin { left: 12.0, right: 12.0, top: 10.0, bottom: 8.0 };
-                crate::glass::fade_line_v(ui.painter(), edge.max.x - 0.5, edge.min.y + 8.0, edge.max.y - 8.0, theme.border);
-                let (title, count) = match self.tab {
-                    Tab::Changes => ("SOURCE CONTROL", snap.as_ref().and_then(|s| s.git.as_ref()).map(|g| g.changes.len())),
-                    Tab::Files => ("EXPLORER", None),
-                    Tab::Launch => ("LAUNCHPAD", Some(runs.values().filter(|s| s.busy()).count())),
-                    Tab::History => ("HISTORY", None),
-                    Tab::Ai => ("AI USAGE", None),
-                };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).size(11.0).strong().color(theme.muted));
-                    if let Some(n) = count.filter(|&n| n > 0) {
-                        ui.label(RichText::new(format!(" {n} ")).size(10.5).color(theme.bar).background_color(theme.accent));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if crate::icons::button(ui, crate::icons::Icon::Close, 22.0, theme.muted, theme.header, false, Id::new("s-term-sb-close"))
-                            .on_hover_text("Hide panel (Ctrl+Shift+B)")
-                            .clicked()
-                        {
-                            self.open = false;
-                        }
-                        if self.tab == Tab::Files {
-                            let top = snap.as_ref().map(|s| s.root.clone());
-                            let can_up = top.as_ref().is_some_and(|t| t.parent().is_some());
-                            let tip = match top.as_ref().and_then(|t| t.parent()) {
-                                Some(p) => format!("Up to {}  ·  cd in the terminal to come back", p.display()),
-                                None => "Already at the top".into(),
-                            };
-                            let color = if can_up { theme.muted } else { theme.muted.gamma_multiply(0.4) };
-                            if crate::icons::button(ui, crate::icons::Icon::ArrowUp, 22.0, color, theme.header, false, Id::new("s-term-sb-up"))
-                                .on_hover_text(tip)
-                                .clicked()
-                                && can_up
-                            {
-                                self.go_up();
-                            }
-                            let can_down = !self.up_stack.is_empty();
-                            let tip = match self.up_stack.last() {
-                                Some(p) => format!("Back to {}", p.display()),
-                                None => "Already at the terminal's folder".into(),
-                            };
-                            let color = if can_down { theme.muted } else { theme.muted.gamma_multiply(0.4) };
-                            if crate::icons::button(ui, crate::icons::Icon::ArrowDown, 22.0, color, theme.header, false, Id::new("s-term-sb-down"))
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                self.go_down();
-                            }
-                        }
-                        if self.tab == Tab::History
-                            && !hist.entries.is_empty()
-                            && crate::icons::button(ui, crate::icons::Icon::Trash, 22.0, theme.muted, theme.header, self.history_ui.confirm_clear, Id::new("s-term-sb-hist-clear"))
-                                .on_hover_text("Clear history")
-                                .clicked()
-                        {
-                            self.history_ui.confirm_clear = !self.history_ui.confirm_clear;
-                        }
-                        if self.tab == Tab::Launch
-                            && crate::icons::button(ui, crate::icons::Icon::Plus, 22.0, theme.muted, theme.header, self.launchpad.editing_new(), Id::new("s-term-sb-launch-add"))
-                                .on_hover_text("New launcher")
-                                .clicked()
-                        {
-                            if self.launchpad.editing_new() {
-                                self.launchpad.close_editor();
-                            } else {
-                                self.launchpad.new_draft(self.cwd.as_deref());
-                            }
-                        }
-                        if self.tab == Tab::Files
-                            && crate::icons::button(ui, crate::icons::Icon::Plus, 22.0, theme.muted, theme.header, self.adding.is_some(), Id::new("s-term-sb-add"))
-                                .on_hover_text("Add a folder to the Explorer")
-                                .clicked()
-                        {
-                            self.adding = if self.adding.is_some() { None } else { Some(String::new()) };
-                            self.adding_focus = self.adding.is_some();
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-
-                if self.tab == Tab::Ai {
-                    let usage = self.usage.snapshot();
-                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        if let Some(a) = crate::usage_ui::tab(ui, theme, usage.as_deref(), &mut self.usage_ui, cfg, &self.agents, self.focused_pane) {
-                            actions.push(UiAction::FocusPane(a.window, a.pane));
-                        }
-                    });
-                    return;
+    /// The panel's contents in `ui`: the view's heading and its buttons, then the view (`Tab`). `runs` is what each
+    /// Launchpad launcher's pane is doing; `hist` is the History. Clicks that the app carries out go to `actions`.
+    pub fn panel_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut crate::config::Config, runs: &crate::launchpad::Statuses, hist: &crate::history::History, actions: &mut Vec<UiAction>) {
+        let snap = self.shown.clone();
+        let (title, count) = match self.tab {
+            Tab::Changes => ("SOURCE CONTROL", snap.as_ref().and_then(|s| s.git.as_ref()).map(|g| g.changes.len())),
+            Tab::Files => ("EXPLORER", None),
+            Tab::Launch => ("LAUNCHPAD", Some(runs.values().filter(|s| s.busy()).count())),
+            Tab::History => ("HISTORY", None),
+            Tab::Ai => ("AI USAGE", None),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(11.0).strong().color(theme.muted));
+            if let Some(n) = count.filter(|&n| n > 0) {
+                ui.label(RichText::new(format!(" {n} ")).size(10.5).color(theme.bar).background_color(theme.accent));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::icons::button(ui, crate::icons::Icon::Close, 22.0, theme.muted, theme.header, false, Id::new("s-term-sb-close"))
+                    .on_hover_text("Hide panel (Ctrl+Shift+B)")
+                    .clicked()
+                {
+                    self.open = false;
                 }
                 if self.tab == Tab::Files {
-                    self.files(ui, theme, snap.as_deref(), cfg, &mut actions);
-                    return;
+                    let top = snap.as_ref().map(|s| s.root.clone());
+                    let can_up = top.as_ref().is_some_and(|t| t.parent().is_some());
+                    let tip = match top.as_ref().and_then(|t| t.parent()) {
+                        Some(p) => format!("Up to {}  ·  cd in the terminal to come back", p.display()),
+                        None => "Already at the top".into(),
+                    };
+                    let color = if can_up { theme.muted } else { theme.muted.gamma_multiply(0.4) };
+                    if crate::icons::button(ui, crate::icons::Icon::ArrowUp, 22.0, color, theme.header, false, Id::new("s-term-sb-up"))
+                        .on_hover_text(tip)
+                        .clicked()
+                        && can_up
+                    {
+                        self.go_up();
+                    }
+                    let can_down = !self.up_stack.is_empty();
+                    let tip = match self.up_stack.last() {
+                        Some(p) => format!("Back to {}", p.display()),
+                        None => "Already at the terminal's folder".into(),
+                    };
+                    let color = if can_down { theme.muted } else { theme.muted.gamma_multiply(0.4) };
+                    if crate::icons::button(ui, crate::icons::Icon::ArrowDown, 22.0, color, theme.header, false, Id::new("s-term-sb-down"))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.go_down();
+                    }
                 }
-                if self.tab == Tab::Launch {
-                    let cwd = self.cwd.clone();
-                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        crate::launchpad::panel(ui, theme, &mut self.launchpad, cfg, runs, cwd.as_deref(), &mut actions);
-                    });
-                    return;
+                if self.tab == Tab::History
+                    && !hist.entries.is_empty()
+                    && crate::icons::button(ui, crate::icons::Icon::Trash, 22.0, theme.muted, theme.header, self.history_ui.confirm_clear, Id::new("s-term-sb-hist-clear"))
+                        .on_hover_text("Clear history")
+                        .clicked()
+                {
+                    self.history_ui.confirm_clear = !self.history_ui.confirm_clear;
                 }
-                if self.tab == Tab::History {
-                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        crate::history::panel(ui, theme, &mut self.history_ui, hist, &mut actions);
-                    });
-                    return;
+                if self.tab == Tab::Launch
+                    && crate::icons::button(ui, crate::icons::Icon::Plus, 22.0, theme.muted, theme.header, self.launchpad.editing_new(), Id::new("s-term-sb-launch-add"))
+                        .on_hover_text("New launcher")
+                        .clicked()
+                {
+                    if self.launchpad.editing_new() {
+                        self.launchpad.close_editor();
+                    } else {
+                        self.launchpad.new_draft(self.cwd.as_deref());
+                    }
                 }
-                let Some(snap) = snap else {
-                    ui.add_space(20.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
-                    return;
-                };
-                self.header(ui, theme, &snap);
-                ui.add_space(10.0);
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.changes(ui, theme, &snap, &mut actions));
+                if self.tab == Tab::Files
+                    && crate::icons::button(ui, crate::icons::Icon::Plus, 22.0, theme.muted, theme.header, self.adding.is_some(), Id::new("s-term-sb-add"))
+                        .on_hover_text("Add a folder to the Explorer")
+                        .clicked()
+                {
+                    self.adding = if self.adding.is_some() { None } else { Some(String::new()) };
+                    self.adding_focus = self.adding.is_some();
+                }
             });
-        // After the rows had their chance to report the drop: clear a drag whose row vanished
-        // (panel closed, folder collapsed) so the chip doesn't stick to the pointer.
+        });
+        ui.add_space(8.0);
+
+        if self.tab == Tab::Ai {
+            let usage = self.usage.snapshot();
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if let Some(a) = crate::usage_ui::tab(ui, theme, usage.as_deref(), &mut self.usage_ui, cfg, &self.agents, self.focused_pane) {
+                    actions.push(UiAction::FocusPane(a.window, a.pane));
+                }
+            });
+            return;
+        }
+        if self.tab == Tab::Files {
+            self.files(ui, theme, snap.as_deref(), cfg, actions);
+            return;
+        }
+        if self.tab == Tab::Launch {
+            let cwd = self.cwd.clone();
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                crate::launchpad::panel(ui, theme, &mut self.launchpad, cfg, runs, cwd.as_deref(), actions);
+            });
+            return;
+        }
+        if self.tab == Tab::History {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                crate::history::panel(ui, theme, &mut self.history_ui, hist, actions);
+            });
+            return;
+        }
+        let Some(snap) = snap else {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
+            return;
+        };
+        self.header(ui, theme, &snap);
+        ui.add_space(10.0);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.changes(ui, theme, &snap, actions));
+    }
+
+    /// Every frame, after the panel's contents: clears a drag whose row vanished (panel closed, folder collapsed), now
+    /// that the rows had their chance to report the drop, so the chip doesn't stick to the pointer.
+    pub fn end(&mut self, ctx: &egui::Context) {
         if self.dragging.is_some() && !ctx.input(|i| i.pointer.any_down()) {
             self.dragging = None;
         }
-        actions
     }
 
     /// Project card: folder icon, name, branch chip, path.
@@ -2472,7 +2470,12 @@ mod tests {
         let mut all = Vec::new();
         let mut frame = |events: Vec<Event>, all: &mut Vec<UiAction>| {
             let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            let _ = ctx.run(input, |ctx| all.extend(sb.show(ctx, &theme, &mut cfg, &Default::default(), &Default::default())));
+            // The panel as `STerm::regions` holds it: `begin`, the contents in a side panel, `end`.
+            let _ = ctx.run(input, |ctx| {
+                sb.begin(ctx, &theme, &cfg);
+                egui::SidePanel::left("s-term-sidebar").default_width(340.0).show(ctx, |ui| sb.panel_ui(ui, &theme, &mut cfg, &Default::default(), &Default::default(), all));
+                sb.end(ctx);
+            });
         };
         for _ in 0..5 {
             frame(vec![], &mut all); // let the side panel open and lay out

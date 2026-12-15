@@ -15,6 +15,7 @@ mod history;
 mod launch;
 mod palette;
 mod panes;
+mod regions;
 mod search;
 mod settings;
 mod setup;
@@ -776,9 +777,9 @@ impl STerm {
         }
     }
 
-    /// Floating glass notification toasts (bottom-right of the terminal area): stay 5 s (paused on
+    /// Floating glass notification toasts, stacked up from the bottom-right of `area`: stay 5 s (paused on
     /// hover) with smooth slide/fade in and fade out. Click one to jump straight to that pane.
-    fn toasts_ui(&mut self, ctx: &egui::Context) {
+    fn toasts_ui(&mut self, ctx: &egui::Context, area: Rect) {
         if self.toasts.is_empty() {
             return;
         }
@@ -787,7 +788,6 @@ impl STerm {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
         let anim = self.config.animations;
         let theme = self.theme.clone();
-        let area = self.central;
         if !area.is_positive() {
             return;
         }
@@ -890,8 +890,8 @@ impl STerm {
         }
     }
 
-    /// Small pill showing the zoom level, fading out.
-    fn zoom_hud(&mut self, ctx: &egui::Context) {
+    /// Small pill showing the zoom level, fading out, in the middle of `area`.
+    fn zoom_hud(&mut self, ctx: &egui::Context, area: Rect) {
         let Some((label, at)) = &self.zoom_hud else { return };
         let age = at.elapsed().as_secs_f32();
         if age > 1.3 {
@@ -903,7 +903,7 @@ impl STerm {
         let theme = &self.theme;
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("s-term-zoom-hud")));
         let g = p.layout_no_wrap(label.clone(), FontId::proportional(15.0), theme.text.gamma_multiply(alpha));
-        let c = self.central.center();
+        let c = area.center();
         let r = Rect::from_center_size(c, g.size() + vec2(56.0, 22.0));
         p.rect_filled(r, 12.0, theme.elevated.gamma_multiply(0.96 * alpha));
         p.rect_stroke(r.shrink(0.5), 12.0, egui::Stroke::new(1.0_f32, theme.border.gamma_multiply(alpha)));
@@ -1374,49 +1374,9 @@ impl eframe::App for STerm {
         }
         self.search_tick();
 
-        self.frame_resize(ctx);
-        let scene = ctx.layer_painter(egui::LayerId::background());
-        crate::glass::backdrop(ctx, &scene, ctx.screen_rect(), self.window_rounding(ctx), &self.theme);
-        self.title_bar(ctx);
-        if self.tabs.is_empty() {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if !self.regions(ctx) {
             return;
         }
-        if self.config.status_bar {
-            self.status_bar(ctx);
-        }
-        self.rail(ctx);
-        self.sidebar.focused_pane = self.tab().map(|t| t.focus);
-        let actions = self.sidebar.show(ctx, &self.theme, &mut self.config, &self.launch_status, &self.hist.store);
-        self.run_sidebar_actions(ctx, actions);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none())
-            .show(ctx, |ui| self.panes_ui(ui));
-
-        self.search_bar_ui(ctx);
-        let actions = self.sidebar.show_viewer(ctx, &self.theme, self.central);
-        self.run_sidebar_actions(ctx, actions);
-        self.os_file_drops(ctx);
-        self.launch_tick(ctx);
-        self.history_tick(ctx);
-        self.restore_offer(ctx);
-        if self.settings_open {
-            self.settings_page(ctx);
-        }
-        self.ask_tick(ctx);
-        self.ask_keep_size(ctx);
-        if self.palette.open {
-            self.palette_ui(ctx);
-        } else {
-            self.palette.ask_shown = false;
-            self.palette.ask_windowed = false;
-        }
-        if self.setup.is_some() {
-            self.setup_ui(ctx);
-        }
-        self.toasts_ui(ctx);
-        self.zoom_hud(ctx);
-        self.window_border(ctx);
         self.update_title(ctx);
         self.primary_tick();
         self.report_focus(ctx);

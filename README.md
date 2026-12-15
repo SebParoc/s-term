@@ -507,7 +507,8 @@ glibc as new as yours.
 | `src/main.rs` | Entry point, and the `statusline` and `usage` subcommands |
 | `src/ctl.rs` | `s-term agents`, `read` and `send`: agents in different panes reading and messaging each other |
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
-| `src/app/chrome.rs` | Title bar, activity rail, status bar and window resizing |
+| `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
+| `src/app/chrome.rs` | What the title bar, activity rail and status bar draw, and window resizing |
 | `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
 | `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`) |
 | `src/app/palette.rs` | Command palette and the Ask S-term popup |

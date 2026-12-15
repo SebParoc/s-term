@@ -274,15 +274,15 @@ impl STerm {
         }
     }
 
-    /// The popup at the bottom of the terminal that offers to reopen the last session. It goes
+    /// The popup at the bottom centre of `area` (the terminal) that offers to reopen the last session. It goes
     /// away once something is typed into a pane.
-    pub(super) fn restore_offer(&mut self, ctx: &egui::Context) {
+    pub(super) fn restore_offer(&mut self, ctx: &egui::Context, area: egui::Rect) {
         let Some(id) = self.hist.offer else { return };
         let Some(e) = self.hist.store.get(id) else {
             self.hist.offer = None;
             return;
         };
-        if self.modal_open() || self.central == egui::Rect::NOTHING {
+        if self.modal_open() || area == egui::Rect::NOTHING {
             return;
         }
         let theme = &self.theme;
@@ -292,7 +292,7 @@ impl STerm {
         egui::Area::new(Id::new("s-term-restore-offer"))
             .order(egui::Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
-            .fixed_pos(pos2(self.central.center().x, self.central.max.y - 18.0))
+            .fixed_pos(pos2(area.center().x, area.max.y - 18.0))
             .show(ctx, |ui| {
                 crate::glass::frame(ui, theme, 16.0, theme.elevated, crate::glass::Lift::High, egui::Margin { left: 14.0, right: 10.0, top: 10.0, bottom: 10.0 }, |ui| {
                     ui.horizontal(|ui| {

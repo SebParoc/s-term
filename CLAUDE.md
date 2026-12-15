@@ -64,10 +64,64 @@ painting; p50/p95/p99/max) and the memory (VmRSS, VmHWM): `S_TERM_RUN='cat big.l
 ### One immediate-mode frame loop
 
 All app state is one struct, `STerm` in `src/app.rs`. `eframe::App::update` is the whole per-frame pipeline, in
-this order: apply config changes, cell metrics, drain terminal events, keyboard, title bar, status bar, rail, side
-panel, panes, viewer, settings, assistant tick, palette, setup, overlays. Each file in `src/app/` (`chrome`, `panes`,
-`palette`, `ask`, `settings`, `setup`, `devshot`) is another `impl STerm` block for one area of the UI, with
-`pub(super)` methods. They aren't separate components with their own state.
+this order: apply config changes, cell metrics, drain terminal events, keyboard, then `regions` (title bar, status
+bar, rail, side panel, panes, viewer, settings, assistant tick, palette, setup, overlays), then the window title and
+the focus rules. Each file in `src/app/` (`chrome`, `regions`, `panes`, `palette`, `ask`, `settings`, `setup`,
+`devshot`) is another `impl STerm` block for one area of the UI, with `pub(super)` methods. They aren't separate
+components with their own state.
+
+### Regions (`src/app/regions.rs`)
+
+`STerm::regions` is the only place that decides where each part of the window goes: the egui container that holds it
+(a panel, its side and size, or the rect a floating part is placed over), whether it shows, and the order they are
+made in. Each part draws into the `Ui` or rect it is handed and returns its clicks, so a new layout (a column of agents
+instead of the tab strip and rail, an inspector on the right, an inbox drawer) is written in `regions`, and the parts
+move without changes inside them.
+
+| Region | Container today | Draws it | Reads | Gives back |
+|---|---|---|---|---|
+| Window | `frame_resize` (edge resizing) and `glass::backdrop` on the background layer, first | | `config.system_titlebar` | `frame_resizing`, which the title band reads so a resize from the top edge isn't also a window drag |
+| Title band | `TopBottomPanel::top`, `TITLE_H` | `title_band(ui)` (`chrome.rs`): window drag, logo, omnibox, window buttons | `frame_resizing`, the Ask's state, `palette.open` | `Vec<Act>`, and the slot left for the tabs |
+| Tab strip | the title band's slot | `tab_strip(ui, area)` (`chrome.rs`) | tabs, pane titles and agent states, launchers, attention, `renaming_tab`, `sidebar.dragging()` | `Vec<Act>`; sets `plus_rect`, `tab_typing` |
+| Status band | `TopBottomPanel::bottom`, `STATUS_H`, `shell::status_margin()`; only with `config.status_bar` | `status_band(ui)` (`chrome.rs`) | the sidebar's git and folder snapshot, usage, the focused pane | `Vec<Act>` |
+| Rail | `SidePanel::left`, `RAIL_W` | `rail_column(ui)` (`chrome.rs`) | the side panel's view and `open`, changes, launches, agents that need you, `settings_open` | `Vec<Act>` |
+| Side panel | `SidePanel::left`, resizable 240 to 900 (egui keeps the width under its id), `show_animated` on `sidebar.open`, `SIDE_MARGIN`; the container draws the divider on its right edge | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |
+| Panes | `CentralPanel` with no frame: what the panels leave | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
+| Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
+| Viewer | over the terminal area: a dimming backdrop and a card inset 5 % | `Sidebar::show_viewer(ctx, theme, area)` | the loaded file or diff | `Vec<UiAction>` |
+| Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
+| Settings, setup | centred on the window (settings below the title band) | `settings_page(ctx)`, `setup_ui(ctx)` | `config` | |
+| Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`, `ask.rs`) | | |
+| Toasts, zoom HUD | bottom right and centre of the terminal area | `toasts_ui(ctx, area)`, `zoom_hud(ctx, area)` (`app.rs`) | `toasts`, `zoom_hud` | |
+| Window rim | the whole window, `Order::Foreground` | `window_border(ctx)` | | |
+
+To move or replace one:
+
+- egui's panels take their space in the order they are made, outside first: the title band is made before the rail,
+  so it spans the whole width and the rail starts under it. Make the rail first and it runs the full height. A panel
+  on the right is a `SidePanel::right` made before the `CentralPanel`, which must come after every panel.
+- A new region is a `fn x(&mut self, ui: &mut egui::Ui) -> Vec<Act>` called from its container in `regions`; a new
+  kind of click is an `Act` (carried out in `apply_acts`) or a `UiAction` (`run_sidebar_actions`).
+- Keep a panel's id when it moves (`"s-term-sidebar"` holds the width the user dragged); change it to start fresh.
+- Dropping a region's container must not drop its upkeep: `ai_view_fallback` (the side panel's view falls back from
+  the AI view when no AI tool is on) runs before anything shows that view, and `Sidebar::begin` and `end` run every
+  frame whether or not the panel shows (they reset `typing`, draw the chip of a dragged file and end a stale drag).
+  Without the tab strip, set `plus_rect` to `Rect::NOTHING`: files dropped on that rect open tabs.
+- Floating parts that anchor on the terminal area (`terminal` in `regions`) come after the `CentralPanel`, since
+  `panes_ui` sets `central` and `rects` from the rect it is given. The search bar, file drops and the keys that
+  move the focus between panes read `rects`.
+- Within one egui `Order`, Areas stack by when they first showed and which was clicked last, not by the order they
+  are made in. The dialogs and the viewer's card are `Foreground`, their backdrops `Middle`, toasts and the zoom HUD
+  `Tooltip`.
+- `os_file_drops`, `launch_tick`, `history_tick`, `ask_tick` and `ask_keep_size` sit among the overlays but draw
+  nothing: they act on this frame's pane rects, and the popups after them show what they did in the same frame.
+  Keep them after the `CentralPanel` and in that order.
+- Keyboard: a text field in a region must set a flag that `handle_keyboard` checks (`Sidebar::typing()`,
+  `tab_typing`, `search.typing`), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
+  id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`), and `modal_open` lists what takes the keyboard.
+- With a frameless window, the title band's empty space is what moves and maximizes it (`shell::title_drag`, made
+  before the band's widgets so they win). A layout without the band needs another drag surface.
+- A hidden window runs no `update()`, so nothing in `regions` runs; what must work hidden lives on the I/O threads.
 
 ### Panes, tabs and terminal I/O
 
