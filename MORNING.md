@@ -68,4 +68,4 @@ welcome still says Ask is "in the top bar" and doesn't mention the roster (`src/
 should take s-style's roles as Settings' do; the blind "same app or new?" check; breakers for the list in
 NIGHT.md. Final checks (section 4) were last run at the 06:38 merge: 173 tests pass, clippy clean, release builds.
 
-_Last update: 06:41 (stopped)._
+_Last update: 06:41. `night status` says STOP (06:40): paused by you so the quota goes to the other projects; it picks up from here._
