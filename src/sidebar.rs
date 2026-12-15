@@ -1322,7 +1322,6 @@ impl Sidebar {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 match crate::usage_ui::tab(ui, theme, usage.as_deref(), &mut self.usage_ui, cfg, &self.agents, self.focused_pane) {
                     Some(crate::usage_ui::Pick::Go(a)) => actions.push(UiAction::FocusPane(a.window, a.pane)),
-                    Some(crate::usage_ui::Pick::Answer(a, k)) => actions.extend(a.menu.clone().map(|m| UiAction::Answer(a.pane, m, k))),
                     None => {}
                 }
             });

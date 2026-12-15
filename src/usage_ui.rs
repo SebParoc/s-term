@@ -65,7 +65,7 @@ pub struct AgentPane {
     pub hue: Option<usize>,
     /// Its name as its own window shows it: the conversation's title, else the tool's name. Empty when unknown.
     pub name: String,
-    /// The menu its question shows on screen while it waits, which the Now list answers with buttons. This
+    /// The menu its question shows on screen while it waits, which its Needs-you card answers with buttons. This
     /// window's panes only.
     pub menu: Option<crate::ctl::Menu>,
 }
@@ -705,9 +705,6 @@ fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a Agen
             if agent_row(ui, theme, a, *st, entry(data, a), now, a.window.is_none() && focused == Some(a.pane), animate).clicked() {
                 go = Some(Pick::Go(a));
             }
-            if let Some(k) = a.menu.as_ref().filter(|_| *st == State::Blocked).and_then(|m| answers(ui, theme, a.pane, m)) {
-                go = Some(Pick::Answer(a, k));
-            }
         }
     });
     ui.add_space(space::S);
@@ -719,26 +716,6 @@ fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a Agen
 /// icon carries the state's mark as the tab does: a turning arc while it works, a dot in amber while it
 /// waits, in red when it failed, in green when it finished and the user hasn't looked yet. Idle agents
 /// take two lines (the group says what they do).
-/// The answers its question offers, as buttons under its row, in the menu's order: the first (allow) is the
-/// primary one. Returns the option clicked.
-fn answers(ui: &mut egui::Ui, theme: &Theme, pane: u64, menu: &crate::ctl::Menu) -> Option<usize> {
-    use s_style::widgets::{button, Kind};
-    let mut picked = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(36.0);
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for (i, o) in menu.options.iter().enumerate() {
-            let kind = if i == 0 { Kind::Primary } else { Kind::Secondary };
-            let r = ui.push_id((pane, i), |ui| button(ui, theme, kind, None, &crate::ctl::answer_label(o), true)).inner;
-            if r.on_hover_text(o).clicked() {
-                picked = Some(i);
-            }
-        }
-    });
-    ui.add_space(space::S);
-    picked
-}
-
 /// "edited panes.rs +3": the name of the file it changed last, and how many others.
 fn edited(paths: &[String]) -> String {
     let last = paths.first().map(|p| std::path::Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).unwrap_or_default();
@@ -826,7 +803,20 @@ fn agent_row(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, st: State, d: Opti
     let mut y = r.min.y + pad;
     // The tool's icon, beside the first line, with its state's mark.
     let c = pos2(r.min.x + 17.0, y + title.size().y / 2.0);
-    tool_glyph(a.tool, p, c, 4.6, theme.ink.tertiary, if idle { 0.0 } else { 1.0 });
+    // The agent's disc, in the colour it has in the roster and its pane's header; the tool's icon for one from an
+    // older window, which gives it no colour.
+    match a.hue {
+        Some(h) => {
+            let fill = s_style::sidebar::agent_color(theme, h);
+            let fill = if idle { lerp_color(fill, theme.ink.tertiary, 0.5) } else { fill };
+            p.circle_filled(c, 8.5, fill);
+            let initial = a.name.chars().find(|ch| ch.is_alphanumeric()).map(|ch| ch.to_lowercase().to_string()).unwrap_or_default();
+            p.text(c, Align2::CENTER_CENTER, initial, FontId::proportional(10.5), s_style::sidebar::ink_on(theme, fill));
+        }
+        None => {
+            tool_glyph(a.tool, p, c, 4.6, theme.ink.tertiary, if idle { 0.0 } else { 1.0 });
+        }
+    }
     match st {
         State::Working => {
             let spin = if animate { ui.input(|i| i.time) as f32 * 4.0 } else { 0.0 };
@@ -1100,10 +1090,9 @@ pub fn card(ui: &mut egui::Ui, theme: &Theme, add: impl FnOnce(&mut egui::Ui)) {
 /// `focused` is this window's focused pane. Returns the agent clicked, to go to its pane.
 /// What the user did with an agent in the Now list.
 pub enum Pick<'a> {
-    /// Clicked its row: show its pane.
+    /// Clicked its row: show its pane. (Its question is answered on its Needs-you card in the roster, the one
+    /// place with answer buttons.)
     Go(&'a AgentPane),
-    /// Clicked one of its question's answers: this option of its menu.
-    Answer(&'a AgentPane, usize),
 }
 
 pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mut UsageUi, cfg: &mut Config, agents: &'a [AgentPane], focused: Option<u64>) -> Option<Pick<'a>> {

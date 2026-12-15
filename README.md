@@ -313,8 +313,9 @@ and turns on the ones it finds. You can change them in Settings → AI tools. Th
   **Needs you** (waiting for a permission, an answer or a sign-in, the longest waiting first, then a failure you
   haven't looked at yet), **Working** (the longest running first), **Done** (finished, or failed and seen, the ones
   you haven't looked at yet first) and **Idle**. Each
-  agent has the tool's icon with the same mark as its tab (a turning arc while it works; a dot in amber while it waits,
-  red when it failed, green when it finished and you haven't looked yet), what its pane is about, and what its
+  agent has its disc, in the colour it has in the roster and its pane's header, with the same mark (a turning arc while
+  it works; a dot in amber while it waits, red when it failed, green when it finished and you haven't looked yet;
+  you answer from its card in the roster), what its pane is about, and what its
   conversation has cost so far at API prices (its tokens when no price is known for its model). Below that, what it
   asks (in amber), says it is doing or finished, with how long it has waited or worked, or how long ago it stopped;
   then where it is (its tab, or another window), the files it edited (Claude Code: the last one's name and how many
