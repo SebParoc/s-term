@@ -417,6 +417,11 @@ Goals:
 - 12:38 Merged e60d29c (setupcopy): setup's welcome introduces the roster, the inspector's views and Ask in the
   island; titles in the TITLE role. Pairs 50-52 in redesign/s-term/pairs/. Waiting for style's glass.
 
+- 14:05 Merged c2ccd24 (glass): s-style's glass (published 13:56, b1f797d) with a Glass setting (default Middle);
+  backdrop, stage::paint (given Roster's stage colour: the family token is a step darker here), float for the
+  island and toasts, cards on raised, the current row's rim. Off is Roster. Flood bench: same frames and memory at
+  every level. Asked style for a level-aware glass::frame (the other floats) and to bound the light by the panes.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,

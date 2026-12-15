@@ -12,15 +12,21 @@ This page is updated as the night goes on; the last update is at the bottom.
    question. The island at the top is the command field. Under 1180 px the roster folds to a rail of discs.
    Before/after of the same scenes: `~/overnight/redesign/s-term/pairs/` (01 is the main screen). It costs no
    speed (frames while a pane floods: the same p50 and p95) and uses 37 MB less memory (277 vs 314 MB).
-2. **Answer an agent from S-term** (`3f9a46b`): the buttons read the agent's own menu off the screen and press the keys a
+2. **Glass, your middle point** (`c2ccd24`, undo `git revert -m 1 c2ccd24`): s-style's glass on the chrome, Roster's
+   structure kept. The frame takes a soft light and grain, the stage's head band and the island are glass over it,
+   and the current row catches the light. Panes and cards stay solid, and the cards' small text keeps 4.5:1.
+   **Settings → Appearance → Glass**: Off (Roster exactly), A touch, Middle (the default), Rich. It costs no speed
+   (flood bench: the same frame times and 277 MB at every strength). Pictures: `~/overnight/redesign/s-term/glass/`
+   (`g1-01-off`, `-touch`, `-middle`, `-rich`), pair `pairs/glass-01-main-session.jpg`, and the board's Built cell.
+3. **Answer an agent from S-term** (`3f9a46b`): the buttons read the agent's own menu off the screen and press the keys a
    person would, one at a time, checking each took; nothing is pressed if the question changed, even for another
    question with the same options (`e02b698`), nor while the card is still moving into place (`f3254d0`).
    The card always says the question its buttons answer, read off the screen (`204c4ef`). Checked end to end
-   against a stand-in that takes keys as Claude Code does (`out/answer-e2e/run.sh`).
-3. **Settings is a page on the stage** (`49a7d61`), and works from the keyboard: Tab goes round it, Space and Enter
+   against a stand-in that takes keys as Claude Code does (`out/answer-e2e/run.sh`). `Ctrl+Shift+J` reaches every
+   waiting agent in turn, across tabs (`651b33c`).
+4. **Settings is a page on the stage** (`49a7d61`), and works from the keyboard: Tab goes round it, Space and Enter
    use its controls (`b9ecd16`, `d524228`). The palette opens from the island and no longer matches scattered letters
    (`4f3162e`).
-4. **Ctrl+Shift+J reaches every waiting agent in turn** (`651b33c`), across tabs.
 5. **Ask S-term** no longer takes a cut-off reply for an answer, nor stops a long one at 5 minutes (`47adf94`).
 6. **Faster AI usage**: a new window reads Claude's and Antigravity's history from a cache (`e10d14c`, `6fd6350`):
    Antigravity's scan went from 1.05 s / 54 MB to 0.01 s / 10 MB.
@@ -44,11 +50,12 @@ This page is updated as the night goes on; the last update is at the bottom.
   and header show what it does; ask it to run a command and answer from the **Needs you** card.
 - `Ctrl+Shift+J` with two agents waiting; `Ctrl+Shift+P` (the island); `Ctrl+,` for Settings on the stage.
 - Narrow the window under 1180 px: the roster becomes a rail.
+- Settings → Appearance → Glass: flip between Off and Rich to see what the middle point sits between.
 
 ## 4. Final checks
 
-To be filled at 12:00: `cargo test --locked`, `cargo clippy --locked`, `cargo build --release --locked` in main.
-At 06:38: 173 tests pass (2 ignored live API tests not run), clippy clean, release builds.
+At the last merge (`c2ccd24`, 14:05, in main): 174 tests pass (2 ignored live API tests not run), clippy clean,
+release builds.
 Not tested: X11 (Wayland only), the live provider tests, a real login to Codex or Antigravity.
 
 ## 5. What didn't work
@@ -56,6 +63,9 @@ Not tested: X11 (Wayland only), the live provider tests, a real login to Codex o
 - The "same app or new?" blind check every 2 h couldn't run after 04:11: the quota left no room for subagents.
 - The roster agent was stopped at 20 minutes for the same reason; its work was kept and finished by hand.
 - Text that arrived before a cut-off Ask reply is still dropped.
+- The floats S-term draws with `glass::frame` (palette, Ask, scrollback search, setup, the restore offer) are still
+  matte: s-style's `frame` doesn't follow the glass level yet (style was asked at 14:00). When it does, they follow
+  with no change in S-term, after a rebuild.
 
 ## 6. How the goals changed, and the next three
 
@@ -64,9 +74,8 @@ came first from then on. Next: (1) the inspector's views (Files, Changes, Histor
 type; (2) the Ask conversation and the viewer as stage pages; (3) move the frame onto `s_style::stage` and
 `s_style::sidebar` as style publishes them, so the family shares it.
 
-**Stopped at 06:40 by you (week 97 %), finishing from 12:35.** Done since: setup's welcome (`e60d29c`). In hand:
-glass, your "middle point" (REDESIGN.md), which S-term takes from s-style once style publishes it. Left over, not
-started (the finish takes only what was under way): the blind "same app or new?" check; breakers for the list in
-NIGHT.md.
+**Stopped at 06:40 by you (week 97 %), finished from 12:35.** Done since: setup's welcome (`e60d29c`), glass
+(`c2ccd24`). Left over: the matte floats above (they wait on s-style); not started, since the finish takes only what
+was under way: the blind "same app or new?" check, and breakers for the list in NIGHT.md.
 
-_Last update: 12:40._
+_Last update: 14:07._
