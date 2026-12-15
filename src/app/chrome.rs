@@ -47,6 +47,17 @@ fn drop_slot(widths: &[f32], gap: f32, from: usize, left: f32) -> usize {
     slot
 }
 
+/// The colour of an attention mark: amber when a program waits for the user, red for a failure, green
+/// for something finished, the accent for a bell.
+pub(super) fn attention_color(att: &crate::pane::Attention, theme: &crate::theme::Theme) -> Color32 {
+    match att {
+        crate::pane::Attention::Bell => theme.accent,
+        a if a.waits() => c32(theme.palette[3]),
+        a if a.is_error() => c32(theme.palette[1]),
+        _ => c32(theme.palette[2]),
+    }
+}
+
 /// Tab label: the shell title without its `user@host:` prefix (`scorpius@fedora:~/s-term` → `~/s-term`).
 pub(super) fn tab_title(title: &str) -> &str {
     // Claude Code starts its title with "✳ " while idle and a Braille spinner while it works; the
@@ -165,6 +176,36 @@ impl STerm {
         let mut plus_rect = Rect::NOTHING;
         // Tabs running a Launchpad launcher show its name.
         let launched: Vec<Option<String>> = self.tabs.iter().map(|t| self.launched(t.focus).map(String::from)).collect();
+        // Each tab's agent: the most pressing state among its panes' programs (waits for you, failed,
+        // finished unseen, working) and the tool of the pane it comes from, or of any agent pane there.
+        let agents: Vec<(Option<crate::status::State>, Option<&'static str>)> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                use crate::status::State;
+                let rank = |s: Option<State>| match s {
+                    Some(State::Blocked) => 4,
+                    Some(State::Error) => 3,
+                    Some(State::Done) => 2,
+                    Some(State::Working) => 1,
+                    _ => 0,
+                };
+                let mut ids = Vec::new();
+                t.root.leaves(&mut ids);
+                // The focused pane first, so that among equals its tool is the one shown.
+                ids.sort_by_key(|id| *id != t.focus);
+                let mut best: (Option<State>, Option<&'static str>) = (None, None);
+                for p in ids.iter().filter_map(|id| self.panes.get(id)) {
+                    let (state, tool) = (p.agent_state(), p.ai_tool());
+                    if rank(state) > rank(best.0) {
+                        best = (state, tool.or(best.1));
+                    } else if best.1.is_none() {
+                        best.1 = tool;
+                    }
+                }
+                best
+            })
+            .collect();
         // Inactive tabs whose panes have an unseen attention event (bell, finished command, agent ready).
         let attentions: Vec<Option<crate::pane::Attention>> = self
             .tabs
@@ -368,11 +409,7 @@ impl STerm {
                         p.rect_filled(r, r.height() / 2.0, theme.header.gamma_multiply(hover));
                     } else if !active {
                         if let Some(att) = &attentions[i] {
-                            let tint = match att {
-                                crate::pane::Attention::Bell => theme.accent,
-                                a if a.is_error() => c32(theme.palette[1]),
-                                crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => c32(theme.palette[2]),
-                            };
+                            let tint = crate::app::chrome::attention_color(att, theme);
                             p.rect_filled(r, r.height() / 2.0, tint.gamma_multiply(0.10));
                         }
                     }
@@ -390,19 +427,29 @@ impl STerm {
                     } else {
                         Icon::Terminal
                     };
-                    // A single pane running Claude Code, Codex or Antigravity shows that tool's icon.
-                    let tool = (icon == Icon::Terminal).then(|| self.panes.get(&tab.focus)).flatten().and_then(|p| p.ai_tool());
+                    // A tab with Claude Code, Codex or Antigravity in it (split or not) shows that tool's icon.
+                    let (state, tool) = agents[i];
+                    let tool = matches!(icon, Icon::Terminal | Icon::SplitRight).then_some(tool).flatten();
                     let (ic, at) = (lerp_color(theme.muted, theme.pick_ink, on), pos2(r.min.x + 18.0, r.center().y));
                     if !tool.is_some_and(|t| usage_ui::tool_glyph(t, &p, at, 4.6, ic, on)) {
                         icons::draw(&p, icon, icons::center_rect(at, 14.0), ic);
                     }
-                    if let Some(att) = &attentions[i] {
+                    if state == Some(crate::status::State::Working) {
+                        // A short arc turning around the icon while an agent works.
+                        let spin = if self.config.animations { ui.input(|inp| inp.time) as f32 * 4.0 } else { 0.0 };
+                        p.circle_stroke(at, 9.5, egui::Stroke::new(1.5_f32, theme.muted.gamma_multiply(0.22)));
+                        let arc: Vec<egui::Pos2> = (0..=10).map(|k| at + egui::Vec2::angled(spin + k as f32 * 0.17) * 9.5).collect();
+                        p.add(egui::Shape::line(arc, egui::Stroke::new(1.5_f32, theme.accent)));
+                        if self.config.animations {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+                        }
+                    }
+                    // A program waiting for an answer marks its tab, the active one too; otherwise inactive
+                    // tabs show their unseen events.
+                    let waits = state == Some(crate::status::State::Blocked);
+                    let mark = if waits { Some(c32(theme.palette[3])) } else { attentions[i].as_ref().map(|a| crate::app::chrome::attention_color(a, theme)) };
+                    if let Some(dot_col) = mark {
                         let dot_pos = pos2(r.min.x + 24.0, r.min.y + 8.5);
-                        let dot_col = match att {
-                            crate::pane::Attention::Bell => theme.accent,
-                            a if a.is_error() => c32(theme.palette[1]),
-                            crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => c32(theme.palette[2]),
-                        };
                         if self.config.animations {
                             let phase = ((ui.input(|inp| inp.time) * 2.4).sin() * 0.5 + 0.5) as f32;
                             p.circle_filled(dot_pos, 4.0 + 2.5 * phase, dot_col.gamma_multiply(0.32 * (1.0 - phase)));

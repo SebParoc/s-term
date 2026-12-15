@@ -473,11 +473,7 @@ impl STerm {
                 }
                 if !focused {
                     if let Some(att) = &pane.attention {
-                        let dot_col = match att {
-                            crate::pane::Attention::Bell => theme.accent,
-                            a if a.is_error() => crate::theme::c32(theme.palette[1]),
-                            crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => crate::theme::c32(theme.palette[2]),
-                        };
+                        let dot_col = crate::app::chrome::attention_color(att, theme);
                         painter.circle_filled(pos2(right_x - 4.0, header.center().y), 4.0, dot_col);
                     }
                 }

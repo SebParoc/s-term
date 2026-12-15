@@ -19,10 +19,19 @@ pub struct Listener {
     id: PaneId,
     tx: Sender<(PaneId, Event)>,
     ctx: egui::Context,
+    status: Arc<crate::status::Shared>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
+        match &event {
+            // Answers to the program's queries (device attributes, cursor position) go straight back from
+            // here, the pane's I/O thread, so a window that isn't drawn still answers them.
+            Event::PtyWrite(s) if self.status.write(s.as_bytes()) => return,
+            Event::Title(t) => self.status.set_title(t),
+            Event::ResetTitle => self.status.set_title("shell"),
+            _ => {}
+        }
         let _ = self.tx.send((self.id, event));
         self.ctx.request_repaint();
     }
@@ -67,11 +76,19 @@ pub enum Attention {
     Done { program: String, secs: u64, exit_code: Option<i32> },
     /// An AI coding agent finished working and is ready for input.
     Agent(String),
+    /// A program reported (OSC 7501) that it waits for the user, finished or failed: `title` says
+    /// which, `msg` is its own line (the question it asks, say), `seq` which report it was.
+    Status { title: String, msg: Option<String>, waits: bool, error: bool, seq: u64 },
 }
 
 impl Attention {
     pub fn is_error(&self) -> bool {
-        matches!(self, Attention::Done { exit_code: Some(c), .. } if *c != 0)
+        matches!(self, Attention::Done { exit_code: Some(c), .. } if *c != 0) || matches!(self, Attention::Status { error: true, .. })
+    }
+
+    /// A program waits for the user's answer.
+    pub fn waits(&self) -> bool {
+        matches!(self, Attention::Status { waits: true, .. })
     }
 
     pub fn label(&self) -> String {
@@ -88,7 +105,30 @@ impl Attention {
                 }
             }
             Attention::Agent(msg) => msg.clone(),
+            Attention::Status { title, .. } => title.clone(),
         }
+    }
+
+    /// What a program's new state asks of the user, if anything: waiting, done or failed.
+    pub fn from_status(s: &crate::status::Summary, tool: Option<&str>) -> Option<Self> {
+        use crate::status::{State, Wait};
+        let name = match s.app.as_deref().or(tool) {
+            Some("claude" | "claude-code") => "Claude Code".to_string(),
+            Some("agy" | "antigravity") => "Antigravity".to_string(),
+            Some("codex") => "Codex".to_string(),
+            Some(app) => app.to_string(),
+            None => "The program".to_string(),
+        };
+        let (title, waits, error) = match (s.state, s.wait) {
+            (State::Blocked, Some(Wait::Permission)) => (format!("{name} asks for permission"), true, false),
+            (State::Blocked, Some(Wait::Question)) => (format!("{name} asks a question"), true, false),
+            (State::Blocked, Some(Wait::Auth)) => (format!("{name} needs you to sign in"), true, false),
+            (State::Blocked, None) => (format!("{name} waits for you"), true, false),
+            (State::Done, _) => (format!("{name} is done"), false, false),
+            (State::Error, _) => (format!("{name} stopped with an error"), false, true),
+            (State::Working | State::Idle, _) => return None,
+        };
+        Some(Attention::Status { title, msg: s.msg.clone(), waits, error, seq: s.seq })
     }
 }
 
@@ -153,6 +193,10 @@ pub struct Pane {
     out_events: u32,
     /// Last time a desktop notification was sent for this pane (rate limit).
     pub last_notified: Option<std::time::Instant>,
+    /// What the programs in this pane report about themselves (OSC 7501), read on its I/O thread.
+    pub status: Arc<crate::status::Shared>,
+    /// The status report `poll_activity` last looked at.
+    status_seq: u64,
 }
 
 impl Pane {
@@ -167,6 +211,7 @@ impl Pane {
         cell: egui::Vec2,
         shell: &str,
         scrollback: usize,
+        desk: Arc<crate::status::Desk>,
     ) -> anyhow::Result<Self> {
         let mut opts = tty::Options { working_directory: cwd, ..Default::default() };
         let mut words = shell.split_whitespace().map(String::from);
@@ -186,7 +231,10 @@ impl Pane {
         let pty = tty::new(&opts, window_size(size, cell), id)?;
         let child_pid = pty.child().id();
 
-        let listener = Listener { id, tx, ctx };
+        // Programs report their state through this pane's PTY, read on its I/O thread.
+        let status = crate::status::Shared::new(ctx.clone(), id, desk);
+        let pty = crate::status::ScanPty::new(pty, status.clone())?;
+        let listener = Listener { id, tx, ctx, status: status.clone() };
         let term = Arc::new(FairMutex::new(Term::new(Config {
                 scrolling_history: scrollback,
                 // Shown in "Auto" cursor mode when the program doesn't ask for a shape.
@@ -196,6 +244,7 @@ impl Pane {
 
         let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
         let notifier = Notifier(event_loop.channel());
+        status.set_reply(event_loop.channel());
         event_loop.spawn();
 
         Ok(Self {
@@ -221,6 +270,8 @@ impl Pane {
             out_last: None,
             out_events: 0,
             last_notified: None,
+            status,
+            status_seq: 0,
         })
     }
 
@@ -328,7 +379,22 @@ impl Pane {
         }
         self.last_fg = Some((fg_name, is_shell));
 
-        match self.ai_tool() {
+        if is_shell {
+            // For shells that don't mark their prompt (OSC 133): the program that reported is gone.
+            self.status.program_ended();
+        }
+        if let Some(s) = self.status.summary() {
+            if s.seq != self.status_seq {
+                self.status_seq = s.seq;
+                if let Some(a) = Attention::from_status(&s, self.ai_tool()) {
+                    out = Some(a);
+                }
+            }
+        }
+
+        // A program that reports its state is taken at its word; the guesses below are for the others.
+        let guess = if self.status.used() { None } else { self.ai_tool() };
+        match guess {
             // Claude Code prefixes its title with a Braille spinner while working and "✳ " when ready.
             Some("claude") => {
                 let first = self.title.chars().next();
@@ -365,6 +431,22 @@ impl Pane {
             }
         }
         out
+    }
+
+    /// What the program in this pane is doing, for the tab and the AI view: what it reports (OSC 7501) or,
+    /// for Claude Code before it does, its title's spinner. Done and error count only until the user has
+    /// seen the pane.
+    pub fn agent_state(&self) -> Option<crate::status::State> {
+        use crate::status::State;
+        if let Some(s) = self.status.summary() {
+            return match s.state {
+                State::Done | State::Error if !s.unseen => None,
+                State::Idle => None,
+                st => Some(st),
+            };
+        }
+        let spinner = self.title.chars().next().is_some_and(|c| ('\u{2800}'..='\u{28FF}').contains(&c));
+        (!self.status.used() && spinner && self.ai_tool() == Some("claude")).then_some(State::Working)
     }
 
     /// The process group in the foreground of the terminal when it isn't the shell's own: the

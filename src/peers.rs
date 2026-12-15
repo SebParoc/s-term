@@ -31,17 +31,22 @@ struct Wire {
     pgid: u32,
     tab: usize,
     title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<crate::status::State>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    msg: Option<String>,
 }
 
 impl Wire {
     fn of(a: &AgentPane) -> Self {
-        Wire { pane: a.pane, tool: a.tool.to_string(), pgid: a.pgid, tab: a.tab, title: a.title.clone() }
+        Wire { pane: a.pane, tool: a.tool.to_string(), pgid: a.pgid, tab: a.tab, title: a.title.clone(), state: a.state, msg: a.msg.clone() }
     }
 
     /// The pane, as an agent of window `pid`. Only the tools S-term knows are kept.
     fn pane_of(&self, pid: u32) -> Option<AgentPane> {
         let tool = ["claude", "codex", "agy"].into_iter().find(|t| *t == self.tool)?;
-        Some(AgentPane { window: Some(pid), pane: self.pane, tool, pgid: self.pgid, tab: self.tab, title: self.title.chars().take(300).collect() })
+        let msg = self.msg.as_ref().map(|m| m.chars().filter(|c| !c.is_control()).take(300).collect());
+        Some(AgentPane { window: Some(pid), pane: self.pane, tool, pgid: self.pgid, tab: self.tab, title: self.title.chars().take(300).collect(), state: self.state, msg })
     }
 }
 
@@ -315,7 +320,7 @@ mod tests {
         assert_eq!(parse_request("read 3\n"), None);
         assert_eq!(parse_request("send 3\nhi\nthere"), Some(Request::Send { pane: 3, text: "hi\nthere".into() }));
         assert_eq!(parse_request("send x\nhi"), None);
-        let w = Wire { pane: 4, tool: "claude".into(), pgid: 99, tab: 1, title: "✳ Fix it".into() };
+        let w = Wire { pane: 4, tool: "claude".into(), pgid: 99, tab: 1, title: "✳ Fix it".into(), state: None, msg: None };
         let back: Vec<Wire> = serde_json::from_slice(&serde_json::to_vec(&vec![w.clone()]).unwrap()).unwrap();
         let a = back[0].pane_of(7).unwrap();
         assert_eq!((a.window, a.pane, a.tool, a.pgid, a.tab), (Some(7), 4, "claude", 99, 1));

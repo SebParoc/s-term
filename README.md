@@ -128,6 +128,13 @@ should talk to. Both are optional, and you can change them later in Settings.
 - **Clickable URLs and file paths:** hold `Ctrl` and hover a URL, OSC 8 hyperlink, or local file path (such as
   `src/app.rs:42` in compiler or agent output) to underline it, then `Ctrl+Click` to open URLs in your browser or open
   local files right inside S-term's built-in file viewer scrolled to that line.
+- **Which agent needs you:** S-term speaks the Program Status Protocol (OSC 7501), through which Claude Code (2.1.295
+  and later) and the Antigravity CLI say whether they are working, waiting for you (for a permission, an answer or a
+  sign-in, with the question) or done. A tab shows its agent's icon, split or not, with a turning arc while it works
+  and an amber dot while it waits, on the active tab too; the window title starts with "(2 waiting)"; the
+  notification carries the question. `Ctrl+Shift+J` goes to the agent that has waited longest, then to one that
+  failed or finished, in any tab or window. A hidden or minimised window still notifies and still answers the
+  programs' queries. Programs that don't report their state get S-term's guesses, as before.
 - **Background attention & notifications:** when a bell rings, an AI agent (Claude Code, Antigravity or Codex) finishes
   a turn, or a long-running command finishes in an inactive tab or split, a glowing badge appears on that tab/header
   (green on success, red on failure, with duration and exit code when using the prompt script). Inside S-term a
@@ -285,7 +292,8 @@ and turns on the ones it finds. You can change them in Settings → AI tools. Th
 
 - **Now:** each tool folds open to list its agents running in S-term, in any tab or pane of any S-term window: what
   the pane is about, a context ring with the percentage used (yellow at 50%, red at 75%), the tokens against the
-  window, the model and the tab. A green dot pulses while one works. Click an agent to go to its pane, or a tool to
+  window, the model and the tab. A green dot pulses while one works; one that waits for you has an amber dot and
+  its question in place of the details. Click an agent to go to its pane, or a tool to
   fold its list. An agent in another window switches that window to its pane and asks the desktop to bring the window
   forward; GNOME on Wayland may only show an "S-term is ready" notice instead.
 - **Plan limits:** Claude Code's 5-hour and weekly limits, and Antigravity's for each of its model groups, with reset
@@ -375,6 +383,7 @@ Settings → Terminal → *Before the ❯* adds the folder (`~/s-term ❯`), or 
 | `Ctrl+Shift+O` | Split top and bottom |
 | `Ctrl+Shift+W` | Close pane |
 | `Ctrl+Shift+R` | Reopen the last closed tab, pane or session |
+| `Ctrl+Shift+J` | Go to the next agent that waits for you (then to one that failed or finished), in any tab or window |
 | `Alt+←/→/↑/↓` | Focus the neighboring pane |
 | `Ctrl+Shift+←/→/↑/↓` | Resize pane |
 | `Ctrl+Shift+X` | Maximize or restore pane |
@@ -494,6 +503,7 @@ glibc as new as yours.
 | `src/app/devshot.rs` | Screenshot mode |
 | `src/assistant/` | Ask S-term: the tool-calling loop, Anthropic / OpenAI / Gemini requests, API keys |
 | `src/pane.rs` | One shell session (PTY and emulator state), and reading its folder and program from `/proc` |
+| `src/status.rs` | The Program Status Protocol (OSC 7501): reads each pane's output on its I/O thread, answers the probe, keeps what each program says it is doing, and notifies while the window isn't drawn |
 | `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows. Its socket also answers `s-term read` and `send` |
 | `src/layout.rs` | The split tree |
 | `src/search.rs` | Scrollback search across wrapped lines |

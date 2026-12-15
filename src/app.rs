@@ -146,6 +146,8 @@ pub struct STerm {
     notify_rx: Receiver<PaneId>,
     /// Wayland `xdg_activation_v1` handle so clicking a notification raises a hidden/unfocused window.
     activator: Option<crate::notify::WaylandActivator>,
+    /// What the panes' I/O threads need to notify while this window isn't drawn (`sync_desk`).
+    desk: std::sync::Arc<crate::status::Desk>,
     /// Floating in-app notification toasts (bottom-right, 5 s + smooth fade).
     toasts: Vec<Toast>,
     /// Inline tab rename state: `(tab_index, draft_text, focus_once)`.
@@ -230,6 +232,7 @@ impl STerm {
             notify_tx,
             notify_rx,
             activator,
+            desk: Default::default(),
             toasts: Vec::new(),
             renaming_tab: None,
             tab_typing: false,
@@ -241,6 +244,7 @@ impl STerm {
             app.config.write_prompt_flags();
         }
         app.sidebar.open = app.config.panel_on_start;
+        app.sync_desk();
         if !app.config.setup_done && app.devshot.is_none() {
             app.setup = Some(Default::default());
         }
@@ -285,6 +289,15 @@ impl STerm {
             }
         }
         self.applied = self.config.clone();
+        self.sync_desk();
+    }
+
+    /// Hands the notification settings to the panes' I/O threads, which notify while the window isn't
+    /// drawn. Screenshot runs never notify.
+    fn sync_desk(&self) {
+        let on = self.config.desktop_notifications && self.devshot.is_none();
+        let sound = self.config.notification_sound.then_some(crate::notify::Sound::Tone(self.config.notification_tone));
+        self.desk.set(on.then(|| crate::status::DeskSend { sound, focus_tx: self.notify_tx.clone(), activator: self.activator.clone() }));
     }
 
     /// Takes the settings another window saved (a launcher it added, a theme it picked), about once a
@@ -322,7 +335,7 @@ impl STerm {
         self.next_id += 1;
         let size = GridSize { cols: 80, rows: 24 };
         let (shell, scrollback) = (self.config.shell.clone(), self.config.scrollback);
-        match Pane::spawn(id, self.tx.clone(), self.ctx.clone(), cwd, size, self.cell, &shell, scrollback) {
+        match Pane::spawn(id, self.tx.clone(), self.ctx.clone(), cwd, size, self.cell, &shell, scrollback, self.desk.clone()) {
             Ok(p) => {
                 self.peers.add_pane(id, p.handle());
                 self.panes.insert(id, p);
@@ -358,7 +371,9 @@ impl STerm {
             for id in leaves {
                 let Some(p) = self.panes.get(&id) else { continue };
                 let (Some(tool), Some(pgid)) = (p.ai_tool(), p.foreground_pgid()) else { continue };
-                list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone() });
+                let s = p.status.summary();
+                let (state, msg) = (s.as_ref().map(|s| s.state), s.and_then(|s| s.msg));
+                list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone(), state, msg });
             }
         }
         self.peers.set_mine(&list);
@@ -691,6 +706,7 @@ impl STerm {
             }
             Action::ToggleSidebar => self.sidebar.toggle(),
             Action::ReopenClosed => self.reopen_last(),
+            Action::NextWaiting => self.next_waiting(),
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
             Action::Find => self.open_search(),
             Action::AskSelection => self.ask_about_selection(),
@@ -786,11 +802,7 @@ impl STerm {
             let rect = Rect::from_min_size(egui::pos2(area.max.x - w - 16.0, y_bottom - h + slide_y), vec2(w, h));
             y_bottom -= h + gap;
 
-            let dot_col = match &t.att {
-                crate::pane::Attention::Bell => theme.accent,
-                a if a.is_error() => crate::theme::c32(theme.palette[1]),
-                crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => crate::theme::c32(theme.palette[2]),
-            };
+            let dot_col = crate::app::chrome::attention_color(&t.att, &theme);
             let pane_id = t.pane;
             let summary = t.summary.clone();
             let body = t.body.clone();
@@ -1003,25 +1015,34 @@ impl STerm {
         }
         let Some(pane) = self.panes.get_mut(&id) else { return };
         let title = chrome::tab_title(&pane.title).to_string();
+        let pane_status = pane.status.clone();
         if !is_active_pane || !win_focused {
             pane.attention = Some(att.clone());
         }
-        if (!win_focused || !is_active_tab) && self.config.desktop_notifications && self.devshot.is_none() {
-            let cooldown = Duration::from_secs(5);
+        // Told already, by the desktop notification its I/O thread sent while the window was hidden: the mark
+        // on its tab is enough, no second sound or toast once the window shows again.
+        let told = matches!(&att, crate::pane::Attention::Status { seq, .. } if pane_status.notified(*seq));
+        if (!win_focused || !is_active_tab) && self.config.desktop_notifications && self.devshot.is_none() && !told {
+            // A question gets through sooner, but a program can't flood the desktop with them either.
+            let cooldown = Duration::from_secs(if att.waits() { 2 } else { 5 });
             if pane.last_notified.is_none_or(|t| t.elapsed() >= cooldown) {
                 pane.last_notified = Some(Instant::now());
                 let summary = match &att {
                     crate::pane::Attention::Bell => format!("Bell in {title}"),
                     crate::pane::Attention::Done { .. } => att.label(),
                     crate::pane::Attention::Agent(msg) => msg.clone(),
+                    crate::pane::Attention::Status { title, .. } => title.clone(),
                 };
                 let body = match &att {
                     crate::pane::Attention::Bell => "A terminal pane is asking for attention.".into(),
                     crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => title,
+                    // Its own words first (the question it asks), then where it is.
+                    crate::pane::Attention::Status { msg: Some(m), .. } => format!("{m}\n{title}"),
+                    crate::pane::Attention::Status { msg: None, .. } => title,
                 };
                 let sound = self.config.notification_sound.then_some(match &att {
                     crate::pane::Attention::Bell => crate::notify::Sound::Bell,
-                    crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => crate::notify::Sound::Tone(self.config.notification_tone),
+                    _ => crate::notify::Sound::Tone(self.config.notification_tone),
                 });
                 if win_focused {
                     // Inside S-term (background tab): show a 5 s fading glass toast + play the sound.
@@ -1033,8 +1054,9 @@ impl STerm {
                     if self.toasts.len() > 3 {
                         self.toasts.remove(0);
                     }
-                } else {
-                    // Window unfocused/hidden: send a clickable OS desktop notification + sound.
+                } else if !matches!(&att, crate::pane::Attention::Status { seq, .. } if !pane_status.claim_notice(*seq)) {
+                    // Window unfocused/hidden: send a clickable OS desktop notification + sound (unless the
+                    // pane's I/O thread already sent this one while the window wasn't drawn).
                     crate::notify::send(ctx.clone(), id, summary, body, sound, self.notify_tx.clone(), self.activator.clone());
                 }
             }
@@ -1164,11 +1186,52 @@ impl STerm {
         self.metrics_for = key;
     }
 
+    /// Goes to the pane that most needs the user: a program that waits for an answer (the one that has
+    /// waited longest first), then one that failed, then one that finished or rang, unseen. The pane in
+    /// view is skipped, so pressing again moves on. With none here, another window's waiting agent.
+    fn next_waiting(&mut self) {
+        use crate::status::State;
+        let current = self.tab().map(|t| t.focus);
+        let mut found: Vec<(u8, Instant, PaneId)> = Vec::new();
+        for t in &self.tabs {
+            let mut ids = Vec::new();
+            t.root.leaves(&mut ids);
+            for id in ids {
+                let Some(p) = self.panes.get(&id) else { continue };
+                let s = p.status.summary();
+                let rank = match (s.as_ref().map(|s| s.state), &p.attention) {
+                    (Some(State::Blocked), _) => 0,
+                    (Some(State::Error), _) if s.as_ref().is_some_and(|s| s.unseen) => 1,
+                    (_, Some(a)) if a.is_error() => 1,
+                    (Some(State::Done), _) if s.as_ref().is_some_and(|s| s.unseen) => 2,
+                    (_, Some(_)) => 2,
+                    _ => continue,
+                };
+                found.push((rank, s.map_or_else(Instant::now, |s| s.at), id));
+            }
+        }
+        found.sort_by_key(|(rank, at, _)| (*rank, *at));
+        if let Some(&(_, _, id)) = found.iter().find(|(.., id)| Some(*id) != current) {
+            self.focus_pane(id);
+            return;
+        }
+        let other = self.sidebar.agents.iter().find(|a| a.window.is_some() && a.state == Some(State::Blocked));
+        if let Some((pid, pane)) = other.and_then(|a| Some((a.window?, a.pane))) {
+            self.peers.focus(pid, pane);
+            return;
+        }
+        let label = if found.is_empty() { "Nothing waits for you" } else { "Nothing else waits for you" };
+        self.zoom_hud = Some((label.into(), Instant::now()));
+    }
+
     fn update_title(&mut self, ctx: &egui::Context) {
+        // How many programs wait for an answer, first, so it shows in the window list and the dock.
+        let waiting = self.panes.values().filter(|p| p.agent_state() == Some(crate::status::State::Blocked)).count();
         let title = match self.focused() {
             Some(p) => format!("{} — S-term", p.title),
             None => "S-term".into(),
         };
+        let title = if waiting > 0 { format!("({waiting} waiting) {title}") } else { title };
         if title != self.window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -1205,6 +1268,7 @@ impl eframe::App for STerm {
             if let Some(id) = self.tab().map(|t| t.focus) {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.attention = None;
+                    p.status.mark_seen();
                 }
             }
         }

@@ -45,6 +45,8 @@ pub enum Action {
     AskSelection,
     OpenPalette,
     OpenSettings,
+    /// Go to the next pane whose program waits for the user, then to one that failed or finished.
+    NextWaiting,
     Quit,
 }
 
@@ -167,6 +169,7 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("find", "Find in scrollback", "Ctrl+Shift+F", Action::Find),
     ("ask-selection", "Ask S-term about selection", "Ctrl+Shift+A", Action::AskSelection),
     ("copy-last-output", "Copy last command output", "Ctrl+Shift+L", Action::CopyLastOutput),
+    ("next-waiting", "Go to the agent that waits for you", "Ctrl+Shift+J", Action::NextWaiting),
     ("prev-prompt", "Jump to previous prompt", "Ctrl+Alt+Up", Action::PrevPrompt),
     ("next-prompt", "Jump to next prompt", "Ctrl+Alt+Down", Action::NextPrompt),
     ("zoom-pane", "Maximize / restore pane", "Ctrl+Shift+X", Action::ToggleZoom),
@@ -249,6 +252,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::L => Some(CopyLastOutput),
             Key::N => Some(NewWindow),
             Key::P => Some(OpenPalette),
+            Key::J => Some(NextWaiting),
             Key::Tab => Some(PrevTab),
             Key::Plus | Key::Equals => Some(FontBigger),
             _ => None,

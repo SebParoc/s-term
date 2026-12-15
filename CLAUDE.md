@@ -51,7 +51,8 @@ conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split`
 inactive tab/pane with an attention dot). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
 forces a font. `S_TERM_RUN` holds command lines, one per line, typed into the focused pane one at a time (each once the
 shell is back at a prompt); the shot waits until they have run, so `S_TERM_RUN=$'printf "\\e[1mbold\\n"\nls'` shows
-real program output.
+real program output. A line starting with `@N ` goes to the window's Nth pane instead (from 0, tab by tab, in layout
+order), so with `split,tab` a program can run in a pane that isn't in view.
 
 ## Architecture
 
@@ -67,6 +68,13 @@ panel, panes, viewer, settings, assistant tick, palette, setup, overlays. Each f
 
 - `Pane::spawn` (`src/pane.rs`) creates a PTY and a `Term` behind an `Arc<FairMutex<…>>`, and starts alacritty's
   `EventLoop` thread for the I/O. Dropping a `Pane` sends `Msg::Shutdown`, which hangs up the shell.
+- `Pane::spawn` wraps the PTY in `status::ScanPty`, so each byte the program prints passes a scanner on the pane's
+  I/O thread before alacritty parses it: OSC 7501 reports (the Program Status Protocol, which Claude Code and `agy`
+  speak) land in `status::Shared`, the probe is answered there, and the `Listener` writes `PtyWrite` answers straight
+  to the PTY. All of this works while the window isn't drawn (a hidden window runs no `update()`); a new "waits",
+  "done" or "error" state that no frame shows within 1.5 s gets its desktop notification from there
+  (`Shared::watch`, `claim_notice` so the UI and the I/O thread never both send it). `Pane::agent_state` is what the
+  tab, the AI view and `Ctrl+Shift+J` go by; the title and output guesses are only for programs that never report.
 - Terminal events reach the UI through the `Listener`. It sends `(PaneId, Event)` on an mpsc channel and calls
   `request_repaint()`. `process_term_events` drains the channel every frame (titles, PTY replies, clipboard, child
   exit closes the pane).

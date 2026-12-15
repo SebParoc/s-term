@@ -47,6 +47,10 @@ pub struct AgentPane {
     pub tab: usize,
     /// The pane's title: the agents name it after what the conversation is about.
     pub title: String,
+    /// What it reports about itself (OSC 7501), when it does: working, waiting for the user…
+    pub state: Option<crate::status::State>,
+    /// Its own line with that state: the question it asks, what it finished.
+    pub msg: Option<String>,
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -521,6 +525,9 @@ fn pct_of(live: &Live) -> Option<f32> {
 /// The agent is working: Claude Code's title starts with a Braille spinner while it works and with
 /// `✳` while it waits; for the others, it replied in the last two minutes.
 fn agent_working(a: &AgentPane, live: Option<&Live>, now: i64) -> bool {
+    if let Some(s) = a.state {
+        return s == crate::status::State::Working;
+    }
     match a.title.chars().next() {
         Some(c) if ('\u{2800}'..='\u{28FF}').contains(&c) => true,
         Some('✳') => false,
@@ -606,8 +613,12 @@ fn agent_row(ui: &mut egui::Ui, theme: &Theme, icon: fn(&Painter, Pos2, f32), a:
     }
     let x = r.min.x + 44.0;
     let working = agent_working(a, live, now);
+    let waits = a.state == Some(crate::status::State::Blocked);
+    let amber = crate::theme::c32(theme.palette[3]);
     if working {
         working_dot(ui, p, pos2(r.max.x - 6.0, r.min.y + 13.0), theme);
+    } else if waits {
+        p.circle_filled(pos2(r.max.x - 6.0, r.min.y + 13.0), 3.5, amber);
     }
     let label = agent_label(a, d);
     let place = match a.window {
@@ -624,11 +635,16 @@ fn agent_row(ui: &mut egui::Ui, theme: &Theme, icon: fn(&Painter, Pos2, f32), a:
         (None, Some(_)) => format!("no reply yet  ·  {place}"),
         (None, None) => format!("reading…  ·  {place}"),
     };
+    let ask = a.msg.as_deref().map_or(String::new(), |m| format!(": {m}"));
+    let (detail, detail_col) = if waits { (format!("waits for you{ask}"), amber) } else { (detail, theme.muted) };
     let clip = p.with_clip_rect(Rect::from_min_max(pos2(x, r.min.y), pos2(r.max.x - 14.0, r.max.y)));
     clip.text(pos2(x, r.min.y + 13.0), Align2::LEFT_CENTER, &label, FontId::proportional(12.0), theme.text);
-    clip.text(pos2(x, r.min.y + 28.5), Align2::LEFT_CENTER, detail, FontId::proportional(10.5), theme.muted);
+    clip.text(pos2(x, r.min.y + 28.5), Align2::LEFT_CENTER, detail, FontId::proportional(10.5), detail_col);
 
     let mut tip = vec![label];
+    if waits {
+        tip.push(format!("Waits for you{ask}"));
+    }
     let folder = d.and_then(|d| d.folder.as_deref()).map_or(String::new(), |f| format!("{f}  ·  "));
     let window = if a.window.is_some() { "another S-term window, " } else { "" };
     tip.push(format!("{folder}{window}tab {}{}", a.tab + 1, if working { "  ·  working" } else { "" }));
@@ -866,9 +882,11 @@ pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state:
         ui.label(RichText::new("Reading usage…").color(theme.muted));
         return None;
     };
-    let claude = s.claude.installed && cfg.show_claude;
-    let agy = s.agy.installed && cfg.show_antigravity;
-    let codex = s.codex.installed && cfg.show_codex;
+    // A tool is there when its files are, or when it runs in a pane (before its first transcript, say).
+    let running = |tool: &str| agents.iter().any(|a| a.tool == tool);
+    let claude = (s.claude.installed || running("claude")) && cfg.show_claude;
+    let agy = (s.agy.installed || running("agy")) && cfg.show_antigravity;
+    let codex = (s.codex.installed || running("codex")) && cfg.show_codex;
     if !claude && !agy && !codex {
         ui.add_space(8.0);
         let msg = if cfg.show_claude || cfg.show_antigravity || cfg.show_codex {

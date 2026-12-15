@@ -30,6 +30,7 @@ mod layout;
 mod links;
 mod notify;
 mod pane;
+mod status;
 mod peers;
 mod pricing;
 mod render;

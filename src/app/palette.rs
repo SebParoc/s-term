@@ -200,6 +200,7 @@ fn entries(app: &STerm) -> Vec<Entry> {
         e("Split down", "Terminal", "Ctrl+Shift+O", Icon::SplitDown, Cmd::Act(Action::SplitStacked)),
         e("Close pane", "Terminal", "Ctrl+Shift+W", Icon::Close, Cmd::Act(Action::ClosePane)),
         e("Reopen closed tab", "Terminal", "Ctrl+Shift+R", Icon::History, Cmd::Act(Action::ReopenClosed)),
+        e("Go to the agent that waits for you", "Terminal", "Ctrl+Shift+J", Icon::ChevronRight, Cmd::Act(Action::NextWaiting)),
         e("Maximize / restore pane", "Terminal", "Ctrl+Shift+X", Icon::Zoom, Cmd::Act(Action::ToggleZoom)),
         e("Next tab", "Terminal", "Ctrl+PgDn", Icon::ChevronRight, Cmd::Act(Action::NextTab)),
         e("Previous tab", "Terminal", "Ctrl+PgUp", Icon::ChevronRight, Cmd::Act(Action::PrevTab)),

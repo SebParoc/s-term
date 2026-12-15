@@ -130,7 +130,7 @@ impl STerm {
         let here = panes.into_iter().zip(samples).map(|((ti, id), s)| (None, id, ti, s));
         for (i, (window, id, ti, (tool, title, model, used, size, ago))) in here.chain([other]).enumerate() {
             let pgid = 990_000 + i as u32;
-            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into() });
+            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state: None, msg: None });
             let label = if tool == "agy" { "Port the renderer to wgpu".into() } else { String::new() };
             let live = Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - ago, requests: 12, totals: Vec::new(), here: false };
             data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live: Some(live) });
@@ -229,10 +229,26 @@ impl STerm {
         }
         // Type the next `S_TERM_RUN` line once the shell shows its prompt again, and hold the
         // screenshot (for up to 30 s) until every line has been typed and has had a second to run.
+        // A line that starts with `@N ` goes to the window's Nth pane instead (from 0, tab by tab, in layout order).
         if d.frame > 3 && d.frame >= d.typed_at + 30 {
-            if let Some(p) = self.tab().and_then(|t| self.panes.get(&t.focus)).filter(|p| p.at_empty_prompt()) {
-                if let Some(line) = d.run.pop_front() {
+            let next = d.run.front().map(|l| match l.strip_prefix('@').and_then(|r| r.split_once(' ')).and_then(|(n, rest)| Some((n.parse::<usize>().ok()?, rest))) {
+                Some((n, rest)) => (Some(n), rest.to_string()),
+                None => (None, l.clone()),
+            });
+            if let Some((n, line)) = next {
+                let id = match n {
+                    Some(n) => {
+                        let mut leaves = Vec::new();
+                        for t in &self.tabs {
+                            t.root.leaves(&mut leaves);
+                        }
+                        leaves.get(n).copied()
+                    }
+                    None => self.tab().map(|t| t.focus),
+                };
+                if let Some(p) = id.and_then(|id| self.panes.get(&id)).filter(|p| p.at_empty_prompt()) {
                     p.write(format!("{line}\r").into_bytes());
+                    d.run.pop_front();
                     d.typed_at = d.frame;
                 }
             }
