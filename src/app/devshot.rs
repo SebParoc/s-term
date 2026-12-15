@@ -68,14 +68,15 @@ impl DevShot {
     }
 
     /// Puts the next `key=` press, or the release of the last, into this frame's input, as egui-winit
-    /// would: one key every 10 frames, from frame 10 (after the steps have shown).
+    /// would: one key every 10 frames, from frame 10 (after the steps have shown), once the `S_TERM_RUN`
+    /// lines have been typed and had half a second to run.
     pub fn feed(&mut self, raw: &mut egui::RawInput) {
         if let Some(s) = &mut self.stats {
             s.began = Some(std::time::Instant::now());
         }
         let (key, modifiers, pressed) = if let Some((key, modifiers)) = self.held.take() {
             (key, modifiers, false)
-        } else if self.frame >= 10 && self.frame >= self.key_at + 10 && !self.keys.is_empty() {
+        } else if self.frame >= 10 && self.frame >= self.key_at + 10 && !self.keys.is_empty() && self.run.is_empty() && self.frame >= self.typed_at + 30 {
             let Some((key, modifiers)) = self.keys.pop_front() else { return };
             (self.held, self.key_at) = (Some((key, modifiers)), self.frame);
             (key, modifiers, true)
@@ -348,6 +349,15 @@ impl STerm {
         }
         if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60 || !d.keys.is_empty() || d.frame < d.key_at + 30) && d.frame < 1800 {
             d.shot_at += 1;
+        }
+        // Where each key left the focus: the tab, and the pane as `@N` counts them.
+        if d.stats.is_some() && d.key_at > 0 && d.frame == d.key_at + 5 {
+            let mut leaves = Vec::new();
+            for t in &self.tabs {
+                t.root.leaves(&mut leaves);
+            }
+            let focus = self.tab().map(|t| t.focus);
+            eprintln!("s-term key: tab {} pane @{}", self.active + 1, leaves.iter().position(|id| Some(*id) == focus).map_or(-1, |i| i as i64));
         }
         if let (Some(s), true) = (&mut d.stats, d.typed_at > 0 && !d.requested) {
             let now = std::time::Instant::now();

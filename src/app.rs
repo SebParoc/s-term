@@ -1236,7 +1236,8 @@ impl STerm {
             }
         }
         found.sort_by_key(|(rank, at, _)| (*rank, *at));
-        if let Some(&(_, _, id)) = found.iter().find(|(.., id)| Some(*id) != current) {
+        let order: Vec<PaneId> = found.iter().map(|&(.., id)| id).collect();
+        if let Some(id) = next_in_turn(&order, current) {
             self.focus_pane(id);
             return;
         }
@@ -1262,6 +1263,17 @@ impl STerm {
             self.window_title = title;
         }
     }
+}
+
+/// The pane `Ctrl+Shift+J` goes to among those that need the user (`order`, most urgent and longest waiting
+/// first): the one after the current pane, so that pressing it again reaches each in turn, or the first when
+/// the current pane isn't one of them. None when the current pane is the only one.
+fn next_in_turn(order: &[PaneId], current: Option<PaneId>) -> Option<PaneId> {
+    let next = match order.iter().position(|&id| Some(id) == current) {
+        Some(i) => order[(i + 1) % order.len()],
+        None => *order.first()?,
+    };
+    (Some(next) != current).then_some(next)
 }
 
 /// Tab, Space and Enter belong to the shell, so outside a dialog only a text field may hold egui's focus.
@@ -1473,5 +1485,21 @@ mod tests {
         // Tab from the field moves focus on; it doesn't stay on a widget.
         assert_eq!(frame(&[Key::Tab], false), None);
         assert_eq!(frame(&[], false), None);
+    }
+
+    #[test]
+    fn ctrl_shift_j_reaches_every_waiting_pane_in_turn() {
+        use super::next_in_turn;
+        let order = [11, 22, 33];
+        // From a pane that doesn't wait: the most urgent first.
+        assert_eq!(next_in_turn(&order, Some(99)), Some(11));
+        assert_eq!(next_in_turn(&order, None), Some(11));
+        // Then each in turn, and round again.
+        assert_eq!(next_in_turn(&order, Some(11)), Some(22));
+        assert_eq!(next_in_turn(&order, Some(22)), Some(33), "the third waiting pane was never reached");
+        assert_eq!(next_in_turn(&order, Some(33)), Some(11));
+        // Only the pane you are in: nowhere to go.
+        assert_eq!(next_in_turn(&[11], Some(11)), None);
+        assert_eq!(next_in_turn(&[], Some(11)), None);
     }
 }

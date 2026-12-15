@@ -134,7 +134,7 @@ should talk to. Both are optional, and you can change them later in Settings.
   sign-in, with the question) or done. A tab shows its agent's icon, split or not, with a turning arc while it works
   and an amber dot while it waits, on the active tab too; the window title starts with "(2 waiting)"; the
   notification carries the question. `Ctrl+Shift+J` goes to the agent that has waited longest, then to one that
-  failed or finished, in any tab or window. A hidden or minimised window still notifies and still answers the
+  failed or finished, in any tab or window; pressed again, to the next, until each has had its turn. A hidden or minimised window still notifies and still answers the
   programs' queries. Programs that don't report their state get S-term's guesses, as before.
 - **Background attention & notifications:** when a bell rings, an AI agent (Claude Code, Antigravity or Codex) finishes
   a turn, or a long-running command finishes in an inactive tab or split, a glowing badge appears on that tab/header
