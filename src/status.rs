@@ -851,6 +851,15 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_is_not_itself_a_probe() {
+        // A tty with `stty -echoctl` (a common bashrc line that hides ^C) echoes what S-term writes back while
+        // a program that doesn't read its input runs (`sleep`, `tail -f`). The answer is the probe byte for
+        // byte, so one probe in a log line keeps S-term answering its own echo for as long as that runs:
+        // measured, the pane's I/O thread at 15% of a core and the window at +60% CPU, with nothing on screen.
+        assert_eq!(scan(&[PROBE_REPLY]), vec![], "the scanner takes S-term's own answer for a new probe");
+    }
+
+    #[test]
     fn base64_round_trips() {
         for s in ["", "a", "ab", "abc", "abcd", "Allow Bash(cargo test)?", "ñandú ✳"] {
             assert_eq!(base64(&b64(s)).as_deref(), Some(s.as_bytes()), "{s}");
