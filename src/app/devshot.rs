@@ -33,9 +33,10 @@ impl DevShot {
         Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0 })
     }
 
-    /// The demo includes `step`.
-    pub fn has(&self, step: &str) -> bool {
-        self.demo.iter().any(|s| s == step)
+    /// How many sample agents the demo asks for: `agents` (six, one in each state and two waiting) or
+    /// `agents=<n>` (up to ten).
+    pub fn agents(&self) -> Option<usize> {
+        self.demo.iter().find_map(|s| if s == "agents" { Some(6) } else { s.strip_prefix("agents=")?.parse().ok() })
     }
 }
 
@@ -105,35 +106,50 @@ fn demo_launchers() -> Vec<crate::config::Launcher> {
 }
 
 impl STerm {
-    /// Sample agents in the AI view, one per pane in tab order: two Claude Code sessions (one
-    /// working), a Codex one nearly out of context, and an Antigravity one; plus a Claude Code
-    /// session in another window.
-    fn agents_demo(&mut self) {
-        use crate::usage::{Live, PaneAgent};
+    /// `n` sample agents in the AI view (up to ten): one per pane in tab order, the rest in another
+    /// window. The first six are in every state the Now list shows: two wait with different questions,
+    /// one works, one finished and one failed while the user wasn't looking, one is idle (it never
+    /// reported). The next four add a long run with a full context, one with no reply yet, one finished
+    /// and seen, and one that says what it does.
+    fn agents_demo(&mut self, n: usize) {
+        use crate::pricing::Cost;
+        use crate::status::{State, Wait};
+        use crate::usage::{Live, ModelTotal, PaneAgent};
         use crate::usage_ui::AgentPane;
         let now = crate::history::now();
-        let samples: [(&str, &str, &str, u64, u64, i64); 4] = [
-            ("claude", "✳ Fix the login redirect", "claude-opus-5-5", 124_000, 200_000, 300),
-            ("claude", "⠂ Add a dark mode toggle", "claude-sonnet-5-5", 36_000, 200_000, 20),
-            ("codex", "Refactor the config parser", "gpt-5.1-codex", 221_000, 272_000, 90),
-            ("agy", "agy", "gemini-4-neon-high", 48_000, 1_000_000, 600),
+        // (tool, title, model, context used and size, seconds since its last reply, state, what it waits for,
+        // its message, seconds in that state, unseen, API cost, tokens)
+        type Sample = (&'static str, &'static str, &'static str, u64, u64, i64, Option<State>, Option<Wait>, Option<&'static str>, i64, bool, Option<f64>, u64);
+        let samples: [Sample; 10] = [
+            ("claude", "Fix the login redirect", "claude-opus-5-5", 124_000, 200_000, 130, Some(State::Blocked), Some(Wait::Permission), Some("Allow Bash(cargo test --workspace)?"), 120, false, Some(4.12), 2_900_000),
+            ("claude", "Add a dark mode toggle", "claude-sonnet-5-5", 36_000, 200_000, 5, Some(State::Working), None, None, 250, false, Some(0.58), 640_000),
+            ("codex", "Refactor the config parser", "gpt-5.1-codex", 221_000, 272_000, 370, Some(State::Done), None, Some("Split Config::load into parse and validate; all 41 tests pass"), 360, true, Some(1.93), 3_400_000),
+            ("agy", "agy", "gemini-4-neon-high", 48_000, 1_000_000, 70, Some(State::Error), None, Some("Model overloaded (529): stopped after 3 retries"), 65, true, None, 1_900_000),
+            ("claude", "Write the release notes", "claude-opus-5-5", 410_000, 1_000_000, 430, Some(State::Blocked), Some(Wait::Question), Some("Which version should this release be: 0.9.0 or 1.0.0?"), 420, false, Some(9.87), 7_300_000),
+            ("claude", "✳ Explain the scrollback reflow", "claude-sonnet-5-5", 18_000, 200_000, 1500, None, None, None, 0, false, Some(0.21), 210_000),
+            ("claude", "Bump alacritty_terminal to 0.25", "claude-opus-5-5", 166_000, 200_000, 3, Some(State::Working), None, None, 1260, false, Some(2.40), 1_800_000),
+            ("codex", "codex", "", 0, 0, 0, None, None, None, 0, false, None, 0),
+            ("claude", "Update the shortcut table", "claude-haiku-4-5", 12_000, 200_000, 2400, Some(State::Done), None, Some("Added the Ctrl+Shift+J row to the README"), 2400, false, Some(0.04), 90_000),
+            ("agy", "Write the Gemini provider tests", "gemini-4-neon-high", 92_000, 1_000_000, 8, Some(State::Working), None, Some("Running cargo test (3 of 9)"), 140, false, None, 600_000),
         ];
         let (mut list, mut data) = (Vec::new(), std::collections::HashMap::new());
         let mut panes = Vec::new();
         for (ti, tab) in self.tabs.iter().enumerate() {
             let mut leaves = Vec::new();
             tab.root.leaves(&mut leaves);
-            panes.extend(leaves.into_iter().map(|id| (ti, id)));
+            panes.extend(leaves.into_iter().map(|id| (None, id, ti)));
         }
-        // Made-up process groups and another window's pid.
-        let other = (Some(4242), 1, 0, ("claude", "✳ Write the release notes", "claude-opus-5-5", 410_000, 1_000_000, 1200));
-        let here = panes.into_iter().zip(samples).map(|((ti, id), s)| (None, id, ti, s));
-        for (i, (window, id, ti, (tool, title, model, used, size, ago))) in here.chain([other]).enumerate() {
+        // Made-up process groups, and another window's pid, panes and tabs.
+        let other = (0..).map(|j: usize| (Some(4242), 100 + j as u64, j / 2));
+        for (i, ((window, id, ti), s)) in panes.into_iter().chain(other).zip(samples).take(n).enumerate() {
+            let (tool, title, model, used, size, reply, state, wait, msg, held, unseen, cost, toks) = s;
             let pgid = 990_000 + i as u32;
-            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state: None, msg: None });
-            let label = if tool == "agy" { "Port the renderer to wgpu".into() } else { String::new() };
-            let live = Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - ago, requests: 12, totals: Vec::new(), here: false };
-            data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live: Some(live) });
+            let since = state.map(|_| now - held);
+            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state, wait, msg: msg.map(str::to_string), since, unseen });
+            let label = if title == "agy" { "Port the renderer to wgpu".into() } else { String::new() };
+            let totals = vec![ModelTotal { model: model.into(), input: toks, requests: 12, cost: cost.map(|c| Cost { input: c, ..Default::default() }), ..Default::default() }];
+            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false });
+            data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live });
         }
         self.sidebar.agents_demo(list, data);
     }
@@ -146,7 +162,7 @@ impl STerm {
             for step in d.demo.clone() {
                 match step.as_str() {
                     "ai" => self.sidebar.show_view(View::Ai),
-                    "agents" => self.agents_demo(),
+                    s if s == "agents" || s.starts_with("agents=") => self.agents_demo(d.agents().unwrap_or(6)),
                     "changes" => self.sidebar.show_view(View::Changes),
                     "files" => self.sidebar.show_view(View::Files),
                     "launch" => self.sidebar.show_view(View::Launch),

@@ -49,8 +49,15 @@ pub struct AgentPane {
     pub title: String,
     /// What it reports about itself (OSC 7501), when it does: working, waiting for the user…
     pub state: Option<crate::status::State>,
+    /// What it waits for, while it waits: a permission, an answer, a sign-in.
+    pub wait: Option<crate::status::Wait>,
     /// Its own line with that state: the question it asks, what it finished.
     pub msg: Option<String>,
+    /// Since when (unix seconds) it has been in that state: since it began to wait or work, or when it
+    /// finished. For Claude Code before it reports, since its title's spinner began. None when unknown.
+    pub since: Option<i64>,
+    /// It finished or failed and the user hasn't looked at its pane since.
+    pub unseen: bool,
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
