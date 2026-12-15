@@ -426,7 +426,8 @@ pub struct KeyTarget {
 }
 
 /// One frame's keyboard events turned into shortcuts and bytes. `mods` are the modifiers held at the
-/// end of the frame (egui's Copy, Cut and Paste events carry none of their own). Each key decides
+/// end of the frame (egui's Copy, Cut and Paste events carry none of their own; their key's release, when
+/// it comes in the same frame, says what was held). Each key decides
 /// alone what happens to its own character, so a shortcut never types one and a Ctrl key never
 /// swallows the next key's.
 pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMap<String, String>, to: KeyTarget) -> Vec<KeyOut> {
@@ -434,7 +435,7 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
     let mut out = Vec::new();
     let mut after_key = TextAfterKey::Type;
     let esc = |alt: bool, b: u8| if alt { vec![0x1b, b] } else { vec![b] };
-    for ev in events {
+    for (i, ev) in events.iter().enumerate() {
         match ev {
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let (key, m) = (*key, *modifiers);
@@ -474,6 +475,14 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
                     egui::Event::Cut => Key::X,
                     _ => Key::V,
                 };
+                // The modifiers held when it was pressed: in a slow frame the key and Ctrl+Shift may be let
+                // go by its end, but the key's release in this frame still carries them (Ctrl+Shift+C must
+                // not become Ctrl+C, which interrupts the program).
+                let held = |e: &egui::Event| match e {
+                    egui::Event::Key { key: k, pressed: false, modifiers, .. } if *k == key => Some(*modifiers),
+                    _ => None,
+                };
+                let mods = events[i + 1..].iter().find_map(held).unwrap_or(mods);
                 if let Some(a) = action_for_with(key, mods, bindings) {
                     out.push(KeyOut::Action(a));
                     continue;
