@@ -394,6 +394,12 @@ Goals:
 - 06:22 Retook the seven after pictures with 6f495e9 (frozen in redesign/s-term/after/bin/); pairs rebuilt; the
   8601bbf ones kept in after/8601bbf/. Told style for the board.
 
+- 06:36 Merged 23a2832 (answere2e): the answer buttons checked end to end. `answer=<n>` sends the card's action
+  once track_agents has read a menu off a pane; out/answer-e2e/bin/claude draws Claude Code's permission menu and
+  takes keys as it does. `BIN=… out/answer-e2e/run.sh`: asked 1, 2, 3 → the program got "1 ENTER", "2 ESC[B
+  ENTER", "3 ESC[B ESC[B ENTER". `ONLY=3 SWAP=1 … run2.sh` (another question with the same options after the
+  first key) → "question changed… nothing more was pressed", no Enter. 3f9a46b and e02b698 come off the list.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
