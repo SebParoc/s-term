@@ -598,7 +598,7 @@ impl ClaudeScanner {
 /// them; and whether any exist.
 fn read_status_files(now: i64) -> (HashMap<String, (i64, Value)>, Option<Limits>, bool) {
     let mut map = HashMap::new();
-    let mut reports: Vec<(i64, Value)> = Vec::new();
+    let mut reports: Vec<(i64, i64, Value)> = Vec::new();
     let mut any = false;
     if let Ok(rd) = std::fs::read_dir(status_dir()) {
         for e in rd.flatten() {
@@ -614,7 +614,8 @@ fn read_status_files(now: i64) -> (HashMap<String, (i64, Value)>, Option<Limits>
             }
             let Ok(v) = std::fs::read(&p).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ())) else { continue };
             if !v["rate_limits"].is_null() {
-                reports.push((t, v["rate_limits"].clone()));
+                let read_at = v[LIMITS_AT].as_i64().map_or(t, |r| r.min(t));
+                reports.push((read_at, t, v["rate_limits"].clone()));
             }
             if let Some(id) = v["session_id"].as_str() {
                 map.insert(id.to_string(), (t, v));
@@ -624,24 +625,51 @@ fn read_status_files(now: i64) -> (HashMap<String, (i64, Value)>, Option<Limits>
     (map, merge_limits(&reports), any)
 }
 
-/// Plan limits from every saved status line, as (file time, `rate_limits`). Each Claude Code session
-/// reports the limits from its own last reply, so an idle session can write an older reading after a
-/// newer one. Usage only grows within a window, so per window the latest one (by reset time) wins and,
-/// in it, the highest percentage. `updated` is the last report from those windows.
-fn merge_limits(reports: &[(i64, Value)]) -> Option<Limits> {
+/// Plan limits from every saved status line, as (time of the reading, file time, `rate_limits`). Each Claude Code
+/// session reports the limits from its own last reply, so an idle session rewrites an old reading long
+/// after it was true; `s-term statusline` keeps the time each session's reading last changed
+/// (`LIMITS_AT`), and the newest reading wins. It can be lower than an older one: a quota can be reset
+/// early without its reset time changing. A limit the newest reading leaves out isn't shown at all.
+/// Files without a reading time only have their file time, so a newer window (by reset time) still
+/// wins over an older one, whatever their times say. `updated` is the last time a status line showed
+/// the readings used (a reading that stays the same is still current).
+fn merge_limits(reports: &[(i64, i64, Value)]) -> Option<Limits> {
     let lim = |w: &Value| Some(Limit { pct: w["used_percentage"].as_f64()? as f32, resets_at: w["resets_at"].as_i64().or_else(|| w["resets_at"].as_f64().map(|x| x as i64)) });
+    let has = |v: &Value, key: &str| lim(&v[key]).is_some();
+    // A session before its first reply has no limits to report: it says nothing about them.
+    let newest = reports.iter().filter(|(_, _, v)| has(v, "five_hour") || has(v, "seven_day")).max_by_key(|(t, _, _)| *t)?;
     let pick = |key: &str| -> Option<(Limit, i64)> {
-        let all: Vec<(Limit, i64)> = reports.iter().filter_map(|(t, v)| lim(&v[key]).map(|l| (l, *t))).collect();
+        if !has(&newest.2, key) {
+            return None;
+        }
+        let all: Vec<(Limit, i64)> = reports.iter().filter_map(|(t, _, v)| lim(&v[key]).map(|l| (l, *t))).collect();
         let last = all.iter().filter_map(|(l, _)| l.resets_at).max();
         // Reset times of one window can differ by a few seconds between replies.
-        let current: Vec<(Limit, i64)> = all.into_iter().filter(|(l, _)| last.is_none_or(|m| l.resets_at.is_some_and(|r| r >= m - 600))).collect();
-        let updated = current.iter().map(|(_, t)| *t).max()?;
-        let top = current.into_iter().map(|(l, _)| l).max_by(|a, b| a.pct.total_cmp(&b.pct))?;
-        Some((top, updated))
+        let current = all.into_iter().filter(|(l, _)| last.is_none_or(|m| l.resets_at.is_some_and(|r| r >= m - 600)));
+        // The newest reading; of two at the same second, the higher.
+        current.max_by(|a, b| a.1.cmp(&b.1).then(a.0.pct.total_cmp(&b.0.pct)))
     };
     let (five, week) = (pick("five_hour"), pick("seven_day"));
-    let updated = five.map(|f| f.1).max(week.map(|w| w.1))?;
-    Some(Limits { five_hour: five.map(|f| f.0), seven_day: week.map(|w| w.0), updated })
+    let read = five.map(|f| f.1).max(week.map(|w| w.1))?;
+    let (five_hour, seven_day) = (five.map(|f| f.0), week.map(|w| w.0));
+    let same = |v: &Value| [("five_hour", five_hour), ("seven_day", seven_day)].iter().all(|(k, l)| lim(&v[*k]).map(|x| x.pct) == l.map(|l| l.pct));
+    let updated = reports.iter().filter(|(_, _, v)| same(v)).map(|(_, seen, _)| *seen).max().unwrap_or(read).max(read);
+    Some(Limits { five_hour, seven_day, updated })
+}
+
+/// The key `s-term statusline` adds to each saved status line: when that session's `rate_limits` last
+/// changed, in Unix seconds.
+const LIMITS_AT: &str = "s_term_limits_at";
+
+/// When the reading in `limits` was taken, given the session's previous saved status line (with its
+/// file time): `now` if the limits changed (or there is no earlier one), else the time the earlier one
+/// had. Claude Code repeats a session's last reading whenever it redraws the status line, so an
+/// unchanged reading is as old as the reply it came from.
+fn limits_read_at(previous: Option<(&Value, i64)>, limits: &Value, now: i64) -> i64 {
+    match previous {
+        Some((p, file_time)) if p["rate_limits"] == *limits => p[LIMITS_AT].as_i64().unwrap_or(file_time).min(now),
+        _ => now,
+    }
 }
 
 // -------------------------------------------------------------------------------- Antigravity CLI
@@ -1256,13 +1284,19 @@ impl Usage {
 pub fn statusline_main() -> std::io::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
-    let Ok(v) = serde_json::from_slice::<Value>(&input) else { return Ok(()) };
+    let Ok(mut v) = serde_json::from_slice::<Value>(&input) else { return Ok(()) };
     let id: String = v["session_id"].as_str().unwrap_or("unknown").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let dir = status_dir();
     std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}.json"));
+    if v.is_object() && !v["rate_limits"].is_null() {
+        let previous = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let at = limits_read_at(previous.as_ref().zip(mtime_secs(&path)), &v["rate_limits"], now_secs());
+        v[LIMITS_AT] = at.into();
+    }
     let tmp = dir.join(format!(".{id}.tmp"));
-    std::fs::write(&tmp, &input)?;
-    std::fs::rename(&tmp, dir.join(format!("{id}.json")))?;
+    std::fs::write(&tmp, serde_json::to_vec(&v).unwrap_or(input))?;
+    std::fs::rename(&tmp, &path)?;
 
     let mut parts = Vec::new();
     if let Some(m) = v["model"]["display_name"].as_str() {
@@ -1356,19 +1390,60 @@ mod tests {
 
     #[test]
     fn claude_limits_merge() {
+        let merge_limits = |r: &[(i64, Value)]| merge_limits(&r.iter().map(|(t, v)| (*t, *t, v.clone())).collect::<Vec<_>>());
         let rl = |five: f64, five_reset: i64, week: f64, week_reset: i64| serde_json::json!({"five_hour": {"used_percentage": five, "resets_at": five_reset}, "seven_day": {"used_percentage": week, "resets_at": week_reset}});
-        // An idle session writes its older reading (8%) after a newer one (9%): the higher one stays.
-        let r = [(100, rl(9.0, 5000, 91.0, 9000)), (108, rl(8.0, 5000, 90.0, 9000))];
+        // An idle session rewrites its older reading (8%, read at 90) after a newer one (9%, read at 100): the newer one stays.
+        let r = [(100, rl(9.0, 5000, 91.0, 9000)), (90, rl(8.0, 5000, 90.0, 9000))];
         let l = merge_limits(&r).unwrap();
-        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (9.0, 91.0, 108));
-        // A new window wins over a fuller old one, even when the old one was written later.
+        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (9.0, 91.0, 100));
+        // The weekly quota was reset early and kept its reset time (87% at 00:54, 1% at 13:07): the newer reading wins.
+        let r = [(54, rl(40.0, 5000, 87.0, 9000)), (1307, rl(3.0, 5000, 1.0, 9000)), (60, rl(41.0, 5000, 87.0, 9000))];
+        let l = merge_limits(&r).unwrap();
+        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (3.0, 1.0, 1307));
+        // A new window wins over a fuller old one, even when the old one looks newer (a file from before readings had times).
         let r = [(200, rl(2.0, 20000, 1.0, 600000)), (300, rl(30.0, 5000, 93.0, 9000))];
         let l = merge_limits(&r).unwrap();
         assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (2.0, 1.0, 200));
         assert!(merge_limits(&[]).is_none());
+        // The newest reading has no 5-hour limit: say nothing about it rather than show an old window (or its 0%).
+        let week_only = serde_json::json!({"seven_day": {"used_percentage": 16, "resets_at": 9000}});
+        let r = [(100, rl(40.0, 5000, 12.0, 9000)), (200, week_only)];
+        let l = merge_limits(&r).unwrap();
+        assert!(l.five_hour.is_none());
+        assert_eq!((l.seven_day.unwrap().pct, l.updated), (16.0, 200));
+        // A report with neither limit (a session before its first reply) changes nothing.
+        let r = [(100, rl(40.0, 5000, 12.0, 9000)), (200, serde_json::json!({}))];
+        let l = merge_limits(&r).unwrap();
+        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (40.0, 12.0, 100));
+        // A reading redrawn later is still current, so `updated` is when it was last shown; an idle session's
+        // older, different reading written even later doesn't count.
+        let r = [(100, 500, rl(9.0, 5000, 20.0, 9000)), (50, 600, rl(5.0, 5000, 18.0, 9000))];
+        let l = super::merge_limits(&r).unwrap();
+        assert_eq!((l.five_hour.unwrap().pct, l.seven_day.unwrap().pct, l.updated), (9.0, 20.0, 500));
         // Past its reset time a window reads 0%.
         let week = Limit { pct: 93.0, resets_at: Some(9000) };
         assert_eq!((week.at(8999).pct, week.at(9000).pct), (93.0, 0.0));
+    }
+
+    #[test]
+    fn statusline_keeps_the_time_of_each_reading() {
+        let limits = serde_json::json!({"seven_day": {"used_percentage": 87, "resets_at": 9000}});
+        let saved = |at: Option<i64>| {
+            let mut v = serde_json::json!({"session_id": "a", "rate_limits": limits.clone()});
+            if let Some(at) = at {
+                v[LIMITS_AT] = at.into();
+            }
+            v
+        };
+        // A first report, and a changed one, are read now.
+        assert_eq!(limits_read_at(None, &limits, 500), 500);
+        let lower = serde_json::json!({"seven_day": {"used_percentage": 1, "resets_at": 9000}});
+        assert_eq!(limits_read_at(Some((&saved(Some(54)), 400)), &lower, 500), 500);
+        // The same reading redrawn keeps its time: from the saved key, else (a file from before) the file's time.
+        assert_eq!(limits_read_at(Some((&saved(Some(54)), 400)), &limits, 500), 54);
+        assert_eq!(limits_read_at(Some((&saved(None), 400)), &limits, 500), 400);
+        // Never in the future, whatever the file says.
+        assert_eq!(limits_read_at(Some((&saved(Some(9999)), 400)), &limits, 500), 500);
     }
 
     #[test]
