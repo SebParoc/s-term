@@ -506,8 +506,15 @@ impl FileLock {
         let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("history.lock")).ok();
         if let Some(f) = &f {
             use std::os::unix::io::AsRawFd;
-            // Blocks until the other window is done; a failure only means no lock, as before.
-            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+            // Waits for the other window's change, but at most a second: this runs on the UI thread, and a
+            // window stopped while it holds the lock must not freeze every other one. Past that (and if
+            // locking fails) it goes on without the lock, as it always did.
+            for _ in 0..100 {
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         FileLock { _file: f }
     }
@@ -1111,6 +1118,25 @@ mod tests {
         let old = r#"{"id":1,"tabs":[{"layout":{"split":{"side_by_side":true,"ratio":null,"a":{"pane":{}},"b":{"pane":{}}}}}]}"#;
         let back: Entry = serde_json::from_str(old).unwrap();
         assert!(matches!(back.tabs[0].layout, Layout::Split { ratio, .. } if ratio == 0.5));
+    }
+
+    #[test]
+    fn a_window_stuck_holding_the_lock_freezes_no_other() {
+        use std::os::unix::io::AsRawFd;
+        let dir = temp_dir("stuck");
+        std::fs::create_dir_all(&dir).unwrap();
+        let held = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("history.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.clone();
+        std::thread::spawn(move || {
+            History::open(Some(d)).push(entry(Kind::Tab, 200, vec![pane("/srv/web", &[])]));
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "push waited for a lock nobody lets go");
+        assert_eq!(History::open(Some(dir.clone())).entries.len(), 1);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
