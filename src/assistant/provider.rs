@@ -45,7 +45,13 @@ pub struct ToolDef {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout(Duration::from_secs(300)).user_agent(concat!("s-term/", env!("CARGO_PKG_VERSION"))).build()
+    agent_for(Duration::from_secs(300))
+}
+
+/// Waits up to `idle` for each piece of the reply, not for the whole of it: a long answer streams for
+/// as long as it takes.
+fn agent_for(idle: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(idle).timeout_write(idle).user_agent(concat!("s-term/", env!("CARGO_PKG_VERSION"))).build()
 }
 
 /// Turns an HTTP error into a short message, using the API's own error text when there is one.
@@ -93,7 +99,10 @@ fn get(url: &str, headers: &[(&str, &str)], who: &str) -> Result<Value> {
     resp.into_json::<Value>().with_context(|| format!("{who} sent a reply S-term couldn't read"))
 }
 
-/// Iterates SSE `data: ...` payloads from `reader`, stopping early if `stop` is set.
+/// What a reply that ends without the API saying it has finished fails with.
+const CUT_OFF: &str = "The reply was cut off: the connection closed before it finished.";
+
+/// Iterates SSE `data: ...` payloads from `reader` (`[DONE]` included), stopping early if `stop` is set.
 fn read_sse(reader: impl std::io::Read, stop: &AtomicBool, mut on_data: impl FnMut(&str) -> Result<()>) -> Result<()> {
     let mut br = BufReader::new(reader);
     let mut line = String::new();
@@ -108,7 +117,7 @@ fn read_sse(reader: impl std::io::Read, stop: &AtomicBool, mut on_data: impl FnM
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(data) = trimmed.strip_prefix("data:") {
             let data = data.trim();
-            if data.is_empty() || data == "[DONE]" {
+            if data.is_empty() {
                 continue;
             }
             on_data(data)?;
@@ -244,10 +253,12 @@ fn parse_anthropic_sse(reader: impl std::io::Read, stop: &AtomicBool, on_delta: 
     let mut blocks: Vec<Value> = Vec::new();
     let mut tool_json: Vec<String> = Vec::new();
     let mut stop_reason: Option<String> = None;
+    let mut ended = false;
 
     read_sse(reader, stop, |data| {
         let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
         match v["type"].as_str() {
+            Some("message_stop") => ended = true,
             Some("error") => {
                 let msg = v["error"]["message"].as_str().unwrap_or("Stream error");
                 bail!("Anthropic: {msg}");
@@ -336,6 +347,9 @@ fn parse_anthropic_sse(reader: impl std::io::Read, stop: &AtomicBool, on_delta: 
             _ => {}
         }
     }
+    if !ended && !stop.load(Ordering::Relaxed) {
+        bail!(CUT_OFF);
+    }
     match stop_reason.as_deref() {
         Some("refusal") => bail!("The model declined this request."),
         Some("max_tokens") if !calls.is_empty() => bail!("The reply was cut off before the model finished a tool call."),
@@ -387,9 +401,12 @@ fn parse_openai_sse(reader: impl std::io::Read, stop: &AtomicBool, on_delta: &dy
     let mut text = String::new();
     let mut refusal = String::new();
     let mut tc_acc: Vec<(String, String, String)> = Vec::new(); // (id, name, arguments)
+    let mut ended = false;
 
     read_sse(reader, stop, |data| {
+        ended |= data == "[DONE]";
         let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+        ended |= v["choices"][0]["finish_reason"].is_string();
         if let Some(msg) = v["error"]["message"].as_str() {
             bail!("OpenAI: {msg}");
         }
@@ -421,6 +438,9 @@ fn parse_openai_sse(reader: impl std::io::Read, stop: &AtomicBool, on_delta: &dy
 
     if !refusal.is_empty() {
         bail!("The model declined: {refusal}");
+    }
+    if !ended && !stop.load(Ordering::Relaxed) {
+        bail!(CUT_OFF);
     }
     let raw_tcs: Vec<Value> = tc_acc
         .iter()
@@ -538,6 +558,9 @@ fn parse_gemini_sse(reader: impl std::io::Read, stop: &AtomicBool, on_delta: &dy
         Ok(())
     })?;
 
+    if finish_reason.is_none() && block_reason.is_none() && !stop.load(Ordering::Relaxed) {
+        bail!(CUT_OFF);
+    }
     if text.is_empty() && calls.is_empty() && !stop.load(Ordering::Relaxed) {
         let why = block_reason.or(finish_reason).unwrap_or_else(|| "empty reply".into());
         bail!("Gemini returned no answer ({why}).");
@@ -592,6 +615,8 @@ mod tests {
             "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"list_panes\",\"input\":{}}}\n",
             "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n",
             "data: {\"type\":\"content_block_stop\",\"index\":1}\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n",
+            "data: {\"type\":\"message_stop\"}\n",
         );
         let Turn::Assistant { text, calls, .. } = parse_anthropic_sse(a_sse.as_bytes(), &stop, &|s| chunks.borrow_mut().push_str(s)).unwrap() else { panic!() };
         assert_eq!(text, "Hello world");
@@ -604,6 +629,7 @@ mod tests {
         let o_sse = concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"there\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
             "data: [DONE]\n",
         );
         let Turn::Assistant { text, .. } = parse_openai_sse(o_sse.as_bytes(), &stop, &|s| chunks.borrow_mut().push_str(s)).unwrap() else { panic!() };
@@ -613,9 +639,72 @@ mod tests {
         chunks.borrow_mut().clear();
         let g_sse = concat!(
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"One \"}]}}]}\n",
-            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two\"}]}}]}\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two\"}]},\"finishReason\":\"STOP\"}]}\n",
         );
         let Turn::Assistant { text, .. } = parse_gemini_sse(g_sse.as_bytes(), &stop, &|s| chunks.borrow_mut().push_str(s)).unwrap() else { panic!() };
         assert_eq!((text.as_str(), chunks.borrow().as_str()), ("One two", "One two"));
+    }
+
+    /// A connection that closes in the middle of a reply (a proxy, a dropped network, a server
+    /// restart) ends the stream like a finished one. Each API says when it has finished; without
+    /// that the reply is an error, so the message goes back to the input box, not into the
+    /// conversation as if the model had said only that much.
+    #[test]
+    fn a_reply_cut_off_before_its_end_is_an_error_not_an_answer() {
+        let stop = AtomicBool::new(false);
+        let none = |_: &str| {};
+        let a = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"First, delete\"}}\n",
+        );
+        let o = "data: {\"choices\":[{\"delta\":{\"content\":\"First, delete\"}}]}\n";
+        let g = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"First, delete\"}]}}]}\n";
+        let cut = |r: Result<Turn>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(cut(parse_anthropic_sse(a.as_bytes(), &stop, &none)).contains("cut off"), "Anthropic took a cut stream as the answer");
+        assert!(cut(parse_openai_sse(o.as_bytes(), &stop, &none)).contains("cut off"), "OpenAI took a cut stream as the answer");
+        assert!(cut(parse_gemini_sse(g.as_bytes(), &stop, &none)).contains("cut off"), "Gemini took a cut stream as the answer");
+        // Either a finish reason or [DONE] ends an OpenAI stream, and a refused Gemini prompt ends with its reason.
+        assert!(parse_openai_sse(format!("{o}data: [DONE]\n").as_bytes(), &stop, &none).is_ok());
+        let finished = format!("{o}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\n");
+        assert!(parse_openai_sse(finished.as_bytes(), &stop, &none).is_ok());
+        let blocked = parse_gemini_sse("data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n".as_bytes(), &stop, &none);
+        assert!(cut(blocked).contains("SAFETY"));
+        // Stopped by the user: not an error.
+        stop.store(true, Ordering::Relaxed);
+        assert!(parse_anthropic_sse(a.as_bytes(), &stop, &none).is_ok());
+        assert!(parse_openai_sse(o.as_bytes(), &stop, &none).is_ok());
+        assert!(parse_gemini_sse(g.as_bytes(), &stop, &none).is_ok());
+    }
+
+    /// A long reply streams for as long as it takes; only a connection that goes quiet fails.
+    /// (`agent()` gives up after 5 minutes of silence; here the same agent waits 400 ms.)
+    #[test]
+    fn a_long_reply_is_not_cut_at_a_fixed_time_but_a_silent_one_is() {
+        use std::io::{Read, Write};
+        let serve = |pause: u64, chunks: usize| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", l.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+                for i in 0..chunks {
+                    std::thread::sleep(Duration::from_millis(pause));
+                    let _ = s.write_all(format!("data: {i}\n").as_bytes());
+                }
+            });
+            url
+        };
+        let read = |url: String| -> std::io::Result<String> {
+            let mut body = String::new();
+            agent_for(Duration::from_millis(400)).get(&url).call().map_err(std::io::Error::other)?.into_reader().read_to_string(&mut body)?;
+            Ok(body)
+        };
+        // 12 pieces, 150 ms apart: 1.8 s in all, never quiet for 400 ms.
+        let body = read(serve(150, 12)).expect("a reply that kept coming was cut off");
+        assert_eq!(body.lines().count(), 12);
+        // Quiet for 1.2 s after the headers: given up.
+        assert!(read(serve(1200, 1)).is_err(), "a silent connection was waited on");
     }
 }
