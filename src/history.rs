@@ -228,7 +228,7 @@ impl Entry {
         let panes = self.panes();
         match (self.kind, panes.as_slice()) {
             (Kind::Session, _) => (format!("Session · {}", plural(self.tabs.len(), "tab")), list(4, ", ")),
-            (_, [p]) => (folder_name(p.cwd.as_deref()), pane_detail(p)),
+            (_, [p]) => pane_lines(p),
             (_, ps) => {
                 let mut progs: Vec<String> = Vec::new();
                 for p in ps {
@@ -286,15 +286,17 @@ fn program(p: &PaneRec) -> Option<String> {
 }
 
 /// A single pane's second line: the agent and its topic, the command, or the folder.
-fn pane_detail(p: &PaneRec) -> String {
-    let title = clean_title(&p.title);
+/// A pane's two lines in the History: what ran there (an agent's conversation, a command), then where it ran (and
+/// which agent); a pane that ran nothing is its folder, then the folder's path.
+fn pane_lines(p: &PaneRec) -> (String, String) {
+    let folder = folder_name(p.cwd.as_deref());
     match (&p.agent, p.command.is_empty()) {
-        (Some(a), _) => match title {
-            Some(t) => format!("{} · {t}", a.kind.name()),
-            None => format!("{} conversation", a.kind.name()),
+        (Some(a), _) => match clean_title(&p.title) {
+            Some(t) => (t, format!("{} · {folder}", a.kind.name())),
+            None => (format!("{} conversation", a.kind.name()), folder),
         },
-        (None, false) => command_line(&p.command),
-        (None, true) => p.cwd.as_deref().map(crate::launchpad::tilde).unwrap_or_default(),
+        (None, false) => (command_line(&p.command), folder),
+        (None, true) => (folder, p.cwd.as_deref().map(crate::launchpad::tilde).unwrap_or_default()),
     }
 }
 
@@ -949,8 +951,11 @@ fn row(ui: &mut egui::Ui, theme: &Theme, e: &Entry, actions: &mut Vec<UiAction>)
     let (head, detail) = e.describe();
     let x = r.min.x + 44.0;
     let clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.max.x - 36.0, r.max.y)));
-    clip.text(pos2(x, r.min.y + 15.5), Align2::LEFT_CENTER, head, FontId::proportional(13.0), theme.text);
-    clip.text(pos2(x, r.min.y + 31.5), Align2::LEFT_CENTER, detail, FontId::monospace(10.5), theme.muted);
+    // What ran, as the row's name; where, under it.
+    let name = FontId::new(13.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
+    let name = if ui.ctx().fonts(|f| f.families().contains(&name.family)) { name } else { FontId::proportional(13.0) };
+    clip.text(pos2(x, r.min.y + 15.5), Align2::LEFT_CENTER, head, name, theme.text);
+    clip.text(pos2(x, r.min.y + 32.0), Align2::LEFT_CENTER, detail, FontId::proportional(12.0), theme.ink.secondary);
 
     if del.on_hover_text("Delete").clicked() {
         actions.push(UiAction::History(e.id, Op::Delete));
@@ -1301,10 +1306,13 @@ mod tests {
     #[test]
     fn describes_entries() {
         let mut p = pane("/srv/web", &["npm", "run", "dev"]);
-        assert_eq!(entry(Kind::Tab, 0, vec![p.clone()]).describe(), ("web".into(), "npm run dev".into()));
+        // What ran leads, where it ran follows.
+        assert_eq!(entry(Kind::Tab, 0, vec![p.clone()]).describe(), ("npm run dev".into(), "web".into()));
+        assert_eq!(entry(Kind::Tab, 0, vec![pane("/srv/web", &[])]).describe(), ("web".into(), "/srv/web".into()));
         p.agent = Some(Agent { kind: AgentKind::Claude, session: "ab-12".into() });
+        assert_eq!(entry(Kind::Pane, 0, vec![p.clone()]).describe(), ("Claude Code conversation".into(), "web".into()));
         p.title = "⠂ Fix the login bug".into();
-        assert_eq!(entry(Kind::Pane, 0, vec![p.clone()]).describe().1, "Claude Code · Fix the login bug");
+        assert_eq!(entry(Kind::Pane, 0, vec![p.clone()]).describe(), ("Fix the login bug".into(), "Claude Code · web".into()));
         let split = entry(Kind::Tab, 0, vec![p, pane("/srv/api", &["cargo", "run"]), pane("/srv/web", &[])]);
         assert_eq!(split.describe(), ("web + api".into(), "3 panes · claude, cargo".into()));
     }
