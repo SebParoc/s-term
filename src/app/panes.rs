@@ -807,7 +807,7 @@ impl Head<'_> {
                 }
                 _ => {
                     if let Some(place) = w.place.as_ref().or(w.project.as_ref()) {
-                        put(text(place, small(), ink3, right - x), &mut x, 0.0);
+                        put(text(&super::look::path_fit(p, place, &small(), right - x), small(), ink3, right - x), &mut x, 0.0);
                     }
                 }
             }

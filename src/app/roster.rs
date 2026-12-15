@@ -536,7 +536,9 @@ impl STerm {
                 icons::draw(&p, row.icon, icons::center_rect(pos2(r.min.x + 20.0, cy), 16.0), if row.icon == Icon::Broadcast { look.accent } else { ink });
                 let nr = look::text_cut(&p, pos2(r.min.x + 38.0, cy), &row.name, look::ui(13.0, W::Medium), look.ink1, 120.0);
                 if let Some(pl) = &row.place {
-                    look::text_cut(&p, pos2(nr.max.x + 6.0, cy + 0.5), &format!("· {pl}"), look::ui(12.5, W::Regular), look.ink3, right - 12.0 - nr.max.x - 6.0);
+                    let (font, room) = (look::ui(12.5, W::Regular), right - 12.0 - nr.max.x - 6.0);
+                    let dot = look::text(&p, pos2(nr.max.x + 6.0, cy + 0.5), Align2::LEFT_CENTER, "· ", font.clone(), look.ink3, 0.0);
+                    look::place_cut(&p, pos2(dot.max.x, cy + 0.5), pl, font, look.ink3, room - dot.width());
                 }
                 if let Some(c) = row.attention {
                     p.circle_filled(pos2(right, cy), 4.0, c);

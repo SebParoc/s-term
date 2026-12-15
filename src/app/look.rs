@@ -142,7 +142,7 @@ pub(super) fn text_cut(p: &Painter, at: Pos2, s: &str, font: FontId, color: Colo
 /// Where an agent works, "project ⎇ branch", with s-style's branch icon in place of the sign (the fonts draw it
 /// badly), cut with "…" to `max_w`; any other place as text. Returns its rect.
 pub(super) fn place_cut(p: &Painter, at: Pos2, s: &str, font: FontId, color: Color32, max_w: f32) -> Rect {
-    let Some((project, branch)) = s.split_once(" ⎇ ") else { return text_cut(p, at, s, font, color, max_w) };
+    let Some((project, branch)) = s.split_once(" ⎇ ") else { return text_cut(p, at, &path_fit(p, s, &font, max_w), font, color, max_w) };
     let a = text_cut(p, at, project, font.clone(), color, max_w);
     let left = at.x + max_w - a.max.x - 18.0;
     if left < 24.0 {
@@ -150,6 +150,19 @@ pub(super) fn place_cut(p: &Painter, at: Pos2, s: &str, font: FontId, color: Col
     }
     icons::draw(p, Icon::Git, icons::center_rect(pos2(a.max.x + 9.0, at.y), 12.0), color);
     a.union(text_cut(p, pos2(a.max.x + 18.0, at.y), branch, font, color, left))
+}
+
+/// A path that doesn't fit in `max_w` loses its start, at a "/" ("…/s-term/main"), so the folder's own name shows;
+/// any other text is returned whole, for a cut at its end.
+pub(super) fn path_fit(p: &Painter, s: &str, font: &FontId, max_w: f32) -> String {
+    if !(s.starts_with('~') || s.starts_with('/')) {
+        return s.to_string();
+    }
+    let cut = s_style::chrome::elide_title(p, s, font, max_w);
+    match cut.strip_prefix('…').and_then(|rest| rest.find('/').map(|i| &rest[i..])) {
+        Some(tail) if tail.len() > 1 => format!("…{tail}"),
+        _ => cut,
+    }
 }
 
 /// A section's overline: 11 SemiBold capitals, tracked, in the quiet ink. Returns its rect.
