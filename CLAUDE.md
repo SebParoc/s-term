@@ -48,7 +48,8 @@ conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split`
 `agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries) `restoreoffer` (the startup
 "reopen your last session?" popup) `search=<text>` (open scrollback search bar with query) `attention` (mark an
-inactive tab/pane with an attention dot). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
+inactive tab/pane with an attention dot) `key=<name>` (a real key press and release, as egui-winit sends them, one
+every 10 frames from frame 10, through `raw_input_hook`: `key=Tab`, `key=ctrl+shift+C`; egui's key names). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
 forces a font. `S_TERM_RUN` holds command lines, one per line, typed into the focused pane one at a time (each once the
 shell is back at a prompt); the shot waits until they have run, so `S_TERM_RUN=$'printf "\\e[1mbold\\n"\nls'` shows
 real program output. A line starting with `@N ` goes to the window's Nth pane instead (from 0, tab by tab, in layout
@@ -98,7 +99,9 @@ shell.
   the palette's command list (`app/palette.rs`), and a row in the README shortcut table.
 - Clickable widgets use `app::CLICK`, `CLICK_DRAG` and `DRAG` (and an equivalent `CLICK` in sidebar/usage_ui).
   These `Sense`s are never keyboard-focusable, so Tab, Space and Enter always go to the shell. Don't use the default
-  `Sense::click()` for anything that sits in the main window.
+  `Sense::click()` for anything that sits in the main window. A `context_menu` adds it anyway (egui 0.29), so at the
+  end of each frame outside dialogs `drop_stray_focus` takes egui's focus from anything but a text field; otherwise
+  Tab in the shell focused the tab chip and s-style drew its focus ring there.
 
 ### Settings
 

@@ -1264,7 +1264,25 @@ impl STerm {
     }
 }
 
+/// Tab, Space and Enter belong to the shell, so outside a dialog only a text field may hold egui's focus.
+/// egui gives it to the first focusable widget on Tab, and a widget with a context menu is one even with
+/// `CLICK`'s senses (`context_menu` adds egui's focusable click): s-style would ring it and scroll to it.
+/// Called after every widget, before s-style's ring. A text field is told by its saved state, which it has
+/// from the frame it is first drawn (so focus asked for after drawing it counts too).
+fn drop_stray_focus(ctx: &egui::Context) {
+    let Some(id) = ctx.memory(|m| m.focused()) else { return };
+    if egui::TextEdit::load_state(ctx, id).is_none() {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
 impl eframe::App for STerm {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(d) = &mut self.devshot {
+            d.feed(raw);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.font_fallbacks(ctx);
         self.follow_config_file();
@@ -1346,6 +1364,9 @@ impl eframe::App for STerm {
         self.update_title(ctx);
         self.primary_tick();
         self.report_focus(ctx);
+        if !self.modal_open() {
+            drop_stray_focus(ctx);
+        }
         self.devshot(ctx);
     }
 
@@ -1416,5 +1437,41 @@ mod tests {
         assert_eq!(resolve_self_exe(Some(gone), Some(OsString::from("./s-term"))), PathBuf::from("/proc/self/exe"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tab in the shell must not move egui's focus: `context_menu` gives its widget egui's focusable
+    /// click sense, so Tab focused the tab chip (s-style then ringed it); a text field keeps its focus,
+    /// also one asked for after it was drawn.
+    #[test]
+    fn tab_in_the_shell_leaves_widgets_alone_and_text_fields_keep_focus() {
+        use egui::{Event, Id, Key, RawInput};
+        let ctx = egui::Context::default();
+        let (chip, field) = (Id::new("chip"), Id::new("field"));
+        let mut text = String::new();
+        let mut frame = |keys: &[Key], focus_field_after: bool| {
+            let events = keys.iter().map(|&key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }).collect();
+            let _ = ctx.run(RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.interact(egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 30.0)), chip, super::CLICK_DRAG);
+                    r.context_menu(|ui| {
+                        ui.label("Close");
+                    });
+                    let f = ui.add(egui::TextEdit::singleline(&mut text).id(field));
+                    if focus_field_after {
+                        f.request_focus();
+                    }
+                });
+                super::drop_stray_focus(ctx);
+            });
+            ctx.memory(|m| m.focused())
+        };
+        frame(&[], false);
+        assert_eq!(frame(&[Key::Tab], false), None, "Tab gave a widget egui's focus");
+        assert_eq!(frame(&[], false), None);
+        assert_eq!(frame(&[], true), Some(field), "a text field asked for focus after it was drawn lost it");
+        assert_eq!(frame(&[], false), Some(field));
+        // Tab from the field moves focus on; it doesn't stay on a widget.
+        assert_eq!(frame(&[Key::Tab], false), None);
+        assert_eq!(frame(&[], false), None);
     }
 }

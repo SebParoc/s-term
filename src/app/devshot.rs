@@ -21,6 +21,12 @@ pub struct DevShot {
     run: std::collections::VecDeque<String>,
     /// The frame the last line was typed at, so the next waits for its output.
     typed_at: u32,
+    /// Keys from `key=<name>` steps (`key=Tab`, `key=ctrl+shift+C`), pressed one at a time as real key
+    /// events (`feed`, before egui sees the frame's input), the frame the last went in, and the key to
+    /// let go of on the next frame.
+    keys: std::collections::VecDeque<(egui::Key, egui::Modifiers)>,
+    key_at: u32,
+    held: Option<(egui::Key, egui::Modifiers)>,
 }
 
 impl DevShot {
@@ -30,7 +36,24 @@ impl DevShot {
         let demo: Vec<String> = demo;
         let shot_at = demo.iter().find_map(|s| s.strip_prefix("wait=")?.parse::<u32>().ok()).map_or(90, |s| 90 + s * 60);
         let run = std::env::var("S_TERM_RUN").unwrap_or_default().lines().map(str::to_string).filter(|l| !l.trim().is_empty()).collect();
-        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0 })
+        let keys = demo.iter().filter_map(|s| s.strip_prefix("key=")).filter_map(parse_key).collect();
+        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0, keys, key_at: 0, held: None })
+    }
+
+    /// Puts the next `key=` press, or the release of the last, into this frame's input, as egui-winit
+    /// would: one key every 10 frames, from frame 10 (after the steps have shown).
+    pub fn feed(&mut self, raw: &mut egui::RawInput) {
+        let (key, modifiers, pressed) = if let Some((key, modifiers)) = self.held.take() {
+            (key, modifiers, false)
+        } else if self.frame >= 10 && self.frame >= self.key_at + 10 && !self.keys.is_empty() {
+            let Some((key, modifiers)) = self.keys.pop_front() else { return };
+            (self.held, self.key_at) = (Some((key, modifiers)), self.frame);
+            (key, modifiers, true)
+        } else {
+            return;
+        };
+        raw.modifiers = modifiers;
+        raw.events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
     }
 
     /// How many sample agents the demo asks for: `agents` (six, one in each state and two waiting) or
@@ -38,6 +61,22 @@ impl DevShot {
     pub fn agents(&self) -> Option<usize> {
         self.demo.iter().find_map(|s| if s == "agents" { Some(6) } else { s.strip_prefix("agents=")?.parse().ok() })
     }
+}
+
+/// `Tab`, `ctrl+shift+C`, `alt+Enter`: egui's key name after any modifiers.
+fn parse_key(s: &str) -> Option<(egui::Key, egui::Modifiers)> {
+    let mut m = egui::Modifiers::NONE;
+    let mut parts: Vec<&str> = s.split('+').collect();
+    let key = egui::Key::from_name(parts.pop()?)?;
+    for p in parts {
+        match p.to_ascii_lowercase().as_str() {
+            "ctrl" => (m.ctrl, m.command) = (true, true),
+            "shift" => m.shift = true,
+            "alt" => m.alt = true,
+            _ => return None,
+        }
+    }
+    Some((key, m))
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -269,7 +308,7 @@ impl STerm {
                 }
             }
         }
-        if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60) && d.frame < 1800 {
+        if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60 || !d.keys.is_empty() || d.frame < d.key_at + 30) && d.frame < 1800 {
             d.shot_at += 1;
         }
         if d.frame == d.shot_at && !d.requested {
