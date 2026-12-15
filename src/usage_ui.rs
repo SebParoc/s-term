@@ -695,10 +695,10 @@ fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a Agen
     fold.show_body_unindented(ui, |ui| {
         for (a, st) in rows {
             if agent_row(ui, theme, a, *st, entry(data, a), now, a.window.is_none() && focused == Some(a.pane), animate).clicked() {
-                go = Some(Pick::Go(*a));
+                go = Some(Pick::Go(a));
             }
             if let Some(k) = a.menu.as_ref().filter(|_| *st == State::Blocked).and_then(|m| answers(ui, theme, a.pane, m)) {
-                go = Some(Pick::Answer(*a, k));
+                go = Some(Pick::Answer(a, k));
             }
         }
     });

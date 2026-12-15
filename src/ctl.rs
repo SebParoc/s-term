@@ -149,7 +149,9 @@ pub fn menu(rows: &[String]) -> Option<Menu> {
         let n = n.parse::<usize>().ok().filter(|_| n.bytes().all(|b| b.is_ascii_digit()))?;
         Some((n, mark, label.trim().to_string()))
     };
-    let (mut last, mut run): (Vec<(bool, String)>, Vec<(bool, String)>) = (Vec::new(), Vec::new());
+    // Each row of a run: whether the prompt character is on it, and its words.
+    type Run = Vec<(bool, String)>;
+    let (mut last, mut run): (Run, Run) = (Vec::new(), Vec::new());
     for r in rows {
         match item(r) {
             Some((n, mark, label)) if n == run.len() + 1 => run.push((mark, label)),
