@@ -435,7 +435,7 @@ and middle-click a tab to close it.
 
 | Path | What's in it |
 |---|---|
-| `~/.config/s-term/config.json` | Settings and launchers (`config.lock` beside it lets one window at a time save) |
+| `~/.config/s-term/config.json` | Settings and launchers (`config.lock` beside it lets one window at a time save). It can be a link into your dotfiles: saves go to the file it points to |
 | `~/.config/s-term/keys.json` | API keys, readable only by you |
 | `~/.config/s-term/prompt-dir`, `prompt-user` | Flags the [prompt script](#shell-prompt) checks |
 | `~/.local/share/s-term/history.json` | [History](#history), readable only by you |

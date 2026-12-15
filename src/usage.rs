@@ -459,7 +459,8 @@ impl Ledger {
         }
         let Ok(json) = serde_json::to_vec(&out) else { return };
         let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &self.path).is_err() {
+        // A write cut short (a full disk) leaves no half file behind either.
+        if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -1910,6 +1911,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(v["20002"]["opus"]["total"], 70);
         assert_eq!(v["20000"]["opus"]["cache_read"], 900, "this window dropped what a newer one wrote: {v}");
+    }
+
+    #[test]
+    fn a_ledger_write_that_fails_half_way_leaves_nothing_behind() {
+        let dir = ledger_dir("full");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50}}}"#).unwrap();
+        // A full disk: the temp file's writes fail with "no space" (as /dev/full's do).
+        let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        let left = std::fs::symlink_metadata(&tmp).is_ok();
+        let file = std::fs::read_to_string(&p).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!left, "the half-written temp file was left");
+        assert_eq!(file, r#"{"20000":{"opus":{"output":5,"total":50}}}"#);
     }
 
     #[test]

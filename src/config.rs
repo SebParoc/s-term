@@ -332,6 +332,12 @@ impl Config {
                     obj.insert(k.clone(), Value::Array(kept));
                 }
             }
+            if let (true, Value::Object(entries)) = (Self::MAPS.contains(&k.as_str()), val) {
+                let kept: Map<String, Value> = entries.iter().filter(|(ek, ev)| fits(&obj, k, &serde_json::json!({ *ek: ev }))).map(|(ek, ev)| (ek.clone(), ev.clone())).collect();
+                if fits(&obj, k, &Value::Object(kept.clone())) {
+                    obj.insert(k.clone(), Value::Object(kept));
+                }
+            }
         }
         let mut c: Config = serde_json::from_value(Value::Object(obj)).unwrap_or_default();
         if v.get("prompt").is_none() && (v.get("prompt_dir").is_some() || v.get("prompt_user").is_some()) {
@@ -349,6 +355,26 @@ impl Config {
     /// size of the Ask popup. They are saved, for the next window, but another window's change doesn't
     /// zoom this one.
     const PER_WINDOW: [&'static str; 3] = ["font_size", "ui_scale", "ask_size"];
+
+    /// Settings that are tables: an entry this version can't read (a newer S-term's) costs only itself, as an
+    /// item of a list does, and is kept in the file.
+    const MAPS: [&'static str; 1] = ["keybindings"];
+
+    /// Whether `k`'s value in the file is a list or table this version reads in part (see `from_json_parts`).
+    fn in_part(k: &str, file: &Value) -> bool {
+        match file.get(k) {
+            Some(Value::Array(_)) => true,
+            Some(Value::Object(_)) => Self::MAPS.contains(&k),
+            _ => false,
+        }
+    }
+
+    /// The entries of the table `k` in the file that this version can't read.
+    fn unreadable_entries(k: &str, theirs: Option<&Value>) -> Map<String, Value> {
+        let Some(Value::Object(theirs)) = theirs.filter(|_| Self::MAPS.contains(&k)) else { return Map::new() };
+        let readable = |ek: &String, ev: &Value| Config::from_json(serde_json::json!({ k: { ek.clone(): ev.clone() } })) != Config::default();
+        theirs.iter().filter(|(ek, ev)| !readable(ek, ev)).map(|(ek, ev)| (ek.clone(), ev.clone())).collect()
+    }
 
     /// Older configs had two switches, `prompt_dir` and `prompt_user`.
     fn legacy_prompt(v: &serde_json::Value) -> PromptPrefix {
@@ -387,16 +413,34 @@ pub struct ConfigFile {
     /// couldn't read (a newer S-term's).
     disk: Config,
     odd: BTreeSet<String>,
-    /// The file's time then.
-    seen: Option<SystemTime>,
+    /// The file then (`stamp`).
+    seen: Stamp,
     /// This window's settings as last saved (or taken from the file): a save writes what changed since,
     /// so a setting whose save failed goes out with the next one.
     saved: Config,
     failed: bool,
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// A settings file as last seen: its time and inode. Every save puts a new file (a new inode) in place,
+/// so a save is seen even when the clock gives it the time of the one before (file systems with 1-2 s
+/// times, or two saves in one tick).
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.ino()))
+}
+
+/// Where `path` really is: a settings file kept elsewhere (a dotfiles repo) and linked here is written and
+/// set aside there, so the link stays.
+fn resolve(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(to) = std::fs::read_link(&p) else { break };
+        p = p.parent().map_or_else(|| to.clone(), |d| d.join(&to));
+    }
+    p
 }
 
 fn to_map(c: &Config) -> Map<String, Value> {
@@ -410,7 +454,7 @@ impl ConfigFile {
     /// The settings at start, and the link that follows them. The file's time is taken before it is read,
     /// so a save by another window in between is read again at the first `follow`.
     pub fn open(path: PathBuf) -> (Config, Self) {
-        let seen = modified(&path);
+        let seen = stamp(&path);
         let (config, odd) = match read_settings(&path) {
             Ok(Some(v)) => Config::from_json_parts(v),
             Ok(None) | Err(()) => (Config::default(), BTreeSet::new()),
@@ -423,7 +467,7 @@ impl ConfigFile {
     /// changed and hasn't saved yet, not the per-window ones, and not values it can't read. A file that is
     /// damaged or isn't settings gets this window's settings back. Retries a save that failed.
     pub fn follow(&mut self, config: &mut Config) {
-        let seen = modified(&self.path);
+        let seen = stamp(&self.path);
         if seen.is_some() && seen == self.seen {
             if self.failed {
                 self.save(config);
@@ -469,7 +513,8 @@ impl ConfigFile {
         let mut changed = false;
         // A setting this window took out (the last custom shortcut reset: an empty table isn't written at all).
         for k in saved.keys().filter(|k| !mine.contains_key(*k)) {
-            changed |= file.remove(k).is_some();
+            let keep = if self.odd.contains(k) { Config::unreadable_entries(k, file.get(k)) } else { Map::new() };
+            changed |= if keep.is_empty() { file.remove(k).is_some() } else { file.insert(k.clone(), Value::Object(keep.clone())) != Some(Value::Object(keep)) };
         }
         for (k, v) in &mine {
             if saved.get(k) == Some(v) || file.get(k) == Some(v) {
@@ -480,6 +525,12 @@ impl ConfigFile {
             if let (true, Some(Value::Array(theirs)), Value::Array(ours)) = (self.odd.contains(k), file.get(k), &mut v) {
                 let readable = |i: &Value| Config::from_json(serde_json::json!({ k.clone(): [i.clone()] })) != Config::default();
                 ours.extend(theirs.iter().filter(|i| !readable(i)).cloned());
+            }
+            // So does a table, where this window hasn't set the same entry.
+            if let (true, Value::Object(ours)) = (self.odd.contains(k), &mut v) {
+                for (ek, ev) in Config::unreadable_entries(k, file.get(k)) {
+                    ours.entry(ek).or_insert(ev);
+                }
             }
             file.insert(k.clone(), v);
             changed = true;
@@ -519,13 +570,15 @@ impl ConfigFile {
 
     /// The settings that changed in the file `v` since `self.disk`, into `config` (see `follow`).
     fn take(&mut self, config: &mut Config, v: Value) {
+        let in_part: BTreeSet<String> = v.as_object().map(|m| m.keys().filter(|k| Config::in_part(k, &v)).cloned().collect()).unwrap_or_default();
         let (now, odd) = Config::from_json_parts(v);
         let (was, now_map, mut mine, mut saved) = (to_map(&self.disk), to_map(&now), to_map(config), to_map(&self.saved));
         let mut any = false;
         for k in was.keys().chain(now_map.keys()) {
             let unsaved = mine.get(k) != saved.get(k);
-            // A value this version can't read is left alone; a list with items it can't read follows the others.
-            let unreadable = odd.contains(k) && !now_map.get(k).is_some_and(Value::is_array);
+            // A value this version can't read is left alone; a list or table with items it can't read follows
+            // the others.
+            let unreadable = odd.contains(k) && !in_part.contains(k);
             if was.get(k) == now_map.get(k) || Config::PER_WINDOW.contains(&k.as_str()) || unreadable || unsaved {
                 continue;
             }
@@ -569,8 +622,9 @@ fn read_settings(path: &Path) -> Result<Option<Value>, ()> {
 
 /// Writes `file` in place of `path` through a temp file of this process; the file's time, or None if it
 /// couldn't be written.
-fn write_atomic(path: &Path, file: &Map<String, Value>) -> Option<Option<SystemTime>> {
+fn write_atomic(path: &Path, file: &Map<String, Value>) -> Option<Stamp> {
     let json = serde_json::to_vec_pretty(file).ok()?;
+    let path = &resolve(path);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -580,7 +634,7 @@ fn write_atomic(path: &Path, file: &Map<String, Value>) -> Option<Option<SystemT
     // save could already be in its place.
     let mut written = None;
     if let Err(e) = std::fs::write(&tmp, json).and_then(|_| {
-        written = modified(&tmp);
+        written = stamp(&tmp);
         std::fs::rename(&tmp, path)
     }) {
         eprintln!("s-term: settings: {}: {e}", path.display());
@@ -591,6 +645,7 @@ fn write_atomic(path: &Path, file: &Map<String, Value>) -> Option<Option<SystemT
 }
 
 fn set_aside(path: &Path, why: &str) {
+    let path = &resolve(path);
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // The pid too: two windows setting the same damaged file aside in one second mustn't put the second
@@ -684,7 +739,7 @@ mod tests {
         // A changes its font size: only that is written.
         a.config.font_size = 17.0;
         a.apply(&p);
-        assert_eq!(a.file.seen, std::fs::metadata(&p).and_then(|m| m.modified()).ok());
+        assert_eq!(a.file.seen, stamp(&p));
         let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(file["font_size"], 17.0);
         assert_eq!(file["launchers"][0]["name"], "web");
@@ -1003,5 +1058,77 @@ mod tests {
         let c = Config::load_from(&p);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
         assert_eq!((c.theme.as_str(), c.scrollback), ("t300", 300));
+    }
+
+    #[test]
+    fn a_settings_file_kept_elsewhere_through_a_link_stays_there() {
+        // A dotfiles repo: config.json is a link into it, which a save must not replace with a copy.
+        let p = temp("link");
+        let dots = p.parent().unwrap().join("dots");
+        std::fs::create_dir_all(&dots).unwrap();
+        std::fs::write(dots.join("config.json"), r#"{"theme": "ember"}"#).unwrap();
+        std::os::unix::fs::symlink("dots/config.json", &p).unwrap();
+        let mut a = Window::open(&p);
+        a.config.font_size = 17.0;
+        a.apply(&p);
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink(), "the link became a file");
+        let kept: Value = serde_json::from_slice(&std::fs::read(dots.join("config.json")).unwrap()).unwrap();
+        assert_eq!((kept["theme"].as_str(), kept["font_size"].as_f64()), (Some("ember"), Some(17.0)));
+        // A damaged file behind the link is set aside where it is, and the link kept for the next save.
+        std::fs::write(dots.join("config.json"), b"{\"theme\": \"emb").unwrap();
+        let mut b = Window::open(&p);
+        b.config.font_size = 18.0;
+        b.apply(&p);
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink(), "the link was set aside");
+        let names: Vec<String> = std::fs::read_dir(&dots).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().any(|n| n.starts_with("config.json.bad-")), "{names:?}");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn one_shortcut_this_version_cant_read_costs_only_itself() {
+        let p = temp("shortcuts");
+        // A newer S-term wrote one shortcut in a form this one doesn't know.
+        std::fs::write(&p, r#"{"keybindings": {"find": "Ctrl+Shift+K", "split": {"keys": ["Ctrl+D"], "when": "pane"}}}"#).unwrap();
+        let mut a = Window::open(&p);
+        assert_eq!(a.config.keybindings.get("find").map(String::as_str), Some("Ctrl+Shift+K"));
+        // Changing another shortcut here keeps the one this version couldn't read.
+        a.config.keybindings.insert("palette".into(), "Ctrl+P".into());
+        a.apply(&p);
+        let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(file["keybindings"]["palette"], "Ctrl+P");
+        assert_eq!(file["keybindings"]["find"], "Ctrl+Shift+K");
+        assert_eq!(file["keybindings"]["split"]["when"], "pane", "{file}");
+        // Another window's change to a readable shortcut still arrives.
+        let mut b = Window::open(&p);
+        b.config.keybindings.insert("find".into(), "Ctrl+F".into());
+        b.apply(&p);
+        a.follow(&p);
+        assert_eq!(a.config.keybindings.get("find").map(String::as_str), Some("Ctrl+F"));
+        // Resetting every shortcut this version knows leaves the other one.
+        a.config.keybindings.clear();
+        a.apply(&p);
+        let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(file["keybindings"]["split"]["when"], "pane", "{file}");
+        assert!(file["keybindings"].get("find").is_none(), "{file}");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_save_in_the_same_tick_of_a_coarse_clock_is_still_seen() {
+        let p = temp("coarse");
+        let (mut a, mut b) = (Window::open(&p), Window::open(&p));
+        b.config.theme = "ember".into();
+        b.apply(&p);
+        a.follow(&p);
+        assert_eq!(a.config.theme, "ember");
+        // B saves again, and the file system gives it the same time (1-2 s clocks, or the same tick).
+        let t = std::fs::metadata(&p).unwrap().modified().unwrap();
+        b.config.theme = "atelier".into();
+        b.apply(&p);
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        a.follow(&p);
+        assert_eq!(a.config.theme, "atelier");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }
