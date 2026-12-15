@@ -601,6 +601,30 @@ struct IndexEntry {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct IndexRec(i64, String, u64, u64, u64, u64, Option<[f64; 4]>, u32);
 
+impl IndexRec {
+    fn of(r: &Rec) -> Self {
+        IndexRec(r.ts, r.model.to_string(), r.input, r.output, r.cache_read, r.cache_write, r.cost.map(|c| [c.input, c.cache_write, c.cache_read, c.output]), r.n)
+    }
+
+    fn rec(self, models: &mut HashMap<String, Arc<str>>) -> Rec {
+        let IndexRec(ts, model, input, output, cache_read, cache_write, cost, n) = self;
+        let model = models.entry(model.clone()).or_insert_with(|| Arc::from(model.as_str())).clone();
+        let cost = cost.map(|[input, cache_write, cache_read, output]| Cost { input, cache_write, cache_read, output });
+        Rec { ts, model, input, output, cache_read, cache_write, cost, n }
+    }
+}
+
+/// Writes a cache file whole or not at all (a temp file per process, then rename).
+fn write_cache(path: &Path, json: &[u8]) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// FNV-1a of the (up to) 64 bytes before `offset`.
 fn tail_hash(path: &Path, offset: u64) -> Option<u64> {
     let start = offset.saturating_sub(64);
@@ -615,7 +639,7 @@ impl IndexEntry {
     fn of(path: &Path, f: &ClaudeFile) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::metadata(path).ok()?;
-        let recs = f.recs.iter().map(|r| IndexRec(r.ts, r.model.to_string(), r.input, r.output, r.cache_read, r.cache_write, r.cost.map(|c| [c.input, c.cache_write, c.cache_read, c.output]), r.n)).collect();
+        let recs = f.recs.iter().map(IndexRec::of).collect();
         let from = f.recs.len().saturating_sub(64);
         let keys = f.ids.iter().filter(|(_, &i)| i >= from).map(|(k, &i)| (k.clone(), i)).collect();
         Some(IndexEntry { dev: m.dev(), ino: m.ino(), offset: f.offset, tail: tail_hash(path, f.offset)?, recs, keys, changed: f.changed.clone() })
@@ -628,15 +652,7 @@ impl IndexEntry {
         if (m.dev(), m.ino()) != (self.dev, self.ino) || m.len() < self.offset || tail_hash(path, self.offset)? != self.tail {
             return None;
         }
-        let recs: Vec<Rec> = self
-            .recs
-            .into_iter()
-            .map(|IndexRec(ts, model, input, output, cache_read, cache_write, cost, n)| {
-                let model = models.entry(model.clone()).or_insert_with(|| Arc::from(model.as_str())).clone();
-                let cost = cost.map(|[input, cache_write, cache_read, output]| Cost { input, cache_write, cache_read, output });
-                Rec { ts, model, input, output, cache_read, cache_write, cost, n }
-            })
-            .collect();
+        let recs: Vec<Rec> = self.recs.into_iter().map(|r| r.rec(models)).collect();
         let ids = self.keys.into_iter().filter(|(_, i)| *i < recs.len()).collect();
         Some(ClaudeFile { offset: self.offset, ids, recs, changed: self.changed })
     }
@@ -703,13 +719,7 @@ impl ClaudeScanner {
         }
         (self.saved, self.dirty) = (Some(Instant::now()), false);
         let Ok(json) = serde_json::to_vec(&IndexFile { v: INDEX_VERSION, files }) else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        write_cache(&path, &json);
     }
 
     fn scan(&mut self, now: i64) -> bool {
@@ -1041,7 +1051,8 @@ mod pb {
 }
 
 struct AgyConv {
-    stamp: (Option<i64>, Option<i64>),
+    /// `db_stamp` when it was read.
+    stamp: [u64; 6],
     recs: Vec<Rec>,
     /// Antigravity's own view of the context at the last generation: (tokens used, window size).
     context: Option<(u64, u64)>,
@@ -1054,6 +1065,47 @@ struct AgyScanner {
     /// conversation id -> (title, workspace uris)
     meta: HashMap<String, (String, String)>,
     meta_stamp: Option<i64>,
+    /// Where the conversations' records are kept between runs (`usage-agy.json`; none: nowhere), the ones it had
+    /// that this run hasn't looked at yet, whether `convs` changed since the last save, and when that was.
+    cache: Option<PathBuf>,
+    cached: HashMap<PathBuf, AgyConv>,
+    dirty: bool,
+    saved: Option<Instant>,
+}
+
+/// The Antigravity cache: each conversation database's stamp, records and context, by path.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AgyCacheFile {
+    v: u32,
+    files: HashMap<String, AgyCacheEntry>,
+}
+
+/// One database in the cache: its stamp, its records and Antigravity's context (used, window).
+type AgyCacheEntry = ([u64; 6], Vec<IndexRec>, Option<(u64, u64)>);
+
+const AGY_CACHE_VERSION: u32 = 1;
+
+fn agy_cache_path() -> PathBuf {
+    index_path().with_file_name("usage-agy.json")
+}
+
+/// A database's stamp: its and its write-ahead log's modification time (ns) and size, SQLite's change counter
+/// (header bytes 24..28, which each commit outside WAL mode bumps) and the log's salt (bytes 16..20, new each
+/// time the log starts over), so a change shows even when a coarse clock keeps the time and pages the size.
+/// 0 for a file that isn't there.
+fn db_stamp(p: &Path) -> [u64; 6] {
+    use std::io::Read;
+    let m = |p: &Path, at: usize| -> [u64; 3] {
+        let Ok(f) = std::fs::File::open(p) else { return [0; 3] };
+        let meta = f.metadata().ok();
+        let time = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+        let mut head = Vec::new();
+        let _ = f.take(32).read_to_end(&mut head);
+        let word = head.get(at..at + 4).map_or(0, |w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]) as u64);
+        [time, meta.map_or(0, |m| m.len()), word]
+    };
+    let ([a, b, c], [d, e, f]) = (m(p, 24), m(&p.with_extension("db-wal"), 16));
+    [a, b, c, d, e, f]
 }
 
 impl AgyScanner {
@@ -1109,11 +1161,38 @@ impl AgyScanner {
             raw.push((ts, name, g(2), g(3), g(5), g(4)));
         }
         let recs = raw.into_iter().map(|(ts, name, input, output, cache_read, cache_write)| Rec { ts, model: self.intern(&name), input, output, cache_read, cache_write, cost: None, n: 1 }.priced(0, 1.0)).collect();
-        Some(AgyConv { stamp: (None, None), recs, context })
+        Some(AgyConv { stamp: [0; 6], recs, context })
+    }
+
+    /// A scanner that starts from what `cache` holds: a database whose stamp is the one there isn't read again.
+    fn with_cache(cache: PathBuf) -> Self {
+        let mut s = Self::default();
+        let file = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<AgyCacheFile>(&b).ok()).filter(|f| f.v == AGY_CACHE_VERSION);
+        for (p, (stamp, recs, context)) in file.map(|f| f.files).unwrap_or_default() {
+            let recs = recs.into_iter().map(|r| r.rec(&mut s.models)).collect();
+            s.cached.insert(PathBuf::from(p), AgyConv { stamp, recs, context });
+        }
+        s.cache = Some(cache);
+        s
+    }
+
+    /// Writes the cache if the conversations changed, at most once a minute unless `now_or_never`.
+    fn save_cache(&mut self, now_or_never: bool) {
+        let Some(path) = self.cache.clone() else { return };
+        if !self.dirty || (!now_or_never && self.saved.is_some_and(|t| t.elapsed() < Duration::from_secs(60))) {
+            return;
+        }
+        (self.saved, self.dirty) = (Some(Instant::now()), false);
+        let files = self.convs.iter().filter_map(|(p, c)| Some((p.to_str()?.to_string(), (c.stamp, c.recs.iter().map(IndexRec::of).collect(), c.context)))).collect();
+        let Ok(json) = serde_json::to_vec(&AgyCacheFile { v: AGY_CACHE_VERSION, files }) else { return };
+        write_cache(&path, &json);
     }
 
     fn scan(&mut self, now: i64) -> bool {
-        let root = Self::root();
+        self.scan_in(&Self::root(), now)
+    }
+
+    fn scan_in(&mut self, root: &Path, now: i64) -> bool {
         if !root.is_dir() {
             return false;
         }
@@ -1126,20 +1205,31 @@ impl AgyScanner {
                     continue;
                 }
                 let wal = p.with_extension("db-wal");
-                let stamp = (mtime_secs(&p), mtime_secs(&wal));
-                if stamp.0.max(stamp.1).is_none_or(|t| t < now - KEEP_SECS) {
+                if mtime_secs(&p).max(mtime_secs(&wal)).is_none_or(|t| t < now - KEEP_SECS) {
                     continue;
                 }
                 seen.insert(p.clone());
+                let stamp = db_stamp(&p);
                 if self.convs.get(&p).is_some_and(|c| c.stamp == stamp) {
                     continue;
                 }
+                if let Some(c) = self.cached.remove(&p).filter(|c| c.stamp == stamp) {
+                    self.convs.insert(p, c);
+                    continue;
+                }
+                self.dirty = true;
                 if let Some(conv) = self.load(&p) {
                     self.convs.insert(p, AgyConv { stamp, ..conv });
+                } else {
+                    self.convs.remove(&p);
                 }
             }
         }
+        let before = self.convs.len();
         self.convs.retain(|p, _| seen.contains(p));
+        // Entries the cache had for databases that are gone go at the next save.
+        self.dirty |= self.convs.len() != before || !self.cached.is_empty();
+        self.cached.clear();
 
         let sdb = root.join("conversation_summaries.db");
         let stamp = mtime_secs(&sdb).max(mtime_secs(&sdb.with_extension("db-wal")));
@@ -1511,7 +1601,7 @@ impl Usage {
             .spawn(move || {
                 let mut ledger = Ledger::load();
                 let mut claude = ClaudeScanner::with_index(index_path(), !ledger.days.is_empty());
-                let mut agy = AgyScanner::default();
+                let mut agy = AgyScanner::with_cache(agy_cache_path());
                 let mut codex = CodexScanner::default();
                 let mut quota = AgyQuotaPoll::default();
                 loop {
@@ -1541,6 +1631,7 @@ impl Usage {
                     );
                     ledger.merge(&fresh);
                     claude.save_index(now, false);
+                    agy.save_cache(false);
                     let agents = pane_agents(&in_panes, &claude, &codex, &agy, &status);
                     let snap = Snapshot {
                         now,
@@ -1632,7 +1723,7 @@ pub fn report_main() {
     let (status, limits, _) = read_status_files(now);
     let mut ledger = Ledger::load();
     let mut claude = ClaudeScanner::with_index(index_path(), !ledger.days.is_empty());
-    let mut agy = AgyScanner::default();
+    let mut agy = AgyScanner::with_cache(agy_cache_path());
     let mut codex = CodexScanner::default();
     let tools = [
         ("Claude Code", claude.scan(now).then(|| claude.stats(now, focus.as_deref(), &status))),
@@ -1642,6 +1733,7 @@ pub fn report_main() {
     // As a window does: the ledger takes the days before the cache adds old records up.
     ledger.merge(&daily_from(claude.files.values().flat_map(|f| f.recs.iter())));
     claude.save_index(now, true);
+    agy.save_cache(true);
     for (name, st) in tools {
         let Some(st) = st else {
             println!("{name}: not found\n");
@@ -2105,6 +2197,96 @@ mod tests {
         let mut warm = ClaudeScanner::with_index(index, true);
         warm.scan_in(&root, now);
         assert_eq!(changed(&warm, "s1"), s1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Antigravity's conversations are SQLite databases (about 670 on this PC, 885 MB) that every window read
+    /// in full at start. Started from the cache, a window counts what a full read counts without opening a
+    /// database it already knows, reads one that changed, and drops one that is gone.
+    #[test]
+    fn a_window_started_from_the_antigravity_cache_counts_the_same_without_reading_a_known_database() {
+        fn varint(mut v: u64, o: &mut Vec<u8>) {
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    o.push(b);
+                    break;
+                }
+                o.push(b | 0x80);
+            }
+        }
+        fn int(f: u64, v: u64) -> Vec<u8> {
+            let mut o = Vec::new();
+            varint(f << 3, &mut o);
+            varint(v, &mut o);
+            o
+        }
+        fn msg(f: u64, body: &[u8]) -> Vec<u8> {
+            let mut o = Vec::new();
+            varint(f << 3 | 2, &mut o);
+            varint(body.len() as u64, &mut o);
+            o.extend_from_slice(body);
+            o
+        }
+        let dir = std::env::temp_dir().join(format!("s-term-agycache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, cache) = (dir.join("agy"), dir.join("cache/usage-agy.json"));
+        std::fs::create_dir_all(root.join("conversations")).unwrap();
+        let now = now_secs();
+        let db = |name: &str, steps: &[(i64, u64, u64)]| {
+            let p = root.join(format!("conversations/{name}.db"));
+            let _ = std::fs::remove_file(&p);
+            let c = rusqlite::Connection::open(&p).unwrap();
+            c.execute_batch("create table gen_metadata(idx integer, data blob); create table steps(idx integer, metadata blob);").unwrap();
+            let gen = [msg(1, &msg(4, &int(1, 7))), msg(3, &msg(28, b"gemini-test"))].concat();
+            c.execute("insert into gen_metadata values (0, ?1)", [&gen]).unwrap();
+            for (i, &(ts, input, output)) in steps.iter().enumerate() {
+                let m = [msg(1, &int(1, ts as u64)), msg(9, &[int(1, 7), int(2, input), int(3, output)].concat())].concat();
+                c.execute("insert into steps values (?1, ?2)", rusqlite::params![i as i64, m]).unwrap();
+            }
+            p
+        };
+        let week = |s: &AgyScanner| {
+            let st = tool_stats(s.convs.values().map(|c| c.recs.as_slice()), now);
+            st.windows[&Window::Week].iter().map(|t| format!("{} {} {} {}", t.model, t.requests, t.input, t.output)).collect::<Vec<_>>().join("; ")
+        };
+        let a = db("a", &[(now - 100, 10, 1), (now - 50, 20, 2)]);
+        db("b", &[(now - 30, 5, 1)]);
+        let mut first = AgyScanner::with_cache(cache.clone());
+        assert!(first.scan_in(&root, now));
+        let want = week(&first);
+        assert_eq!(want, "gemini-test 3 35 4");
+        first.save_cache(true);
+
+        // `a` now can't be read (all but SQLite's 100-byte header zeroed), but it has the stamp the cache knows:
+        // the cache must answer for it.
+        let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&a).unwrap();
+        bytes[100..].fill(0);
+        std::fs::write(&a, bytes).unwrap();
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(modified).unwrap();
+        let mut warm = AgyScanner::with_cache(cache.clone());
+        assert!(warm.scan_in(&root, now));
+        assert_eq!(week(&warm), want, "a database the cache knew was read again");
+        warm.save_cache(true);
+
+        // `b` grew, in the same tick of a coarse clock (its time put back): read again, by its size.
+        let b_time = std::fs::metadata(root.join("conversations/b.db")).unwrap().modified().unwrap();
+        let b = db("b", &[(now - 30, 5, 1), (now - 10, 7, 3)]);
+        std::fs::File::options().write(true).open(&b).unwrap().set_modified(b_time).unwrap();
+        let mut grown = AgyScanner::with_cache(cache.clone());
+        grown.scan_in(&root, now);
+        assert_eq!(week(&grown), "gemini-test 4 42 7", "a database that changed wasn't read again");
+        grown.save_cache(true);
+        // Then it's gone: not counted, by the window that had it or by a new one.
+        std::fs::remove_file(&b).unwrap();
+        grown.scan_in(&root, now);
+        assert_eq!(week(&grown), "gemini-test 2 30 3", "a database that is gone was still counted");
+        grown.save_cache(true);
+        let mut gone = AgyScanner::with_cache(cache.clone());
+        gone.scan_in(&root, now);
+        assert_eq!(week(&gone), "gemini-test 2 30 3");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
