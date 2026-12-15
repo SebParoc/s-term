@@ -742,6 +742,19 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_frame_s_ctrl_c_still_interrupts_and_each_copy_goes_by_its_own_release() {
+        // A whole Ctrl+C in one slow frame is still Ctrl+C. (So is Ctrl+Shift+C whose Shift is let go before
+        // the C: egui-winit gives both the same two events, and nothing in the frame tells them apart.)
+        let (ctrl, cs) = (Modifiers { ctrl: true, command: true, ..Default::default() }, Modifiers { ctrl: true, shift: true, command: true, ..Default::default() });
+        let release = |modifiers| egui::Event::Key { key: Key::C, physical_key: None, pressed: false, repeat: false, modifiers };
+        let t = KeyTarget::default();
+        assert_eq!(frame(&[vec![egui::Event::Copy, release(ctrl)]], Modifiers::NONE, t), vec![KeyOut::Bytes(vec![0x03])]);
+        // Ctrl+Shift+C, then Ctrl+C, in one frame: a copy, then the interrupt.
+        let both = vec![egui::Event::Copy, release(cs), egui::Event::Copy, release(ctrl)];
+        assert_eq!(frame(&[both], Modifiers::NONE, t), vec![KeyOut::CopySelection, KeyOut::Bytes(vec![0x03])]);
+    }
+
+    #[test]
     fn full_screen_programs_get_shift_page_keys() {
         let shift = Modifiers { shift: true, ..Default::default() };
         let plain = KeyTarget::default();
