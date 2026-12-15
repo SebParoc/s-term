@@ -328,6 +328,26 @@ Goals:
   dialog. Found by a breaker on d46c776/b9ecd16/651b33c, stopped early when the quota tightened (week 79%, "one
   subagent at a time"): its failing test was in its worktree, the fix is mine. The rest of its list wasn't reached.
 
+- 03:58 Merged 3f9a46b (night-answer, mine): answer a waiting agent from S-term's own buttons. ctl::menu reads
+  the numbered menu off the pane while the agent reports it waits (the last run numbered from 1, exactly one row
+  behind a prompt character); Handle::choose moves an arrow at a time, each only once the screen shows the last one
+  took, then Enter, and stops if the menu changed (then the pane comes into view). Tests on Claude Code's and
+  Codex's dialogs and on look-alikes it must refuse. Needed by all three directions.
+- 03:40 CHOICE.md: C, Roster (a blind product-design-director; no pick from the user). Read whole.
+- 03:48 ident (mine): each pane's name, project (a worktree named after its repository), branch from HEAD every
+  2 s, agent colour, state. Roster frame given to a general-purpose agent; I did the pane headers.
+- 04:11 PACE: "far ahead" (week 90 %): no subagents. Stopped the roster agent at about 20 minutes, kept its
+  uncommitted work as a WIP commit (look.rs, roster.rs, stage.rs: most of the frame was there and built), merged
+  my headers into it, made the headers use its Look, checked eleven screens.
+- 04:40 Merged 8601bbf (night-roster, one merge commit; take it back with `git revert -m 1 8601bbf`): the Roster
+  frame. No title band, tab strip, rail or status bar: a 272 px roster (Needs you cards with the answer buttons,
+  a group per tab with live rows, other windows, plan and cost in its foot; a 56 px rail of discs under 1180 px)
+  on the darker frame, one stage inset 8 px with the tab's name, the island (palette/Ask) and the segmented
+  views that open the inspector; panes flush on a hairline under 34 px headers (disc, name, project and branch,
+  state pill, cost; amber with the question while the agent waits). Colours derived from each theme (CHOICE
+  correction 1). 167 tests, clippy, release. Not done: the blind "same app?" check (no subagents allowed now),
+  Red Hat Display (s-style's), the dialogs (Settings, palette, Ask, setup, viewer) and the inspector's own views.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
