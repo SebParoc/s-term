@@ -1,7 +1,7 @@
 //! Window chrome: custom title bar (tabs + window controls), activity rail, status bar,
 //! and edge resizing for the frameless window.
 
-use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Margin, Rect, ViewportCommand};
+use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect};
 
 use super::{STerm, CLICK, CLICK_DRAG};
 use crate::glass::{self, Lift};
@@ -11,14 +11,11 @@ use crate::theme::{c32, lerp_color};
 use crate::usage_ui;
 
 pub use s_style::chrome::TITLE_H;
-use s_style::chrome::{elide_title, status_item, window_button, RAIL_W, STATUS_H};
+use s_style::chrome::{elide_title, status_item, RAIL_W, STATUS_H};
+use s_style::shell::{self, Badge, RailItem};
 pub(super) use s_style::chrome::resize_cursor;
 
 enum Act {
-    StartDrag,
-    ToggleMax,
-    Minimize,
-    Close,
     Settings,
     Ask,
     NewTab,
@@ -109,13 +106,9 @@ mod tests {
 }
 
 impl STerm {
-    fn apply_acts(&mut self, ctx: &egui::Context, acts: Vec<Act>, maximized: bool) {
+    fn apply_acts(&mut self, acts: Vec<Act>) {
         for a in acts {
             match a {
-                Act::StartDrag => ctx.send_viewport_cmd(ViewportCommand::StartDrag),
-                Act::ToggleMax => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
-                Act::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
-                Act::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
                 Act::Settings => self.settings_open = !self.settings_open,
                 Act::Ask => {
                     if self.palette.open {
@@ -170,7 +163,6 @@ impl STerm {
 
     pub(super) fn title_bar(&mut self, ctx: &egui::Context) {
         let frameless = !self.config.system_titlebar;
-        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let resizing = self.frame_resizing;
         let mut acts = Vec::new();
         let mut plus_rect = Rect::NOTHING;
@@ -228,42 +220,15 @@ impl STerm {
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let bar = ui.max_rect();
-                // Empty title-bar space moves / maximizes the window. Added first so widgets win.
-                let bg = ui.interact(bar, Id::new("s-term-titlebar"), CLICK_DRAG);
-                if frameless && !resizing {
-                    if bg.drag_started() {
-                        acts.push(Act::StartDrag);
-                    }
-                    if bg.double_clicked() {
-                        acts.push(Act::ToggleMax);
-                    }
+                // The family's frame (s_style::shell): empty band space moves / maximizes the window (added first so
+                // widgets win), the logo on the left axis, the window buttons on the right one; `x` is where the
+                // omnibox and the tabs must end.
+                if frameless {
+                    shell::title_drag(ui, bar, resizing);
                 }
                 let p = ui.painter().clone();
-                paint_logo(&p, self.logo.id(), Rect::from_center_size(pos2(bar.min.x + RAIL_W / 2.0, bar.center().y), vec2(30.0, 30.0)), theme);
-
-                // ---- right cluster (laid out right-to-left)
-                let mut x = bar.max.x;
-                if frameless {
-                    let w = 46.0;
-                    let mk = |x: f32| Rect::from_min_max(pos2(x - w, bar.min.y), pos2(x, bar.max.y - 1.0));
-                    if window_button(ui, mk(x), Icon::Close, theme, true, "s-term-wc-close") {
-                        acts.push(Act::Close);
-                    }
-                    if self.config.window_buttons {
-                        x -= w;
-                        let max_icon = if maximized { Icon::Restore } else { Icon::Maximize };
-                        if window_button(ui, mk(x), max_icon, theme, false, "s-term-wc-max") {
-                            acts.push(Act::ToggleMax);
-                        }
-                        x -= w;
-                        if window_button(ui, mk(x), Icon::Minimize, theme, false, "s-term-wc-min") {
-                            acts.push(Act::Minimize);
-                        }
-                    }
-                    x -= w + 6.0;
-                } else {
-                    x -= 8.0;
-                }
+                paint_logo(&p, self.logo.id(), shell::logo_rect(bar), theme);
+                let x = if frameless { shell::window_buttons(ui, theme, bar, self.config.window_buttons) } else { bar.max.x - 8.0 };
 
                 let right = Rect::from_min_max(pos2(bar.min.x, bar.min.y), pos2(x, bar.max.y));
                 let mut right_used = 0.0;
@@ -308,7 +273,7 @@ impl STerm {
                 });
 
                 // ---- tabs
-                let tabs_x0 = bar.min.x + RAIL_W + 6.0;
+                let tabs_x0 = shell::slot_left(bar);
                 let tabs_x1 = x - right_used - 50.0;
                 let font = FontId::proportional(12.5);
                 let titles: Vec<String> = self
@@ -564,7 +529,7 @@ impl STerm {
                 }
             });
         self.plus_rect = plus_rect;
-        self.apply_acts(ctx, acts, maximized);
+        self.apply_acts(acts);
     }
 
     // ------------------------------------------------------------------------------ rail
@@ -601,9 +566,7 @@ impl STerm {
             .show_separator_line(false)
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
-                let r = ui.max_rect();
-                let p = ui.painter().clone();
-                let items: Vec<_> = [
+                let views: Vec<_> = [
                     (View::Files, Icon::Files, "Explorer"),
                     (View::Changes, Icon::Git, "Source control"),
                     (View::Launch, Icon::Play, "Launchpad"),
@@ -613,77 +576,40 @@ impl STerm {
                 .into_iter()
                 .filter(|(v, ..)| *v != View::Ai || ai_tools)
                 .collect();
-                let slot = |y: f32| Rect::from_center_size(pos2(r.center().x, y + 18.0), vec2(36.0, 36.0));
-                let y0 = r.min.y + 8.0;
-                // A light pill glides to the open view.
-                let open = items.iter().position(|(v, ..)| self.sidebar.open && self.sidebar.view() == *v);
-                let pick_on = ui.ctx().animate_bool_with_time(Id::new("s-term-rail-pick"), open.is_some(), 0.15);
-                if let Some(i) = open {
-                    let shown = glass::slide(ui.ctx(), Id::new("s-term-rail-pick-r"), slot(y0 + 44.0 * i as f32), self.config.animations);
-                    glass::pick(&p, Rect::from_center_size(shown.center(), shown.size() * (0.6 + 0.4 * pick_on)), theme);
-                }
-                let mut y = y0;
-                let item = |icon: Icon, active: bool, label: &str, idkey: &str, y: f32| -> egui::Response {
-                    let br = slot(y);
-                    let resp = ui.interact(br, Id::new(("s-term-rail", idkey)), CLICK);
-                    let on = ui.ctx().animate_bool_with_time(Id::new(("s-term-rail-on", idkey)), active, 0.18);
-                    let hv = ui.ctx().animate_bool_with_time(Id::new(("s-term-rail-h", idkey)), resp.hovered(), 0.1);
-                    if hv > 0.0 && on < 1.0 {
-                        p.rect_filled(br, 18.0, theme.header_focused.gamma_multiply(hv * (1.0 - on)));
-                    }
-                    let col = lerp_color(lerp_color(theme.muted, theme.text, hv), theme.pick_ink, on);
-                    icons::draw(&p, icon, icons::center_rect(br.center(), 18.0), col);
-                    resp.on_hover_text(label)
-                };
-                for (view, icon, label) in items {
-                    let active = self.sidebar.open && self.sidebar.view() == view;
-                    let tip = match waiting {
-                        n if view == View::Ai && n > 0 => format!("{label}: {n} agent{} need{} you", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }),
-                        _ => label.to_string(),
-                    };
-                    let resp = item(icon, active, &tip, label, y);
-                    let br = resp.rect;
-                    if view == View::Changes && changes > 0 {
-                        let txt = if changes > 99 { "99+".to_string() } else { changes.to_string() };
-                        let g = p.layout_no_wrap(txt, FontId::proportional(9.0), theme.bar);
-                        let badge = Rect::from_min_size(pos2(br.max.x - g.size().x - 2.0, br.min.y - 1.0), vec2(g.size().x + 8.0, 14.0));
-                        p.rect_filled(badge.expand(1.5), 8.5, theme.bar);
-                        p.rect_filled(badge, 7.0, theme.accent);
-                        p.galley(pos2(badge.min.x + 4.0, badge.center().y - g.size().y / 2.0), g, theme.bar);
-                    }
-                    if view == View::Launch && launching {
-                        p.circle_filled(pos2(br.max.x - 6.0, br.min.y + 6.0), 3.5, c32(theme.palette[2]));
-                    }
-                    if view == View::Ai && waiting > 0 {
-                        // How many wait for the user, in amber: the colour of waiting everywhere.
-                        let txt = if waiting > 9 { "9+".to_string() } else { waiting.to_string() };
-                        let g = p.layout_no_wrap(txt, FontId::proportional(9.0), theme.tone.warning.on);
-                        let badge = Rect::from_min_size(pos2(br.max.x - g.size().x - 2.0, br.min.y - 1.0), vec2(g.size().x + 8.0, 14.0));
-                        p.rect_filled(badge.expand(1.5), 8.5, theme.bar);
-                        p.rect_filled(badge, 7.0, theme.tone.warning.fill);
-                        p.galley(pos2(badge.min.x + 4.0, badge.center().y - g.size().y / 2.0), g, theme.tone.warning.on);
-                    } else if view == View::Ai {
-                        if let Some(l) = usage.as_ref().filter(|u| u.claude.running).and_then(|u| u.claude.live.as_ref()).filter(|l| l.here) {
-                            if let Some(pct) = l.context_pct.or_else(|| l.context_size.map(|s| l.context_tokens as f32 / s as f32 * 100.0)) {
-                                let c = if pct >= 75.0 { c32(theme.palette[1]) } else if pct >= 50.0 { c32(theme.palette[3]) } else { c32(theme.palette[2]) };
-                                p.circle_filled(pos2(br.max.x - 6.0, br.min.y + 6.0), 3.5, c);
-                            }
+                // The AI view's badge: how many agents wait for the user, in amber, the colour of waiting
+                // everywhere; else the context used by the Claude running here, green, amber or red.
+                let ai_tip = format!("AI usage: {waiting} agent{} need{} you", if waiting == 1 { "" } else { "s" }, if waiting == 1 { "s" } else { "" });
+                let context = usage
+                    .as_ref()
+                    .filter(|u| u.claude.running)
+                    .and_then(|u| u.claude.live.as_ref())
+                    .filter(|l| l.here)
+                    .and_then(|l| l.context_pct.or_else(|| l.context_size.map(|s| l.context_tokens as f32 / s as f32 * 100.0)));
+                let top: Vec<RailItem> = views
+                    .iter()
+                    .map(|&(view, icon, label)| {
+                        let item = RailItem::new(icon, label);
+                        match view {
+                            View::Changes if changes > 0 => item.badge(Badge::Count(changes as u32)),
+                            View::Launch if launching => item.badge(Badge::Dot).tone(theme.tone.good),
+                            View::Ai if waiting > 0 => item.badge(Badge::Count(waiting as u32)).tone(theme.tone.warning).tip(&ai_tip),
+                            View::Ai => match context {
+                                Some(pct) => item.badge(Badge::Dot).tone(if pct >= 75.0 { theme.tone.bad } else if pct >= 50.0 { theme.tone.warning } else { theme.tone.good }),
+                                None => item,
+                            },
+                            _ => item,
                         }
-                    }
-                    if resp.clicked() {
-                        acts.push(Act::View(view));
-                    }
-                    y += 44.0;
-                }
-                let gy = r.max.y - 48.0;
-                if self.settings_open {
-                    glass::pick(&p, slot(gy), theme);
-                }
-                if item(Icon::Gear, self.settings_open, "Settings (Ctrl+,)", "settings", gy).clicked() {
-                    acts.push(Act::Settings);
+                    })
+                    .collect();
+                let open = views.iter().position(|(v, ..)| self.sidebar.open && self.sidebar.view() == *v);
+                let settings = [RailItem::new(Icon::Gear, "Settings (Ctrl+,)").on(self.settings_open)];
+                match shell::rail(ui, theme, Id::new("s-term-rail"), ui.max_rect(), &top, &settings, open) {
+                    Some(i) if i < views.len() => acts.push(Act::View(views[i].0)),
+                    Some(_) => acts.push(Act::Settings),
+                    None => {}
                 }
             });
-        self.apply_acts(ctx, acts, false);
+        self.apply_acts(acts);
     }
 
     // ------------------------------------------------------------------------------ status bar
@@ -707,7 +633,7 @@ impl STerm {
         egui::TopBottomPanel::bottom("s-term-status")
             .exact_height(STATUS_H)
             .show_separator_line(false)
-            .frame(egui::Frame::none().inner_margin(Margin::symmetric(8.0, 0.0)))
+            .frame(egui::Frame::none().inner_margin(shell::status_margin()))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -758,7 +684,7 @@ impl STerm {
                     });
                 });
             });
-        self.apply_acts(ctx, acts, false);
+        self.apply_acts(acts);
     }
 
     // ------------------------------------------------------------------------------ frame
