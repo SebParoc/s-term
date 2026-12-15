@@ -328,10 +328,15 @@ fn daily_from<'a>(recs: impl Iterator<Item = &'a Rec>) -> Daily {
     d
 }
 
-/// Daily totals persisted in `~/.local/share/s-term/usage-daily.json`.
+/// Daily totals persisted in `~/.local/share/s-term/usage-daily.json`. They outlive the transcripts
+/// (Claude Code deletes those after 30 days), so the file is the only copy of older days: it is never
+/// written over unread. Every window keeps one and writes it; each write starts from the file as it is.
 struct Ledger {
     days: Daily,
     shared: Arc<Daily>,
+    path: PathBuf,
+    /// The file exists but couldn't be read: this window shows its days but never writes.
+    unreadable: bool,
 }
 
 impl Ledger {
@@ -340,8 +345,47 @@ impl Ledger {
     }
 
     fn load() -> Self {
-        let days: Daily = std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { shared: Arc::new(days.clone()), days }
+        Self::load_from(Self::path())
+    }
+
+    fn load_from(path: PathBuf) -> Self {
+        let (days, _, unreadable) = Self::read(&path);
+        Self { shared: Arc::new(days.clone()), days, path, unreadable }
+    }
+
+    /// The file's days, the entries this version can't read (kept as they are, to write back), and whether
+    /// the file exists but couldn't be read. A file that isn't JSON is moved aside as `.bad-<time>`.
+    fn read(path: &Path) -> (Daily, serde_json::Map<String, serde_json::Value>, bool) {
+        let mut days = Daily::new();
+        let mut foreign = serde_json::Map::new();
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return (days, foreign, true),
+            Ok(_) => match crate::config::read_json(path) {
+                Some(serde_json::Value::Object(map)) => {
+                    for (key, v) in map {
+                        let models = key.parse::<i64>().ok().zip(v.as_object());
+                        let Some((day, models)) = models else {
+                            foreign.insert(key, v);
+                            continue;
+                        };
+                        let mut odd = serde_json::Map::new();
+                        for (m, st) in models {
+                            match serde_json::from_value::<DayStat>(st.clone()) {
+                                Ok(st) => _ = days.entry(day).or_default().insert(m.clone(), st),
+                                Err(_) => _ = odd.insert(m.clone(), st.clone()),
+                            }
+                        }
+                        if !odd.is_empty() {
+                            foreign.insert(key, serde_json::Value::Object(odd));
+                        }
+                    }
+                }
+                Some(_) => return (days, foreign, true), // JSON, but not a ledger: leave it alone
+                None => {}                               // not JSON: moved aside by read_json
+            },
+        }
+        (days, foreign, false)
     }
 
     /// Takes the larger of the stored and freshly computed value for each day/model.
@@ -358,17 +402,47 @@ impl Ledger {
             }
         }
         if dirty {
+            self.save();
             self.shared = Arc::new(self.days.clone());
-            let p = Self::path();
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
+        }
+    }
+
+    /// Writes this window's days over the file as it is now: what other windows wrote since is kept (the
+    /// larger value of each day and model wins, as in `merge`), and so are entries this version can't read.
+    fn save(&mut self) {
+        if self.unreadable {
+            return;
+        }
+        let (theirs, foreign, unreadable) = Self::read(&self.path);
+        if unreadable {
+            self.unreadable = true;
+            return;
+        }
+        for (day, models) in theirs {
+            let slot = self.days.entry(day).or_default();
+            for (m, st) in models {
+                let e = slot.entry(m).or_default();
+                *e = DayStat { output: st.output.max(e.output), total: st.total.max(e.total) };
             }
-            if let Ok(json) = serde_json::to_vec(&self.days) {
-                let tmp = p.with_extension("json.tmp");
-                if std::fs::write(&tmp, json).is_ok() {
-                    let _ = std::fs::rename(tmp, p);
+        }
+        let mut out = foreign;
+        for (day, models) in &self.days {
+            let mut m = serde_json::to_value(models).unwrap_or_default();
+            // A model this version couldn't read, on a day it could: written back beside the others.
+            if let (Some(odd), Some(m)) = (out.get(&day.to_string()).and_then(|v| v.as_object()).cloned(), m.as_object_mut()) {
+                for (k, v) in odd {
+                    m.entry(k).or_insert(v);
                 }
             }
+            out.insert(day.to_string(), m);
+        }
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let Ok(json) = serde_json::to_vec(&out) else { return };
+        let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -1364,6 +1438,86 @@ pub fn report_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ledger_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("s-term-ledger-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn day(models: &[(&str, u64)]) -> BTreeMap<String, DayStat> {
+        models.iter().map(|(m, t)| (m.to_string(), DayStat { output: t / 10, total: *t })).collect()
+    }
+
+    #[test]
+    fn a_damaged_ledger_is_moved_aside_not_written_over() {
+        // The ledger keeps days whose transcripts are gone: a file cut short must not cost them.
+        let dir = ledger_dir("cut");
+        let p = dir.join("usage-daily.json");
+        let cut = br#"{"20000":{"opus":{"output":5,"total":50}},"20001":{"opus":{"outp"#;
+        std::fs::write(&p, cut).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        assert!(l.days.is_empty());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("usage-daily.json.bad-")).collect();
+        assert_eq!(aside.len(), 1, "moved aside");
+        assert_eq!(std::fs::read(aside[0].path()).unwrap(), cut);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_bad_day_costs_only_itself() {
+        // A newer version's shape, or a hand edit, in one entry: the other days load, and the entry is kept.
+        let dir = ledger_dir("entry");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50}},"20001":{"opus":"later"},"next":{"x":1},"20003":{"opus":{"output":1,"total":9},"sonnet":7}}"#).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        assert_eq!(l.days.get(&20000).map(|d| d["opus"].total), Some(50));
+        assert_eq!(l.days.get(&20003).map(|d| d["opus"].total), Some(9));
+        l.merge(&BTreeMap::from([(20004, day(&[("opus", 70)]))]));
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["20001"]["opus"], "later");
+        assert_eq!(v["next"]["x"], 1);
+        assert_eq!(v["20003"]["sonnet"], 7);
+        assert_eq!(v["20000"]["opus"]["total"], 50);
+        assert_eq!(v["20004"]["opus"]["total"], 70);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_add_to_each_other_s_ledger() {
+        // Each window is its own process with its own copy: a write keeps what another window wrote since.
+        let dir = ledger_dir("two");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50}}}"#).unwrap();
+        let (mut a, mut b) = (Ledger::load_from(p.clone()), Ledger::load_from(p.clone()));
+        b.merge(&BTreeMap::from([(20001, day(&[("opus", 60)]))]));
+        a.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        for d in ["20000", "20001", "20002"] {
+            assert!(v[d]["opus"]["total"].is_u64(), "{d} kept: {v}");
+        }
+        assert!(a.days.contains_key(&20001), "and the window shows it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_ledger_is_never_written() {
+        let dir = ledger_dir("locked");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50}}}"#).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        if std::fs::read(&p).is_ok() {
+            return; // running as root: nothing to show
+        }
+        let mut l = Ledger::load_from(p.clone());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"20000":{"opus":{"output":5,"total":50}}}"#);
+        assert_eq!(l.days.get(&20002).map(|d| d["opus"].total), Some(70), "still shown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn codex_token_counts() {
