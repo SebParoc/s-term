@@ -3,18 +3,22 @@
 //! AI view lists the agents of all of them, and listens on `<dir>/<pid>.sock` for `focus <pane>`,
 //! sent by a window whose list was clicked. A thread rewrites this window's file when its agents
 //! change, reads the others' every 400 ms, and deletes the files of windows that are gone.
+//!
+//! The socket also answers `read <pane> <lines>` and `send <pane>` (the text follows on the next
+//! lines) for the agents in this window's panes, while `Config::agent_messages` is on: see `ctl`.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ctl::{self, Handle};
 use crate::usage_ui::AgentPane;
 
 const POLL: Duration = Duration::from_millis(400);
@@ -41,12 +45,16 @@ impl Wire {
     }
 }
 
+/// This window's panes, for the socket's threads.
+type Handles = Arc<Mutex<HashMap<u64, Handle>>>;
+
 pub struct Peers {
     /// None when off (screenshot mode) or when the folder can't be made.
     dir: Option<PathBuf>,
     mine: Arc<Mutex<Vec<Wire>>>,
     others: Arc<Mutex<Arc<Vec<AgentPane>>>>,
     focus: Receiver<u64>,
+    handles: Handles,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +85,7 @@ impl Peers {
         let (tx, focus) = channel();
         let mine: Arc<Mutex<Vec<Wire>>> = Arc::default();
         let others: Arc<Mutex<Arc<Vec<AgentPane>>>> = Arc::default();
+        let handles = Handles::default();
         let dir = windows_dir().filter(|d| on && std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).is_ok());
         if let Some(d) = &dir {
             let me = std::process::id();
@@ -84,22 +93,28 @@ impl Peers {
             // A file left by an earlier process with this pid.
             let _ = std::fs::remove_file(&sock);
             if let Ok(listener) = UnixListener::bind(&sock) {
-                let ctx = ctx.clone();
+                let (ctx, handles) = (ctx.clone(), handles.clone());
                 let _ = std::thread::Builder::new().name("s-term-peers-listen".into()).spawn(move || {
                     for stream in listener.incoming().flatten() {
-                        if let Some(pane) = read_request(stream) {
-                            if tx.send(pane).is_err() {
-                                break;
-                            }
-                            ctx.request_repaint();
-                        }
+                        // Sending a message takes a moment, and must not hold up the next request.
+                        let (tx, ctx, handles) = (tx.clone(), ctx.clone(), handles.clone());
+                        let _ = std::thread::Builder::new().name("s-term-peers-serve".into()).spawn(move || serve(stream, &tx, &ctx, &handles));
                     }
                 });
             }
             let (d, m, o) = (d.clone(), mine.clone(), others.clone());
             let _ = std::thread::Builder::new().name("s-term-peers".into()).spawn(move || poll(d, me, m, o, ctx));
         }
-        Self { dir, mine, others, focus }
+        Self { dir, mine, others, focus, handles }
+    }
+
+    /// Makes a new pane reachable by agents in other panes.
+    pub fn add_pane(&self, id: u64, handle: Handle) {
+        lock(&self.handles).insert(id, handle);
+    }
+
+    pub fn remove_pane(&self, id: u64) {
+        lock(&self.handles).remove(&id);
     }
 
     /// This window's agent panes, for the other windows.
@@ -139,25 +154,100 @@ impl Drop for Peers {
     }
 }
 
-/// `focus <pane>`, and nothing else.
-fn read_request(mut s: UnixStream) -> Option<u64> {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
-    let mut buf = [0u8; 64];
-    let mut n = 0;
-    while n < buf.len() {
-        match s.read(&mut buf[n..]) {
-            Ok(0) | Err(_) => break,
-            Ok(k) => n += k,
-        }
-        if buf[..n].contains(&b'\n') {
-            break;
-        }
-    }
-    parse_request(std::str::from_utf8(&buf[..n]).ok()?)
+#[derive(Debug, PartialEq)]
+enum Request {
+    Focus(u64),
+    Read { pane: u64, lines: usize },
+    Send { pane: u64, text: String },
 }
 
-fn parse_request(s: &str) -> Option<u64> {
-    s.trim_end().strip_prefix("focus ")?.parse().ok()
+/// Answers one connection: `focus` gets no reply, the others `ok` and their output or `error` and why.
+fn serve(mut s: UnixStream, focus: &Sender<u64>, ctx: &egui::Context, handles: &Handles) {
+    let Some(req) = read_request(&mut s) else { return };
+    let pane = match req {
+        Request::Focus(pane) => {
+            if focus.send(pane).is_ok() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        Request::Read { pane, .. } | Request::Send { pane, .. } => pane,
+    };
+    let handle = lock(handles).get(&pane).cloned();
+    // The setting is read from the file, so turning it off in one window turns it off in all of them.
+    let res = if !crate::config::Config::load().agent_messages {
+        Err("This is off. The user can turn on \"Let agents message each other\" in S-term's Settings > AI tools.".to_string())
+    } else {
+        match (handle, req) {
+            (Some(h), Request::Read { lines, .. }) => h.read(lines),
+            (Some(h), Request::Send { text, .. }) => h.send(&text),
+            _ => Err(format!("There is no pane {pane} in that window.")),
+        }
+    };
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = s.write_all(match res { Ok(out) => format!("ok\n{out}"), Err(e) => format!("error\n{e}") }.as_bytes());
+}
+
+/// Reads a request, which ends where the client stops writing.
+fn read_request(s: &mut UnixStream) -> Option<Request> {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+    let max = ctl::MAX_TEXT + 64;
+    let mut buf = Vec::new();
+    s.take(max as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max {
+        return None;
+    }
+    parse_request(std::str::from_utf8(&buf).ok()?)
+}
+
+fn parse_request(s: &str) -> Option<Request> {
+    let (line, rest) = s.split_once('\n').unwrap_or((s, ""));
+    let (verb, args) = line.split_once(' ')?;
+    match verb {
+        "send" => Some(Request::Send { pane: args.parse().ok()?, text: rest.to_string() }),
+        _ if !rest.is_empty() => None,
+        "focus" => Some(Request::Focus(args.parse().ok()?)),
+        "read" => {
+            let (pane, lines) = args.split_once(' ')?;
+            Some(Request::Read { pane: pane.parse().ok()?, lines: lines.parse().ok()? })
+        }
+        _ => None,
+    }
+}
+
+/// Sends window `pid` a request and returns its answer (for the `s-term` commands).
+pub fn request(pid: u32, req: &str) -> Result<String, String> {
+    let sock = windows_dir().ok_or("XDG_RUNTIME_DIR isn't set.")?.join(format!("{pid}.sock"));
+    let mut s = UnixStream::connect(sock).map_err(|e| format!("Can't reach S-term window {pid}: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+    let mut out = String::new();
+    s.write_all(req.as_bytes())
+        .and_then(|_| s.shutdown(std::net::Shutdown::Write))
+        .and_then(|_| s.read_to_string(&mut out))
+        .map_err(|e| format!("No answer from S-term window {pid}: {e}"))?;
+    match out.split_once('\n') {
+        Some(("ok", out)) => Ok(out.to_string()),
+        Some(("error", e)) => Err(e.to_string()),
+        // A window started before S-term could do this hangs up on requests it doesn't know.
+        _ => Err(format!("S-term window {pid} runs an older version. Restart it to use this.")),
+    }
+}
+
+/// The agents in every open window's panes, from the windows' files (for the `s-term` commands).
+pub fn list() -> Vec<AgentPane> {
+    let name = comm("self").unwrap_or_else(|| "s-term".into());
+    let mut out = Vec::new();
+    for e in windows_dir().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+        let p = e.path();
+        let Some(pid) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if p.extension().is_none_or(|x| x != "json") || comm(&pid.to_string()).as_ref() != Some(&name) {
+            continue;
+        }
+        let wires: Vec<Wire> = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        out.extend(wires.iter().filter_map(|w| w.pane_of(pid)));
+    }
+    out.sort_by_key(|a| (a.window, a.tab, a.pane));
+    out
 }
 
 fn poll(dir: PathBuf, me: u32, mine: Arc<Mutex<Vec<Wire>>>, others: Arc<Mutex<Arc<Vec<AgentPane>>>>, ctx: egui::Context) {
@@ -215,11 +305,16 @@ mod tests {
 
     #[test]
     fn requests_and_files() {
-        assert_eq!(parse_request("focus 12\n"), Some(12));
-        assert_eq!(parse_request("focus 12"), Some(12));
+        assert_eq!(parse_request("focus 12\n"), Some(Request::Focus(12)));
+        assert_eq!(parse_request("focus 12"), Some(Request::Focus(12)));
         assert_eq!(parse_request("focus -1\n"), None);
         assert_eq!(parse_request("focus 1; rm -rf\n"), None);
+        assert_eq!(parse_request("focus 1\nfocus 2\n"), None);
         assert_eq!(parse_request("close 3\n"), None);
+        assert_eq!(parse_request("read 3 40\n"), Some(Request::Read { pane: 3, lines: 40 }));
+        assert_eq!(parse_request("read 3\n"), None);
+        assert_eq!(parse_request("send 3\nhi\nthere"), Some(Request::Send { pane: 3, text: "hi\nthere".into() }));
+        assert_eq!(parse_request("send x\nhi"), None);
         let w = Wire { pane: 4, tool: "claude".into(), pgid: 99, tab: 1, title: "✳ Fix it".into() };
         let back: Vec<Wire> = serde_json::from_slice(&serde_json::to_vec(&vec![w.clone()]).unwrap()).unwrap();
         let a = back[0].pane_of(7).unwrap();

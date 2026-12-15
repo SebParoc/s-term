@@ -27,7 +27,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions as _, Scroll};
 use alacritty_terminal::term::TermMode;
 use egui::{vec2, Color32, FontId, Key, Rect, Vec2, ViewportCommand};
 
@@ -44,10 +44,13 @@ use crate::theme::{TermColors, Theme};
 pub(crate) use s_style::chrome::{CLICK, CLICK_DRAG, DRAG};
 
 struct Tab {
+    /// Fixed while the tab lives (its first pane's id), so a drag or an animation follows the tab when it moves.
+    id: PaneId,
     root: Node,
     focus: PaneId,
     zoomed: Option<PaneId>,
     broadcast: bool,
+    custom_title: Option<String>,
 }
 
 /// In-app glass notification toast (shown for 5 s with smooth fade-in / fade-out).
@@ -89,6 +92,10 @@ pub struct STerm {
     last_area: Rect,
     last_active: usize,
     tab_fade: f32,
+    /// The tab being dragged along the strip, and how far from its left edge it was grabbed.
+    tab_drag: Option<(PaneId, f32)>,
+    /// Left edges of the tabs on screen while a drag moves them; empty once they all sit in their slots.
+    tab_x: HashMap<PaneId, f32>,
     dragging_divider: bool,
     sidebar: Sidebar,
     /// Terminal area of the last frame (overlays float over it).
@@ -136,6 +143,10 @@ pub struct STerm {
     activator: Option<crate::notify::WaylandActivator>,
     /// Floating in-app notification toasts (bottom-right, 5 s + smooth fade).
     toasts: Vec<Toast>,
+    /// Inline tab rename state: `(tab_index, draft_text, focus_once)`.
+    renaming_tab: Option<(usize, String, bool)>,
+    /// True while a tab rename text field has keyboard focus.
+    tab_typing: bool,
 }
 
 impl STerm {
@@ -176,6 +187,8 @@ impl STerm {
             last_area: Rect::NOTHING,
             last_active: 0,
             tab_fade: 0.0,
+            tab_drag: None,
+            tab_x: HashMap::new(),
             dragging_divider: false,
             sidebar: Sidebar::new(ctx.clone()),
             central: Rect::NOTHING,
@@ -210,6 +223,8 @@ impl STerm {
             notify_rx,
             activator,
             toasts: Vec::new(),
+            renaming_tab: None,
+            tab_typing: false,
         };
         if app.config.zoom_ui {
             ctx.set_zoom_factor(app.config.ui_scale);
@@ -271,6 +286,7 @@ impl STerm {
         let (shell, scrollback) = (self.config.shell.clone(), self.config.scrollback);
         match Pane::spawn(id, self.tx.clone(), self.ctx.clone(), cwd, size, self.cell, &shell, scrollback) {
             Ok(p) => {
+                self.peers.add_pane(id, p.handle());
                 self.panes.insert(id, p);
                 Some(id)
             }
@@ -332,7 +348,7 @@ impl STerm {
 
     fn open_tab_at(&mut self, cwd: Option<PathBuf>) -> Option<PaneId> {
         let id = self.spawn_pane(cwd)?;
-        self.tabs.push(Tab { root: Node::Leaf(id), focus: id, zoomed: None, broadcast: false });
+        self.tabs.push(Tab { id, root: Node::Leaf(id), focus: id, zoomed: None, broadcast: false, custom_title: None });
         self.active = self.tabs.len() - 1;
         Some(id)
     }
@@ -387,6 +403,7 @@ impl STerm {
         if self.panes.remove(&id).is_none() {
             return;
         }
+        self.peers.remove_pane(id);
         let Some(ti) = self.tabs.iter().position(|t| t.root.contains(id)) else { return };
         let tab = &mut self.tabs[ti];
         let root = std::mem::replace(&mut tab.root, Node::Leaf(PaneId::MAX));
@@ -506,6 +523,76 @@ impl STerm {
         }
     }
 
+    /// Scrolls the focused pane to the previous (`delta < 0`) or next (`delta > 0`) shell prompt.
+    fn jump_prompt(&mut self, delta: isize) {
+        let Some(p) = self.focused() else { return };
+        let prompts = p.prompt_lines();
+        if prompts.is_empty() {
+            return;
+        }
+        let mut term = p.term.lock();
+        let history = term.grid().history_size();
+        let offset = term.grid().display_offset() as i32;
+        let top_line = -offset;
+        let target = if delta < 0 {
+            prompts.iter().copied().rev().find(|&l| l < top_line)
+        } else {
+            prompts.iter().copied().find(|&l| l > top_line + 1)
+        };
+        let want = match target {
+            Some(l) => (-l).clamp(0, history as i32) as usize,
+            None if delta > 0 => 0,
+            None => return,
+        };
+        let now = term.grid().display_offset();
+        if want != now {
+            term.scroll_display(Scroll::Delta(want as i32 - now as i32));
+        }
+    }
+
+    /// Copies the output of the most recent completed command in the focused pane.
+    fn copy_last_output(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.focused().and_then(|p| p.last_command_output()) else {
+            self.zoom_hud = Some(("No command output found".into(), Instant::now()));
+            return;
+        };
+        let n = text.lines().count();
+        ctx.output_mut(|o| o.copied_text = text);
+        self.zoom_hud = Some((format!("Copied {n} line{}", if n == 1 { "" } else { "s" }), Instant::now()));
+    }
+
+    /// Reads the system clipboard (for the pane right-click Paste menu item) and pastes into the pane.
+    fn paste_from_clipboard(&mut self) {
+        let cmds: &[(&str, &[&str])] = &[
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-o", "-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ];
+        for &(bin, args) in cmds {
+            if let Ok(out) = std::process::Command::new(bin).args(args).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if !s.is_empty() {
+                        self.paste(&s);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Opens the Ask S-term popup prefilled with the focused pane's currently selected text.
+    fn ask_about_selection(&mut self) {
+        let sel = self.focused().and_then(|p| p.term.lock().selection_to_string()).unwrap_or_default();
+        let sel = sel.trim();
+        self.palette.open_ask();
+        self.ask.focus_input = true;
+        if !sel.is_empty() {
+            let clip: String = sel.chars().take(2000).collect();
+            self.ask.input = format!("Explain this:\n```\n{clip}\n```");
+        }
+    }
+
     fn do_action(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::SplitStacked => self.split(Orientation::Stacked),
@@ -520,6 +607,11 @@ impl STerm {
             Action::NextTab | Action::PrevTab if !self.tabs.is_empty() => {
                 let n = self.tabs.len();
                 self.active = if action == Action::NextTab { (self.active + 1) % n } else { (self.active + n - 1) % n };
+            }
+            Action::SelectTab(i) => {
+                if i < self.tabs.len() {
+                    self.active = i;
+                }
             }
             Action::NextPane => self.cycle_pane(true),
             Action::PrevPane => self.cycle_pane(false),
@@ -551,6 +643,9 @@ impl STerm {
             Action::ScrollPageDown => self.scroll_focused(Scroll::PageDown),
             Action::ScrollTop => self.scroll_focused(Scroll::Top),
             Action::ScrollBottom => self.scroll_focused(Scroll::Bottom),
+            Action::PrevPrompt => self.jump_prompt(-1),
+            Action::NextPrompt => self.jump_prompt(1),
+            Action::CopyLastOutput => self.copy_last_output(ctx),
             Action::BroadcastAll | Action::BroadcastOff => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.broadcast = action == Action::BroadcastAll;
@@ -560,6 +655,7 @@ impl STerm {
             Action::ReopenClosed => self.reopen_last(),
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
             Action::Find => self.open_search(),
+            Action::AskSelection => self.ask_about_selection(),
             Action::OpenPalette => self.palette.toggle(),
             Action::OpenSettings => self.settings_open = !self.settings_open,
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -654,7 +750,8 @@ impl STerm {
 
             let dot_col = match &t.att {
                 crate::pane::Attention::Bell => theme.accent,
-                crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => crate::theme::c32(theme.palette[2]),
+                a if a.is_error() => crate::theme::c32(theme.palette[1]),
+                crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => crate::theme::c32(theme.palette[2]),
             };
             let pane_id = t.pane;
             let summary = t.summary.clone();
@@ -766,15 +863,15 @@ impl STerm {
                 _ => {}
             }
         }
-        // So does a text field in the side panel or search bar (they report this from the last frame).
-        if self.modal_open() || self.sidebar.typing() || self.search.typing {
+        // So does a text field in the side panel, search bar, or tab rename (they report this from the last frame).
+        if self.modal_open() || self.sidebar.typing() || self.search.typing || self.tab_typing {
             // Overlays own the keyboard: Esc closes the top one, nothing reaches the shell.
             for ev in events {
                 if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
-                    if self.setup.is_some() {
+                    if self.setup.is_some() || self.settings.capturing_key.is_some() {
                         continue;
                     }
-                    match input::action_for(key, modifiers) {
+                    match input::action_for_with(key, modifiers, &self.config.keybindings) {
                         Some(Action::OpenPalette) => self.palette.toggle(),
                         Some(Action::OpenSettings) => {
                             self.palette.open = false;
@@ -809,7 +906,7 @@ impl STerm {
                         self.search.close();
                         continue;
                     }
-                    if let Some(a) = input::action_for(key, modifiers) {
+                    if let Some(a) = input::action_for_with(key, modifiers, &self.config.keybindings) {
                         self.do_action(a, ctx);
                         continue;
                     }
@@ -916,16 +1013,16 @@ impl STerm {
                 pane.last_notified = Some(Instant::now());
                 let summary = match &att {
                     crate::pane::Attention::Bell => format!("Bell in {title}"),
-                    crate::pane::Attention::Done(prog) => format!("{prog} finished"),
+                    crate::pane::Attention::Done { .. } => att.label(),
                     crate::pane::Attention::Agent(msg) => msg.clone(),
                 };
                 let body = match &att {
                     crate::pane::Attention::Bell => "A terminal pane is asking for attention.".into(),
-                    crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => title,
+                    crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => title,
                 };
                 let sound = self.config.notification_sound.then_some(match &att {
                     crate::pane::Attention::Bell => crate::notify::Sound::Bell,
-                    crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => crate::notify::Sound::Tone(self.config.notification_tone),
+                    crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => crate::notify::Sound::Tone(self.config.notification_tone),
                 });
                 if win_focused {
                     // Inside S-term (background tab): show a 5 s fading glass toast + play the sound.

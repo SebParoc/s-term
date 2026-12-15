@@ -64,18 +64,41 @@ pub enum Attention {
     /// Terminal bell (`\x07`) rang.
     Bell,
     /// A long-running command finished and returned to the shell prompt.
-    Done(String),
+    Done { program: String, secs: u64, exit_code: Option<i32> },
     /// An AI coding agent finished working and is ready for input.
     Agent(String),
 }
 
 impl Attention {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Attention::Done { exit_code: Some(c), .. } if *c != 0)
+    }
+
     pub fn label(&self) -> String {
         match self {
             Attention::Bell => "Bell".into(),
-            Attention::Done(prog) => format!("{prog} finished"),
+            Attention::Done { program, secs, exit_code: Some(c) } if *c != 0 => {
+                format!("{program} failed (exit {c} · {})", format_secs(*secs))
+            }
+            Attention::Done { program, secs, .. } => {
+                if *secs > 0 {
+                    format!("{program} finished ({})", format_secs(*secs))
+                } else {
+                    format!("{program} finished")
+                }
+            }
             Attention::Agent(msg) => msg.clone(),
         }
+    }
+}
+
+pub fn format_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
     }
 }
 
@@ -118,6 +141,10 @@ pub struct Pane {
     /// Foreground program tracking for "command finished" detection: (name, is_shell, busy_since).
     last_fg: Option<(String, bool)>,
     busy_since: Option<std::time::Instant>,
+    /// Pending finished command waiting one extra idle tick so `a && b` chains don't fire early.
+    pending_done: Option<(String, u64)>,
+    /// Per-pane file where `s-term-prompt.sh` writes the last command's exit code.
+    exit_file: Option<PathBuf>,
     /// Claude Code spinner tracking: when the current working turn started.
     agent_working_since: Option<std::time::Instant>,
     /// Recent PTY output burst tracking (for `agy` / `codex` turn completion).
@@ -148,6 +175,12 @@ impl Pane {
         opts.env.insert("TERM".into(), "xterm-256color".into());
         opts.env.insert("COLORTERM".into(), "truecolor".into());
         opts.env.insert("TERM_PROGRAM".into(), "s-term".into());
+        // Where `s-term send` and `s-term read` run from (see `ctl.rs`).
+        opts.env.insert("S_TERM_PANE".into(), format!("{}:{id}", std::process::id()));
+        let exit_file = exit_file_path(id);
+        if let Some(p) = &exit_file {
+            opts.env.insert("S_TERM_EXIT_FILE".into(), p.to_string_lossy().into_owned());
+        }
 
         let pty = tty::new(&opts, window_size(size, cell), id)?;
         let child_pid = pty.child().id();
@@ -180,6 +213,8 @@ impl Pane {
             attention: None,
             last_fg: None,
             busy_since: None,
+            pending_done: None,
+            exit_file,
             agent_working_since: None,
             out_burst_start: None,
             out_last: None,
@@ -190,6 +225,11 @@ impl Pane {
 
     pub fn write(&self, bytes: Vec<u8>) {
         self.notifier.notify(bytes);
+    }
+
+    /// What the control socket's threads need to read this pane and type into it.
+    pub fn handle(&self) -> crate::ctl::Handle {
+        crate::ctl::Handle::new(self.term.clone(), self.notifier.0.clone(), self.child_pid)
     }
 
     pub fn window_size(&self) -> WindowSize {
@@ -261,15 +301,25 @@ impl Pane {
         let now = std::time::Instant::now();
         if let Some((prev_name, prev_shell)) = &self.last_fg {
             if !*prev_shell && is_shell {
-                if self.busy_since.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(LONG_CMD_SECS)) {
+                if let Some(secs) = self.busy_since.map(|t| t.elapsed().as_secs()).filter(|&s| s >= LONG_CMD_SECS) {
                     let name = if prev_name.is_empty() { "Command".into() } else { prev_name.clone() };
-                    out = Some(Attention::Done(name));
+                    // Wait one extra idle tick so `a && b` chains don't fire between steps.
+                    self.pending_done = Some((name, secs));
                 }
                 self.busy_since = None;
             } else if *prev_shell && !is_shell {
-                self.busy_since = Some(now);
-            } else if !is_shell && prev_name != &fg_name {
-                // Switched foreground process without returning to the shell; keep running timer.
+                // Another command started right away (e.g. second half of `a && b`): keep original timer.
+                if let Some((_, secs)) = self.pending_done.take() {
+                    self.busy_since = Some(now - std::time::Duration::from_secs(secs));
+                } else {
+                    self.busy_since = Some(now);
+                }
+            } else if is_shell {
+                if let Some((program, secs)) = self.pending_done.take() {
+                    let exit_code = self.read_exit_code();
+                    out = Some(Attention::Done { program, secs, exit_code });
+                }
+            } else if prev_name != &fg_name {
                 self.busy_since.get_or_insert(now);
             }
         } else if !is_shell {
@@ -319,12 +369,7 @@ impl Pane {
     /// The process group in the foreground of the terminal when it isn't the shell's own: the
     /// program running in this pane (its group leader's pid).
     pub fn foreground_pgid(&self) -> Option<u32> {
-        // /proc/<pid>/stat: "pid (comm) state ppid pgrp session tty_nr tpgid ..."; comm may contain spaces.
-        let tpgid = std::fs::read_to_string(format!("/proc/{}/stat", self.child_pid))
-            .ok()
-            .and_then(|s| s.rsplit_once(')').map(|(_, rest)| rest.to_string()))
-            .and_then(|rest| rest.split_whitespace().nth(5).and_then(|t| t.parse::<i64>().ok()))?;
-        (tpgid > 0 && tpgid as u32 != self.child_pid).then_some(tpgid as u32)
+        foreground_pgid_of(self.child_pid)
     }
 
     /// The shell is in the foreground and nothing is typed at its prompt: the text before the
@@ -350,6 +395,38 @@ impl Pane {
     /// The last `max_lines` lines of the pane (scrollback included), as plain text with trailing
     /// blank lines removed.
     pub fn text_tail(&self, max_lines: usize) -> String {
+        text_tail_of(&self.term.lock(), max_lines)
+    }
+
+    /// Feeds saved plain-text scrollback lines into the terminal grid (dimmed) with a subtle
+    /// separator, without touching the PTY. Used when reopening closed panes from History.
+    pub fn seed_scrollback(&self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut term = self.term.lock();
+        let mut proc: alacritty_terminal::vte::ansi::Processor = Default::default();
+        let feed = |term: &mut Term<Listener>, proc: &mut alacritty_terminal::vte::ansi::Processor, s: &str| {
+            for &b in s.as_bytes() {
+                proc.advance(term, b);
+            }
+        };
+        feed(&mut term, &mut proc, "\x1b[2m");
+        for line in text.lines() {
+            feed(&mut term, &mut proc, line);
+            feed(&mut term, &mut proc, "\r\n");
+        }
+        feed(&mut term, &mut proc, "─── restored from history ───\x1b[0m\r\n");
+    }
+
+    /// Reads the last command's exit code recorded by `s-term-prompt.sh` (or zsh/fish), if present.
+    pub fn read_exit_code(&self) -> Option<i32> {
+        let p = self.exit_file.as_ref()?;
+        std::fs::read_to_string(p).ok()?.trim().parse::<i32>().ok()
+    }
+
+    /// Grid line numbers (`-history..screen`) that look like shell prompts, ordered oldest to newest.
+    pub fn prompt_lines(&self) -> Vec<i32> {
         use alacritty_terminal::index::{Column, Line};
         use alacritty_terminal::term::cell::Flags;
         let term = self.term.lock();
@@ -357,8 +434,46 @@ impl Pane {
         let history = grid.history_size() as i32;
         let screen = grid.screen_lines() as i32;
         let cols = grid.columns();
-        let mut lines: Vec<String> = Vec::new();
+        let mut out = Vec::new();
         for l in -history..screen {
+            if l > -history && grid[Line(l - 1)][Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                continue;
+            }
+            let row = &grid[Line(l)];
+            let mut s = String::with_capacity(cols.min(120));
+            for c in 0..cols.min(120) {
+                let cell = &row[Column(c)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(cell.c);
+            }
+            if is_prompt_line(s.trim_end()) {
+                out.push(l);
+            }
+        }
+        out
+    }
+
+    /// Extracts the plain text output of the most recent completed command (between the last two
+    /// shell prompts), or `None` if fewer than two prompts exist.
+    pub fn last_command_output(&self) -> Option<String> {
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::cell::Flags;
+        let prompts = self.prompt_lines();
+        if prompts.len() < 2 {
+            return None;
+        }
+        let start = prompts[prompts.len() - 2] + 1;
+        let end = prompts[prompts.len() - 1];
+        if start >= end {
+            return None;
+        }
+        let term = self.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let mut lines: Vec<String> = Vec::new();
+        for l in start..end {
             let row = &grid[Line(l)];
             let mut s = String::with_capacity(cols);
             for c in 0..cols {
@@ -394,21 +509,109 @@ impl Pane {
         while lines.last().is_some_and(|l| l.is_empty()) {
             lines.pop();
         }
-        let start = lines.len().saturating_sub(max_lines);
-        lines[start..].join("\n")
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
+}
+
+/// `Pane::text_tail` of a terminal.
+pub fn text_tail_of(term: &Term<Listener>, max_lines: usize) -> String {
+    let lines = lines_from(term, -(term.grid().history_size() as i32));
+    lines[lines.len().saturating_sub(max_lines)..].join("\n")
+}
+
+/// A terminal's lines from grid line `from` (0 is the top of the screen, below 0 is scrollback) to the
+/// bottom, as plain text: wrapped lines joined, trailing blank lines removed.
+pub fn lines_from(term: &Term<Listener>, from: i32) -> Vec<String> {
+    use alacritty_terminal::index::{Column, Line};
+    use alacritty_terminal::term::cell::Flags;
+    let grid = term.grid();
+    let screen = grid.screen_lines() as i32;
+    let cols = grid.columns();
+    let mut lines: Vec<String> = Vec::new();
+    for l in from..screen {
+        let row = &grid[Line(l)];
+        let mut s = String::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &row[Column(c)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            s.push(cell.c);
+            if let Some(zw) = cell.zerowidth() {
+                s.extend(zw);
+            }
+        }
+        let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        let s = s.trim_end().to_string();
+        match lines.last_mut() {
+            Some(prev) if prev.ends_with('\u{0}') => {
+                prev.pop();
+                prev.push_str(&s);
+            }
+            _ => lines.push(s),
+        }
+        if wrapped {
+            if let Some(last) = lines.last_mut() {
+                last.push('\u{0}');
+            }
+        }
+    }
+    for l in &mut lines {
+        if l.ends_with('\u{0}') {
+            l.pop();
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+/// `Pane::foreground_pgid` of the shell `shell_pid`.
+pub fn foreground_pgid_of(shell_pid: u32) -> Option<u32> {
+    // /proc/<pid>/stat: "pid (comm) state ppid pgrp session tty_nr tpgid ..."; comm may contain spaces.
+    let tpgid = std::fs::read_to_string(format!("/proc/{shell_pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(')').map(|(_, rest)| rest.to_string()))
+        .and_then(|rest| rest.split_whitespace().nth(5).and_then(|t| t.parse::<i64>().ok()))?;
+    (tpgid > 0 && tpgid as u32 != shell_pid).then_some(tpgid as u32)
+}
+
+fn exit_file_path(id: PaneId) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)?;
+    let dir = base.join("s-term/exits");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{}-{id}", std::process::id())))
+}
+
+/// Heuristic for recognizing a shell prompt line in scrollback (S-term's `❯`, or `user@host:dir$ `).
+fn is_prompt_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("❯") || t.contains(" ❯") {
+        return true;
+    }
+    // Standard bash/zsh `user@host:path$ ` or `user@host:path# `
+    if let Some((left, _)) = t.split_once("$ ").or_else(|| t.split_once("# ")) {
+        if left.contains('@') && left.contains(':') && !left.contains(' ') {
+            return true;
+        }
+    }
+    false
 }
 
 impl Drop for Pane {
     fn drop(&mut self) {
         // Stops the IO thread; dropping the PTY there hangs up the shell.
         let _ = self.notifier.0.send(Msg::Shutdown);
+        if let Some(p) = &self.exit_file {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
 /// Which AI coding CLI process `pid` is: by its name, or for a script runner (an npm install runs
 /// `node …/@anthropic-ai/claude-code/cli.js` or `node …/@openai/codex/bin/codex.js`) by its script.
-fn ai_tool_of(pid: u32) -> Option<&'static str> {
+pub fn ai_tool_of(pid: u32) -> Option<&'static str> {
     const TOOLS: [&str; 3] = ["claude", "codex", "agy"];
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
     let comm = comm.trim_end();

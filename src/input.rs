@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use egui::{Key, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +19,7 @@ pub enum Action {
     NewWindow,
     NextTab,
     PrevTab,
+    SelectTab(usize),
     NextPane,
     PrevPane,
     Focus(Dir),
@@ -29,6 +32,9 @@ pub enum Action {
     ScrollPageDown,
     ScrollTop,
     ScrollBottom,
+    PrevPrompt,
+    NextPrompt,
+    CopyLastOutput,
     BroadcastAll,
     BroadcastOff,
     ToggleSidebar,
@@ -36,9 +42,143 @@ pub enum Action {
     ReopenClosed,
     ShowHistory,
     Find,
+    AskSelection,
     OpenPalette,
     OpenSettings,
     Quit,
+}
+
+/// One parsed keyboard shortcut (`Ctrl+Shift+F`, `Alt+Left`, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keybind {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: Key,
+}
+
+impl Keybind {
+    pub fn matches(self, key: Key, m: Modifiers) -> bool {
+        self.key == key && self.ctrl == m.ctrl && self.shift == m.shift && self.alt == m.alt
+    }
+
+    pub fn format(self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        parts.push(key_label(self.key));
+        parts.join("+")
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let (mut ctrl, mut shift, mut alt) = (false, false, false);
+        let mut key = None;
+        for part in s.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => ctrl = true,
+                "shift" => shift = true,
+                "alt" | "meta" => alt = true,
+                other => key = parse_key(other),
+            }
+        }
+        Some(Self { ctrl, shift, alt, key: key? })
+    }
+}
+
+fn key_label(k: Key) -> &'static str {
+    match k {
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::Equals => "=",
+        Key::Plus => "+",
+        Key::Minus => "-",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Slash => "/",
+        Key::Backslash => "\\",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Semicolon => ";",
+        _ => k.name(),
+    }
+}
+
+fn parse_key(s: &str) -> Option<Key> {
+    Some(match s {
+        "left" | "arrowleft" | "←" => Key::ArrowLeft,
+        "right" | "arrowright" | "→" => Key::ArrowRight,
+        "up" | "arrowup" | "↑" => Key::ArrowUp,
+        "down" | "arrowdown" | "↓" => Key::ArrowDown,
+        "pageup" | "pgup" => Key::PageUp,
+        "pagedown" | "pgdn" => Key::PageDown,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "tab" => Key::Tab,
+        "enter" | "return" => Key::Enter,
+        "space" => Key::Space,
+        "backspace" => Key::Backspace,
+        "delete" | "del" => Key::Delete,
+        "insert" | "ins" => Key::Insert,
+        "=" | "equals" => Key::Equals,
+        "+" | "plus" => Key::Plus,
+        "-" | "minus" => Key::Minus,
+        "," | "comma" => Key::Comma,
+        "." | "period" => Key::Period,
+        "/" | "slash" => Key::Slash,
+        "\\" | "backslash" => Key::Backslash,
+        "[" | "openbracket" => Key::OpenBracket,
+        "]" | "closebracket" => Key::CloseBracket,
+        ";" | "semicolon" => Key::Semicolon,
+        "0" => Key::Num0,
+        "1" => Key::Num1,
+        "2" => Key::Num2,
+        "3" => Key::Num3,
+        "4" => Key::Num4,
+        "5" => Key::Num5,
+        "6" => Key::Num6,
+        "7" => Key::Num7,
+        "8" => Key::Num8,
+        "9" => Key::Num9,
+        _ => Key::from_name(s)?,
+    })
+}
+
+/// Customizable actions shown in Settings → Keybindings: `(config_id, label, default_shortcut, action)`.
+pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
+    ("palette", "Command palette", "Ctrl+Shift+P", Action::OpenPalette),
+    ("settings", "Settings", "Ctrl+,", Action::OpenSettings),
+    ("new-tab", "New tab", "Ctrl+Shift+T", Action::NewTab),
+    ("split-right", "Split right", "Ctrl+Shift+E", Action::SplitSideBySide),
+    ("split-down", "Split down", "Ctrl+Shift+O", Action::SplitStacked),
+    ("close-pane", "Close pane", "Ctrl+Shift+W", Action::ClosePane),
+    ("reopen-closed", "Reopen closed tab", "Ctrl+Shift+R", Action::ReopenClosed),
+    ("history", "History", "Ctrl+Shift+H", Action::ShowHistory),
+    ("find", "Find in scrollback", "Ctrl+Shift+F", Action::Find),
+    ("ask-selection", "Ask S-term about selection", "Ctrl+Shift+A", Action::AskSelection),
+    ("copy-last-output", "Copy last command output", "Ctrl+Shift+L", Action::CopyLastOutput),
+    ("prev-prompt", "Jump to previous prompt", "Ctrl+Alt+Up", Action::PrevPrompt),
+    ("next-prompt", "Jump to next prompt", "Ctrl+Alt+Down", Action::NextPrompt),
+    ("zoom-pane", "Maximize / restore pane", "Ctrl+Shift+X", Action::ToggleZoom),
+    ("new-window", "New window", "Ctrl+Shift+N", Action::NewWindow),
+    ("toggle-sidebar", "Toggle side panel", "Ctrl+Shift+B", Action::ToggleSidebar),
+    ("broadcast-all", "Broadcast input to all panes", "Alt+A", Action::BroadcastAll),
+    ("broadcast-off", "Stop broadcasting", "Alt+O", Action::BroadcastOff),
+    ("quit", "Quit S-term", "Ctrl+Shift+Q", Action::Quit),
+];
+
+fn action_id(a: Action) -> Option<&'static str> {
+    BINDABLE_ACTIONS.iter().find(|(_, _, _, act)| *act == a).map(|(id, ..)| *id)
 }
 
 fn arrow(key: Key) -> Option<Dir> {
@@ -51,7 +191,41 @@ fn arrow(key: Key) -> Option<Dir> {
     })
 }
 
-/// Terminator-style keybindings. Copy/paste (Ctrl+Shift+C/V) arrive as egui Copy/Paste events.
+fn digit_tab(key: Key) -> Option<usize> {
+    Some(match key {
+        Key::Num1 => 0,
+        Key::Num2 => 1,
+        Key::Num3 => 2,
+        Key::Num4 => 3,
+        Key::Num5 => 4,
+        Key::Num6 => 5,
+        Key::Num7 => 6,
+        Key::Num8 => 7,
+        Key::Num9 => 8,
+        _ => return None,
+    })
+}
+
+/// Maps a key + modifiers to an `Action`, applying user overrides from `Config::keybindings`.
+pub fn action_for_with(key: Key, m: Modifiers, overrides: &HashMap<String, String>) -> Option<Action> {
+    if !overrides.is_empty() {
+        for &(id, _, _, act) in BINDABLE_ACTIONS {
+            if let Some(spec) = overrides.get(id) {
+                if !spec.is_empty() && Keybind::parse(spec).is_some_and(|kb| kb.matches(key, m)) {
+                    return Some(act);
+                }
+            }
+        }
+    }
+    let def = action_for(key, m)?;
+    // If the user explicitly rebound or unbound this action, suppress its default shortcut.
+    if action_id(def).is_some_and(|id| overrides.contains_key(id)) {
+        return None;
+    }
+    Some(def)
+}
+
+/// Default Terminator-style keybindings. Copy/paste (Ctrl+Shift+C/V) arrive as egui Copy/Paste events.
 pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
     use Action::*;
     let (ctrl, shift, alt) = (m.ctrl, m.shift, m.alt);
@@ -71,10 +245,19 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::R => Some(ReopenClosed),
             Key::H => Some(ShowHistory),
             Key::F => Some(Find),
+            Key::A => Some(AskSelection),
+            Key::L => Some(CopyLastOutput),
             Key::N => Some(NewWindow),
             Key::P => Some(OpenPalette),
             Key::Tab => Some(PrevTab),
             Key::Plus | Key::Equals => Some(FontBigger),
+            _ => None,
+        };
+    }
+    if ctrl && alt && !shift {
+        return match key {
+            Key::ArrowUp => Some(PrevPrompt),
+            Key::ArrowDown => Some(NextPrompt),
             _ => None,
         };
     }
@@ -92,6 +275,9 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
     if alt && !ctrl && !shift {
         if let Some(d) = arrow(key) {
             return Some(Focus(d));
+        }
+        if let Some(i) = digit_tab(key) {
+            return Some(SelectTab(i));
         }
         return match key {
             Key::A => Some(BroadcastAll),
@@ -261,5 +447,17 @@ mod tests {
         assert_eq!(action_for(Key::E, cs), Some(Action::SplitSideBySide));
         let alt = Modifiers { alt: true, ..Default::default() };
         assert_eq!(action_for(Key::ArrowLeft, alt), Some(Action::Focus(Dir::Left)));
+        assert_eq!(action_for(Key::Num3, alt), Some(Action::SelectTab(2)));
+    }
+
+    #[test]
+    fn keybind_parse_format_and_override() {
+        let kb = Keybind::parse("Ctrl+Shift+K").unwrap();
+        assert_eq!(kb.format(), "Ctrl+Shift+K");
+        let mut ov = HashMap::new();
+        ov.insert("find".into(), "Ctrl+Shift+K".into());
+        let cs = Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+        assert_eq!(action_for_with(Key::K, cs, &ov), Some(Action::Find));
+        assert_eq!(action_for_with(Key::F, cs, &ov), None); // old default suppressed
     }
 }

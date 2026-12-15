@@ -194,7 +194,7 @@ impl STerm {
                             .or_else(|| self.panes.keys().copied().find(|id| self.tab().is_none_or(|t| t.focus != *id)));
                         if let Some(id) = target {
                             if let Some(p) = self.panes.get_mut(&id) {
-                                p.attention = Some(crate::pane::Attention::Done("cargo".into()));
+                                p.attention = Some(crate::pane::Attention::Done { program: "cargo".into(), secs: 42, exit_code: Some(0) });
                             }
                             self.toasts.push(super::Toast {
                                 pane: id,

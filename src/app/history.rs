@@ -43,6 +43,25 @@ impl HistState {
     }
 }
 
+/// Maximum lines and bytes of scrollback stored per closed pane in `history.json`.
+const MAX_SAVED_SCROLL_LINES: usize = 200;
+const MAX_SAVED_SCROLL_BYTES: usize = 16 * 1024;
+
+fn clamp_tail(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    // Advance to the start of the next complete line when possible.
+    if let Some(nl) = s[start..].find('\n') {
+        start += nl + 1;
+    }
+    s[start..].to_string()
+}
+
 impl STerm {
     /// At startup, once the first tab is open: loads the history, turns the sessions of windows
     /// that are gone into entries, and reopens or offers the last session.
@@ -71,21 +90,26 @@ impl STerm {
     }
 
     /// A pane as it is now, or as last read when it can't be read any more (its shell has exited).
-    fn pane_rec(&self, id: PaneId) -> PaneRec {
-        self.read_pane(id).or_else(|| self.hist.live.get(&id).cloned()).unwrap_or_default()
+    fn pane_rec(&self, id: PaneId, with_scrollback: bool) -> PaneRec {
+        self.read_pane(id, with_scrollback).or_else(|| self.hist.live.get(&id).cloned()).unwrap_or_default()
     }
 
-    fn read_pane(&self, id: PaneId) -> Option<PaneRec> {
+    fn read_pane(&self, id: PaneId, with_scrollback: bool) -> Option<PaneRec> {
         let p = self.panes.get(&id)?;
         let cwd = Some(p.cwd()?);
         let (command, agent) = p.foreground_pgid().map(hist::probe).unwrap_or_default();
-        Some(PaneRec { cwd, title: p.title.clone(), command, agent })
+        let scrollback = if with_scrollback && agent.is_none() {
+            clamp_tail(p.text_tail(MAX_SAVED_SCROLL_LINES), MAX_SAVED_SCROLL_BYTES)
+        } else {
+            String::new()
+        };
+        Some(PaneRec { cwd, title: p.title.clone(), command, agent, scrollback })
     }
 
     fn tab_rec(&self, tab: &Tab, fresh: bool) -> TabRec {
         let mut leaves = Vec::new();
         tab.root.leaves(&mut leaves);
-        let mut rec = |id: PaneId| if fresh { self.pane_rec(id) } else { self.hist.live.get(&id).cloned().unwrap_or_default() };
+        let mut rec = |id: PaneId| if fresh { self.pane_rec(id, true) } else { self.hist.live.get(&id).cloned().unwrap_or_default() };
         TabRec { layout: hist::layout_of(&tab.root, &mut rec), focus: leaves.iter().position(|&l| l == tab.focus).unwrap_or(0) }
     }
 
@@ -98,7 +122,7 @@ impl STerm {
         let Some(tab) = self.tabs.iter().find(|t| t.root.contains(id)) else { return };
         let entry = match tab.root {
             crate::layout::Node::Leaf(_) => Entry { kind: Kind::Tab, closed: hist::now(), tabs: vec![self.tab_rec(tab, true)], ..Default::default() },
-            _ => Entry { kind: Kind::Pane, closed: hist::now(), tabs: vec![TabRec { layout: Layout::Pane(self.pane_rec(id)), focus: 0 }], ..Default::default() },
+            _ => Entry { kind: Kind::Pane, closed: hist::now(), tabs: vec![TabRec { layout: Layout::Pane(self.pane_rec(id, true)), focus: 0 }], ..Default::default() },
         };
         self.hist.store.push(entry);
     }
@@ -130,7 +154,7 @@ impl STerm {
         self.hist.probed = Some(Instant::now());
         // Read again on the next round even when nothing else repaints.
         ctx.request_repaint_after(PROBE_EVERY);
-        let read: Vec<(PaneId, PaneRec)> = self.panes.keys().filter_map(|&id| Some((id, self.read_pane(id)?))).collect();
+        let read: Vec<(PaneId, PaneRec)> = self.panes.keys().filter_map(|&id| Some((id, self.read_pane(id, false)?))).collect();
         let panes = &self.panes;
         self.hist.live.retain(|id, _| panes.contains_key(id));
         self.hist.live.extend(read);
@@ -151,6 +175,11 @@ impl STerm {
             if let [p] = e.panes().as_slice() {
                 let p = (*p).clone();
                 if let Some(pane) = self.split_at(Orientation::SideBySide, folder(&p)) {
+                    if p.agent.is_none() && !p.scrollback.is_empty() {
+                        if let Some(pn) = self.panes.get(&pane) {
+                            pn.seed_scrollback(&p.scrollback);
+                        }
+                    }
                     self.queue_line(pane, &p);
                 }
                 return;
@@ -170,8 +199,13 @@ impl STerm {
             let mut leaves = Vec::new();
             root.leaves(&mut leaves);
             let focus = leaves.get(t.focus).copied().unwrap_or(leaves[0]);
-            self.tabs.push(Tab { root, focus, zoomed: None, broadcast: false });
+            self.tabs.push(Tab { id: focus, root, focus, zoomed: None, broadcast: false, custom_title: None });
             for (pane, p) in started {
+                if p.agent.is_none() && !p.scrollback.is_empty() {
+                    if let Some(pn) = self.panes.get(&pane) {
+                        pn.seed_scrollback(&p.scrollback);
+                    }
+                }
                 self.queue_line(pane, &p);
             }
         }
@@ -288,7 +322,7 @@ impl STerm {
     pub(super) fn history_demo(&mut self, offer: bool) {
         let here = std::env::current_dir().ok();
         let dir = |sub: &str| here.as_ref().map(|h| h.join(sub)).or_else(|| here.clone());
-        let pane = |cwd: Option<std::path::PathBuf>, title: &str, command: &[&str]| PaneRec { cwd, title: title.into(), command: command.iter().map(|s| s.to_string()).collect(), agent: None };
+        let pane = |cwd: Option<std::path::PathBuf>, title: &str, command: &[&str]| PaneRec { cwd, title: title.into(), command: command.iter().map(|s| s.to_string()).collect(), agent: None, scrollback: String::new() };
         let mut claude = pane(here.clone(), "✳ Add a History panel", &["claude"]);
         claude.agent = Some(hist::Agent { kind: hist::AgentKind::Claude, session: "08dbf0dd-5f37-4bb8-b4ed-dc8ec1731037".into() });
         let tab = |layout| TabRec { layout, focus: 0 };

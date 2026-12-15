@@ -44,6 +44,7 @@ const ROW_H: f32 = 46.0;
 pub enum AgentKind {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl AgentKind {
@@ -51,6 +52,7 @@ impl AgentKind {
         match self {
             AgentKind::Claude => "Claude Code",
             AgentKind::Codex => "Codex",
+            AgentKind::Antigravity => "Antigravity",
         }
     }
 }
@@ -59,7 +61,7 @@ impl AgentKind {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct Agent {
     pub kind: AgentKind,
-    /// The conversation id (`claude --resume <id>`, `codex resume <id>`).
+    /// The conversation id (`claude --resume <id>`, `codex resume <id>`, `agy --resume <id>`).
     pub session: String,
 }
 
@@ -73,6 +75,9 @@ pub struct PaneRec {
     /// The foreground program's command line; empty when the shell was at its prompt.
     pub command: Vec<String>,
     pub agent: Option<Agent>,
+    /// Recent scrollback lines saved when the pane closed (restored dimmed above the new prompt).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scrollback: String,
 }
 
 /// A tab's split tree.
@@ -158,11 +163,14 @@ impl Entry {
         }
     }
 
-    /// What it holds, titles aside. Of two entries alike, only the newer is kept.
+    /// What it holds, titles and scrollback aside. Of two entries alike, only the newer is kept.
     fn signature(&self) -> String {
         let mut tabs = self.tabs.clone();
         for t in &mut tabs {
-            t.layout.each_mut(&mut |p| p.title.clear());
+            t.layout.each_mut(&mut |p| {
+                p.title.clear();
+                p.scrollback.clear();
+            });
         }
         serde_json::to_string(&tabs).unwrap_or_default()
     }
@@ -239,7 +247,11 @@ pub fn clean_title(t: &str) -> Option<String> {
 /// The short name of what a pane was running, for lists.
 fn program(p: &PaneRec) -> Option<String> {
     if let Some(a) = &p.agent {
-        return Some(if a.kind == AgentKind::Claude { "claude".into() } else { "codex".into() });
+        return Some(match a.kind {
+            AgentKind::Claude => "claude".into(),
+            AgentKind::Codex => "codex".into(),
+            AgentKind::Antigravity => "agy".into(),
+        });
     }
     let first = p.command.first()?;
     Some(Path::new(first).file_name().map_or_else(|| first.clone(), |n| n.to_string_lossy().into_owned()))
@@ -291,12 +303,15 @@ pub fn build(layout: &Layout, spawn: &mut impl FnMut(&PaneRec) -> Option<PaneId>
 /// conversation in it, if there is one.
 pub fn probe(pgid: u32) -> (Vec<String>, Option<Agent>) {
     let argv = cmdline(pgid);
-    // `claude`, or a wrapper running it (`node …/claude-code/cli.js`, `npx codex`).
+    // `claude`, `codex`, `agy`, or a wrapper running them (`node …/claude-code/cli.js`, `npx codex`).
+    let first_name = argv.first().and_then(|a| Path::new(a).file_name()).and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     let head = argv.iter().take(2).map(|a| a.to_ascii_lowercase()).collect::<Vec<_>>().join(" ");
     let agent = if head.contains("claude") {
         in_group(pgid, claude_session).map(|session| Agent { kind: AgentKind::Claude, session })
     } else if head.contains("codex") {
         in_group(pgid, codex_session).map(|session| Agent { kind: AgentKind::Codex, session })
+    } else if first_name == "agy" || head.contains("antigravity") {
+        in_group(pgid, agy_session).map(|session| Agent { kind: AgentKind::Antigravity, session })
     } else {
         None
     };
@@ -402,17 +417,24 @@ pub fn resume_line(agent: &Agent, argv: &[String]) -> Option<String> {
     let mut out: Vec<String> = match agent.kind {
         AgentKind::Claude => vec!["claude".into(), "--resume".into(), agent.session.clone()],
         AgentKind::Codex => return Some(format!("codex resume {}", agent.session)),
+        AgentKind::Antigravity => vec!["agy".into(), "--resume".into(), agent.session.clone()],
     };
     let mut args = argv.iter().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--dangerously-skip-permissions" => out.push(a.clone()),
-            "--model" | "--permission-mode" => {
+            "--model" | "--permission-mode" if agent.kind == AgentKind::Claude => {
                 if let Some(v) = args.next() {
                     out.extend([a.clone(), v.clone()]);
                 }
             }
-            s if s.starts_with("--model=") || s.starts_with("--permission-mode=") => out.push(a.clone()),
+            "--model" | "--mode" | "--effort" if agent.kind == AgentKind::Antigravity => {
+                if let Some(v) = args.next() {
+                    out.extend([a.clone(), v.clone()]);
+                }
+            }
+            s if agent.kind == AgentKind::Claude && (s.starts_with("--model=") || s.starts_with("--permission-mode=")) => out.push(a.clone()),
+            s if agent.kind == AgentKind::Antigravity && (s.starts_with("--model=") || s.starts_with("--mode=") || s.starts_with("--effort=")) => out.push(a.clone()),
             _ => {}
         }
     }
@@ -870,7 +892,7 @@ mod tests {
     use super::*;
 
     fn pane(cwd: &str, command: &[&str]) -> PaneRec {
-        PaneRec { cwd: Some(PathBuf::from(cwd)), title: String::new(), command: command.iter().map(|s| s.to_string()).collect(), agent: None }
+        PaneRec { cwd: Some(PathBuf::from(cwd)), title: String::new(), command: command.iter().map(|s| s.to_string()).collect(), agent: None, scrollback: String::new() }
     }
 
     fn entry(kind: Kind, closed: i64, panes: Vec<PaneRec>) -> Entry {
@@ -1005,6 +1027,9 @@ mod tests {
         );
         let codex = Agent { kind: AgentKind::Codex, session: "5973b6c0-94b8-487b-a530-2aeb6098ae0e".into() };
         assert_eq!(resume_line(&codex, &[]).unwrap(), "codex resume 5973b6c0-94b8-487b-a530-2aeb6098ae0e");
+        let agy = Agent { kind: AgentKind::Antigravity, session: "0dd0e566-172e-4dc6-abea-92f83f95a93e".into() };
+        let agy_argv: Vec<String> = ["agy", "--model", "gemini-4-neon-high", "--effort=high", "--mode", "auto", "hi"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(resume_line(&agy, &agy_argv).unwrap(), "agy --resume 0dd0e566-172e-4dc6-abea-92f83f95a93e --model gemini-4-neon-high --effort=high --mode auto");
         assert!(resume_line(&Agent { kind: AgentKind::Claude, session: "x; rm -rf ~".into() }, &[]).is_none());
 
         let mut p = PaneRec { agent: Some(claude), command: vec!["claude".into()], ..Default::default() };

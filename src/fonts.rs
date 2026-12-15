@@ -9,6 +9,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use egui::{FontData, FontDefinitions, FontFamily};
 
 pub const MONO_BOLD: &str = "s-term-mono-bold";
+pub const MONO_ITALIC: &str = "s-term-mono-italic";
+pub const MONO_BOLD_ITALIC: &str = "s-term-mono-bold-italic";
 /// The square egui draws for a character no font has. `has_glyph` can't tell it from a missing one.
 pub const TOFU: char = '\u{25FB}';
 /// The bundled terminal font (the default).
@@ -145,23 +147,48 @@ pub fn install(ctx: &egui::Context, preferred: &str, fallbacks: &Fallbacks) -> I
     let wanted = std::env::var("S_TERM_FONT").ok().filter(|f| !f.is_empty()).unwrap_or_else(|| preferred.to_string());
     let mut mono = Vec::new();
     let mut bold = Vec::new();
+    let mut italic = Vec::new();
+    let mut bold_italic = Vec::new();
     let mut faux_bold = false;
-    if !wanted.is_empty() && wanted != BUNDLED_MONO {
-        if let Some((reg_file, regular)) = find(&wanted, "Regular") {
+    let mut reg_file = String::new();
+    let active_family = if !wanted.is_empty() && wanted != BUNDLED_MONO {
+        if let Some((rf, regular)) = find(&wanted, "Regular") {
+            reg_file = rf.clone();
             defs.font_data.insert("st-regular".into(), regular);
             mono.push("st-regular".to_string());
-            match find(&wanted, "Bold").filter(|(f, _)| *f != reg_file) {
+            match find(&wanted, "Bold").filter(|(f, _)| *f != rf) {
                 Some((_, data)) => {
                     defs.font_data.insert("st-bold".into(), data);
                     bold.push("st-bold".to_string());
                 }
                 None => faux_bold = true,
             }
+            wanted.clone()
+        } else {
+            BUNDLED_MONO.to_string()
         }
-    }
+    } else {
+        BUNDLED_MONO.to_string()
+    };
     if mono.is_empty() {
         mono.push("st-jb".into());
         bold.push("st-jb-bold".into());
+    }
+    // Load italic / bold-italic faces from system fontconfig (matching the chosen family, or a
+    // generic monospace italic fallback when using the bundled regular/bold JetBrains Mono).
+    if let Some((it_file, data)) = find(&active_family, "Italic")
+        .or_else(|| find("monospace", "Italic"))
+        .filter(|(f, _)| f != &reg_file)
+    {
+        defs.font_data.insert("st-italic".into(), data);
+        italic.push("st-italic".into());
+        if let Some((_, bdata)) = find(&active_family, "Bold Italic")
+            .or_else(|| find("monospace", "Bold Italic"))
+            .filter(|(f, _)| *f != it_file && f != &reg_file)
+        {
+            defs.font_data.insert("st-bold-italic".into(), bdata);
+            bold_italic.push("st-bold-italic".into());
+        }
     }
     // Fallbacks: JetBrains Mono, then Hack + emoji.
     mono.push("st-jb".into());
@@ -176,8 +203,14 @@ pub fn install(ctx: &egui::Context, preferred: &str, fallbacks: &Fallbacks) -> I
     }
     bold.extend(mono.iter().cloned());
     bold.dedup();
+    italic.extend(mono.iter().cloned());
+    italic.dedup();
+    bold_italic.extend(bold.iter().cloned());
+    bold_italic.dedup();
     defs.families.insert(FontFamily::Monospace, mono.clone());
     defs.families.insert(FontFamily::Name(MONO_BOLD.into()), bold);
+    defs.families.insert(FontFamily::Name(MONO_ITALIC.into()), italic);
+    defs.families.insert(FontFamily::Name(MONO_BOLD_ITALIC.into()), bold_italic);
 
     // Interface: Inter, with egui's defaults and the coding font behind it for symbols (✓ ↑ ⏎ …).
     let mut ui = vec!["st-inter".to_string()];

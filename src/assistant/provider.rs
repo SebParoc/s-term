@@ -5,6 +5,8 @@
 //! returned as they came). Switching providers mid-conversation rebuilds those turns from the
 //! plain text and tool calls.
 
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -73,13 +75,13 @@ fn http_err(e: ureq::Error, who: &str) -> anyhow::Error {
     }
 }
 
-fn post(url: &str, headers: &[(&str, &str)], body: &Value, who: &str) -> Result<Value> {
-    let mut req = agent().post(url).set("content-type", "application/json");
+fn post_stream(url: &str, headers: &[(&str, &str)], body: &Value, who: &str) -> Result<Box<dyn std::io::Read + Send + Sync>> {
+    let mut req = agent().post(url).set("content-type", "application/json").set("accept", "text/event-stream");
     for (k, v) in headers {
         req = req.set(k, v);
     }
     let resp = req.send_json(body).map_err(|e| http_err(e, who))?;
-    resp.into_json::<Value>().with_context(|| format!("{who} sent a reply S-term couldn't read"))
+    Ok(resp.into_reader())
 }
 
 fn get(url: &str, headers: &[(&str, &str)], who: &str) -> Result<Value> {
@@ -91,12 +93,52 @@ fn get(url: &str, headers: &[(&str, &str)], who: &str) -> Result<Value> {
     resp.into_json::<Value>().with_context(|| format!("{who} sent a reply S-term couldn't read"))
 }
 
+/// Iterates SSE `data: ...` payloads from `reader`, stopping early if `stop` is set.
+fn read_sse(reader: impl std::io::Read, stop: &AtomicBool, mut on_data: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let mut br = BufReader::new(reader);
+    let mut line = String::new();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        line.clear();
+        if br.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(data) = trimmed.strip_prefix("data:") {
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            on_data(data)?;
+        }
+    }
+}
+
 /// Sends the conversation and returns the assistant's next turn.
+#[allow(dead_code)]
 pub fn send(p: AiProvider, key: &str, model: &str, system: &str, history: &[Turn], tools: &[ToolDef]) -> Result<Turn> {
+    let never = AtomicBool::new(false);
+    send_stream(p, key, model, system, history, tools, &never, &|_| {})
+}
+
+/// Sends the conversation with SSE streaming, calling `on_delta` for each text chunk as it arrives.
+#[allow(clippy::too_many_arguments)]
+pub fn send_stream(
+    p: AiProvider,
+    key: &str,
+    model: &str,
+    system: &str,
+    history: &[Turn],
+    tools: &[ToolDef],
+    stop: &AtomicBool,
+    on_delta: &dyn Fn(&str),
+) -> Result<Turn> {
     match p {
-        AiProvider::Anthropic => anthropic(key, model, system, history, tools),
-        AiProvider::OpenAi => openai(key, model, system, history, tools),
-        AiProvider::Gemini => gemini(key, model, system, history, tools),
+        AiProvider::Anthropic => anthropic(key, model, system, history, tools, stop, on_delta),
+        AiProvider::OpenAi => openai(key, model, system, history, tools, stop, on_delta),
+        AiProvider::Gemini => gemini(key, model, system, history, tools, stop, on_delta),
     }
 }
 
@@ -156,7 +198,7 @@ fn has_fallbacks(model: &str) -> bool {
     ["claude-fable-5", "claude-mythos-5", "claude-opus-5", "claude-sonnet-5-5"].iter().any(|p| model.starts_with(p))
 }
 
-fn anthropic(key: &str, model: &str, system: &str, history: &[Turn], tools: &[ToolDef]) -> Result<Turn> {
+fn anthropic(key: &str, model: &str, system: &str, history: &[Turn], tools: &[ToolDef], stop: &AtomicBool, on_delta: &dyn Fn(&str)) -> Result<Turn> {
     let mut messages = Vec::new();
     for t in history {
         match t {
@@ -182,6 +224,7 @@ fn anthropic(key: &str, model: &str, system: &str, history: &[Turn], tools: &[To
     let mut body = json!({
         "model": model,
         "max_tokens": 16000,
+        "stream": true,
         "system": [{"type": "text", "text": system}],
         "tools": tools,
         "messages": messages,
@@ -193,11 +236,91 @@ fn anthropic(key: &str, model: &str, system: &str, history: &[Turn], tools: &[To
         body["fallbacks"] = json!("default");
         headers.push(("anthropic-beta", "server-side-fallback-2026-07-01"));
     }
-    let v = post("https://api.anthropic.com/v1/messages", &headers, &body, "Anthropic")?;
-    let content = v["content"].clone();
+    let reader = post_stream("https://api.anthropic.com/v1/messages", &headers, &body, "Anthropic")?;
+    parse_anthropic_sse(reader, stop, on_delta)
+}
+
+fn parse_anthropic_sse(reader: impl std::io::Read, stop: &AtomicBool, on_delta: &dyn Fn(&str)) -> Result<Turn> {
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut tool_json: Vec<String> = Vec::new();
+    let mut stop_reason: Option<String> = None;
+
+    read_sse(reader, stop, |data| {
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+        match v["type"].as_str() {
+            Some("error") => {
+                let msg = v["error"]["message"].as_str().unwrap_or("Stream error");
+                bail!("Anthropic: {msg}");
+            }
+            Some("content_block_start") => {
+                let idx = v["index"].as_u64().unwrap_or(blocks.len() as u64) as usize;
+                while blocks.len() <= idx {
+                    blocks.push(Value::Null);
+                    tool_json.push(String::new());
+                }
+                blocks[idx] = v["content_block"].clone();
+                if blocks[idx]["type"].as_str() == Some("text") {
+                    if let Some(t) = blocks[idx]["text"].as_str().filter(|t| !t.is_empty()) {
+                        on_delta(t);
+                    }
+                }
+            }
+            Some("content_block_delta") => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                if let Some(b) = blocks.get_mut(idx) {
+                    let d = &v["delta"];
+                    match d["type"].as_str() {
+                        Some("text_delta") => {
+                            if let Some(t) = d["text"].as_str() {
+                                let cur = b["text"].as_str().unwrap_or("").to_string();
+                                b["text"] = json!(format!("{cur}{t}"));
+                                on_delta(t);
+                            }
+                        }
+                        Some("input_json_delta") => {
+                            if let Some(pj) = d["partial_json"].as_str() {
+                                tool_json[idx].push_str(pj);
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(t) = d["thinking"].as_str() {
+                                let cur = b["thinking"].as_str().unwrap_or("").to_string();
+                                b["thinking"] = json!(format!("{cur}{t}"));
+                            }
+                        }
+                        Some("signature_delta") => {
+                            if let Some(sig) = d["signature"].as_str() {
+                                let cur = b["signature"].as_str().unwrap_or("").to_string();
+                                b["signature"] = json!(format!("{cur}{sig}"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("content_block_stop") => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                if let (Some(b), Some(raw_json)) = (blocks.get_mut(idx), tool_json.get(idx)) {
+                    if b["type"].as_str() == Some("tool_use") && !raw_json.is_empty() {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
+                            b["input"] = parsed;
+                        }
+                    }
+                }
+            }
+            Some("message_delta") => {
+                if let Some(r) = v["delta"]["stop_reason"].as_str() {
+                    stop_reason = Some(r.to_string());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+
     let mut text = String::new();
     let mut calls = Vec::new();
-    for b in content.as_array().into_iter().flatten() {
+    for b in &blocks {
         match b["type"].as_str() {
             Some("text") => {
                 if !text.is_empty() {
@@ -205,16 +328,20 @@ fn anthropic(key: &str, model: &str, system: &str, history: &[Turn], tools: &[To
                 }
                 text.push_str(b["text"].as_str().unwrap_or(""));
             }
-            Some("tool_use") => calls.push(ToolCall { id: b["id"].as_str().unwrap_or("").into(), name: b["name"].as_str().unwrap_or("").into(), args: b["input"].clone() }),
+            Some("tool_use") => calls.push(ToolCall {
+                id: b["id"].as_str().unwrap_or("").into(),
+                name: b["name"].as_str().unwrap_or("").into(),
+                args: b["input"].clone(),
+            }),
             _ => {}
         }
     }
-    match v["stop_reason"].as_str() {
+    match stop_reason.as_deref() {
         Some("refusal") => bail!("The model declined this request."),
         Some("max_tokens") if !calls.is_empty() => bail!("The reply was cut off before the model finished a tool call."),
         _ => {}
     }
-    Ok(Turn::Assistant { provider: AiProvider::Anthropic, raw: content, text, calls })
+    Ok(Turn::Assistant { provider: AiProvider::Anthropic, raw: Value::Array(blocks), text, calls })
 }
 
 /// Anthropic tool ids must match `[a-zA-Z0-9_-]+`.
@@ -225,7 +352,7 @@ fn safe_id(id: &str) -> String {
 
 // ---------------------------------------------------------------------------------------- OpenAI
 
-fn openai(key: &str, model: &str, system: &str, history: &[Turn], tools: &[ToolDef]) -> Result<Turn> {
+fn openai(key: &str, model: &str, system: &str, history: &[Turn], tools: &[ToolDef], stop: &AtomicBool, on_delta: &dyn Fn(&str)) -> Result<Turn> {
     let mut messages = vec![json!({"role": "system", "content": system})];
     for t in history {
         match t {
@@ -250,30 +377,69 @@ fn openai(key: &str, model: &str, system: &str, history: &[Turn], tools: &[ToolD
         }
     }
     let tools: Vec<Value> = tools.iter().map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})).collect();
-    let body = json!({"model": model, "messages": messages, "tools": tools, "tool_choice": "auto"});
+    let body = json!({"model": model, "stream": true, "messages": messages, "tools": tools, "tool_choice": "auto"});
     let auth = format!("Bearer {key}");
-    let v = post("https://api.openai.com/v1/chat/completions", &[("authorization", &auth)], &body, "OpenAI")?;
-    let msg = v["choices"][0]["message"].clone();
-    if let Some(r) = msg["refusal"].as_str().filter(|r| !r.is_empty()) {
-        bail!("The model declined: {r}");
+    let reader = post_stream("https://api.openai.com/v1/chat/completions", &[("authorization", &auth)], &body, "OpenAI")?;
+    parse_openai_sse(reader, stop, on_delta)
+}
+
+fn parse_openai_sse(reader: impl std::io::Read, stop: &AtomicBool, on_delta: &dyn Fn(&str)) -> Result<Turn> {
+    let mut text = String::new();
+    let mut refusal = String::new();
+    let mut tc_acc: Vec<(String, String, String)> = Vec::new(); // (id, name, arguments)
+
+    read_sse(reader, stop, |data| {
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+        if let Some(msg) = v["error"]["message"].as_str() {
+            bail!("OpenAI: {msg}");
+        }
+        let d = &v["choices"][0]["delta"];
+        if let Some(s) = d["content"].as_str() {
+            text.push_str(s);
+            on_delta(s);
+        }
+        if let Some(r) = d["refusal"].as_str() {
+            refusal.push_str(r);
+        }
+        for tc in d["tool_calls"].as_array().into_iter().flatten() {
+            let idx = tc["index"].as_u64().unwrap_or(tc_acc.len() as u64) as usize;
+            while tc_acc.len() <= idx {
+                tc_acc.push((String::new(), String::new(), String::new()));
+            }
+            if let Some(id) = tc["id"].as_str() {
+                tc_acc[idx].0.push_str(id);
+            }
+            if let Some(n) = tc["function"]["name"].as_str() {
+                tc_acc[idx].1.push_str(n);
+            }
+            if let Some(a) = tc["function"]["arguments"].as_str() {
+                tc_acc[idx].2.push_str(a);
+            }
+        }
+        Ok(())
+    })?;
+
+    if !refusal.is_empty() {
+        bail!("The model declined: {refusal}");
     }
-    let text = msg["content"].as_str().unwrap_or("").to_string();
-    let calls = msg["tool_calls"]
-        .as_array()
+    let raw_tcs: Vec<Value> = tc_acc
+        .iter()
+        .map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}))
+        .collect();
+    let mut msg = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+    if !raw_tcs.is_empty() {
+        msg["tool_calls"] = json!(raw_tcs);
+    }
+    let calls = tc_acc
         .into_iter()
-        .flatten()
-        .map(|c| ToolCall {
-            id: c["id"].as_str().unwrap_or("").into(),
-            name: c["function"]["name"].as_str().unwrap_or("").into(),
-            args: c["function"]["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({})),
-        })
+        .map(|(id, name, args)| ToolCall { id, name, args: serde_json::from_str(&args).unwrap_or(json!({})) })
         .collect();
     Ok(Turn::Assistant { provider: AiProvider::OpenAi, raw: msg, text, calls })
 }
 
 // ---------------------------------------------------------------------------------------- Gemini
 
-fn gemini(key: &str, model: &str, system: &str, history: &[Turn], tools: &[ToolDef]) -> Result<Turn> {
+fn gemini(key: &str, model: &str, system: &str, history: &[Turn], tools: &[ToolDef], stop: &AtomicBool, on_delta: &dyn Fn(&str)) -> Result<Turn> {
     let mut contents = Vec::new();
     for t in history {
         match t {
@@ -317,33 +483,66 @@ fn gemini(key: &str, model: &str, system: &str, history: &[Turn], tools: &[ToolD
         "contents": contents,
         "tools": [{"functionDeclarations": decls}],
     });
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
-    let v = post(&url, &[("x-goog-api-key", key)], &body, "Gemini")?;
-    let cand = &v["candidates"][0];
-    if cand.is_null() {
-        let why = v["promptFeedback"]["blockReason"].as_str().unwrap_or("no reply");
-        bail!("Gemini returned no answer ({why}).");
-    }
-    let parts = cand["content"]["parts"].clone();
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse");
+    let reader = post_stream(&url, &[("x-goog-api-key", key)], &body, "Gemini")?;
+    parse_gemini_sse(reader, stop, on_delta)
+}
+
+fn parse_gemini_sse(reader: impl std::io::Read, stop: &AtomicBool, on_delta: &dyn Fn(&str)) -> Result<Turn> {
+    let mut parts: Vec<Value> = Vec::new();
     let mut text = String::new();
     let mut calls = Vec::new();
-    for (i, p) in parts.as_array().into_iter().flatten().enumerate() {
-        if p["thought"].as_bool() == Some(true) {
-            continue;
+    let mut finish_reason: Option<String> = None;
+    let mut block_reason: Option<String> = None;
+
+    read_sse(reader, stop, |data| {
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+        if let Some(why) = v["promptFeedback"]["blockReason"].as_str() {
+            block_reason = Some(why.to_string());
         }
-        if let Some(t) = p["text"].as_str() {
-            text.push_str(t);
+        let cand = &v["candidates"][0];
+        if let Some(why) = cand["finishReason"].as_str() {
+            finish_reason = Some(why.to_string());
         }
-        if let Some(fc) = p.get("functionCall") {
-            let id = fc["id"].as_str().map(String::from).unwrap_or_else(|| format!("g{i}"));
-            calls.push(ToolCall { id, name: fc["name"].as_str().unwrap_or("").into(), args: fc["args"].clone() });
+        for p in cand["content"]["parts"].as_array().into_iter().flatten() {
+            let is_thought = p["thought"].as_bool() == Some(true);
+            if !is_thought {
+                if let Some(t) = p["text"].as_str() {
+                    text.push_str(t);
+                    on_delta(t);
+                }
+                if let Some(fc) = p.get("functionCall") {
+                    let id = fc["id"].as_str().map(String::from).unwrap_or_else(|| format!("g{}", calls.len()));
+                    calls.push(ToolCall { id, name: fc["name"].as_str().unwrap_or("").into(), args: fc["args"].clone() });
+                }
+            }
+            // Merge adjacent plain text parts (without thoughtSignature) so `raw` stays compact.
+            let can_merge = p.get("text").is_some()
+                && p.get("thoughtSignature").is_none()
+                && p.get("functionCall").is_none()
+                && parts.last().is_some_and(|prev| {
+                    prev.get("text").is_some()
+                        && prev.get("thoughtSignature").is_none()
+                        && prev.get("functionCall").is_none()
+                        && (prev["thought"].as_bool() == Some(true)) == is_thought
+                });
+            if can_merge {
+                if let (Some(prev), Some(t)) = (parts.last_mut(), p["text"].as_str()) {
+                    let cur = prev["text"].as_str().unwrap_or("").to_string();
+                    prev["text"] = json!(format!("{cur}{t}"));
+                }
+            } else {
+                parts.push(p.clone());
+            }
         }
-    }
-    if text.is_empty() && calls.is_empty() {
-        let why = cand["finishReason"].as_str().unwrap_or("empty reply");
+        Ok(())
+    })?;
+
+    if text.is_empty() && calls.is_empty() && !stop.load(Ordering::Relaxed) {
+        let why = block_reason.or(finish_reason).unwrap_or_else(|| "empty reply".into());
         bail!("Gemini returned no answer ({why}).");
     }
-    Ok(Turn::Assistant { provider: AiProvider::Gemini, raw: if parts.is_array() { parts } else { json!([]) }, text, calls })
+    Ok(Turn::Assistant { provider: AiProvider::Gemini, raw: Value::Array(parts), text, calls })
 }
 
 #[cfg(test)]
@@ -378,5 +577,45 @@ mod tests {
         assert_eq!(safe_id("call_abc-1"), "call_abc-1");
         assert_eq!(safe_id("g:0"), "g_0");
         assert_eq!(safe_id(""), "call");
+    }
+
+    #[test]
+    fn sse_parsers_stream_text_and_tools() {
+        let stop = AtomicBool::new(false);
+        let chunks = std::cell::RefCell::new(String::new());
+
+        // Anthropic
+        let a_sse = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"list_panes\",\"input\":{}}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n",
+        );
+        let Turn::Assistant { text, calls, .. } = parse_anthropic_sse(a_sse.as_bytes(), &stop, &|s| chunks.borrow_mut().push_str(s)).unwrap() else { panic!() };
+        assert_eq!(text, "Hello world");
+        assert_eq!(chunks.borrow().as_str(), "Hello world");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "list_panes");
+
+        // OpenAI
+        chunks.borrow_mut().clear();
+        let o_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"there\"}}]}\n",
+            "data: [DONE]\n",
+        );
+        let Turn::Assistant { text, .. } = parse_openai_sse(o_sse.as_bytes(), &stop, &|s| chunks.borrow_mut().push_str(s)).unwrap() else { panic!() };
+        assert_eq!((text.as_str(), chunks.borrow().as_str()), ("Hi there", "Hi there"));
+
+        // Gemini
+        chunks.borrow_mut().clear();
+        let g_sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"One \"}]}}]}\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two\"}]}}]}\n",
+        );
+        let Turn::Assistant { text, .. } = parse_gemini_sse(g_sse.as_bytes(), &stop, &|s| chunks.borrow_mut().push_str(s)).unwrap() else { panic!() };
+        assert_eq!((text.as_str(), chunks.borrow().as_str()), ("One two", "One two"));
     }
 }

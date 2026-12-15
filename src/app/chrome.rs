@@ -24,11 +24,28 @@ enum Act {
     NewTab,
     Select(usize),
     CloseTab(usize),
+    CloseOtherTabs(usize),
+    DuplicateTab(usize),
+    StartRename(usize),
     MoveTab(usize, usize),
     View(View),
 }
 
 pub(super) use s_style::brand::{badge as ask_badge, paint_glyph, paint_logo};
+
+/// The index tab `from` takes when its left edge is dragged to `left` (measured from the strip's start). It looks at the
+/// other tabs packed without it, so the answer doesn't depend on where the tab sits now and a move can't undo itself.
+fn drop_slot(widths: &[f32], gap: f32, from: usize, left: f32) -> usize {
+    let (mut x, mut slot) = (0.0, 0);
+    for (_, w) in widths.iter().enumerate().filter(|(i, _)| *i != from) {
+        if x + w / 2.0 >= left {
+            break;
+        }
+        x += w + gap;
+        slot += 1;
+    }
+    slot
+}
 
 /// Tab label: the shell title without its `user@host:` prefix (`scorpius@fedora:~/s-term` → `~/s-term`).
 pub(super) fn tab_title(title: &str) -> &str {
@@ -46,7 +63,27 @@ pub(super) fn tab_title(title: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::tab_title;
+    use super::{drop_slot, tab_title};
+
+    #[test]
+    fn dragged_tab_slot() {
+        let widths = [200.0, 130.0, 240.0, 64.0];
+        let left = |w: &[f32], i: usize| w[..i].iter().map(|w| w + 4.0).sum::<f32>();
+        for from in 0..4 {
+            // A tab that hasn't moved keeps its slot, and the strip's ends are in reach.
+            assert_eq!(drop_slot(&widths, 4.0, from, left(&widths, from)), from);
+            assert_eq!(drop_slot(&widths, 4.0, from, 0.0), 0);
+            assert_eq!(drop_slot(&widths, 4.0, from, left(&widths, 4) - 4.0 - widths[from]), 3);
+            // With the pointer held still, the slot it moves to is where it stays.
+            for x in 0..640 {
+                let to = drop_slot(&widths, 4.0, from, x as f32);
+                let mut moved = widths.to_vec();
+                let w = moved.remove(from);
+                moved.insert(to, w);
+                assert_eq!(drop_slot(&moved, 4.0, to, x as f32), to);
+            }
+        }
+    }
 
     #[test]
     fn strips_user_host() {
@@ -83,13 +120,34 @@ impl STerm {
                 Act::NewTab => self.new_tab(),
                 Act::Select(i) => self.active = i.min(self.tabs.len().saturating_sub(1)),
                 Act::CloseTab(i) => self.close_tab(i),
+                Act::CloseOtherTabs(keep) => {
+                    for j in (0..self.tabs.len()).rev() {
+                        if j != keep {
+                            self.close_tab(j);
+                        }
+                    }
+                }
+                Act::DuplicateTab(i) => {
+                    let cwd = self.tabs.get(i).and_then(|t| self.panes.get(&t.focus)).and_then(|p| p.cwd());
+                    self.open_tab_at(cwd);
+                }
+                Act::StartRename(i) => {
+                    let cur = self
+                        .tabs
+                        .get(i)
+                        .and_then(|t| t.custom_title.clone().or_else(|| self.panes.get(&t.focus).map(|p| tab_title(&p.title).to_string())))
+                        .unwrap_or_default();
+                    self.renaming_tab = Some((i, cur, true));
+                }
                 Act::MoveTab(from, to) => {
                     if from < self.tabs.len() && to < self.tabs.len() && from != to {
-                        let active_root = self.tabs[self.active].focus;
+                        // Both follow their tab: a move alone isn't a tab switch, and a switch just before it still is.
+                        let id_at = |s: &Self, i: usize| s.tabs.get(i).map(|t| t.id);
+                        let (active, last) = (id_at(self, self.active), id_at(self, self.last_active));
                         let t = self.tabs.remove(from);
                         self.tabs.insert(to, t);
-                        self.active = self.tabs.iter().position(|t| t.focus == active_root).unwrap_or(0);
-                        self.last_active = self.active;
+                        let find = |id: Option<_>| self.tabs.iter().position(|t| Some(t.id) == id);
+                        (self.active, self.last_active) = (find(active).unwrap_or(0), find(last).unwrap_or(usize::MAX));
                     }
                 }
                 Act::View(v) => self.sidebar.toggle_view(v),
@@ -216,9 +274,10 @@ impl STerm {
                     .tabs
                     .iter()
                     .zip(&launched)
-                    .map(|(t, name)| match name {
-                        Some(name) => name.clone(),
-                        None => self.panes.get(&t.focus).map(|p| tab_title(&p.title).to_string()).unwrap_or_default(),
+                    .map(|(t, name)| match (&t.custom_title, name) {
+                        (Some(custom), _) => custom.clone(),
+                        (None, Some(name)) => name.clone(),
+                        (None, None) => self.panes.get(&t.focus).map(|p| tab_title(&p.title).to_string()).unwrap_or_default(),
                     })
                     .collect();
                 let ideal: Vec<f32> = titles.iter().map(|t| (p.layout_no_wrap(t.clone(), font.clone(), Color32::WHITE).size().x + 70.0).clamp(130.0, 240.0)).collect();
@@ -226,36 +285,93 @@ impl STerm {
                 let total: f32 = ideal.iter().sum::<f32>() + gap * ideal.len() as f32;
                 let scale = ((tabs_x1 - tabs_x0) / total).min(1.0);
                 let mut tx = tabs_x0;
-                let mut centers = Vec::new();
-                let mut dragged: Option<(usize, f32)> = None;
-                // Lay out first so the selection pill can glide to the active tab before tabs are painted.
+                // Lay out first (on whole pixels, so edges stay sharp) so the selection pill can glide to the active tab before tabs are painted.
+                let ppp = ui.ctx().pixels_per_point();
+                let snap = |x: f32| (x * ppp).round() / ppp;
                 let mut tab_rects = Vec::new();
                 for i in 0..self.tabs.len() {
-                    let w = (ideal[i] * scale).max(64.0);
+                    let w = snap((ideal[i] * scale).max(64.0));
                     tab_rects.push(Rect::from_min_size(pos2(tx, bar.center().y - 16.0), vec2(w, 32.0)));
                     tx += w + gap;
                 }
-                if let Some(&target) = tab_rects.get(self.active) {
-                    let shown = glass::slide(ui.ctx(), Id::new("s-term-tab-pick"), target, self.config.animations);
+                // A dragged tab follows the pointer within the strip, and the others glide to make room for it.
+                let drag = self.tabs.iter().position(|t| ui.ctx().is_being_dragged(Id::new(("s-term-tab", t.id))));
+                let (origin, pointer) = ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos().filter(|_| i.pointer.primary_down())));
+                let mut move_to = None;
+                if let Some((from, pos)) = drag.zip(pointer) {
+                    let (id, r) = (self.tabs[from].id, tab_rects[from]);
+                    let grab = match self.tab_drag {
+                        Some((t, grab)) if t == id => grab,
+                        _ => origin.unwrap_or(pos).x - self.tab_x.get(&id).copied().unwrap_or(r.min.x),
+                    };
+                    self.tab_drag = Some((id, grab));
+                    let left = (pos.x - grab.clamp(0.0, r.width())).clamp(tabs_x0, (tx - gap - r.width()).max(tabs_x0));
+                    self.tab_x.insert(id, left);
+                    let widths: Vec<f32> = tab_rects.iter().map(|r| r.width()).collect();
+                    let to = drop_slot(&widths, gap, from, left - tabs_x0);
+                    move_to = (to != from).then_some((from, to));
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                } else {
+                    self.tab_drag = None;
+                }
+                let moving = !self.tab_x.is_empty();
+                if moving {
+                    let dt = ui.input(|i| i.stable_dt).min(0.1);
+                    let k = if self.config.animations { 1.0 - (-dt * 17.0).exp() } else { 1.0 };
+                    let mut gliding = move_to.is_some();
+                    for (t, r) in self.tabs.iter().zip(&mut tab_rects) {
+                        let x = self.tab_x.entry(t.id).or_insert(r.min.x);
+                        if self.tab_drag.is_none_or(|(id, _)| id != t.id) {
+                            *x += (r.min.x - *x) * k;
+                            if (r.min.x - *x).abs() < 0.3 {
+                                *x = r.min.x;
+                            } else {
+                                gliding = true;
+                            }
+                        }
+                        *r = Rect::from_min_size(pos2(snap(*x), r.min.y), r.size());
+                    }
+                    if gliding {
+                        ui.ctx().request_repaint();
+                    } else if self.tab_drag.is_none() {
+                        self.tab_x.clear();
+                    }
+                }
+                // While tabs move, the pill is stuck to the active one and painted with it, above the others.
+                let pick = tab_rects.get(self.active).map(|&r| glass::slide(ui.ctx(), Id::new("s-term-tab-pick"), r, self.config.animations && !moving));
+                if let Some(shown) = pick.filter(|_| !moving) {
                     glass::pick(&p, shown, theme);
                 }
-                for (i, tab) in self.tabs.iter().enumerate() {
-                    let r = tab_rects[i];
-                    centers.push(r.center().x);
-                    let resp = ui.interact(r, Id::new(("s-term-tab", i)), CLICK_DRAG);
+                let lifted = moving.then(|| drag.filter(|_| self.tab_drag.is_some()).unwrap_or(self.active));
+                let order: Vec<usize> = (0..self.tabs.len()).filter(|&i| Some(i) != lifted).chain(lifted.filter(|&i| i < self.tabs.len())).collect();
+                let mut rename_done: Option<Option<String>> = None;
+                self.tab_typing = false;
+                let tab_count = self.tabs.len();
+                for i in order {
+                    let (tab, r) = (&self.tabs[i], tab_rects[i]);
+                    let is_renaming = self.renaming_tab.as_ref().is_some_and(|(ri, ..)| *ri == i);
+                    let resp = ui.interact(r, Id::new(("s-term-tab", tab.id)), CLICK_DRAG);
                     let xr = Rect::from_center_size(pos2(r.max.x - 15.0, r.center().y), vec2(20.0, 20.0));
-                    let xresp = ui.interact(xr, Id::new(("s-term-tab-x", i)), CLICK);
+                    let xresp = ui.interact(xr, Id::new(("s-term-tab-x", tab.id)), CLICK);
                     let active = i == self.active;
-                    let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-tab-h", i)), resp.hovered() || xresp.hovered(), 0.12);
-                    let on = ui.ctx().animate_bool_with_time(Id::new(("s-term-tab-on", i)), active, 0.18);
+                    let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-tab-h", tab.id)), resp.hovered() || xresp.hovered(), 0.12);
+                    let on = ui.ctx().animate_bool_with_time(Id::new(("s-term-tab-on", tab.id)), active, 0.18);
 
+                    if lifted == Some(i) {
+                        // The pill is translucent: hide the tabs this one passes over.
+                        p.rect_filled(r, r.height() / 2.0, theme.bar);
+                    }
+                    if let Some(shown) = pick.filter(|_| moving && active) {
+                        glass::pick(&p, shown, theme);
+                    }
                     if !active && hover > 0.01 {
                         p.rect_filled(r, r.height() / 2.0, theme.header.gamma_multiply(hover));
                     } else if !active {
                         if let Some(att) = &attentions[i] {
                             let tint = match att {
                                 crate::pane::Attention::Bell => theme.accent,
-                                crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => c32(theme.palette[2]),
+                                a if a.is_error() => c32(theme.palette[1]),
+                                crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => c32(theme.palette[2]),
                             };
                             p.rect_filled(r, r.height() / 2.0, tint.gamma_multiply(0.10));
                         }
@@ -284,7 +400,8 @@ impl STerm {
                         let dot_pos = pos2(r.min.x + 24.0, r.min.y + 8.5);
                         let dot_col = match att {
                             crate::pane::Attention::Bell => theme.accent,
-                            crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => c32(theme.palette[2]),
+                            a if a.is_error() => c32(theme.palette[1]),
+                            crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => c32(theme.palette[2]),
                         };
                         if self.config.animations {
                             let phase = ((ui.input(|inp| inp.time) * 2.4).sin() * 0.5 + 0.5) as f32;
@@ -295,42 +412,91 @@ impl STerm {
                         p.circle_filled(dot_pos, 2.7, dot_col);
                     }
                     let lit = hover.max(on);
-                    let clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.max.x - if lit > 0.05 { 28.0 } else { 10.0 }, r.max.y)));
                     let ink = lerp_color(lerp_color(theme.muted, theme.text, hover), theme.pick_ink, on);
                     let text_x = r.min.x + 33.0;
-                    let title = titles[i].as_str();
-                    // Long paths lose their start and other titles their end; the full title is in the
-                    // tooltip. Fixed close-button reserve so text doesn't jump on hover.
-                    let shown = elide_title(&p, title, &font, r.max.x - 28.0 - text_x);
-                    clip.text(pos2(text_x, r.center().y), Align2::LEFT_CENTER, shown, font.clone(), ink);
-                    if lit > 0.05 {
-                        if xresp.hovered() {
-                            p.rect_filled(xr, 10.0, if active { theme.pick_ink.gamma_multiply(0.12) } else { theme.header_focused });
+                    if is_renaming {
+                        if let Some((_, draft, focus_once)) = self.renaming_tab.as_mut() {
+                            let er = Rect::from_min_max(pos2(text_x, r.min.y + 5.0), pos2((r.max.x - 10.0).max(text_x + 20.0), r.max.y - 5.0));
+                            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(er), |ui| {
+                                let edit = egui::TextEdit::singleline(draft).id(Id::new(("s-term-tab-rename", i))).frame(false).font(font.clone()).text_color(ink).desired_width(er.width());
+                                let eresp = ui.add(edit);
+                                if std::mem::take(focus_once) {
+                                    eresp.request_focus();
+                                    if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), eresp.id) {
+                                        let end = draft.chars().count();
+                                        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+                                        st.store(ui.ctx(), eresp.id);
+                                    }
+                                }
+                                let (enter, esc) = ui.input(|inp| (inp.key_pressed(egui::Key::Enter), inp.key_pressed(egui::Key::Escape)));
+                                self.tab_typing = ui.memory(|m| m.has_focus(eresp.id));
+                                if esc {
+                                    rename_done = Some(None);
+                                } else if eresp.lost_focus() || enter {
+                                    rename_done = Some(Some(draft.trim().to_string()));
+                                }
+                            });
                         }
-                        icons::draw(&p, Icon::Close, icons::center_rect(xr.center(), 11.0), lerp_color(theme.muted, theme.pick_ink, on).gamma_multiply(lit));
-                    }
-                    if xresp.clicked() || resp.middle_clicked() {
-                        acts.push(Act::CloseTab(i));
-                    } else if resp.clicked() || resp.drag_started() {
-                        acts.push(Act::Select(i));
-                    }
-                    if resp.dragged() {
-                        if let Some(pp) = resp.interact_pointer_pos() {
-                            dragged = Some((i, pp.x));
-                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    } else {
+                        let clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.max.x - if lit > 0.05 { 28.0 } else { 10.0 }, r.max.y)));
+                        let title = titles[i].as_str();
+                        // Long paths lose their start and other titles their end; the full title is in the
+                        // tooltip. Fixed close-button reserve so text doesn't jump on hover.
+                        let shown = elide_title(&p, title, &font, r.max.x - 28.0 - text_x);
+                        clip.text(pos2(text_x, r.center().y), Align2::LEFT_CENTER, shown, font.clone(), ink);
+                        if lit > 0.05 {
+                            if xresp.hovered() {
+                                p.rect_filled(xr, 10.0, if active { theme.pick_ink.gamma_multiply(0.12) } else { theme.header_focused });
+                            }
+                            icons::draw(&p, Icon::Close, icons::center_rect(xr.center(), 11.0), lerp_color(theme.muted, theme.pick_ink, on).gamma_multiply(lit));
                         }
                     }
-                    let tip = match &attentions[i] {
-                        Some(att) => format!("{}  ·  {panes} pane{}  ·  {}", titles[i], if panes == 1 { "" } else { "s" }, att.label()),
-                        None => format!("{}  ·  {panes} pane{}", titles[i], if panes == 1 { "" } else { "s" }),
-                    };
-                    resp.on_hover_text(tip);
+                    if !is_renaming {
+                        if xresp.clicked() || resp.middle_clicked() {
+                            acts.push(Act::CloseTab(i));
+                        } else if resp.double_clicked() {
+                            acts.push(Act::Select(i));
+                            acts.push(Act::StartRename(i));
+                        } else if resp.clicked() || resp.drag_started() {
+                            acts.push(Act::Select(i));
+                        }
+                        let tip = match &attentions[i] {
+                            Some(att) => format!("{}  ·  {panes} pane{}  ·  {}  ·  Double-click to rename", titles[i], if panes == 1 { "" } else { "s" }, att.label()),
+                            None => format!("{}  ·  {panes} pane{}  ·  Double-click to rename", titles[i], if panes == 1 { "" } else { "s" }),
+                        };
+                        let resp = resp.on_hover_text(tip);
+                        resp.context_menu(|ui| {
+                            if ui.button("Rename tab…").clicked() {
+                                acts.push(Act::Select(i));
+                                acts.push(Act::StartRename(i));
+                                ui.close_menu();
+                            }
+                            if ui.button("Duplicate tab").clicked() {
+                                acts.push(Act::DuplicateTab(i));
+                                ui.close_menu();
+                            }
+                            if tab_count > 1 && ui.button("Close other tabs").clicked() {
+                                acts.push(Act::CloseOtherTabs(i));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Close tab").clicked() {
+                                acts.push(Act::CloseTab(i));
+                                ui.close_menu();
+                            }
+                        });
+                    }
                 }
-                if let Some((from, px)) = dragged {
-                    let to = centers.iter().enumerate().filter(|(j, c)| *j != from && **c < px).count();
-                    if to != from {
-                        acts.push(Act::MoveTab(from, to));
+                if let Some(res) = rename_done {
+                    if let Some((ri, ..)) = self.renaming_tab.take() {
+                        if let (Some(name), Some(t)) = (res, self.tabs.get_mut(ri)) {
+                            t.custom_title = (!name.is_empty()).then_some(name);
+                        }
                     }
+                    self.tab_typing = false;
+                }
+                if let Some((from, to)) = move_to {
+                    acts.push(Act::MoveTab(from, to));
                 }
                 let plus = Rect::from_min_size(pos2(tx - 1.0, bar.center().y - 14.0), vec2(28.0, 28.0));
                 plus_rect = plus;

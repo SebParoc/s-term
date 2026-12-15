@@ -146,6 +146,7 @@ impl STerm {
         let mut copy_text = None;
         let mut open_link: Option<crate::links::LinkTarget> = None;
         let mut link_hint: Option<(Rect, String)> = None;
+        let mut ctx_action: Option<(crate::pane::PaneId, &'static str)> = None;
         let modal = self.modal_open();
         let ctrl_held = ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt);
         if !ctrl_held || modal {
@@ -201,7 +202,7 @@ impl STerm {
                 new_focus = Some(id);
             }
             {
-                let mut term = pane.term.lock();
+                let term = pane.term.lock();
                 let mode = *term.mode();
                 let mods = ui.input(|i| i.modifiers);
                 let sgr = mode.contains(TermMode::SGR_MOUSE);
@@ -211,6 +212,52 @@ impl STerm {
                 // Bytes for the program, written once the terminal is unlocked.
                 let mut out = Vec::new();
                 let down = resp.is_pointer_button_down_on();
+                let has_sel = term.selection.is_some();
+
+                // Right-click context menu when the foreground app isn't capturing mouse events (or Shift is held).
+                let allow_ctx_menu = !app_mouse || mods.shift;
+                drop(term);
+                if allow_ctx_menu {
+                    resp.context_menu(|ui| {
+                        let item = |ui: &mut egui::Ui, enabled: bool, label: &str| {
+                            let hit = ui.add_enabled(enabled, egui::Button::new(label)).clicked();
+                            if hit {
+                                ui.close_menu();
+                            }
+                            hit
+                        };
+                        if item(ui, has_sel, "Copy  (Ctrl+Shift+C)") {
+                            ctx_action = Some((id, "copy"));
+                        }
+                        if item(ui, true, "Paste  (Ctrl+Shift+V)") {
+                            ctx_action = Some((id, "paste"));
+                        }
+                        if item(ui, true, "Copy last command output  (Ctrl+Shift+L)") {
+                            ctx_action = Some((id, "copy-last"));
+                        }
+                        if has_sel && item(ui, true, "Ask S-term about selection  (Ctrl+Shift+A)") {
+                            ctx_action = Some((id, "ask-sel"));
+                        }
+                        ui.separator();
+                        if item(ui, true, "Split right  (Ctrl+Shift+E)") {
+                            ctx_action = Some((id, "split-r"));
+                        }
+                        if item(ui, true, "Split down  (Ctrl+Shift+O)") {
+                            ctx_action = Some((id, "split-d"));
+                        }
+                        if item(ui, true, "Find in scrollback…  (Ctrl+Shift+F)") {
+                            ctx_action = Some((id, "find"));
+                        }
+                        if item(ui, true, "Clear scrollback") {
+                            ctx_action = Some((id, "clear"));
+                        }
+                        ui.separator();
+                        if item(ui, true, "Close pane  (Ctrl+Shift+W)") {
+                            ctx_action = Some((id, "close"));
+                        }
+                    });
+                }
+                let mut term = pane.term.lock();
 
                 // Who gets a press is decided when the button goes down. A program that asked for mouse events
                 // (Claude Code's fullscreen view, vim, htop...) gets it and does its own selection; Shift keeps it
@@ -227,9 +274,11 @@ impl STerm {
                         pane.mouse_cell = Some((col, row));
                         term.selection = None;
                         Press::App { button }
-                    } else {
+                    } else if ui.input(|i| i.pointer.primary_down()) {
                         let (anchor, side) = at(pos);
                         Press::Select { anchor, side, started: false }
+                    } else {
+                        Press::Link
                     });
                 }
                 let press = pane.press;
@@ -426,7 +475,8 @@ impl STerm {
                     if let Some(att) = &pane.attention {
                         let dot_col = match att {
                             crate::pane::Attention::Bell => theme.accent,
-                            crate::pane::Attention::Done(_) | crate::pane::Attention::Agent(_) => crate::theme::c32(theme.palette[2]),
+                            a if a.is_error() => crate::theme::c32(theme.palette[1]),
+                            crate::pane::Attention::Done { .. } | crate::pane::Attention::Agent(_) => crate::theme::c32(theme.palette[2]),
                         };
                         painter.circle_filled(pos2(right_x - 4.0, header.center().y), 4.0, dot_col);
                     }
@@ -606,6 +656,23 @@ impl STerm {
             tab.focus = f;
         }
         self.rects = targets;
+        if let Some((pid, act)) = ctx_action {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.focus = pid;
+            }
+            match act {
+                "copy" => self.copy_selection(&ctx),
+                "paste" => self.paste_from_clipboard(),
+                "copy-last" => self.copy_last_output(&ctx),
+                "ask-sel" => self.ask_about_selection(),
+                "split-r" => self.do_action(input::Action::SplitSideBySide, &ctx),
+                "split-d" => self.do_action(input::Action::SplitStacked, &ctx),
+                "find" => self.open_search(),
+                "clear" => self.clear_scrollback(),
+                "close" => self.close_pane(pid),
+                _ => {}
+            }
+        }
         if animating || next_frame <= 0.0 {
             ctx.request_repaint();
         } else if next_frame.is_finite() {

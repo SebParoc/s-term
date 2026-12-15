@@ -48,6 +48,8 @@ struct Waiting {
 #[derive(Default)]
 pub struct Ask {
     pub history: Vec<Turn>,
+    /// Text streamed so far for the in-progress assistant turn.
+    streaming: String,
     job: Option<Job>,
     queue: VecDeque<(ToolCall, Sender<ToolResult>)>,
     pending: Option<Pending>,
@@ -120,6 +122,7 @@ impl Ask {
         if let Some(job) = self.job.take() {
             job.cancel();
         }
+        self.streaming.clear();
         if let Some(p) = self.pending.take() {
             let _ = p.reply.send(cancelled(&p.call));
         }
@@ -232,10 +235,15 @@ impl STerm {
         }
         for e in events {
             match e {
-                Event::Turn(t) => self.ask.history.push(t),
+                Event::Delta(s) => self.ask.streaming.push_str(&s),
+                Event::Turn(t) => {
+                    self.ask.streaming.clear();
+                    self.ask.history.push(t);
+                }
                 Event::Tool(call, reply) => self.ask.queue.push_back((call, reply)),
                 Event::ModelChosen(p, m) => *self.config.ai_model_mut(p) = m,
                 Event::Error(msg) => {
+                    self.ask.streaming.clear();
                     // An unanswered message goes back in the input box, to retry or edit.
                     if let Some(Turn::User { shown, .. }) = self.ask.history.last() {
                         if self.ask.input.is_empty() {
@@ -246,6 +254,7 @@ impl STerm {
                     self.ask.error = Some(msg);
                 }
                 Event::Done => {
+                    self.ask.streaming.clear();
                     self.ask.job = None;
                     self.ask.focus_input = true;
                 }
@@ -560,12 +569,26 @@ impl STerm {
                             }
                         }
                         if live {
-                            working(ui, theme, thinking.unwrap_or_default());
+                            if !self.ask.streaming.is_empty() {
+                                if let Some(t) = markdown(ui, theme, &self.ask.streaming) {
+                                    insert = Some(t);
+                                }
+                            } else {
+                                working(ui, theme, thinking.unwrap_or_default());
+                            }
                         }
                     });
                 }
                 if let (Some(label), true) = (thinking, matches!(hist.last(), Some(Turn::User { .. }) | None)) {
-                    assistant_bubble(ui, theme, self.logo.id(), |ui| working(ui, theme, label));
+                    assistant_bubble(ui, theme, self.logo.id(), |ui| {
+                        if !self.ask.streaming.is_empty() {
+                            if let Some(t) = markdown(ui, theme, &self.ask.streaming) {
+                                insert = Some(t);
+                            }
+                        } else {
+                            working(ui, theme, label);
+                        }
+                    });
                 }
                 if let Some(e) = &self.ask.error {
                     ui.add_space(4.0);
