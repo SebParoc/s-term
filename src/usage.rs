@@ -1689,4 +1689,33 @@ mod tests {
         assert_eq!(pb::int(u, 3), Some(3479));
         assert_eq!(pb::int(u, 5), Some(502260));
     }
+
+    #[test]
+    fn a_field_only_a_newer_version_writes_survives_this_one() {
+        // A newer S-term counts something more per day and model. This window's write must keep it: the
+        // ledger is the only copy of days whose transcripts are gone.
+        let dir = ledger_dir("newer-field");
+        let p = dir.join("usage-daily.json");
+        std::fs::write(&p, r#"{"20000":{"opus":{"output":5,"total":50,"cache_read":900}}}"#).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(v["20002"]["opus"]["total"], 70);
+        assert_eq!(v["20000"]["opus"]["cache_read"], 900, "this window dropped what a newer one wrote: {v}");
+    }
+
+    #[test]
+    fn a_ledger_that_is_json_but_not_an_object_is_never_written_over() {
+        let dir = ledger_dir("array");
+        let p = dir.join("usage-daily.json");
+        let body = r#"[{"20000":{"opus":{"output":5,"total":50}}}]"#;
+        std::fs::write(&p, body).unwrap();
+        let mut l = Ledger::load_from(p.clone());
+        l.merge(&BTreeMap::from([(20002, day(&[("opus", 70)]))]));
+        // Left in place, or set aside whole.
+        let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|e| std::fs::read_to_string(e.path()).is_ok_and(|s| s == body));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(kept);
+    }
 }

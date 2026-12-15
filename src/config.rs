@@ -801,4 +801,142 @@ mod tests {
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back.launchers, c.launchers);
     }
+
+    #[test]
+    fn a_list_with_an_item_this_version_cant_read_still_follows_the_others() {
+        // A newer S-term saved a launcher this one can't read ("db" runs somewhere it doesn't know). Two
+        // windows of this version are open: B adds "api". A must show it, and A's next launcher edit must
+        // not delete it.
+        let p = temp("odd-list");
+        std::fs::write(&p, r#"{"setup_done": true, "launchers": [{"id": 1, "name": "web"}, {"id": 2, "name": "db", "run_in": "window"}]}"#).unwrap();
+        let (mut a, mut b) = (Window::open(&p), Window::open(&p));
+        b.config.launchers.push(Launcher { id: 3, name: "api".into(), ..Default::default() });
+        b.apply(&p);
+        a.follow(&p);
+        let shown: Vec<_> = a.config.launchers.iter().map(|l| l.name.clone()).collect();
+        a.config.launchers[0].name = "web dev".into();
+        a.apply(&p);
+        let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        let mut names: Vec<_> = file["launchers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap_or("").to_string()).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        assert_eq!(names, ["api", "db", "web dev"], "A's edit deleted B's launcher");
+        assert!(shown.contains(&"api".to_string()), "A never showed B's launcher: {shown:?}");
+    }
+
+    #[test]
+    fn a_launcher_field_only_a_newer_version_knows_survives_an_edit_here() {
+        // A newer S-term gave "web" a field this one doesn't know. Adding a launcher here must not drop it.
+        let p = temp("newer-field");
+        std::fs::write(&p, r#"{"setup_done": true, "launchers": [{"id": 1, "name": "web", "commands": ["npm run dev"], "env": {"PORT": "3000"}}]}"#).unwrap();
+        let mut a = Window::open(&p);
+        a.config.launchers.push(Launcher { id: 2, name: "db".into(), ..Default::default() });
+        a.apply(&p);
+        let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        let web = file["launchers"].as_array().unwrap().iter().find(|l| l["id"] == 1).cloned().unwrap_or_default();
+        assert_eq!(web["env"]["PORT"], "3000", "an edit here dropped what a newer S-term saved: {file}");
+    }
+
+    #[test]
+    fn a_settings_file_that_cant_be_read_is_never_written_over() {
+        // config.json exists but can't be read (its mode, an I/O error): the window starts on defaults, and
+        // its first change must not replace every setting and launcher in the file with them.
+        use std::os::unix::fs::PermissionsExt;
+        let p = temp("unreadable");
+        let body = r#"{"setup_done": true, "theme": "ember", "launchers": [{"id": 1, "name": "web"}]}"#;
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&p).is_ok() {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+            return; // running as root: nothing to show
+        }
+        let mut a = Window::open(&p);
+        a.config.scrollback = 50_000;
+        a.apply(&p);
+        let dir = p.parent().unwrap();
+        // Kept in place, or set aside whole: either way, somewhere.
+        let kept = std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+            let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o600));
+            std::fs::read_to_string(e.path()).is_ok_and(|s| s == body)
+        });
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(kept, "the settings that couldn't be read were written over");
+    }
+
+    #[test]
+    fn resetting_the_last_custom_shortcut_is_saved() {
+        // Settings, Shortcuts, Reset on the only custom shortcut: the map is empty, and an empty map isn't
+        // written at all (`skip_serializing_if`), so the save has to take the key out of the file.
+        let p = temp("unbind");
+        std::fs::write(&p, r#"{"setup_done": true, "keybindings": {"find": "Ctrl+Shift+K"}}"#).unwrap();
+        let mut a = Window::open(&p);
+        assert_eq!(a.config.keybindings.len(), 1);
+        a.config.keybindings.remove("find");
+        a.apply(&p);
+        let back = Config::load_from(&p).keybindings;
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        assert!(back.is_empty(), "the reset shortcut is back at the next start: {back:?}");
+    }
+
+    #[test]
+    fn a_failed_save_goes_out_on_its_own_once_the_disk_has_room() {
+        // The theme picked while the disk was full, and nothing changed after: the once-a-second look at the
+        // file has to save it (no other save may ever come before the window closes).
+        let p = temp("retry");
+        std::fs::write(&p, r#"{"setup_done": true}"#).unwrap();
+        let mut a = Window::open(&p);
+        let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        a.config.theme = "ember".into();
+        a.apply(&p);
+        std::fs::remove_dir(&tmp).unwrap();
+        a.follow(&p);
+        let theme = Config::load_from(&p).theme;
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        assert_eq!(theme, "ember");
+    }
+
+    #[test]
+    fn an_edit_here_keeps_a_launcher_only_a_newer_version_can_read() {
+        let p = temp("odd-item");
+        std::fs::write(&p, r#"{"setup_done": true, "launchers": [{"id": 1, "name": "web"}, {"id": 2, "name": "db", "run_in": "window"}]}"#).unwrap();
+        let mut a = Window::open(&p);
+        a.config.launchers[0].name = "web dev".into();
+        a.apply(&p);
+        let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        let names: Vec<_> = file["launchers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(names, ["web dev", "db"]);
+    }
+
+    #[test]
+    fn json_that_isnt_a_settings_object_is_set_aside_whole() {
+        // A hand edit that wrapped the settings in a list: not settings, but not worthless either.
+        let p = temp("array");
+        let body = r#"[{"setup_done": true, "theme": "ember"}]"#;
+        std::fs::write(&p, body).unwrap();
+        let mut a = Window::open(&p);
+        a.config.scrollback = 50_000;
+        a.apply(&p);
+        let aside: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("config.json.bad-")).map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).collect();
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        assert_eq!(aside, [body]);
+    }
+
+    #[test]
+    fn a_change_here_wins_over_the_same_setting_saved_elsewhere_a_moment_before() {
+        // B picks "dawn"; before A's next look at the file, A picks "ember". A's save must not take B's theme
+        // over the one its user just picked.
+        let p = temp("same-key");
+        std::fs::write(&p, r#"{"setup_done": true}"#).unwrap();
+        let (mut a, mut b) = (Window::open(&p), Window::open(&p));
+        b.config.theme = "dawn".into();
+        b.apply(&p);
+        a.config.theme = "ember".into();
+        a.apply(&p);
+        let theme = Config::load_from(&p).theme;
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        assert_eq!((a.config.theme.as_str(), theme.as_str()), ("ember", "ember"));
+    }
 }
