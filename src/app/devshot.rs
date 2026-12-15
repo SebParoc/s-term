@@ -220,7 +220,8 @@ impl STerm {
                 options: ["Yes", "Yes, and don't ask again for cargo test commands in ~/code/app", "No, and tell Claude what to do differently (esc)"].map(String::from).to_vec(),
                 selected: 0,
             });
-            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state, wait, msg: msg.map(str::to_string), since, unseen, menu });
+            let (hue, name) = (Some(i), super::ident::agent_name(tool, title));
+            list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state, wait, msg: msg.map(str::to_string), since, unseen, menu, hue, name });
             let label = if title == "agy" { "Port the renderer to wgpu".into() } else { String::new() };
             let totals = vec![ModelTotal { model: model.into(), input: toks, requests: 12, cost: cost.map(|c| Cost { input: c, ..Default::default() }), ..Default::default() }];
             // Files each Claude Code agent edited (two in one repo, different files), the latest first: only its

@@ -13,9 +13,6 @@ use super::STerm;
 use crate::pane::PaneId;
 use crate::status::State;
 
-/// The colours that tell agents apart, handed out in this order: teal, coral, gold, pink.
-pub(super) const HUES: [Color32; 4] = [Color32::from_rgb(0x3F, 0xD1, 0xB0), Color32::from_rgb(0xFF, 0x8A, 0x65), Color32::from_rgb(0xE9, 0xC4, 0x6A), Color32::from_rgb(0xF4, 0x7F, 0xB6)];
-
 /// How long a repository's branch is trusted before HEAD is read again.
 const BRANCH_FOR: Duration = Duration::from_secs(2);
 
@@ -62,6 +59,12 @@ impl Ident {
 /// A repository's name and the branch checked out.
 type Repo = (String, Option<String>);
 
+/// An agent's name: the conversation's title (the agents name their terminal after it), else the tool's name.
+pub(super) fn agent_name(tool: &str, title: &str) -> String {
+    let t = super::chrome::tab_title(title).trim();
+    if t.is_empty() || t.eq_ignore_ascii_case(tool) || t == "Claude Code" { tool_name(tool).to_string() } else { t.to_string() }
+}
+
 /// The identities, and what makes them: agents' colours and the repositories' branches.
 #[derive(Default)]
 pub(super) struct Idents {
@@ -70,6 +73,16 @@ pub(super) struct Idents {
     next_hue: usize,
     /// Each folder's repository (its name and branch) and when it was read.
     repos: HashMap<PathBuf, (Option<Repo>, Instant)>,
+}
+
+impl Idents {
+    /// The pane's colour slot: given once, in turn, and kept while the pane lives.
+    pub(super) fn slot(&mut self, id: PaneId) -> usize {
+        *self.hues.entry(id).or_insert_with(|| {
+            self.next_hue += 1;
+            self.next_hue - 1
+        })
+    }
 }
 
 impl STerm {
@@ -86,11 +99,9 @@ impl STerm {
             let live = self.hist.live.get(&id);
             let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id);
             let tool = agent.map(|a| a.tool);
-            // The agent's title is the pane's when it was tracked (screenshot mode's samples have their own).
-            let title = super::chrome::tab_title(agent.map_or(&p.title, |a| &a.title)).trim();
-            let name = match (tool, live.and_then(|l| l.command.first())) {
-                (Some(t), _) if title.is_empty() || title.eq_ignore_ascii_case(t) || title == "Claude Code" => tool_name(t).to_string(),
-                (Some(_), _) => title.to_string(),
+            // An agent is named as `track_agents` named it (screenshot mode's samples have their own titles).
+            let name = match (agent, live.and_then(|l| l.command.first())) {
+                (Some(a), _) => a.name.clone(),
                 (None, Some(cmd)) => Path::new(cmd).file_name().map_or_else(|| cmd.clone(), |n| n.to_string_lossy().into_owned()),
                 (None, None) => shell.clone(),
             };
@@ -103,13 +114,8 @@ impl STerm {
                 }
                 found.clone()
             });
-            let hue = tool.map(|_| {
-                let n = *ids.hues.entry(id).or_insert_with(|| {
-                    ids.next_hue += 1;
-                    ids.next_hue - 1
-                });
-                HUES[n % HUES.len()]
-            });
+            // Agents take the theme's four agent colours in turn, as s-style gives them to every app.
+            let hue = agent.map(|a| s_style::sidebar::agent_color(&self.theme, a.hue.unwrap_or_else(|| ids.slot(id))));
             let folder = cwd.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
             by_pane.insert(id, Ident {
                 name,

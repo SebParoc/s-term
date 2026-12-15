@@ -8,7 +8,7 @@
 use egui::{pos2, vec2, Align2, Color32, Id, Pos2, Rect, Stroke};
 
 use super::chrome::Act;
-use super::ident::{tool_name, HUES};
+use super::ident::tool_name;
 use super::look::{self, Kind, Look, W};
 use super::{STerm, CLICK};
 use crate::icons::{self, Icon};
@@ -186,8 +186,9 @@ impl STerm {
         for (j, a) in self.sidebar.agents.iter().enumerate() {
             let mine = a.window.is_none();
             let who = if mine { self.idents.by_pane.get(&a.pane) } else { None };
-            let hue = who.and_then(|w| w.hue).unwrap_or(HUES[(a.pane as usize + j) % HUES.len()]);
-            let name = who.map(|w| w.name.clone()).or_else(|| crate::history::clean_title(&a.title).filter(|t| !["claude", "codex", "agy"].contains(&t.to_lowercase().as_str()))).unwrap_or_else(|| tool_name(a.tool).to_string());
+            // Another window's agent has the colour and name its window gives it.
+            let hue = who.and_then(|w| w.hue).unwrap_or_else(|| s_style::sidebar::agent_color(&self.theme, a.hue.unwrap_or(a.pane as usize + j)));
+            let name = who.map(|w| w.name.clone()).or_else(|| (!a.name.is_empty()).then(|| a.name.clone())).or_else(|| crate::history::clean_title(&a.title).filter(|t| !["claude", "codex", "agy"].contains(&t.to_lowercase().as_str()))).unwrap_or_else(|| tool_name(a.tool).to_string());
             let initial = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_lowercase().to_string()).unwrap_or_default();
             let place = match who {
                 Some(w) => w.where_(),

@@ -41,6 +41,11 @@ struct Wire {
     since: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unseen: bool,
+    /// Its colour slot and name in this window: what S-browser reads too, to show the agent the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hue: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 /// A state or wait this version doesn't know (a newer window's) reads as none, rather than hiding the whole window.
@@ -51,15 +56,17 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: 
 
 impl Wire {
     fn of(a: &AgentPane) -> Self {
-        Wire { pane: a.pane, tool: a.tool.to_string(), pgid: a.pgid, tab: a.tab, title: a.title.clone(), state: a.state, msg: a.msg.clone(), wait: a.wait, since: a.since, unseen: a.unseen }
+        let name = (!a.name.is_empty()).then(|| a.name.clone());
+        Wire { pane: a.pane, tool: a.tool.to_string(), pgid: a.pgid, tab: a.tab, title: a.title.clone(), state: a.state, msg: a.msg.clone(), wait: a.wait, since: a.since, unseen: a.unseen, hue: a.hue, name }
     }
 
     /// The pane, as an agent of window `pid`. Only the tools S-term knows are kept.
     fn pane_of(&self, pid: u32) -> Option<AgentPane> {
         let tool = ["claude", "codex", "agy"].into_iter().find(|t| *t == self.tool)?;
         let msg = self.msg.as_ref().map(|m| m.chars().filter(|c| !c.is_control()).take(300).collect());
-        let (wait, since, unseen) = (self.wait, self.since, self.unseen);
-        Some(AgentPane { window: Some(pid), pane: self.pane, tool, pgid: self.pgid, tab: self.tab, title: self.title.chars().take(300).collect(), state: self.state, wait, msg, since, unseen, menu: None })
+        let (wait, since, unseen, hue) = (self.wait, self.since, self.unseen, self.hue);
+        let name = self.name.as_deref().unwrap_or("").chars().filter(|c| !c.is_control()).take(300).collect();
+        Some(AgentPane { window: Some(pid), pane: self.pane, tool, pgid: self.pgid, tab: self.tab, title: self.title.chars().take(300).collect(), state: self.state, wait, msg, since, unseen, menu: None, hue, name })
     }
 }
 
@@ -333,7 +340,7 @@ mod tests {
         assert_eq!(parse_request("read 3\n"), None);
         assert_eq!(parse_request("send 3\nhi\nthere"), Some(Request::Send { pane: 3, text: "hi\nthere".into() }));
         assert_eq!(parse_request("send x\nhi"), None);
-        let w = Wire { pane: 4, tool: "claude".into(), pgid: 99, tab: 1, title: "✳ Fix it".into(), state: None, msg: None, wait: None, since: None, unseen: false };
+        let w = Wire { pane: 4, tool: "claude".into(), pgid: 99, tab: 1, title: "✳ Fix it".into(), state: None, msg: None, wait: None, since: None, unseen: false, hue: None, name: None };
         let back: Vec<Wire> = serde_json::from_slice(&serde_json::to_vec(&vec![w.clone()]).unwrap()).unwrap();
         let a = back[0].pane_of(7).unwrap();
         assert_eq!((a.window, a.pane, a.tool, a.pgid, a.tab), (Some(7), 4, "claude", 99, 1));
@@ -358,5 +365,16 @@ mod tests {
         // A wait kind this version doesn't know, from a newer window: the agent still shows, waiting.
         let newer: Vec<Wire> = serde_json::from_str(r#"[{"pane":4,"tool":"claude","pgid":99,"tab":1,"title":"x","state":"blocked","wait":"payment"}]"#).unwrap();
         assert_eq!((newer[0].state, newer[0].wait), (Some(State::Blocked), None));
+
+        // Its colour slot and its name as its own window shows them, so the other windows (and S-browser, which reads
+        // these files) show the agent the same way. An older window's file has neither, and a name is cleaned.
+        let named = Wire { hue: Some(6), name: Some("Fix it\x1b[2J".into()), ..w.clone() };
+        let back: Vec<Wire> = serde_json::from_slice(&serde_json::to_vec(&vec![named]).unwrap()).unwrap();
+        let a = back[0].pane_of(7).unwrap();
+        assert_eq!((a.hue, a.name.as_str()), (Some(6), "Fix it[2J"));
+        let a = old[0].pane_of(7).unwrap();
+        assert_eq!((a.hue, a.name.as_str()), (None, ""));
+        let mine = AgentPane { hue: Some(2), name: "Fix it".into(), ..back[0].pane_of(7).unwrap() };
+        assert_eq!((Wire::of(&mine).hue, Wire::of(&mine).name.as_deref()), (Some(2), Some("Fix it")));
     }
 }

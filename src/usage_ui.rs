@@ -60,6 +60,11 @@ pub struct AgentPane {
     pub since: Option<i64>,
     /// It finished or failed and the user hasn't looked at its pane since.
     pub unseen: bool,
+    /// Its colour slot in its own window (`s_style::sidebar::agent_color`), so it has the same colour wherever it
+    /// shows. None until its window gives it one, and from an older S-term.
+    pub hue: Option<usize>,
+    /// Its name as its own window shows it: the conversation's title, else the tool's name. Empty when unknown.
+    pub name: String,
     /// The menu its question shows on screen while it waits, which the Now list answers with buttons. This
     /// window's panes only.
     pub menu: Option<crate::ctl::Menu>,
@@ -1349,7 +1354,7 @@ mod tests {
 
     /// A Claude Code agent in this window's pane `pane` (tab order is pane order), reporting `state` since `since`.
     fn agent(pane: u64, state: Option<State>, since: Option<i64>, unseen: bool) -> AgentPane {
-        AgentPane { window: None, pane, tool: "claude", pgid: pane as u32, tab: 0, title: "Task".into(), state, wait: None, msg: None, since, unseen, menu: None }
+        AgentPane { hue: None, name: String::new(), window: None, pane, tool: "claude", pgid: pane as u32, tab: 0, title: "Task".into(), state, wait: None, msg: None, since, unseen, menu: None }
     }
 
     /// Its conversation, last replied to at `last_ts`.
