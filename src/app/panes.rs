@@ -160,7 +160,7 @@ impl STerm {
         }
 
         // The line colour under the flush panes shows in the gaps between them.
-        painter.rect_filled(area, ROUND, hairline(theme));
+        painter.rect_filled(area, ROUND, self.look.hair);
         let usage = self.sidebar.usage.snapshot();
         let now = crate::history::now();
         for &(id, target, r) in &shown {
@@ -454,7 +454,7 @@ impl STerm {
                 let who = self.idents.by_pane.get(&id);
                 let cost = who.filter(|w| w.tool.is_some()).and_then(|_| self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id)).and_then(|a| crate::usage_ui::cost_of(usage.as_deref(), &self.sidebar.usage_ui, a));
                 let head = Head { who, focused: t, broadcast, offset, attention: att, cost, now, anim };
-                if head.paint(&painter.with_clip_rect(header), header, corners, theme) {
+                if head.paint(&painter.with_clip_rect(header), header, corners, theme, &self.look) {
                     next_frame = next_frame.min(0.05);
                 }
             } else if offset > 0 {
@@ -661,11 +661,6 @@ impl STerm {
     }
 }
 
-/// The colour of the lines between panes and under unfocused headers: a step from the terminal's ground toward its ink.
-fn hairline(theme: &crate::theme::Theme) -> Color32 {
-    crate::theme::mix(theme.bg, theme.fg, 0.10)
-}
-
 /// A pane's corners: rounded only where it meets a corner of the panes' area.
 fn corners_of(r: Rect, area: Rect) -> Rounding {
     let near = |a: f32, b: f32| (a - b).abs() < 1.0;
@@ -695,24 +690,24 @@ impl Head<'_> {
     /// "project ⎇ branch"; on the right what it does (a pill) and what it cost. An agent that waits fills the whole
     /// header with the warning tone and says what it asks, in dark ink; the focused pane's header is raised, with an
     /// accent line under it. Returns true while something on it turns (a working agent's arc).
-    fn paint(&self, p: &egui::Painter, h: Rect, corners: Rounding, theme: &crate::theme::Theme) -> bool {
+    fn paint(&self, p: &egui::Painter, h: Rect, corners: Rounding, theme: &crate::theme::Theme, look: &super::look::Look) -> bool {
         use crate::status::State;
-        use crate::theme::{c32, mix};
+        use crate::theme::c32;
         let t = self.focused;
         let semibold = |size: f32| FontId::new(size, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
         let state = self.who.and_then(|w| w.state);
         let waits = state == Some(State::Blocked);
         let top = Rounding { sw: 0.0, se: 0.0, ..corners };
         let (ink1, ink2, ink3) = if waits {
-            (theme.tone.warning.on, theme.tone.warning.on.gamma_multiply(0.85), theme.tone.warning.on.gamma_multiply(0.7))
+            (look.on_warn, look.on_warn.gamma_multiply(0.85), look.on_warn.gamma_multiply(0.7))
         } else {
-            (lerp_color(theme.ink.secondary, theme.ink.primary, t), lerp_color(theme.ink.tertiary, theme.ink.secondary, t), theme.ink.tertiary)
+            (lerp_color(look.ink2, look.ink1, t), lerp_color(look.ink3, look.ink2, t), look.ink3)
         };
         if waits {
-            p.rect_filled(h, top, theme.tone.warning.fill);
+            p.rect_filled(h, top, look.warn);
         } else {
-            p.rect_filled(h, top, lerp_color(c32(theme.bg), mix(theme.bg, theme.fg, 0.085), t));
-            p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 1.0), h.max), 0.0, hairline(theme));
+            p.rect_filled(h, top, lerp_color(c32(theme.bg), look.raised, t));
+            p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 1.0), h.max), 0.0, look.hair);
             if t > 0.01 {
                 p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 2.0), h.max), 0.0, theme.accent.gamma_multiply(t));
             }
@@ -749,7 +744,7 @@ impl Head<'_> {
         if !waits {
             // The state as a pill: working (with its turning arc), done, failed.
             let pill = match state {
-                Some(State::Working) => Some((format!("Working {}", since.clone().unwrap_or_default()).trim_end().to_string(), mix(theme.bg, theme.fg, 0.13), theme.ink.primary, true)),
+                Some(State::Working) => Some((format!("Working {}", since.clone().unwrap_or_default()).trim_end().to_string(), look.raised2, look.ink1, true)),
                 Some(State::Done) => Some(("Done".to_string(), theme.tone.good.soft, theme.tone.good.fg, false)),
                 Some(State::Error) => Some(("Failed".to_string(), theme.tone.bad.soft, theme.tone.bad.fg, false)),
                 _ => None,
