@@ -59,6 +59,7 @@ Goals:
    temp file; one bad shortcut entry drops them all. (Ctrl+Shift+C released out of order in one slow frame: MORNING.)
 19. Every process start reads all of Antigravity's databases again: 4 s and ~270 MB peak for `s-term usage` with no
    Claude transcripts at all (out/uscan/bench-rest.time).
+20. Goal 3: Codex and Antigravity rows show no edited files (no Codex rollouts on this PC to check apply_patch's form).
 
 ## Log
 
@@ -229,13 +230,28 @@ Goals:
   bash (final-tab-crop.png), the scrollback search keeps its focus and a real Escape closes it (search-pair.png).
   New screenshot step `key=<name>`: real key events through `raw_input_hook` (drive.py still can't send keys).
   Test failed first; two mutations caught. Told style (chrome.rs promises CLICK is never focusable).
+- 23:19 Status: week 62%, even 47%: alone, and leaner turns (fewer big reads).
+- 23:28 Merged 1a856a1 (night-cfg3, 152 tests): backlog 18. A config.json linked from a dotfiles repo stays a link
+  (saves and set-aside go to the file it points to); one shortcut a newer S-term wrote in a form this one can't
+  read costs only itself and stays in the file (also when every readable one is reset); a list or table whose whole
+  value has the wrong type is left alone, not taken as empty; `follow` compares the inode too, so a second save in
+  one tick of a coarse clock is seen; a ledger write cut short leaves no temp file (tested with a link to
+  /dev/full). Four tests failed first; eight mutations caught (out/logs/cfg3-mutate*.log).
+- 23:49 Merged 6fb7a69 (night-files): goal 3's "what each changed". The Claude scanner keeps each transcript's
+  Edit/Write/MultiEdit/NotebookEdit paths (subagents' counted for their parent, kept in the usage cache, version 2);
+  each Now row says "edited panes.rs +3" after where it is, before context and model (a context of 80% or more
+  stays ahead of it). Codex and Antigravity rows show no files yet (backlog 20). Pictures, same state:
+  out/files/pictures/panel-pair.png (before | after). Four mutations caught (out/logs/files-mutate.log).
+  Found on the way: main's target/release is from 19:34 (merge-chain builds in the worktrees), so a "before" shot
+  must use a worktree's build of night; the final checks must build in main.
 
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
 fixed in fix2/cfgfix); settings sync, Ctrl+Shift+C and the ledger (brk2, round 3, fixed in cfg2). Still to review
 (no subagents while the pace says so): the fixes of fix2 (1e37659, 01fe6d3), Ask approvals (dfd4134), the Now list
-(e596a29), terminal input (b497c42), the colour-query fence (7da8252), cfg2 (6baeb0f), the usage cache (e10d14c).
+(e596a29), terminal input (b497c42), the colour-query fence (7da8252), cfg2 (6baeb0f), the usage cache (e10d14c),
+Tab focus (d46c776), cfg3 (1a856a1), edited files (6fb7a69).
 
 ## Decisions
 
