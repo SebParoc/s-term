@@ -74,39 +74,47 @@ components with their own state.
 
 `STerm::regions` is the only place that decides where each part of the window goes: the egui container that holds it
 (a panel, its side and size, or the rect a floating part is placed over), whether it shows, and the order they are
-made in. Each part draws into the `Ui` or rect it is handed and returns its clicks, so a new layout (a column of agents
-instead of the tab strip and rail, an inspector on the right, an inbox drawer) is written in `regions`, and the parts
-move without changes inside them.
+made in. Each part draws into the `Ui` or rect it is handed and returns its clicks, so a new layout is written in
+`regions`, and the parts move without changes inside them.
+
+The window is the "Roster" layout: no title band, tab strip, icon rail or status bar. A darker frame holds the roster
+on the left (who is in each pane, what waits for you, the plan) and one lighter sheet, the stage, inset 8 px, with its
+head across the top, the inspector (the side panel's views) at its right when open, and the panes in what is left.
+Colours are `look::Look`, derived from the theme once per theme (frame 12 % darker than the terminal ground, stage
++4.5 % toward the ink, raised +8.5 %, raised 2 +13 %, sunk 30 % darker; `ink3` made to read at 4.5:1); agents'
+colours are `ident::HUES`; `look::display` is the one place the display face (Red Hat Display, later) is chosen.
 
 | Region | Container today | Draws it | Reads | Gives back |
 |---|---|---|---|---|
-| Window | `frame_resize` (edge resizing) and `glass::backdrop` on the background layer, first | | `config.system_titlebar` | `frame_resizing`, which the title band reads so a resize from the top edge isn't also a window drag |
-| Title band | `TopBottomPanel::top`, `TITLE_H` | `title_band(ui)` (`chrome.rs`): window drag, logo, omnibox, window buttons | `frame_resizing`, the Ask's state, `palette.open` | `Vec<Act>`, and the slot left for the tabs |
-| Tab strip | the title band's slot | `tab_strip(ui, area)` (`chrome.rs`) | tabs, pane titles and agent states, launchers, attention, `renaming_tab`, `sidebar.dragging()` | `Vec<Act>`; sets `plus_rect`, `tab_typing` |
-| Status band | `TopBottomPanel::bottom`, `STATUS_H`, `shell::status_margin()`; only with `config.status_bar` | `status_band(ui)` (`chrome.rs`) | the sidebar's git and folder snapshot, usage, the focused pane | `Vec<Act>` |
-| Rail | `SidePanel::left`, `RAIL_W` | `rail_column(ui)` (`chrome.rs`) | the side panel's view and `open`, changes, launches, agents that need you, `settings_open` | `Vec<Act>` |
-| Side panel | `SidePanel::left`, resizable 240 to 900 (egui keeps the width under its id), `show_animated` on `sidebar.open`, `SIDE_MARGIN`; the container draws the divider on its right edge | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |
-| Panes | `CentralPanel` with no frame: what the panels leave | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
+| Window | `frame_resize` (edge resizing) and the frame colour on the background layer, first | | `config.system_titlebar` | `frame_resizing`, which the heads read so a resize from the top edge isn't also a window drag |
+| Roster | `SidePanel::left("s-term-roster")`, `ROSTER_W` (272), or `RAIL_W` (56) when the window is under `NARROW` (1180) | `roster(ui)` / `roster_rail(ui)` (`roster.rs`): head (a drag surface), Needs you cards with the answer buttons, a group per tab and a row per pane, other windows' agents, New session, the foot (plan, today's cost, gear) | tabs, `idents.by_pane`, `sidebar.agents` (every window), launchers, attention, usage, `foot_demo` | `Vec<Act>`; sets `plus_rect` (New session) |
+| Stage | `CentralPanel` with no frame; the sheet is painted inset `INSET` from the window, its left edge at the roster | | | |
+| Stage head | the stage's top `HEAD_H` (56) | `stage_head(ui, head)` (`stage.rs`): window drag, the tab's name (or the rename field), the island (the palette and Ask), the segmented views, window buttons | the tab, the Ask's state, `palette.open`, changes and launches for the segment marks, `renaming_tab` | `Vec<Act>`; sets `tab_typing` |
+| Inspector | `SidePanel::right("s-term-sidebar")` shown inside the stage's body (`show_animated_inside` on `sidebar.open`), 360 at first, resizable 280 to 900 (egui keeps the width under its id), raised, 8 px from the panes | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |
+| Panes | a child `Ui` over what the inspector leaves of the stage's body (inset 8 from the stage, under its head) | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
 | Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
 | Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)`, after `take_loaded` | the loaded file or diff, `snap` for Insert path | `UiAction`s, and true to close |
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
-| Settings, setup | centred on the window (settings below the title band) | `settings_page(ctx)`, `setup_ui(ctx)` | `config` | |
+| Settings, setup | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)` | `config` | |
 | Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`, `ask.rs`) | | |
 | Toasts, zoom HUD | bottom right and centre of the terminal area | `toasts_ui(ctx, area)`, `zoom_hud(ctx, area)` (`app.rs`) | `toasts`, `zoom_hud` | |
-| Window rim | the whole window, `Order::Foreground` | `window_border(ctx)` | | |
+| Window edge | the whole window, `Order::Foreground` | `window_border(ctx)`: a hairline, no rim light | | |
 
 To move or replace one:
 
-- egui's panels take their space in the order they are made, outside first: the title band is made before the rail,
-  so it spans the whole width and the rail starts under it. Make the rail first and it runs the full height. A panel
-  on the right is a `SidePanel::right` made before the `CentralPanel`, which must come after every panel.
+- egui's panels take their space in the order they are made, outside first: the roster is made before the stage, so
+  it runs the full height. A panel inside the stage (the inspector) is shown with `show_inside` on a child `Ui` of the
+  stage's body, and the panes take that `Ui`'s `available_rect_before_wrap` after it. The `CentralPanel` must come
+  after every top-level panel.
 - A new region is a `fn x(&mut self, ui: &mut egui::Ui) -> Vec<Act>` called from its container in `regions`; a new
-  kind of click is an `Act` (carried out in `apply_acts`) or a `UiAction` (`run_sidebar_actions`).
+  kind of click is an `Act` (carried out in `apply_acts`; `Act::Go` and `Act::Answer` go through
+  `run_sidebar_actions`) or a `UiAction` (`run_sidebar_actions`).
 - Keep a panel's id when it moves (`"s-term-sidebar"` holds the width the user dragged); change it to start fresh.
-- Dropping a region's container must not drop its upkeep: `ai_view_fallback` (the side panel's view falls back from
+- Dropping a region's container must not drop its upkeep: `ai_view_fallback` (the inspector's view falls back from
   the AI view when no AI tool is on) runs before anything shows that view, and `Sidebar::begin` and `end` run every
-  frame whether or not the panel shows (they reset `typing`, draw the chip of a dragged file and end a stale drag).
-  Without the tab strip, set `plus_rect` to `Rect::NOTHING`: files dropped on that rect open tabs.
+  frame whether or not the inspector shows (they reset `typing`, draw the chip of a dragged file and end a stale
+  drag). Whatever draws "New session" sets `plus_rect` (files dropped on it open tabs); without one, set it to
+  `Rect::NOTHING`.
 - Floating parts that anchor on the terminal area (`terminal` in `regions`) come after the `CentralPanel`, since
   `panes_ui` sets `central` and `rects` from the rect it is given. The search bar, file drops and the keys that
   move the focus between panes read `rects`.
@@ -120,8 +128,9 @@ To move or replace one:
   `tab_typing`, `search.typing`), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
   id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`), and `modal_open` lists what takes the keyboard. The
   viewer is in that list: docked beside the panes instead of over them, it would still take every key from the shell.
-- With a frameless window, the title band's empty space is what moves and maximizes it (`shell::title_drag`, made
-  before the band's widgets so they win). A layout without the band needs another drag surface.
+  Everything clickable in the roster and the stage head uses `CLICK` (`look::button` too), never a focusable sense.
+- With a frameless window, the empty space of the stage's head and of the roster's head moves and maximizes it
+  (`shell::title_drag`, made before their widgets so they win). A layout without them needs another drag surface.
 - A hidden window runs no `update()`, so nothing in `regions` runs; what must work hidden lives on the I/O threads.
 
 ### Panes, tabs and terminal I/O
@@ -188,7 +197,7 @@ files (`~/.config/s-term/prompt-dir`, `prompt-user`), which `scripts/s-term-prom
 Nothing slow runs on the UI thread. Each worker publishes a snapshot (usually `Arc<Mutex<Option<Arc<Snapshot>>>>`)
 or sends on a channel, then calls `ctx.request_repaint()`:
 
-- **Sidebar** (`sidebar.rs`, thread `s-term-sidebar`): a git and file-tree snapshot of the focused pane's folder
+- **Sidebar** (`sidebar.rs`, thread `s-term-sidebar`; the inspector shows its views): a git and file-tree snapshot of the focused pane's folder
   about every 1.2 s, plus diff and preview loads on request (`Req`). The UI sends `follow(cwd)` every 500 ms. Every
   git call sets `GIT_OPTIONAL_LOCKS=0` so it never takes `index.lock` while an agent runs git in a pane. Keep that
   setting.

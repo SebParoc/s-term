@@ -363,16 +363,6 @@ fn level_color(pct: f32, theme: &Theme) -> Color32 {
     }
 }
 
-fn context_color(pct: f32, theme: &Theme) -> Color32 {
-    if pct >= 75.0 {
-        c32(theme.palette[1])
-    } else if pct >= 50.0 {
-        c32(theme.palette[3])
-    } else {
-        theme.accent2
-    }
-}
-
 // ------------------------------------------------------------------------------------------- icons
 
 /// Clawd, Claude Code's mascot, as its banner draws him (quadrant blocks, so each row is doubled
@@ -636,6 +626,13 @@ fn elapsed(a: &AgentPane, st: State, live: Option<&Live>, now: i64) -> Option<St
     }
 }
 
+/// What an agent's conversation has cost so far ("$0.31", or its tokens when no price is known), from the snapshot.
+/// Screenshot mode's sample conversations (`UsageUi::demo`) stand in for the snapshot's.
+pub fn cost_of(snap: Option<&Snapshot>, ui: &UsageUi, a: &AgentPane) -> Option<String> {
+    let data = ui.demo.as_ref().or(snap.map(|s| &s.agents))?;
+    entry(data, a).and_then(|d| d.live.as_ref()).and_then(spent).map(|(c, _)| c)
+}
+
 /// What an agent's conversation has cost so far at API list prices, or its tokens when none of its
 /// models has a known price (then false).
 fn spent(l: &Live) -> Option<(String, bool)> {
@@ -657,6 +654,12 @@ fn line(ui: &egui::Ui, text: String, font: FontId, color: Color32, width: f32, r
     ui.fonts(|f| f.layout_job(job))
 }
 
+
+/// What an agent's conversation has cost so far ("$0.31", or its tokens when no price is known), from `data` (a
+/// snapshot's agents, or screenshot mode's samples).
+pub fn cost_in(data: &HashMap<u32, PaneAgent>, a: &AgentPane) -> Option<String> {
+    entry(data, a).and_then(|d| d.live.as_ref()).and_then(spent).map(|(c, _)| c)
+}
 
 /// What an agent's pane is about: its title (the agents name the pane after the conversation),
 /// else the conversation's title, its folder, or its tab.
@@ -1275,130 +1278,63 @@ pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state:
     go
 }
 
-/// Status-bar meter for one AI CLI: the one in the focused pane (`fg` is its foreground program),
-/// else whichever is running, Claude Code first, then Codex, then Antigravity. Claude Code shows this
-/// pane's context and the 5-hour and weekly plan limits; Antigravity its context and the limits of the
-/// live model's group (token use until its quota has been read); Codex its context and recent token
-/// use. Only tools turned on in Settings count. Hidden when none is running.
-pub fn status_meter(ui: &mut egui::Ui, theme: &Theme, s: &Snapshot, cfg: &Config, fg: Option<&str>, height: f32) -> Option<egui::Response> {
-    // (label, value text, bar fill %, color)
-    let mut segs: Vec<(&str, String, Option<f32>, Color32)> = Vec::new();
-    let mut tip: Vec<String> = Vec::new();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let icon: fn(&Painter, Pos2, f32);
-    let pick = meter_tool(fg, [(s.claude.running, cfg.show_claude), (s.codex.running, cfg.show_codex), (s.agy.running, cfg.show_antigravity)]);
-    let resets = |l: &Limit| l.resets_at.filter(|t| *t > now).map_or(String::new(), |t| format!("  ·  resets in {}", duration(t - now)));
-    let other = match pick {
-        Some("codex") => Some((&s.codex, "Codex", codex_icon as fn(&Painter, Pos2, f32), CODEX_TEAL)),
-        Some("agy") => Some((&s.agy, "Antigravity", antigravity_icon as fn(&Painter, Pos2, f32), GEMINI_BLUE)),
-        _ => None,
-    };
-    if pick == Some("claude") {
-        icon = claude_icon;
-        if let Some(l) = s.claude.live.as_ref().filter(|l| l.here) {
-            let pct = l.context_pct.or_else(|| l.context_size.map(|sz| l.context_tokens as f32 / sz as f32 * 100.0));
-            let used = match l.context_size {
-                Some(sz) => format!("{} / {}", tokens(l.context_tokens), tokens(sz)),
-                None => tokens(l.context_tokens),
-            };
-            if let Some(p) = pct {
-                segs.push(("Context", format!("{p:.0}%"), Some(p), context_color(p, theme)));
-                tip.push(format!("Context window: {p:.0}% used ({used})  ·  {}", model_name(&l.model)));
-            } else {
-                tip.push(format!("Context window: {used} tokens  ·  {}", model_name(&l.model)));
-            }
-        }
-        let lim = s.limits.as_ref();
-        if let Some(f) = lim.and_then(|l| l.five_hour).map(|l| l.at(now)) {
-            segs.push(("5h", format!("{:.0}%", f.pct), Some(f.pct), level_color(f.pct, theme)));
-            tip.push(format!("5-hour limit: {:.0}% used{}", f.pct, resets(&f)));
-        }
-        if let Some(w) = lim.and_then(|l| l.seven_day).map(|l| l.at(now)) {
-            segs.push(("Week", format!("{:.0}%", w.pct), Some(w.pct), level_color(w.pct, theme)));
-            tip.push(format!("Weekly limit: {:.0}% used{}", w.pct, resets(&w)));
-        }
-    } else if let Some((st, name, ic, color)) = other {
-        icon = ic;
-        if let Some(l) = st.live.as_ref().filter(|l| l.here) {
-            match pct_of(l) {
-                Some(p) => {
-                    segs.push(("Context", format!("{p:.0}%"), Some(p), context_color(p, theme)));
-                    tip.push(format!("Context window: {p:.0}% used ({} tokens)  ·  {}", tokens(l.context_tokens), model_name(&l.model)));
-                }
-                None => {
-                    segs.push(("Context", tokens(l.context_tokens), None, color));
-                    tip.push(format!("Context: {} tokens  ·  {}  ·  {}", tokens(l.context_tokens), model_name(&l.model), l.label));
-                }
-            }
-        }
-        let group = s.agy_quota.as_ref().filter(|_| pick == Some("agy")).and_then(|q| q.group_for(st.live.as_ref().map(|l| &*l.model), now));
-        if let Some(g) = group {
-            for (label, long, lim) in [("5h", "5-hour", g.five_hour), ("Week", "Weekly", g.weekly)] {
-                if let Some(l) = lim.map(|l| l.at(now)) {
-                    segs.push((label, format!("{:.0}%", l.pct), Some(l.pct), level_color(l.pct, theme)));
-                    tip.push(format!("{} · {long} limit: {:.0}% used{}", g.name, l.pct, resets(&l)));
-                }
-            }
-        } else {
-            let sum = |w: Window| st.windows.get(&w).map_or(0, |v| v.iter().map(|m| m.total()).sum::<u64>());
-            let (h5, wk) = (sum(Window::FiveHours), sum(Window::Week));
-            segs.push(("5h", tokens(h5), None, color));
-            segs.push(("Week", tokens(wk), None, color));
-            tip.push(format!("{name} tokens: {} in the last 5 hours  ·  {} in the last 7 days", tokens(h5), tokens(wk)));
-        }
-    } else {
-        return None;
-    }
-    if segs.is_empty() {
-        return None;
-    }
-
-    const BAR_W: f32 = 26.0;
-    const GAP: f32 = 5.0;
-    const SEP: f32 = 13.0;
-    let label_font = FontId::proportional(10.5);
-    let val_font = FontId::proportional(11.5);
-    let laid: Vec<_> = segs
-        .iter()
-        .map(|(name, val, _, _)| {
-            let n = ui.painter().layout_no_wrap(name.to_string(), label_font.clone(), theme.muted);
-            let v = ui.painter().layout_no_wrap(val.clone(), val_font.clone(), theme.text);
-            (n, v)
-        })
-        .collect();
-    let content: f32 = laid.iter().zip(&segs).map(|((n, v), seg)| n.size().x + GAP + if seg.2.is_some() { BAR_W + GAP } else { 0.0 } + v.size().x).sum::<f32>() + SEP * (laid.len() - 1) as f32;
-    let (r, resp) = ui.allocate_exact_size(vec2(25.0 + content + 10.0, height), CLICK);
-    let hover = ui.ctx().animate_bool_with_time(ui.id().with("s-term-status-meter"), resp.hovered(), 0.1);
-    let p = ui.painter();
-    p.rect_filled(r, r.height() / 2.0, lerp_color(theme.header.gamma_multiply(0.6), theme.header, hover));
-    icon(p, pos2(r.min.x + 13.0, r.center().y), 4.6);
-    let mut x = r.min.x + 25.0;
-    let cy = r.center().y;
-    for (i, ((n, v), (_, _, pct, col))) in laid.into_iter().zip(&segs).enumerate() {
-        if i > 0 {
-            let sx = x - SEP / 2.0;
-            p.line_segment([pos2(sx, cy - 5.0), pos2(sx, cy + 5.0)], Stroke::new(1.0_f32, theme.border));
-        }
-        p.galley(pos2(x, cy - n.size().y / 2.0), n.clone(), theme.muted);
-        x += n.size().x + GAP;
-        if let Some(pct) = pct {
-            let bar = Rect::from_min_size(pos2(x, cy - 2.0), vec2(BAR_W, 4.0));
-            p.rect_filled(bar, 2.0, theme.bar);
-            let f = (pct / 100.0).clamp(0.0, 1.0);
-            if f > 0.0 {
-                p.rect_filled(Rect::from_min_size(bar.min, vec2((BAR_W * f).max(4.0), 4.0)), 2.0, *col);
-            }
-            x += BAR_W + GAP;
-        }
-        let vc = if pct.is_some_and(|p| p >= 75.0) { *col } else { theme.text };
-        p.galley(pos2(x, cy - v.size().y / 2.0), v.clone(), vc);
-        x += v.size().x + SEP;
-    }
-    tip.push("Click to open AI usage".into());
-    Some(resp.on_hover_text(tip.join("\n")))
+/// What the roster's foot shows of one AI tool: the focused pane's (or, when it runs none, whichever runs). Its plan's
+/// 5-hour and weekly use (Claude Code's from its status line, Antigravity's from `agy -p /usage` for the model in use),
+/// or, with no limits known, its tokens in the last 5 hours and 7 days; its context window, when its live
+/// conversation is in the focused pane's folder; and the lines of the foot's tooltip.
+pub struct Meter {
+    pub tool: &'static str,
+    pub five_hour: Option<Limit>,
+    pub week: Option<Limit>,
+    pub tokens: Option<(u64, u64)>,
+    pub context: Option<f32>,
+    pub tip: Vec<String>,
 }
 
-/// Which tool the status meter follows (`claude`, `codex` or `agy`). `tools` is (running, turned on)
+pub fn meter(s: &Snapshot, cfg: &Config, fg: Option<&str>) -> Option<Meter> {
+    let now = s.now;
+    let pick = meter_tool(fg, [(s.claude.running, cfg.show_claude), (s.codex.running, cfg.show_codex), (s.agy.running, cfg.show_antigravity)])?;
+    let resets = |l: &Limit| l.resets_at.filter(|t| *t > now).map_or(String::new(), |t| format!("  ·  resets in {}", duration(t - now)));
+    let (st, name) = match pick {
+        "codex" => (&s.codex, "Codex"),
+        "agy" => (&s.agy, "Antigravity"),
+        _ => (&s.claude, "Claude Code"),
+    };
+    let mut m = Meter { tool: pick, five_hour: None, week: None, tokens: None, context: None, tip: Vec::new() };
+    if let Some(l) = st.live.as_ref().filter(|l| l.here) {
+        m.context = pct_of(l);
+        match m.context {
+            Some(p) => m.tip.push(format!("{name} · context window: {p:.0}% used ({} tokens)  ·  {}", tokens(l.context_tokens), model_name(&l.model))),
+            None => m.tip.push(format!("{name} · context: {} tokens  ·  {}", tokens(l.context_tokens), model_name(&l.model))),
+        }
+    }
+    let (five, week, group) = match pick {
+        "claude" => (s.limits.as_ref().and_then(|l| l.five_hour), s.limits.as_ref().and_then(|l| l.seven_day), None),
+        "agy" => match s.agy_quota.as_ref().and_then(|q| q.group_for(st.live.as_ref().map(|l| &*l.model), now)) {
+            Some(g) => (g.five_hour, g.weekly, Some(g.name.clone())),
+            None => (None, None, None),
+        },
+        _ => (None, None, None),
+    };
+    let of = group.map(|g| format!("{g} · ")).unwrap_or_default();
+    m.five_hour = five.map(|l| l.at(now));
+    m.week = week.map(|l| l.at(now));
+    if let Some(f) = m.five_hour {
+        m.tip.push(format!("{of}5-hour limit: {:.0}% used{}", f.pct, resets(&f)));
+    }
+    if let Some(w) = m.week {
+        m.tip.push(format!("{of}Weekly limit: {:.0}% used{}", w.pct, resets(&w)));
+    }
+    if m.five_hour.is_none() && m.week.is_none() {
+        let sum = |w: Window| st.windows.get(&w).map_or(0, |v| v.iter().map(|m| m.total()).sum::<u64>());
+        let (h5, wk) = (sum(Window::FiveHours), sum(Window::Week));
+        m.tokens = Some((h5, wk));
+        m.tip.push(format!("{name} tokens: {} in the last 5 hours  ·  {} in the last 7 days", tokens(h5), tokens(wk)));
+    }
+    Some(m)
+}
+
+/// Which tool the foot's meter follows (`claude`, `codex` or `agy`). `tools` is (running, turned on)
 /// for each, in that order. The focused pane's program wins over a tool running elsewhere.
 fn meter_tool(fg: Option<&str>, tools: [(bool, bool); 3]) -> Option<&'static str> {
     const NAMES: [&str; 3] = ["claude", "codex", "agy"];

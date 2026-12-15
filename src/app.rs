@@ -1,7 +1,11 @@
 //! The S-term window: tabs, the pane tree, input dispatch and the overall frame layout.
 //!
 //! Submodules split the UI by area:
-//! - `chrome`   : title bar (tabs, window controls), activity rail, status bar, frame resizing
+//! - `regions`  : where each part of the window goes (the one place that makes their containers)
+//! - `roster`   : the left column: who is in each pane, what waits for you, the plan (a rail when narrow)
+//! - `stage`    : the stage's head: the tab's name, the island, the inspector's views, the window buttons
+//! - `look`     : Roster's surfaces, inks and type, derived from the theme
+//! - `chrome`   : what the frame's clicks ask for (`Act`), tab names, the window's edge and resizing
 //! - `panes`    : the terminal panes (layout animation, mouse, painting)
 //! - `palette`  : the command palette (Ctrl+Shift+P)
 //! - `settings` : the settings page (Ctrl+,)
@@ -12,13 +16,17 @@ mod ask;
 mod chrome;
 mod devshot;
 mod history;
+mod ident;
 mod launch;
+mod look;
 mod palette;
 mod panes;
 mod regions;
+mod roster;
 mod search;
 mod settings;
 mod setup;
+mod stage;
 
 pub(crate) use settings::segmented;
 
@@ -128,6 +136,8 @@ pub struct STerm {
     launch_checked: Option<Instant>,
     /// Closed tabs and the last session (the History view).
     hist: history::HistState,
+    /// Who is in each pane (name, project, branch, colour, state), made once a frame for the roster and pane headers.
+    idents: ident::Idents,
     /// The other S-term windows: their agents, and requests to show one of this window's panes.
     peers: crate::peers::Peers,
     /// A V press or a Paste event arrived since the last V release (see `handle_keyboard`).
@@ -153,6 +163,10 @@ pub struct STerm {
     renaming_tab: Option<(usize, String, bool)>,
     /// True while a tab rename text field has keyboard focus.
     tab_typing: bool,
+    /// Roster's surfaces, inks and type for the theme in use (`regions` makes it again when the theme changes).
+    look: look::Look,
+    /// Screenshot mode's sample plan and cost for the roster's foot.
+    foot_demo: Option<roster::Foot>,
 }
 
 impl STerm {
@@ -222,6 +236,7 @@ impl STerm {
             launch_status: Default::default(),
             launch_checked: None,
             hist: Default::default(),
+            idents: Default::default(),
             v_seen: false,
             search: Default::default(),
             hover_link: None,
@@ -237,6 +252,8 @@ impl STerm {
             toasts: Vec::new(),
             renaming_tab: None,
             tab_typing: false,
+            look: Default::default(),
+            foot_demo: None,
         };
         if app.config.zoom_ui {
             ctx.set_zoom_factor(app.config.ui_scale);

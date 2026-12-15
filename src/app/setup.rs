@@ -89,7 +89,7 @@ impl STerm {
                     }
                     1 => {
                         ui.label(RichText::new("Which AI tools do you use?").size(20.0).strong().color(theme.text));
-                        ui.label(RichText::new("S-term shows their usage in the side panel and status bar. Everything is read locally.").size(12.5).color(theme.muted));
+                        ui.label(RichText::new("S-term shows their usage in the roster and its AI view. Everything is read locally.").size(12.5).color(theme.muted));
                         ui.add_space(6.0);
                         let tag = |f: bool| if f { "Found on this computer." } else { "Not found on this computer." };
                         row(ui, &theme, "Claude Code", &format!("Context, 5-hour and weekly limits, tokens per model. {}", tag(has_claude)), |ui| {

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, Stroke};
 
-use super::chrome::TITLE_H;
 use super::STerm;
 use s_style::form;
 use crate::config::{Config, CursorStyle, HeatMetric, PaneHeaders, PromptPrefix};
@@ -61,7 +60,7 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("appearance", "Appearance", "Cursor blink", ""),
     ("appearance", "Appearance", "Pane title bars", "headers"),
     ("appearance", "Appearance", "Dim inactive panes", "focus"),
-    ("appearance", "Appearance", "Status bar", "bottom"),
+    ("appearance", "Appearance", "Usage in the roster", "status bar plan cost foot bottom"),
     ("appearance", "Appearance", "System title bar", "decorations window"),
     ("appearance", "Appearance", "Minimize and maximize buttons", "window"),
     ("terminal", "Terminal", "Shell command", "bash zsh fish program"),
@@ -282,7 +281,7 @@ impl STerm {
 
     pub(super) fn settings_page(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
-        let area = Rect::from_min_max(pos2(screen.min.x, screen.min.y + TITLE_H), screen.max);
+        let area = screen;
         let mut close = false;
 
         egui::Area::new(Id::new("s-term-settings-backdrop")).order(egui::Order::Middle).fixed_pos(area.min).show(ctx, |ui| {
@@ -294,11 +293,8 @@ impl STerm {
         });
 
         let size = vec2((area.width() - 48.0).min(980.0), (area.height() - 48.0).min(760.0));
-        // Centered in the whole window, nudged down only if it would run into the title bar.
-        let mut rect = Rect::from_center_size(screen.center(), size);
-        if rect.min.y < area.min.y + 16.0 {
-            rect = rect.translate(vec2(0.0, area.min.y + 16.0 - rect.min.y));
-        }
+        // Centered in the whole window.
+        let rect = Rect::from_center_size(screen.center(), size);
         let theme = Theme::preset(&self.config.theme);
         let mut cfg = self.config.clone();
         let mut reset = false;
@@ -429,8 +425,8 @@ impl STerm {
                 row(ui, theme, "Dim inactive panes", "Darken panes that don't have focus.", |ui| {
                     form::switch(ui, theme, "Dim inactive panes", &mut cfg.dim_inactive);
                 });
-                row(ui, theme, "Status bar", "Branch, folder, AI usage and pane info at the bottom.", |ui| {
-                    form::switch(ui, theme, "Status bar", &mut cfg.status_bar);
+                row(ui, theme, "Usage in the roster", "The plan's use and today's cost at the foot of the roster.", |ui| {
+                    form::switch(ui, theme, "Usage in the roster", &mut cfg.status_bar);
                 });
                 row(ui, theme, "System title bar", "Use your desktop's window title bar instead of S-term's.", |ui| {
                     form::switch(ui, theme, "System title bar", &mut cfg.system_titlebar);

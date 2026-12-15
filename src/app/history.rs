@@ -25,7 +25,7 @@ pub(super) struct HistState {
     pub(super) store: History,
     /// Each open pane as last read. A pane whose shell has exited can't be read any more, so its
     /// entry is made from this.
-    live: HashMap<PaneId, PaneRec>,
+    pub(super) live: HashMap<PaneId, PaneRec>,
     probed: Option<Instant>,
     /// The session the startup popup offers (an entry id).
     offer: Option<u64>,
