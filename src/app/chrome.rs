@@ -124,11 +124,9 @@ impl STerm {
                     self.open_tab_at(cwd);
                 }
                 Act::StartRename(i) => {
-                    let cur = self
-                        .tabs
-                        .get(i)
-                        .and_then(|t| t.custom_title.clone().or_else(|| self.panes.get(&t.focus).map(|p| tab_title(&p.title).to_string())))
-                        .unwrap_or_default();
+                    // The field starts from the name the stage and roster show (without the number that tells
+                    // same-named tabs apart), not from the pane's own title.
+                    let cur = self.tabs.get(i).and_then(|t| t.custom_title.clone()).unwrap_or_else(|| self.base_tab_name(i));
                     self.renaming_tab = Some((i, cur, true));
                 }
                 Act::MoveTab(from, to) => {
