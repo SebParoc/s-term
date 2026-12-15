@@ -328,6 +328,7 @@ impl STerm {
     /// One agent that needs the user: its disc, name and where it works; its question (or failure) in the warning
     /// ink; the answers its menu offers, when known; how long it has waited. A click beside the buttons shows it.
     fn card(&mut self, ui: &mut egui::Ui, look: &Look, c: &Card, acts: &mut Vec<Act>) {
+        let id = Id::new(("s-term-card", c.window, c.pane));
         let x0 = ui.max_rect().min.x + EDGE;
         let w = ROSTER_W - 2.0 * EDGE;
         let text_x = 44.0;
@@ -363,9 +364,38 @@ impl STerm {
         let buttons_h = if lines.is_empty() { 0.0 } else { 8.0 + lines.len() as f32 * 24.0 + (lines.len() - 1) as f32 * 6.0 };
         let time_h = if lines.is_empty() || time_own_line { if c.waited.is_some() { 4.0 + 17.0 } else { 0.0 } } else { 0.0 };
         let h = 10.0 + 24.0 + 6.0 + q.size().y + buttons_h + time_h + 10.0;
-        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+        // A new card grows in (the cards under it slide down) and fades in. Its life: when it appeared, when it was
+        // last drawn (a card gone for half a second is new when it comes back), where it was and when it last moved.
+        let now = ui.input(|i| i.time);
+        let life = ui.ctx().data_mut(|d| {
+            let l = d.get_temp_mut_or_insert_with(id.with("life"), || Life { born: now, seen: now, y: f32::NAN, moved: now });
+            if now - l.seen > 0.5 {
+                *l = Life { born: now, seen: now, y: f32::NAN, moved: now };
+            }
+            l.seen = now;
+            *l
+        });
+        let grow = arrival(now - life.born);
+        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), (h * grow).round()), egui::Sense::hover());
+        let moved = ui.ctx().data_mut(|d| {
+            let l = d.get_temp_mut_or_insert_with(id.with("life"), || life);
+            if l.y.is_nan() || (l.y - slot.min.y).abs() > 0.5 {
+                if !l.y.is_nan() {
+                    l.moved = now;
+                }
+                l.y = slot.min.y;
+            }
+            l.moved
+        });
+        let still = settled(now, life.born, moved);
+        if grow < 1.0 || !still {
+            ui.ctx().request_repaint();
+        }
+        let (clip, opacity) = (ui.clip_rect(), ui.opacity());
+        ui.set_clip_rect(clip.intersect(slot.expand2(vec2(EDGE, 0.0))));
+        ui.multiply_opacity(grow);
+        let p = ui.painter().clone();
         let r = Rect::from_min_size(pos2(x0, slot.min.y), vec2(w, h));
-        let id = Id::new(("s-term-card", c.window, c.pane));
         let resp = ui.interact(r, id, CLICK);
         let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
         p.rect_filled(r, 10.0, Look::tint(tone).gamma_multiply(1.0 + 0.4 * hot));
@@ -395,7 +425,8 @@ impl STerm {
                 let kind = if i == 0 { Kind::Primary } else { Kind::Secondary };
                 let b = look::button(ui, look, br, &labels[i], kind, id.with(("answer", i)));
                 let full = c.menu.as_ref().and_then(|m| m.options.get(i)).cloned().unwrap_or_default();
-                if b.on_hover_text(full).clicked() {
+                // Only once the card has stood still: a click meant for what was under the pointer is dropped.
+                if b.on_hover_text(full).clicked() && still {
                     picked = Some(i);
                 }
             }
@@ -413,6 +444,8 @@ impl STerm {
             _ if resp.on_hover_text(tip).clicked() => acts.push(Act::Go(c.window, c.pane)),
             _ => {}
         }
+        ui.set_clip_rect(clip);
+        ui.set_opacity(opacity);
     }
 
     /// A tab's group (or the other windows'): its name as an overline, then a row per pane.
@@ -834,5 +867,48 @@ mod tests {
         let (c, ink) = caption(&look, Some("agy"), Some(State::Error), Some("Model overloaded"), None, None, 0);
         assert_eq!((c.as_str(), ink), ("Failed · Model overloaded", look.bad));
         assert_eq!(caption(&look, Some("codex"), None, None, None, Some("$1.93"), 0).0, "Codex · $1.93");
+    }
+}
+
+/// How long a new Needs-you card takes to grow in, and how long a card must stand still before its answers take a
+/// click.
+const GROW_S: f64 = 0.28;
+const SETTLE_S: f64 = 0.5;
+
+/// A card's life on screen, kept in egui's memory under the card's id.
+#[derive(Clone, Copy)]
+struct Life {
+    born: f64,
+    seen: f64,
+    y: f32,
+    moved: f64,
+}
+
+/// How far a card `age` seconds old has grown in, from 0 to 1, easing out.
+fn arrival(age: f64) -> f32 {
+    let t = (age / GROW_S).clamp(0.0, 1.0) as f32;
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Whether a card that appeared at `born` and last moved at `moved` has stood still long enough to take a click.
+fn settled(now: f64, born: f64, moved: f64) -> bool {
+    now - born.max(moved) >= SETTLE_S
+}
+
+#[cfg(test)]
+mod arrival_tests {
+    use super::*;
+
+    /// A card grows in over GROW_S, easing out; its answers take clicks only once it has been still for SETTLE_S, so
+    /// a card that appears or slides under the pointer can't take a click meant for what was there.
+    #[test]
+    fn a_new_card_grows_in_and_answers_only_once_still() {
+        assert_eq!(arrival(0.0), 0.0);
+        assert_eq!(arrival(GROW_S), 1.0);
+        assert_eq!(arrival(10.0), 1.0);
+        assert!(arrival(GROW_S / 2.0) > 0.5, "eases out");
+        assert!(!settled(10.2, 10.0, 10.0));
+        assert!(settled(10.0 + SETTLE_S, 10.0, 10.0));
+        assert!(!settled(20.0, 10.0, 19.8), "moved a moment ago");
     }
 }
