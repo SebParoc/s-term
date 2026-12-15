@@ -1297,7 +1297,11 @@ fn tab_in_dialog(ctx: &egui::Context, layer: egui::LayerId, raw: &mut egui::RawI
         egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } => Some(modifiers.shift),
         _ => None,
     };
-    let Some(back) = raw.events.iter().find_map(tab) else { return };
+    // Each press is a step: key repeat while frames are slow can put two in one frame.
+    let steps: Vec<bool> = raw.events.iter().filter_map(tab).collect();
+    if steps.is_empty() {
+        return;
+    }
     let bars = ctx.data(|d| d.get_temp::<egui::Id>(layer.id.with("scroll"))).map(|s| [s.with(0usize), s.with(1usize)]);
     let stop = |w: &egui::WidgetRect| w.sense.focusable && !(w.sense.drag && !w.sense.click) && w.enabled && w.id != layer.id.with("move") && !bars.is_some_and(|b| b.contains(&w.id));
     let stops: Vec<egui::Id> = ctx.viewport(|v| v.prev_pass.widgets.get_layer(layer).filter(|w| stop(w)).map(|w| w.id).collect());
@@ -1306,13 +1310,18 @@ fn tab_in_dialog(ctx: &egui::Context, layer: egui::LayerId, raw: &mut egui::RawI
     }
     raw.events.retain(|e| tab(e).is_none());
     let n = stops.len();
-    let next = match (ctx.memory(|m| m.focused()).and_then(|f| stops.iter().position(|&s| s == f)), back) {
-        (Some(i), false) => (i + 1) % n,
-        (Some(i), true) => (i + n - 1) % n,
-        (None, false) => 0,
-        (None, true) => n - 1,
-    };
-    ctx.memory_mut(|m| m.request_focus(stops[next]));
+    let mut at = ctx.memory(|m| m.focused()).and_then(|f| stops.iter().position(|&s| s == f));
+    for back in steps {
+        at = Some(match (at, back) {
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+            (None, false) => 0,
+            (None, true) => n - 1,
+        });
+    }
+    if let Some(i) = at {
+        ctx.memory_mut(|m| m.request_focus(stops[i]));
+    }
 }
 
 /// Says which scroll area holds a dialog's content (`ScrollAreaOutput::id`), so Tab skips its bars.
@@ -1534,6 +1543,34 @@ mod tests {
         assert_eq!(frame(tab), Some(a), "Tab didn't go round to the first control");
         assert_eq!(frame(Some((Key::Tab, Modifiers::SHIFT))), Some(c), "Shift+Tab didn't go back");
         assert_eq!(frame(None), Some(c));
+    }
+
+    /// Two Tabs in one frame (key repeat while a pane floods behind the dialog and frames take 40-80 ms)
+    /// are two steps: `tab_in_dialog` took the first Tab's direction and dropped every Tab, so one was lost.
+    #[test]
+    fn two_tabs_in_one_frame_move_two_stops() {
+        use egui::{Event, Id, Key, Modifiers, RawInput, Sense};
+        let ctx = egui::Context::default();
+        let layer = egui::LayerId::new(egui::Order::Foreground, Id::new("dialog"));
+        let ids = [Id::new("a"), Id::new("b"), Id::new("c")];
+        let frame = |tabs: usize| {
+            let events = (0..tabs).map(|_| Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE }).collect();
+            let mut raw = RawInput { events, ..Default::default() };
+            super::tab_in_dialog(&ctx, layer, &mut raw);
+            let _ = ctx.run(raw, |ctx| {
+                egui::Area::new(Id::new("dialog")).order(egui::Order::Foreground).fixed_pos(egui::pos2(200.0, 100.0)).show(ctx, |ui| {
+                    for id in ids {
+                        let r = ui.allocate_space(egui::vec2(40.0, 20.0)).1;
+                        ui.interact(r, id, Sense::click());
+                    }
+                });
+            });
+            ctx.memory(|m| m.focused())
+        };
+        frame(0);
+        frame(0);
+        assert_eq!(frame(1), Some(ids[0]));
+        assert_eq!(frame(2), Some(ids[2]), "the second Tab of the frame was lost");
     }
 
     #[test]
