@@ -201,7 +201,9 @@ impl STerm {
             };
             if let Some(rank) = needs {
                 let failed = rank == 1;
-                let said = a.msg.clone().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| {
+                // Buttons only for a menu whose question is on the screen, and then the card says that question.
+                let menu = a.menu.clone().filter(|m| mine && !failed && !m.question.is_empty());
+                let said = menu.as_ref().map(|m| crate::ctl::shown_question(a.msg.as_deref(), m)).or_else(|| a.msg.clone()).filter(|m| !m.trim().is_empty()).unwrap_or_else(|| {
                     use crate::status::Wait;
                     match (failed, a.wait) {
                         (true, _) => "Stopped with an error".into(),
@@ -212,7 +214,6 @@ impl STerm {
                     }
                 });
                 let waited = a.since.map(|t| if failed { ago(now - t) } else { clock(now - t) });
-                let menu = a.menu.clone().filter(|_| mine && !failed);
                 cards.push((rank, a.since.unwrap_or(i64::MAX), Card { window: a.window, pane: a.pane, hue, initial: initial.clone(), name: name.clone(), place: place.clone(), said, failed, menu, waited }));
             }
             if !mine {

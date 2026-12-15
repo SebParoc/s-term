@@ -195,6 +195,20 @@ pub fn menu(rows: &[String]) -> Option<Menu> {
     Some(Menu { selected: marked[0], options: last.into_iter().map(|(_, l)| l).collect(), question })
 }
 
+/// What a card with answer buttons says the question is. Its buttons answer what the screen asks (`menu.question`,
+/// which `Handle::choose` checks before each key), so that is what it shows, unless the agent's own line (`msg`,
+/// from OSC 7501) names the same thing the way Claude Code does, "Allow Bash(cargo test)?" for a screen that asks
+/// about `cargo test`. A line left from an earlier question, or none, never stands in for the one on the screen.
+pub fn shown_question(msg: Option<&str>, menu: &Menu) -> String {
+    let rows: Vec<&str> = menu.question.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect();
+    if let Some(m) = msg.filter(|m| rows.iter().any(|r| m.contains(&format!("({r})")))) {
+        return m.to_string();
+    }
+    // The rows that say what, without the "Do you want to proceed?" they end with.
+    let what: Vec<&str> = rows.iter().copied().filter(|r| !r.ends_with('?')).collect();
+    if what.is_empty() { rows.join(" · ") } else { what.join(" · ") }
+}
+
 /// What a button says for a menu option: "Allow", "Always for cargo test", "Deny", or the option's own words,
 /// short. The agents word the same answers a little differently and end them with their key ("(esc)", "(y)").
 pub fn answer_label(option: &str) -> String {
@@ -453,6 +467,24 @@ mod tests {
         // At most six rows are taken, the nearest ones.
         let long = menu(&rows("1\n2\n3\n4\n5\n6\n7\n8\n❯ 1. Yes\n  2. No")).unwrap();
         assert_eq!(long.question, ["3", "4", "5", "6", "7", "8"]);
+    }
+
+    /// The card's buttons answer what the screen asks, so the card says that: the agent's own line only when it
+    /// names the same thing, else the screen's question.
+    #[test]
+    fn a_card_shows_the_question_its_buttons_answer() {
+        let m = |q: &[&str]| Menu { options: vec!["Yes".into(), "No".into()], selected: 0, question: q.iter().map(|s| s.to_string()).collect() };
+        let claude = m(&["Bash command", "cargo test --workspace", "Run the workspace tests", "Do you want to proceed?"]);
+        assert_eq!(shown_question(Some("Allow Bash(cargo test --workspace)?"), &claude), "Allow Bash(cargo test --workspace)?");
+        // A line left from an earlier question, or none at all: the screen's question, without its "proceed?".
+        let other = m(&["Bash command", "rm -rf build", "Run the tests", "Do you want to proceed?"]);
+        assert_eq!(shown_question(Some("Allow Bash(cargo test --workspace)?"), &other), "Bash command · rm -rf build · Run the tests");
+        assert_eq!(shown_question(None, &other), "Bash command · rm -rf build · Run the tests");
+        // Naming only part of it is not naming it.
+        assert_eq!(shown_question(Some("Allow Bash(rm -rf build/tmp)?"), &other), "Bash command · rm -rf build · Run the tests");
+        let codex = m(&["Would you like to run the following command?", "$ cargo test"]);
+        assert_eq!(shown_question(None, &codex), "$ cargo test");
+        assert_eq!(shown_question(None, &m(&["Allow?"])), "Allow?");
     }
 
     #[test]
