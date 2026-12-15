@@ -210,15 +210,18 @@ pub(super) fn row(ui: &mut egui::Ui, theme: &Theme, title: &str, desc: &str, con
     form::row(ui, theme, title, desc, control)
 }
 
+/// A page's title in the display face, as the stage's, and what the page is for under it.
 fn heading(ui: &mut egui::Ui, theme: &Theme, title: &str, sub: &str) {
-    ui.label(RichText::new(title).size(22.0).strong().color(theme.text));
-    ui.label(RichText::new(sub).size(12.5).color(theme.muted));
+    use s_style::tokens::role;
+    ui.label(role::HEADLINE.rich(ui.ctx(), title).color(theme.ink.primary));
+    ui.add_space(2.0);
+    ui.label(role::SMALL.rich(ui.ctx(), sub).color(theme.ink.secondary));
     ui.add_space(14.0);
 }
 
 fn group(ui: &mut egui::Ui, theme: &Theme, title: &str) {
     ui.add_space(18.0);
-    ui.label(RichText::new(title.to_uppercase()).size(10.5).strong().color(theme.muted));
+    ui.label(s_style::tokens::role::OVERLINE.rich(ui.ctx(), title.to_uppercase()).color(theme.ink.tertiary));
     ui.add_space(2.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, theme.border);
@@ -831,7 +834,7 @@ impl STerm {
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.add_space(2.0);
-                    ui.label(RichText::new("S-term").size(20.0).strong().color(theme.text));
+                    ui.label(s_style::tokens::role::TITLE.rich(ui.ctx(), "S-term").color(theme.ink.primary));
                     ui.label(RichText::new(format!("Version {}  ·  Linux  ·  MIT license", env!("CARGO_PKG_VERSION"))).size(11.5).color(theme.muted));
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(RichText::new(TAGLINE).size(12.5).color(theme.text)).wrap());
