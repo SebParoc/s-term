@@ -68,6 +68,14 @@ and for what, what each one did and cost, and that never loses their place, thei
 5. Not started beyond s-style's tokens arriving by themselves.
 6, 7. Not started.
 
+## Where the redesign stands (Tue 06:40)
+
+Built: the Roster frame (roster, stage, island, flush pane headers, the 56 px rail), Settings as a stage page, the
+palette from the island, the inspector's views in interface type, Needs-you cards that grow in, the segmented
+control that slides, agent colours from the theme that hold across windows. Measured: no cost in frame time, 37 MB
+less memory. Not done: the blind "same app or new?" check (no subagents since 04:11), moving the frame onto
+`s_style::stage` and `::sidebar`, the viewer's header and the Ask conversation in Roster's type.
+
 ## Change of course (Tue 02:35, the user)
 
 Until 12:00 the redesign in ~/overnight/REDESIGN.md comes first: a new layout and structure, type, surfaces, navigation,
@@ -86,7 +94,13 @@ steps wait. What stays: every feature and key, the terminal core, the tests.
   already exists and the agents on this PC speak it, so S-term implements it rather than inventing hooks.
 - **"From any tab" became "from anywhere, even hidden":** detection ran only while the window drew, so the desktop
   notification, the case that matters most, could stay silent.
-- **No approving from the list:** answering a permission without seeing it is what `ctl.rs` refuses on purpose.
+- **No approving from the list, then approving from the card (Tue 03:40):** answering a permission without seeing it
+  is what `ctl.rs` refuses on purpose, so the Now list had no buttons. CHOICE.md (Roster, picked blind) puts Allow /
+  Deny on the Needs-you card, and the redesign wins where they disagree, so they are there, on one condition: the
+  user sees what they answer. The card shows the question the screen asks (the agent's own line only when it names
+  the same command), the keys go only to that question (checked before each key, also against another question
+  with the same options), only once the card has stood still, and nowhere else (the Now list's set is gone).
+  Checked end to end against a stand-in that takes keys as Claude Code does. Agent-to-agent `send` still refuses.
 - **Measured, not claimed:** each goal names its test; pictures come from the real app on a hidden screen, and key
   tests drive it with real input there (`out/tools/drive.py`).
 - The two critics the rules ask for before settling this have not run yet: the quota pace allowed no subagents at
