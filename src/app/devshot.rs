@@ -97,7 +97,7 @@ fn write_png(path: &std::path::Path, w: usize, h: usize, rgba: &[u8]) -> std::io
 fn demo_launchers() -> Vec<crate::config::Launcher> {
     use crate::config::{Launcher, RunIn};
     let here = std::env::current_dir().map(|d| crate::launchpad::tilde(&d)).unwrap_or_default();
-    let l = |id, name: &str, dir: &str, cmds: &[&str], run_in| Launcher { id, name: name.into(), dir: dir.into(), commands: cmds.iter().map(|c| c.to_string()).collect(), run_in };
+    let l = |id, name: &str, dir: &str, cmds: &[&str], run_in| Launcher { id, name: name.into(), dir: dir.into(), commands: cmds.iter().map(|c| c.to_string()).collect(), run_in, extra: Default::default() };
     vec![
         l(1, "Dev server", &here, &["npm install", "npm run dev"], RunIn::Tab),
         l(2, "Release build", &here, &["cargo build --release", "./scripts/install.sh"], RunIn::Tab),

@@ -349,20 +349,24 @@ impl Ledger {
     }
 
     fn load_from(path: PathBuf) -> Self {
-        let (days, _, unreadable) = Self::read(&path);
+        let (days, _, unreadable, _) = Self::read(&path);
         Self { shared: Arc::new(days.clone()), days, path, unreadable }
     }
 
-    /// The file's days, the entries this version can't read (kept as they are, to write back), and whether
-    /// the file exists but couldn't be read. A file that isn't JSON is moved aside as `.bad-<time>`.
-    fn read(path: &Path) -> (Daily, serde_json::Map<String, serde_json::Value>, bool) {
+    /// The file's days, the entries this version can't read (kept as they are, to write back), whether the
+    /// file exists but couldn't be read, and the file as it was (for the fields a newer version adds to a day).
+    /// A file that isn't JSON is moved aside as `.bad-<time>`.
+    #[allow(clippy::type_complexity)]
+    fn read(path: &Path) -> (Daily, serde_json::Map<String, serde_json::Value>, bool, serde_json::Map<String, serde_json::Value>) {
         let mut days = Daily::new();
         let mut foreign = serde_json::Map::new();
+        let mut raw = serde_json::Map::new();
         match std::fs::read(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return (days, foreign, true),
+            Err(_) => return (days, foreign, true, raw),
             Ok(_) => match crate::config::read_json(path) {
                 Some(serde_json::Value::Object(map)) => {
+                    raw = map.clone();
                     for (key, v) in map {
                         let models = key.parse::<i64>().ok().zip(v.as_object());
                         let Some((day, models)) = models else {
@@ -381,11 +385,11 @@ impl Ledger {
                         }
                     }
                 }
-                Some(_) => return (days, foreign, true), // JSON, but not a ledger: leave it alone
-                None => {}                               // not JSON: moved aside by read_json
+                Some(_) => return (days, foreign, true, raw), // JSON, but not a ledger: leave it alone
+                None => {}                                    // not JSON: moved aside by read_json
             },
         }
-        (days, foreign, false)
+        (days, foreign, false, raw)
     }
 
     /// Takes the larger of the stored and freshly computed value for each day/model.
@@ -413,7 +417,7 @@ impl Ledger {
         if self.unreadable {
             return;
         }
-        let (theirs, foreign, unreadable) = Self::read(&self.path);
+        let (theirs, foreign, unreadable, raw) = Self::read(&self.path);
         if unreadable {
             self.unreadable = true;
             return;
@@ -428,6 +432,16 @@ impl Ledger {
         let mut out = foreign;
         for (day, models) in &self.days {
             let mut m = serde_json::to_value(models).unwrap_or_default();
+            // What a newer S-term keeps for a day and model beside these two numbers stays as it wrote it.
+            if let (Some(file), Some(m)) = (raw.get(&day.to_string()).and_then(|v| v.as_object()), m.as_object_mut()) {
+                for (model, theirs) in file {
+                    if let (Some(Value::Object(ours)), Some(theirs)) = (m.get_mut(model), theirs.as_object()) {
+                        for (k, v) in theirs {
+                            ours.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+            }
             // A model this version couldn't read, on a day it could: written back beside the others.
             if let (Some(odd), Some(m)) = (out.get(&day.to_string()).and_then(|v| v.as_object()).cloned(), m.as_object_mut()) {
                 for (k, v) in odd {

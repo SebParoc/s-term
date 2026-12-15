@@ -131,6 +131,9 @@ pub struct Launcher {
     /// Run in order, each only if the one before it succeeded.
     pub commands: Vec<String>,
     pub run_in: RunIn,
+    /// What a newer S-term saved in a launcher that this version doesn't know: kept, to write back.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -409,8 +412,8 @@ impl ConfigFile {
     pub fn open(path: PathBuf) -> (Config, Self) {
         let seen = modified(&path);
         let (config, odd) = match read_settings(&path) {
-            Some(v) => Config::from_json_parts(v),
-            None => (Config::default(), BTreeSet::new()),
+            Ok(Some(v)) => Config::from_json_parts(v),
+            Ok(None) | Err(()) => (Config::default(), BTreeSet::new()),
         };
         let file = Self { path, disk: config.clone(), odd, seen, saved: config.clone(), failed: false };
         (config, file)
@@ -428,29 +431,46 @@ impl ConfigFile {
             return;
         }
         match read_settings(&self.path) {
-            Some(v) => {
+            Ok(Some(v)) => {
                 self.seen = seen;
                 self.take(config, v);
                 if self.failed {
                     self.save(config);
                 }
             }
-            None => {
+            Ok(None) => {
                 // Nothing to read there (set aside, or removed): this window's settings go back in its place.
+                let _lock = self.lock();
                 self.disk = Config::default();
                 self.save_all(config);
             }
+            // There, but not readable (its permissions, the disk): left alone until it is.
+            Err(()) => {}
         }
     }
 
     /// Writes what this window changed since its last save over the file as it is now, after taking what
     /// other windows saved meanwhile. False if it couldn't be written (it is tried again at `follow`).
     pub fn save(&mut self, config: &mut Config) -> bool {
-        let Some(v) = read_settings(&self.path) else { return self.save_all(config) };
+        // Read, merge and write while no other window does (two saving at once undid each other's change).
+        let _lock = self.lock();
+        let v = match read_settings(&self.path) {
+            Ok(Some(v)) => v,
+            Ok(None) => return self.save_all(config),
+            // A file that is there but can't be read is never written over: it may hold every setting.
+            Err(()) => {
+                self.failed = true;
+                return false;
+            }
+        };
         let Value::Object(mut file) = v.clone() else { return self.save_all(config) };
         self.take(config, v);
         let (mine, saved) = (to_map(config), to_map(&self.saved));
         let mut changed = false;
+        // A setting this window took out (the last custom shortcut reset: an empty table isn't written at all).
+        for k in saved.keys().filter(|k| !mine.contains_key(*k)) {
+            changed |= file.remove(k).is_some();
+        }
         for (k, v) in &mine {
             if saved.get(k) == Some(v) || file.get(k) == Some(v) {
                 continue;
@@ -470,6 +490,11 @@ impl ConfigFile {
             return true;
         }
         self.write(config, file)
+    }
+
+    /// The lock the windows take around a read, merge and write of the file.
+    fn lock(&self) -> crate::history::FileLock {
+        crate::history::FileLock::at(&self.path.with_extension("lock"))
     }
 
     /// Writes all of this window's settings, where there is no file to write over.
@@ -499,7 +524,9 @@ impl ConfigFile {
         let mut any = false;
         for k in was.keys().chain(now_map.keys()) {
             let unsaved = mine.get(k) != saved.get(k);
-            if was.get(k) == now_map.get(k) || Config::PER_WINDOW.contains(&k.as_str()) || odd.contains(k) || unsaved {
+            // A value this version can't read is left alone; a list with items it can't read follows the others.
+            let unreadable = odd.contains(k) && !now_map.get(k).is_some_and(Value::is_array);
+            if was.get(k) == now_map.get(k) || Config::PER_WINDOW.contains(&k.as_str()) || unreadable || unsaved {
                 continue;
             }
             for m in [&mut mine, &mut saved] {
@@ -519,13 +546,23 @@ impl ConfigFile {
     }
 }
 
-/// The file's settings object; JSON that isn't one is set aside like a damaged file (`read_json`).
-fn read_settings(path: &Path) -> Option<Value> {
-    match read_json(path)? {
-        v @ Value::Object(_) => Some(v),
-        _ => {
+/// The file's settings object: None when there are none to read (no file, or one set aside: damaged, or JSON
+/// that isn't settings); Err when the file is there but can't be read (its permissions, the disk).
+fn read_settings(path: &Path) -> Result<Option<Value>, ()> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v @ Value::Object(_)) => Ok(Some(v)),
+        Ok(_) => {
             set_aside(path, "it holds no settings");
-            None
+            Ok(None)
+        }
+        Err(e) => {
+            set_aside(path, &e.to_string());
+            Ok(None)
         }
     }
 }
@@ -938,5 +975,33 @@ mod tests {
         let theme = Config::load_from(&p).theme;
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
         assert_eq!((a.config.theme.as_str(), theme.as_str()), ("ember", "ember"));
+    }
+
+    #[test]
+    fn two_windows_saving_at_once_keep_every_change() {
+        // Two windows change different settings at the same moment, again and again (threads here, each with its
+        // own file handles, as two processes have). Without a lock a save read the file, the other wrote, and the
+        // first wrote back what it had read: the other's change was gone.
+        let p = temp("at-once");
+        std::fs::write(&p, r#"{"setup_done": true}"#).unwrap();
+        let run = |theme: bool| {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let mut w = Window::open(&p);
+                for n in 1..=300 {
+                    if theme {
+                        w.config.theme = format!("t{n}");
+                    } else {
+                        w.config.scrollback = n;
+                    }
+                    w.apply(&p);
+                }
+            })
+        };
+        let (a, b) = (run(true), run(false));
+        let _ = (a.join(), b.join());
+        let c = Config::load_from(&p);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        assert_eq!((c.theme.as_str(), c.scrollback), ("t300", 300));
     }
 }

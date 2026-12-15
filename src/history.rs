@@ -497,15 +497,22 @@ struct HistoryOut {
 
 /// Holds `history.lock` in `dir` (made if missing) while it lives, so that one window's read, change and
 /// write of `history.json` doesn't interleave with another's.
-struct FileLock {
+pub(crate) struct FileLock {
     /// The lock is let go when the file closes, with the window or at the end of the change.
     _file: Option<std::fs::File>,
 }
 
 impl FileLock {
     fn take(dir: &Path) -> Self {
-        let _ = std::fs::create_dir_all(dir);
-        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("history.lock")).ok();
+        Self::at(&dir.join("history.lock"))
+    }
+
+    /// Holds `path` (created if needed) locked against the other windows until dropped.
+    pub(crate) fn at(path: &Path) -> Self {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).ok();
         if let Some(f) = &f {
             use std::os::unix::io::AsRawFd;
             // Waits for the other window's change, but at most a second: this runs on the UI thread, and a

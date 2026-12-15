@@ -127,6 +127,8 @@ struct Draft {
     run_in: RunIn,
     /// Put the cursor in a field on the first frame.
     focus: bool,
+    /// What a newer S-term saved in the launcher it edits, written back unchanged.
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Draft {
@@ -136,7 +138,7 @@ impl Draft {
             n => n.to_string(),
         };
         let commands = self.commands.lines().map(str::trim_end).filter(|c| !c.trim().is_empty()).map(String::from).collect();
-        Launcher { id: self.id.unwrap_or(0), name, dir: self.dir.trim().to_string(), commands, run_in: self.run_in }
+        Launcher { id: self.id.unwrap_or(0), name, dir: self.dir.trim().to_string(), commands, run_in: self.run_in, extra: self.extra.clone() }
     }
 }
 
@@ -156,7 +158,7 @@ impl LaunchpadUi {
         // The home folder or `/` is rarely what a launcher is for.
         let dir = dir.filter(|d| d.parent().is_some() && home().as_deref() != Some(*d));
         let name = dir.and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.draft = Some(Draft { id: None, name, dir: dir.map(tilde).unwrap_or_default(), commands: String::new(), run_in: RunIn::Tab, focus: true });
+        self.draft = Some(Draft { id: None, name, dir: dir.map(tilde).unwrap_or_default(), commands: String::new(), run_in: RunIn::Tab, focus: true, extra: Default::default() });
     }
 
     pub fn editing_new(&self) -> bool {
@@ -168,7 +170,7 @@ impl LaunchpadUi {
     }
 
     fn edit(&mut self, l: &Launcher) {
-        self.draft = Some(Draft { id: Some(l.id), name: l.name.clone(), dir: l.dir.clone(), commands: l.commands.join("\n"), run_in: l.run_in, focus: true });
+        self.draft = Some(Draft { id: Some(l.id), name: l.name.clone(), dir: l.dir.clone(), commands: l.commands.join("\n"), run_in: l.run_in, focus: true, extra: l.extra.clone() });
     }
 }
 
@@ -525,7 +527,7 @@ mod tests {
     use super::*;
 
     fn launcher(dir: &str, commands: &[&str]) -> Launcher {
-        Launcher { id: 1, name: "x".into(), dir: dir.into(), commands: commands.iter().map(|s| s.to_string()).collect(), run_in: RunIn::Tab }
+        Launcher { id: 1, name: "x".into(), dir: dir.into(), commands: commands.iter().map(|s| s.to_string()).collect(), run_in: RunIn::Tab, extra: Default::default() }
     }
 
     #[test]
@@ -565,7 +567,7 @@ mod tests {
 
     #[test]
     fn draft_names_itself_after_the_folder() {
-        let d = Draft { id: None, name: " ".into(), dir: "/srv/shop/".into(), commands: "make\n\n  \nmake test".into(), run_in: RunIn::Split, focus: false };
+        let d = Draft { id: None, name: " ".into(), dir: "/srv/shop/".into(), commands: "make\n\n  \nmake test".into(), run_in: RunIn::Split, focus: false, extra: Default::default() };
         let l = d.launcher();
         assert_eq!((l.name.as_str(), l.dir.as_str(), l.run_in), ("shop", "/srv/shop/", RunIn::Split));
         assert_eq!(l.commands, ["make", "make test"]);
@@ -639,5 +641,17 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| panel(ui, &theme, &mut st, &mut cfg, &Statuses::new(), None, &mut Vec::new()));
         });
         assert!(st.typing);
+    }
+
+    #[test]
+    fn editing_a_launcher_keeps_what_a_newer_version_saved_in_it() {
+        let mut l = launcher("~/shop", &["make"]);
+        l.extra.insert("env".into(), serde_json::json!({ "PORT": "3000" }));
+        let mut ui = LaunchpadUi::default();
+        ui.edit(&l);
+        let d = ui.draft.as_mut().unwrap();
+        d.commands = "make test".into();
+        let edited = d.launcher();
+        assert_eq!((edited.commands, edited.extra), (vec!["make test".to_string()], l.extra));
     }
 }

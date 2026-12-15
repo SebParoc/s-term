@@ -108,7 +108,10 @@ through `config::ConfigFile` over `~/.config/s-term/config.json` as it is now, a
 then rename). Every window is its own process: `ConfigFile::follow` (once a second) and each save first take the
 settings another window saved, except the ones this window changed and hasn't saved and the per-window zoom; a save
 writes only what this window changed since its last successful save (so a failed one is retried), and never a value
-this version can't read (a newer S-term's) unless the user changed it here. `Config::from_json` reads each setting
+this version can't read (a newer S-term's) unless the user changed it here; a list follows its readable items and
+keeps the others, and a launcher keeps fields it doesn't know (`Launcher::extra`). A save reads, merges and writes
+under `config.lock` (`history::FileLock`, at most a second's wait), and a file that is there but can't be read is
+never written over. `Config::from_json` reads each setting
 on its own, so one bad value costs only itself, and a file that isn't JSON, or isn't an object, is moved aside as
 `config.json.bad-<time>-<pid>`. All of this is tested in `config.rs` through the same calls `app.rs` makes. `Config` is `#[serde(default)]`, so a new field needs a sensible `Default` value, and old
 config files still load. The prompt setting reaches bash through flag
