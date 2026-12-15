@@ -785,7 +785,7 @@ pub struct Sidebar {
     /// File being dragged out of the panel (towards a pane).
     dragging: Option<PathBuf>,
     pub usage: crate::usage::Usage,
-    usage_ui: crate::usage_ui::UsageUi,
+    pub usage_ui: crate::usage_ui::UsageUi,
     /// The AI CLIs in S-term's panes, this window's first, for the AI view (kept up to date by the app).
     pub agents: Vec<crate::usage_ui::AgentPane>,
     /// The focused pane, for the AI view's agent list.

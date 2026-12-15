@@ -49,6 +49,7 @@ impl Ident {
     }
 
     /// "s-term ⎇ fix-meter", or the folder outside a repository.
+    #[allow(dead_code)]
     pub fn where_(&self) -> Option<String> {
         match (&self.project, &self.branch) {
             (Some(p), Some(b)) => Some(format!("{p} ⎇ {b}")),
