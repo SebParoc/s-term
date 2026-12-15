@@ -53,6 +53,29 @@ and for what, what each one did and cost, and that never loses their place, thei
 7. **The canvas** on `night-canvas`, unmerged, for the user to decide: brought up to date, tested, with pictures, and
    showing each pane's agent state so it is mission control's overview rather than a separate toy.
 
+## Where each goal stands (Tue 00:10; NIGHT.md has the evidence)
+
+1. Every round-0 finding of the kind is fixed with a test that failed first, and the breaker's round-2 and round-3
+   findings too, except the Ctrl+Shift+C order in one slow frame (egui-winit gives no way to tell). Not reached
+   until a fresh breaker and security engineer review the last seven merges (the pace allows no subagents now).
+2. OSC 7501 states on tab, pane, rail and window title; notifications from hidden windows; Ctrl+Shift+J. Not yet
+   measured: the 0-missed stream test and the 20-second keyboard task.
+3. Now list grouped by state with question, time and cost; edited files for Claude Code (not Codex or Antigravity
+   yet). The blind verdict picked the new list; its remarks (two cost units, no time for idle) are open.
+4. Focus reports, primary selection, colour answers before DA1 also when hidden, start-up scan 20 s to 4 s. First
+   numbers beside alacritty 0.17 (noisy, machine at load 16): `cat` of 8.3 MB on a par, memory with 100,000 lines
+   419 MB vs 330 MB, frames while flooding p95 40-83 ms. vttest and esctest not run.
+5. Not started beyond s-style's tokens arriving by themselves.
+6, 7. Not started.
+
+## Change of course (Tue 02:35, the user)
+
+Until 12:00 the redesign in ~/overnight/REDESIGN.md comes first: a new layout and structure, type, surfaces, navigation,
+chrome and screen-level motion, so that someone who knows today's S-term sees a new and better app in one second
+(checked blind on before/after pictures of the same screen). Goal 5 ("one design") becomes that, and grows: not
+today's screens on s-style's components, but new screens. Goals 1-4 hold where something is broken; their open
+steps wait. What stays: every feature and key, the terminal core, the tests.
+
 ## What changed against the prompt, and why
 
 - **Reliability became goal 1.** The prompt says it comes first; the round-0 audit found that one unreadable value

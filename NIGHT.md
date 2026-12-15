@@ -296,6 +296,24 @@ Goals:
 - A refusal (01:2x): a script with `rm -rf $E` (a variable path) was stopped by the safety check. Taken as an
   answer: the shot scripts now make one profile folder per shot and delete nothing.
 
+### Round 5: the redesign (02:35-)
+
+- 02:26 Merged 6fd6350 (night-agycache, backlog 19): Antigravity's conversation databases cached in
+  usage-agy.json by db_stamp (mtime ns, size, SQLite change counter, WAL salt). Scan alone (HOME with only a link to
+  ~/.gemini, so agy's quota child can't start; it is found in ~/.local/bin even off PATH): cold 1.05 s / 54 MB peak,
+  warm 0.01 s / 10 MB, same output, and the old binary prints the same (out/uscan/bench-agy.sh, slot bench).
+  Backlog 19's "4 s, 270 MB" was mostly that child. Five mutations caught. Found on the way: SQLite files grow by
+  whole pages, so size can't see a small change on a coarse clock; the change counter can.
+- 02:35 The user: the apps look the same; an actual redesign comes first until 12:00 (~/overnight/REDESIGN.md,
+  prompt's first section). 02:40: finish the task in hand, then switch; professional, like a top studio.
+  Pace now allows 2-3 subagents. Finished in hand: agycache, style's 0002 (tab strip; merged 02:33 as 32a61b2, take it back with
+  `git revert -m 1 32a61b2`; 158 tests, clippy, release). 0003 (pane dividers) waits for the chosen direction, since style may redraw them anyway.
+- 02:45 Sent style three structures for "where agents live": ROSTER (agents grouped by project replace tabs and
+  rail; one inspector for the focused session), DESK (panes as cards with identity, the waiting question and its
+  actions inline; zoom out to all cards), INBOX (chrome-less terminal; a notification-centre drawer of what needs
+  you). Started a developer-experience-designer on before-pictures and KEEP.md (~/overnight/redesign/s-term/before/).
+  Next: the regions refactor (one function lays out the screen; each region draws into its rect) on night-regions.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
