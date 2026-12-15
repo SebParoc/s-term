@@ -142,12 +142,62 @@ Goals:
   can't fail before: the old code read nothing and wrote over it... it passed only because the old merge wrote
   the real path, not the test file). 108 tests, clippy clean.
 
+- 20:33 Pace "ahead: one subagent at a time" (week 41%): asked both breakers to wrap up with what they had.
+- 20:35 Breaker (saved state, keys; out/brkstate/FINDINGS.md): 5 failing tests (27ea680). Settings: an older
+  window wrote its defaults over a newer one's values and dropped launchers it couldn't read; a window's own
+  save hid another window's change saved just before; a failed save was never retried; `null` in config.json
+  reset every window. Keys: a slow frame turned Ctrl+Shift+C into Ctrl+C (SIGINT to Claude Code). Not done
+  by it: real two-process runs, kill -9 mid-write, full disk.
+- 20:40 Security engineer (OSC 7501 + hardening; out/brk7501/FINDINGS.md): 3 failing tests (6e44e80,
+  b3f680f). A submodule's own clean filter still ran; `quote` left `~ {a,b} ! [` bare (`{-rf,~}` after `rm `
+  removes home) and fish reads `\'` inside quotes (a name ran a command); S-term answered its own echoed
+  probe forever with `stty -echoctl` (15% of a core). Also: a FIFO at .git/info/exclude froze the sidebar
+  for good (older); `app=` lets any program pose as Claude Code; a hidden window notified every 1.5 s;
+  scanner differs from vte on 7,348 of 3M random streams (CAN/SUB, controls inside, broken UTF-8: crafted
+  input only, left as is). It installed fish and zsh to test (SYSTEM.md; undo `sudo dnf history undo 35`).
+- 20:58 Merged dfd4134 (security 3+4): Ask's Run button counts 0.8 s after the box appears, Enter only after
+  0.8 s in a focused window (my first version ignored the click that focuses the window: two clicks; split);
+  type_text shows its keys ("Sends: y⏎curl…⏎"); run_command refuses control characters. The test caught a
+  short-circuit bug in my arming code before the merge.
+- 21:15 Fixed all 8 findings above on night-fix2 / night-cfgfix (settings sync moved into config::ConfigFile,
+  tested through the calls app.rs makes; Copy/Paste modifiers from the key's release; quoting for bash, zsh
+  and fish; --ignore-submodules=dirty; git killed after 20 s; probe answer lists states and kinds (Claude
+  Code matches the `7501;?` prefix, checked in its binary's strings); real program named next to `app=`;
+  hidden window: at most 3 notices per pane until looked at, and it checks the foreground itself).
+- 21:14 Designer: Now list grouped Needs you / Working / Done / Idle with question, time in state, cost, and
+  an amber waiting count on the rail (night-now, 3 commits; pictures out/now/pictures/). Incident: its
+  screenshot run with Antigravity on ran `agy -p /usage` under the empty HOME, which opened Firefox at a
+  sign-in page on the hidden screen; it stopped both by pid, nothing was signed in; screenshot mode no
+  longer polls agy (d9b423c). My review: the peers `wait` field is strict like `state` was (fix on merge).
+- 21:22 Merged fix2 (1e37659, 01fe6d3 + the security engineer's tests 1af380b, aefff0c) and cfgfix (6acdc6f,
+  bebe711 + the breaker's tests 768f68b): 123 tests, clippy clean, release builds.
+- 21:28 Blind verdict (first-day-user, pictures A-D, not told which was new): the new Now list better for six
+  and ten agents. Its remarks: a failure sat under Done; "Working" repeated under Working; two units of cost
+  (tokens for Antigravity, no price known: kept, it's true); one look for "7m" waiting and "6m ago". Fixed the
+  first two and the rail count (it said 2 beside "Needs you 3"). 127 tests.
+- 21:38 Merged e596a29 (night-now, one merge commit: goal 3's first step; undo `git revert -m 1 e596a29`).
+  Pictures out/now/pictures/before-same.png, after2.png. Antigravity: tell style session asked for an amber
+  that shows in Full Moon (tone.warning is near white there).
+
+### Round 3 (21:20-)
+
+- 21:20 Status: week 50%, even 39%, one subagent at a time. Plan: breaker on the merged settings sync, ledger
+  and Ctrl+Shift+C (wt-brk2, running); me: goal 4's terminal items; then the GOALS critics; then the usage scan
+  (brief ready in out/usagescan/brief.md).
+- 21:40 Merged b497c42 (night-term1, 131 tests): focus reporting (1004), primary selection (select sets it; middle-click and
+  Shift+Insert paste; smithay-clipboard, already in the binary through egui-winit, becomes a direct
+  dependency: MORNING line), ETX dropped from bracketed pastes, Ctrl+_ sends 0x1f, X10 mouse reports past 223
+  not sent and UTF-8 mouse mode (1005). Tests: real programs in real PTYs for focus; all six fixes undone one
+  at a time, each caught (out/logs/term1-mutate.log). The app starts with the primary thread on the hidden
+  screen (out/pictures/term1/start.png). Not tested: a real middle-click/Shift+Insert (drive.py still has no
+  frames), X11 (no xclip or xsel on this PC). Check scripts now also isolate XDG_RUNTIME_DIR and TMPDIR.
+
 ## Awaiting a breaker
 
-Merged after my own review only (the pace allowed no subagents): limits (fb5df31), History (827f3ac, dfee1cd),
-config (e80cbc3, 842dd95), keys (b6402a3, 7b50c41), notify (9096d0a), OSC 7501 (9f8724c: the biggest; a
-security engineer should look at what a hostile program can do with reports), harden (fdea21e, 13809ea, e408eda),
-ledger (697d6ae). 20:15: breakers running on all but the ledger. One breaker can take all four diffs: `git diff 8746e8b 7b50c41`.
+Reviewed by a breaker or security engineer in round 2: limits, History, config, keys, notify, OSC 7501, harden
+(findings fixed in fix2/cfgfix). Breaker running (21:30, wt-brk2): settings sync (6acdc6f), Ctrl+Shift+C
+(bebe711), ledger (697d6ae). Still to review: the fixes of fix2 (1e37659, 01fe6d3), Ask approvals (dfd4134), the
+Now list (e596a29), terminal input (b497c42).
 
 ## Decisions
 
