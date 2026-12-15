@@ -356,6 +356,16 @@ Goals:
 - 04:47 Merged 49a7d61 (setpage): Settings is a page on the stage beside the roster, the one screen that was
   still the same dialog. Tab and Shift+Tab checked with key= steps.
 
+- 04:53 Merged a953f9f (polish2): History rows lead with what ran (the before record's inverted hierarchy).
+- 05:03 Merged e909b6f (viewer): a wide Markdown file pushed the viewer's card over the roster (egui moved the
+  Area to fit the window); the preview scrolls sideways now. Failing test first. Older than tonight.
+- 05:15 Merged a5e4054 (emptydir): an empty Explorer folder says so instead of a blank panel.
+- 05:20 Merged 9807c15 (hue): agents' colours come from the theme via s_style::sidebar::agent_color, and each
+  window's peers file carries every agent's colour slot and name, so other windows and S-browser show the same
+  ones (S-browser asked at 02:51; answered with the file's format). s_style::stage and ::sidebar (published
+  04:31, 04:52) are not adopted: S-term's frame already draws the same picture, and moving 1,000 lines onto them
+  isn't worth the quota left (week 94 % at 05:21, "no subagents"). Written down as next goal 3.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
