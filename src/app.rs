@@ -71,6 +71,11 @@ pub struct STerm {
     config: Config,
     /// …and as last applied/saved.
     applied: Config,
+    /// The settings in config.json as this window last read or wrote them, the file's time then, and when
+    /// it was last looked at: other windows' changes are taken from there (`follow_config_file`).
+    config_disk: Config,
+    config_seen: Option<std::time::SystemTime>,
+    config_checked: Instant,
     tabs: Vec<Tab>,
     active: usize,
     panes: HashMap<PaneId, Pane>,
@@ -169,6 +174,9 @@ impl STerm {
             ctx: ctx.clone(),
             theme,
             applied: config.clone(),
+            config_disk: config.clone(),
+            config_seen: std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok(),
+            config_checked: Instant::now(),
             glyphs: GlyphCache::new(config.font_size),
             config,
             tabs: Vec::new(),
@@ -269,12 +277,44 @@ impl STerm {
         }
         // Screenshot runs (S_TERM_SCREENSHOT) must not touch the user's settings.
         if self.devshot.is_none() {
-            self.config.save();
+            if let Some(disk) = self.config.save_changes(&self.applied) {
+                self.config_disk = disk;
+                self.config_seen = std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok();
+            }
             if new.prompt != old.prompt {
                 self.config.write_prompt_flags();
             }
         }
         self.applied = self.config.clone();
+    }
+
+    /// Takes the settings another window saved (a launcher it added, a theme it picked), about once a
+    /// second, so that this window's next save doesn't put back what it had before.
+    fn follow_config_file(&mut self) {
+        if self.devshot.is_some() || self.config_checked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.config_checked = Instant::now();
+        let seen = std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok();
+        if seen.is_none() || seen == self.config_seen {
+            return;
+        }
+        self.config_seen = seen;
+        match crate::config::read_json(&Config::path()) {
+            Some(v) => {
+                let disk = Config::from_json(v);
+                self.config.take_changes(&self.config_disk, &disk);
+                self.config_disk = disk;
+            }
+            // It couldn't be read (and was set aside): this window's settings go back in its place, rather
+            // than a damaged file counting as every setting changed to its default.
+            None => {
+                if let Some(disk) = self.applied.save_changes(&self.applied) {
+                    self.config_disk = disk;
+                    self.config_seen = std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok();
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- panes & tabs
@@ -1180,6 +1220,7 @@ impl STerm {
 impl eframe::App for STerm {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.font_fallbacks(ctx);
+        self.follow_config_file();
         self.apply_config(ctx);
         self.ensure_metrics(ctx);
         self.process_term_events(ctx);

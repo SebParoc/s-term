@@ -93,9 +93,13 @@ shell.
 ### Settings
 
 `STerm.config` is what the UI edits directly, and `STerm.applied` is the last applied copy. `apply_config` compares
-them every frame, applies the side effects (theme, fonts, zoom, decorations) and saves atomically to
-`~/.config/s-term/config.json` (write to `.json.tmp`, then rename). `Config` is `#[serde(default)]`, so a new field
-needs a sensible `Default` value, and old config files still load. The prompt setting reaches bash through flag
+them every frame, applies the side effects (theme, fonts, zoom, decorations) and saves the settings that changed
+(`save_changes`) over `~/.config/s-term/config.json` as it is now, atomically (a temp file per process, then rename).
+Every window is its own process: `follow_config_file` takes the settings another window saved, and saving never
+puts back a setting this window didn't change, nor drops one only a newer version knows. `Config::from_json` reads
+each setting on its own, so one bad value costs only itself, and a file that isn't JSON is moved aside as
+`config.json.bad-<time>`. `Config` is `#[serde(default)]`, so a new field needs a sensible `Default` value, and old
+config files still load. The prompt setting reaches bash through flag
 files (`~/.config/s-term/prompt-dir`, `prompt-user`), which `scripts/s-term-prompt.sh` checks at every prompt.
 
 ### Background threads

@@ -1,9 +1,10 @@
 //! User settings, saved as JSON in `~/.config/s-term/config.json`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "kebab-case")]
@@ -290,9 +291,36 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let raw: Option<serde_json::Value> = std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        let mut c: Config = raw.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-        if let Some(v) = raw.filter(|v| v.get("prompt").is_none() && (v.get("prompt_dir").is_some() || v.get("prompt_user").is_some())) {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        read_json(path).map(Self::from_json).unwrap_or_default()
+    }
+
+    /// The settings in a config file's JSON, each on its own: a setting of the wrong type, or with a value
+    /// only a newer S-term knows, keeps its default instead of resetting every setting; a list (launchers,
+    /// folders) keeps the items it can read.
+    pub fn from_json(v: Value) -> Self {
+        let Value::Object(file) = &v else { return Self::default() };
+        let Ok(Value::Object(mut obj)) = serde_json::to_value(Self::default()) else { return Self::default() };
+        let fits = |obj: &Map<String, Value>, k: &str, val: &Value| {
+            let mut t = obj.clone();
+            t.insert(k.to_string(), val.clone());
+            serde_json::from_value::<Config>(Value::Object(t)).is_ok()
+        };
+        for (k, val) in file {
+            if fits(&obj, k, val) {
+                obj.insert(k.clone(), val.clone());
+            } else if let Value::Array(items) = val {
+                let kept: Vec<Value> = items.iter().filter(|i| fits(&obj, k, &Value::Array(vec![(*i).clone()]))).cloned().collect();
+                if fits(&obj, k, &Value::Array(kept.clone())) {
+                    obj.insert(k.clone(), Value::Array(kept));
+                }
+            }
+        }
+        let mut c: Config = serde_json::from_value(Value::Object(obj)).unwrap_or_default();
+        if v.get("prompt").is_none() && (v.get("prompt_dir").is_some() || v.get("prompt_user").is_some()) {
             c.prompt = Self::legacy_prompt(&v);
         }
         c.font_size = c.font_size.clamp(6.0, 48.0);
@@ -301,6 +329,27 @@ impl Config {
         c.scrollback = c.scrollback.min(1_000_000);
         c.scroll_speed = c.scroll_speed.clamp(0.25, 5.0);
         c
+    }
+
+    /// Takes the settings that changed on disk from `was` to `now` (another window saved them), leaving
+    /// the others as this window has them.
+    pub fn take_changes(&mut self, was: &Config, now: &Config) {
+        let (Ok(Value::Object(was)), Ok(Value::Object(now)), Ok(Value::Object(mut mine))) = (serde_json::to_value(was), serde_json::to_value(now), serde_json::to_value(&*self)) else { return };
+        let mut any = false;
+        for k in was.keys().chain(now.keys()) {
+            if was.get(k) != now.get(k) {
+                any = true;
+                match now.get(k) {
+                    Some(v) => mine.insert(k.clone(), v.clone()),
+                    None => mine.remove(k),
+                };
+            }
+        }
+        if any {
+            if let Ok(c) = serde_json::from_value(Value::Object(mine)) {
+                *self = c;
+            }
+        }
     }
 
     /// Older configs had two switches, `prompt_dir` and `prompt_user`.
@@ -331,16 +380,64 @@ impl Config {
         }
     }
 
-    pub fn save(&self) {
-        let p = Self::path();
-        if let Some(dir) = p.parent() {
+    /// Saves the settings that changed since `before`, over the file as it is now: what another window
+    /// saved meanwhile (a launcher it added) and settings only a newer S-term knows stay as they are.
+    /// Returns the settings now on disk (None if nothing was written and the file is as it was).
+    pub fn save_changes(&self, before: &Config) -> Option<Config> {
+        self.save_changes_to(&Self::path(), before)
+    }
+
+    pub fn save_changes_to(&self, path: &Path, before: &Config) -> Option<Config> {
+        let (Ok(Value::Object(new)), Ok(Value::Object(old))) = (serde_json::to_value(self), serde_json::to_value(before)) else { return None };
+        let (mut file, mut changed) = match read_json(path) {
+            Some(Value::Object(m)) => (m, false),
+            // Nothing readable there (none yet, or set aside): write all of it.
+            _ => (new.clone(), true),
+        };
+        for k in new.keys().chain(old.keys()) {
+            if new.get(k) == old.get(k) {
+                continue;
+            }
+            match new.get(k) {
+                Some(v) if file.get(k) != Some(v) => {
+                    file.insert(k.clone(), v.clone());
+                    changed = true;
+                }
+                None => changed |= file.remove(k).is_some(),
+                _ => {}
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let json = serde_json::to_vec_pretty(&file).ok()?;
+        if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(tmp, p);
-            }
+        // Each window its own temp file: two saving at once must not write into the same one.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path)) {
+            eprintln!("s-term: settings: {}: {e}", path.display());
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        Some(Self::from_json(Value::Object(file)))
+    }
+}
+
+/// A JSON file's contents, or None if there is none. A file that isn't JSON (cut short, edited by hand)
+/// is moved aside as `<name>.bad-<time>` rather than written over, and said so on stderr.
+pub fn read_json(path: &Path) -> Option<Value> {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let aside = path.with_file_name(format!("{name}.bad-{secs}"));
+            eprintln!("s-term: {}: {e}; moved to {}", path.display(), aside.display());
+            let _ = std::fs::rename(path, &aside);
+            None
         }
     }
 }
@@ -377,6 +474,73 @@ mod tests {
         let c = Config { explorer_folders: vec![PathBuf::from("/tmp/a"), PathBuf::from("/srv/b")], ..Config::default() };
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back.explorer_folders, c.explorer_folders);
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("s-term-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("config.json")
+    }
+
+    #[test]
+    fn one_bad_setting_costs_only_itself() {
+        let v = serde_json::json!({
+            "theme": "ember", "setup_done": true,
+            "pane_headers": "hover",          // a value a newer S-term has
+            "scrollback": "lots",             // the wrong type
+            "launchers": [{"name": "a", "run_in": "window"}, {"name": "b", "commands": ["make"]}],
+        });
+        let c = Config::from_json(v);
+        assert_eq!((c.theme.as_str(), c.setup_done), ("ember", true));
+        assert_eq!((c.pane_headers, c.scrollback), (Config::default().pane_headers, Config::default().scrollback));
+        assert_eq!(c.launchers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["b"]);
+    }
+
+    #[test]
+    fn saving_keeps_what_other_windows_and_newer_versions_wrote() {
+        let p = temp("merge");
+        // Window A started with no launchers. Window B then added one, and a newer S-term wrote a setting
+        // this one doesn't know.
+        let a_before = Config { setup_done: true, ..Config::default() };
+        let mut b = a_before.clone();
+        b.launchers.push(Launcher { id: 1, name: "web".into(), ..Default::default() });
+        b.save_changes_to(&p, &a_before);
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        file["pane_headers"] = "hover".into();
+        file["future_setting"] = 3.into();
+        std::fs::write(&p, serde_json::to_vec(&file).unwrap()).unwrap();
+        // A changes its font size: only that is written.
+        let a_after = Config { font_size: 17.0, ..a_before.clone() };
+        let on_disk = a_after.save_changes_to(&p, &a_before).unwrap();
+        let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(file["font_size"], 17.0);
+        assert_eq!(file["launchers"][0]["name"], "web");
+        assert_eq!((file["pane_headers"].as_str(), file["future_setting"].as_i64()), (Some("hover"), Some(3)));
+        // What's on disk now, as this version reads it, and A takes B's launcher from it.
+        assert_eq!((on_disk.font_size, on_disk.launchers.len()), (17.0, 1));
+        let mut a = a_after.clone();
+        a.take_changes(&a_after, &on_disk);
+        assert_eq!(a.launchers.len(), 1);
+        // Saving what's already there writes nothing.
+        assert!(a.save_changes_to(&p, &a_after).is_none());
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside() {
+        let p = temp("damaged");
+        std::fs::write(&p, b"{\"theme\": \"ember\", \"font_si").unwrap();
+        let c = Config::load_from(&p);
+        assert_eq!(c.theme, Config::default().theme);
+        assert!(!p.exists());
+        let aside: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("config.json.bad-")).collect();
+        assert_eq!(aside.len(), 1);
+        // The first save then writes every setting.
+        let c2 = Config { theme: "ember".into(), ..c.clone() };
+        c2.save_changes_to(&p, &c);
+        assert_eq!(Config::load_from(&p).theme, "ember");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]
