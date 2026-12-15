@@ -1,13 +1,15 @@
 //! Drawing for the AI usage tab and the status-bar meter.
 
 use std::collections::HashMap;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::PI;
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke};
 
 use crate::theme::{c32, lerp_color, Theme};
-use s_style::widgets::{chevron, section, text_toggle, thin_bar, working_dot};
+use s_style::tokens::{radius, space, text_size};
+use s_style::widgets::{chevron, section, text_toggle, thin_bar};
 use crate::config::{Config, HeatMetric};
+use crate::status::State;
 use crate::usage::{civil, weekday, DayStat, Limit, Live, ModelTotal, PaneAgent, Snapshot, ToolStats, Window};
 
 const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
@@ -49,8 +51,15 @@ pub struct AgentPane {
     pub title: String,
     /// What it reports about itself (OSC 7501), when it does: working, waiting for the user…
     pub state: Option<crate::status::State>,
+    /// What it waits for, while it waits: a permission, an answer, a sign-in.
+    pub wait: Option<crate::status::Wait>,
     /// Its own line with that state: the question it asks, what it finished.
     pub msg: Option<String>,
+    /// Since when (unix seconds) it has been in that state: since it began to wait or work, or when it
+    /// finished. For Claude Code before it reports, since its title's spinner began. None when unknown.
+    pub since: Option<i64>,
+    /// It finished or failed and the user hasn't looked at its pane since.
+    pub unseen: bool,
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -499,41 +508,152 @@ pub fn gemini_icon(p: &Painter, c: Pos2, r: f32) {
     p.add(Shape::mesh(mesh));
 }
 
-fn ring(p: &Painter, c: Pos2, r: f32, frac: f32, color: Color32, track: Color32, width: f32) {
-    p.circle_stroke(c, r, Stroke::new(width, track));
-    let frac = frac.clamp(0.0, 1.0);
-    if frac <= 0.0 {
-        return;
-    }
-    let n = (48.0 * frac).ceil().max(2.0) as usize;
-    let pts: Vec<Pos2> = (0..=n)
-        .map(|i| {
-            let a = -PI / 2.0 + TAU * frac * i as f32 / n as f32;
-            c + vec2(a.cos(), a.sin()) * r
-        })
-        .collect();
-    p.add(Shape::line(pts, Stroke::new(width, color)));
-}
-
 // ------------------------------------------------------------------------------------------ pieces
 
-/// A section heading: small muted caps on the left, optional controls on the right.
+/// How full an agent's context window is, in percent, when its size is known.
 fn pct_of(live: &Live) -> Option<f32> {
     live.context_pct.or_else(|| live.context_size.map(|s| live.context_tokens as f32 / s as f32 * 100.0))
 }
 
-/// The agent is working: Claude Code's title starts with a Braille spinner while it works and with
-/// `✳` while it waits; for the others, it replied in the last two minutes.
-fn agent_working(a: &AgentPane, live: Option<&Live>, now: i64) -> bool {
-    if let Some(s) = a.state {
-        return s == crate::status::State::Working;
+/// The Now list's groups, in the order they're shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    /// Waiting for the user: a permission, an answer, a sign-in.
+    NeedsYou,
+    Working,
+    /// Finished or failed: its result is there to look at.
+    Done,
+    Idle,
+}
+
+impl Group {
+    fn name(self) -> &'static str {
+        match self {
+            Group::NeedsYou => "Needs you",
+            Group::Working => "Working",
+            Group::Done => "Done",
+            Group::Idle => "Idle",
+        }
     }
-    match a.title.chars().next() {
+}
+
+/// The snapshot's entry for an agent, unless another tool has taken its process group's place.
+fn entry<'d>(data: &'d HashMap<u32, PaneAgent>, a: &AgentPane) -> Option<&'d PaneAgent> {
+    data.get(&a.pgid).filter(|d| d.tool == a.tool)
+}
+
+/// What the Now list shows an agent doing: what it reports (OSC 7501), else S-term's guess. Claude Code's
+/// title starts with a Braille spinner while it works and with `✳` while it waits; the others replied in
+/// the last two minutes.
+fn shown_state(a: &AgentPane, live: Option<&Live>, now: i64) -> State {
+    if let Some(s) = a.state {
+        return s;
+    }
+    let working = match a.title.chars().next() {
         Some(c) if ('\u{2800}'..='\u{28FF}').contains(&c) => true,
         Some('✳') => false,
         _ => live.is_some_and(|l| now - l.last_ts < 120),
+    };
+    if working {
+        State::Working
+    } else {
+        State::Idle
     }
 }
+
+/// When an idle agent was last active: its idle report, or its last reply, whichever is newer.
+fn last_active(a: &AgentPane, live: Option<&Live>) -> Option<i64> {
+    a.since.max(live.map(|l| l.last_ts))
+}
+
+/// The agents by group, empty groups left out, each group in the order it is read: those that wait, the
+/// longest waiting first (the order Ctrl+Shift+J goes in); those working, the longest first; those that
+/// finished or failed, the ones the user hasn't looked at first (failures first among them), then the
+/// newest; idle ones, the most recently active first. An agent with no time goes last in its group, and
+/// ties keep the list's order (this window first, then by tab).
+pub fn now_groups<'a>(agents: impl IntoIterator<Item = &'a AgentPane>, data: &HashMap<u32, PaneAgent>, now: i64) -> Vec<(Group, Vec<(&'a AgentPane, State)>)> {
+    use std::cmp::Reverse;
+    let mut groups: Vec<(Group, Vec<(&AgentPane, State)>)> = [Group::NeedsYou, Group::Working, Group::Done, Group::Idle].into_iter().map(|g| (g, Vec::new())).collect();
+    for a in agents {
+        let st = shown_state(a, entry(data, a).and_then(|d| d.live.as_ref()), now);
+        // A failure the user hasn't seen needs them too (it stopped, maybe half way): it goes with the
+        // waiting ones, after them. Once seen, it is one of the finished.
+        let g = match st {
+            State::Blocked => 0,
+            State::Error if a.unseen => 0,
+            State::Working => 1,
+            State::Done | State::Error => 2,
+            State::Idle => 3,
+        };
+        groups[g].1.push((a, st));
+    }
+    for (g, rows) in &mut groups {
+        match g {
+            Group::NeedsYou => rows.sort_by_key(|(a, st)| (*st != State::Blocked, a.since.unwrap_or(i64::MAX))),
+            Group::Working => rows.sort_by_key(|(a, _)| a.since.unwrap_or(i64::MAX)),
+            Group::Done => rows.sort_by_key(|(a, st)| (!a.unseen, !(a.unseen && *st == State::Error), Reverse(a.since.unwrap_or(i64::MIN)))),
+            Group::Idle => rows.sort_by_key(|(a, _)| Reverse(last_active(a, entry(data, a).and_then(|d| d.live.as_ref())).unwrap_or(i64::MIN))),
+        }
+    }
+    groups.retain(|(_, rows)| !rows.is_empty());
+    groups
+}
+
+/// What an agent's row says it is doing, and in which colour: the question it asks, in amber; what it
+/// says it does; what it finished, in green until the user has looked; what failed, in red.
+fn said(a: &AgentPane, st: State, theme: &Theme) -> (String, Color32) {
+    use crate::status::Wait;
+    let msg = a.msg.clone().filter(|m| !m.trim().is_empty());
+    let or = |s: &str| msg.clone().unwrap_or_else(|| s.to_string());
+    match st {
+        State::Blocked => {
+            let ask = match a.wait {
+                Some(Wait::Permission) => "Asks for permission",
+                Some(Wait::Question) => "Asks you a question",
+                Some(Wait::Auth) => "Asks you to sign in",
+                None => "Waits for you",
+            };
+            (or(ask), theme.tone.warning.fg)
+        }
+        // Under "Working", "Working" says nothing: only what the program says it does.
+        State::Working => (msg.clone().unwrap_or_default(), theme.ink.secondary),
+        State::Done => (or("Finished"), if a.unseen { theme.tone.good.fg } else { theme.ink.secondary }),
+        State::Error => (or("Failed"), theme.tone.bad.fg),
+        State::Idle => (or("Idle"), theme.ink.tertiary),
+    }
+}
+
+/// How long an agent has been in its state: `4m` while it waits or works, `6m ago` once it finished,
+/// failed or went idle (an idle one that never reported: since its last reply).
+fn elapsed(a: &AgentPane, st: State, live: Option<&Live>, now: i64) -> Option<String> {
+    match st {
+        State::Blocked | State::Working => a.since.map(|t| duration(now - t)),
+        State::Done | State::Error => a.since.map(|t| ago(now, t)),
+        State::Idle => last_active(a, live).map(|t| ago(now, t)),
+    }
+}
+
+/// What an agent's conversation has cost so far at API list prices, or its tokens when none of its
+/// models has a known price (then false).
+fn spent(l: &Live) -> Option<(String, bool)> {
+    let cost = l.totals.iter().filter_map(|m| m.cost.map(|c| c.total())).reduce(|a, b| a + b);
+    let toks: u64 = l.totals.iter().map(|m| m.total()).sum();
+    match cost {
+        Some(c) => Some((usd(c), true)),
+        None if toks > 0 => Some((format!("{} tokens", tokens(toks)), false)),
+        None => None,
+    }
+}
+
+/// One line of text, cut with `…` to `width`.
+fn line(ui: &egui::Ui, text: String, font: FontId, color: Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text, font, color, width.max(10.0));
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = false;
+    job.wrap.overflow_character = Some('…');
+    ui.fonts(|f| f.layout_job(job))
+}
+
 
 /// What an agent's pane is about: its title (the agents name the pane after the conversation),
 /// else the conversation's title, its folder, or its tab.
@@ -546,118 +666,166 @@ fn agent_label(a: &AgentPane, d: Option<&PaneAgent>) -> String {
         .unwrap_or_else(|| format!("Tab {}", a.tab + 1))
 }
 
-/// A tool with agents in S-term's panes (of any window): its icon, its name and how many run,
-/// folding a row per agent. Returns the agent clicked.
+/// A group of the Now list: its name and how many, folding its rows. Returns the agent clicked.
 #[allow(clippy::too_many_arguments)]
-fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, icon: fn(&Painter, Pos2, f32), name: &str, agents: &[&'a AgentPane], data: &HashMap<u32, PaneAgent>, now: i64, focused: Option<u64>) -> Option<&'a AgentPane> {
-    let id = Id::new(("s-term-now", name));
+fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a AgentPane, State)], data: &HashMap<u32, PaneAgent>, now: i64, focused: Option<u64>, animate: bool) -> Option<&'a AgentPane> {
+    let id = Id::new(("s-term-now", g.name()));
     let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), CLICK);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), CLICK);
     if resp.clicked() {
         fold.toggle(ui);
     }
     let open = fold.openness(ui.ctx());
     let hover = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
-    // The snapshot's entry for an agent, unless another tool has taken its process group's place.
-    let entry = |a: &AgentPane| data.get(&a.pgid).filter(|d| d.tool == a.tool);
     let p = ui.painter();
     if hover > 0.0 {
-        p.rect_filled(r, 8.0, theme.header.gamma_multiply(0.6 * hover));
+        p.rect_filled(r, radius::S, theme.header.gamma_multiply(0.6 * hover));
     }
     let y = r.center().y;
-    icon(p, pos2(r.min.x + 18.0, y), 5.0);
-    let nr = p.text(pos2(r.min.x + 44.0, y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), theme.text);
-    p.text(pos2(nr.max.x + 8.0, y), Align2::LEFT_CENTER, format!("{} running", agents.len()), FontId::proportional(11.0), theme.muted);
-    chevron(p, pos2(r.max.x - 9.0, y), open, lerp_color(theme.muted, theme.text, hover));
-    // Folded, the header still shows that one of them works.
-    if open < 0.5 && agents.iter().any(|a| agent_working(a, entry(a).and_then(|d| d.live.as_ref()), now)) {
-        working_dot(ui, p, pos2(r.max.x - 24.0, y), theme);
-    }
-    resp.on_hover_text(if fold.is_open() { "Hide the agents" } else { "Show the agents running in S-term" });
+    // Only the group that wants the user has a colour: the others are told apart by their rows' marks.
+    let col = if g == Group::NeedsYou { theme.tone.warning.fg } else { theme.ink.secondary };
+    let nr = p.text(pos2(r.min.x + 6.0, y), Align2::LEFT_CENTER, g.name(), FontId::proportional(text_size::CAPTION), col);
+    p.text(pos2(nr.max.x + 6.0, y), Align2::LEFT_CENTER, rows.len().to_string(), FontId::proportional(text_size::CAPTION), theme.ink.tertiary);
+    chevron(p, pos2(r.max.x - 9.0, y), open, lerp_color(theme.ink.tertiary, theme.ink.primary, hover));
+    resp.on_hover_text(if fold.is_open() { "Hide these agents" } else { "Show these agents" });
     let mut go = None;
     fold.show_body_unindented(ui, |ui| {
-        for a in agents {
-            if agent_row(ui, theme, icon, a, entry(a), now, a.window.is_none() && focused == Some(a.pane)).clicked() {
+        for (a, st) in rows {
+            if agent_row(ui, theme, a, *st, entry(data, a), now, a.window.is_none() && focused == Some(a.pane), animate).clicked() {
                 go = Some(*a);
             }
         }
     });
+    ui.add_space(space::S);
     go
 }
 
-/// One agent: a ring that fills with its context window (the percentage inside, or the tool's icon
-/// while the window's size is unknown), what its pane is about, and its context, model and tab.
+/// One agent, readable without a tooltip: what its pane is about and what its conversation has cost;
+/// what it asks, says or finished, and for how long; where it is, its context and its model. Its tool's
+/// icon carries the state's mark as the tab does: a turning arc while it works, a dot in amber while it
+/// waits, in red when it failed, in green when it finished and the user hasn't looked yet. Idle agents
+/// take two lines (the group says what they do).
 #[allow(clippy::too_many_arguments)]
-fn agent_row(ui: &mut egui::Ui, theme: &Theme, icon: fn(&Painter, Pos2, f32), a: &AgentPane, d: Option<&PaneAgent>, now: i64, focused: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), CLICK);
+fn agent_row(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, st: State, d: Option<&PaneAgent>, now: i64, focused: bool, animate: bool) -> egui::Response {
     let live = d.and_then(|d| d.live.as_ref());
+    let w = ui.available_width();
+    // The text column, and the gap before a right-aligned figure.
+    let (tx, gap) = (36.0, 10.0);
+    let label = agent_label(a, d);
+    // A price in full ink; a token count, which isn't one, in the secondary.
+    let cost = live.and_then(spent).map(|(c, priced)| line(ui, c, FontId::proportional(text_size::SMALL), if priced { theme.ink.primary } else { theme.ink.secondary }, w, 1));
+    let title = line(ui, label.clone(), FontId::proportional(text_size::BODY), theme.ink.primary, w - tx - cost.as_ref().map_or(0.0, |c| c.size().x + gap) - 4.0, 1);
+    let when = elapsed(a, st, live, now).map(|t| line(ui, t, FontId::proportional(text_size::CAPTION), theme.ink.secondary, w, 1));
+    let when_w = when.as_ref().map_or(0.0, |t| t.size().x + gap);
+    let idle = st == State::Idle;
+    let (text, text_col) = said(a, st, theme);
+    // What the user has to read (a question, a failure, news) can take two lines.
+    let rows = if matches!(st, State::Blocked | State::Error) || (st == State::Done && a.unseen) { 2 } else { 1 };
+    let said_g = (!idle && !text.is_empty()).then(|| line(ui, text.clone(), FontId::proportional(text_size::SMALL), text_col, w - tx - when_w - 4.0, rows));
+    // Where it is, its context and model: the least needed last, as that is what a narrow panel cuts.
+    let place = match a.window {
+        _ if focused => "this pane".to_string(),
+        Some(_) => format!("other window · tab {}", a.tab + 1),
+        None => format!("tab {}", a.tab + 1),
+    };
+    let mut segs = vec![(place, theme.ink.secondary)];
+    let context = live.and_then(|l| match pct_of(l) {
+        Some(v) => Some((format!("{v:.0}% context"), v >= 80.0)),
+        None => (l.context_tokens > 0).then(|| (format!("{} context", tokens(l.context_tokens)), false)),
+    });
+    match (context, live, d) {
+        // Nearly full: it will compact or stop soon. Brighter, not a colour (amber means it waits).
+        (Some((c, full)), ..) => segs.push((c, if full { theme.ink.primary } else { theme.ink.secondary })),
+        (None, None, Some(_)) => segs.push(("no reply yet".into(), theme.ink.secondary)),
+        (None, None, None) => segs.push(("reading…".into(), theme.ink.secondary)),
+        _ => {}
+    }
+    if let Some(m) = live.map(|l| model_name(&l.model)).filter(|m| !m.is_empty()) {
+        segs.push((m, theme.ink.secondary));
+    }
+    // As many whole parts as fit, the least needed going first; the place alone is cut with `…`.
+    let max = (w - tx - if idle { when_w } else { 0.0 } - 4.0).max(10.0);
+    let job = |k: usize, wrap: f32| {
+        let mut job = egui::text::LayoutJob::default();
+        let fmt = |c: Color32| egui::TextFormat::simple(FontId::proportional(text_size::CAPTION), c);
+        for (i, (t, c)) in segs.iter().take(k).enumerate() {
+            if i > 0 {
+                job.append("  ·  ", 0.0, fmt(theme.ink.tertiary));
+            }
+            job.append(t, 0.0, fmt(*c));
+        }
+        job.wrap = egui::text::TextWrapping { max_width: wrap, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        job
+    };
+    let meta = (2..=segs.len()).rev().map(|k| ui.fonts(|f| f.layout_job(job(k, f32::INFINITY)))).find(|g| g.size().x <= max).unwrap_or_else(|| ui.fonts(|f| f.layout_job(job(1, max))));
+
+    let (pad, lead) = (7.0, 2.0);
+    let said_h = said_g.as_ref().map_or(0.0, |g| g.size().y + lead);
+    let h = pad + title.size().y + lead + said_h + meta.size().y + pad;
+    let (r, resp) = ui.allocate_exact_size(vec2(w, h), CLICK);
     let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-now-agent", a.window, a.pane)), resp.hovered(), 0.1);
     let p = ui.painter();
     let bg = (if focused { 0.5_f32 } else { 0.0 }).max(0.7 * hover);
     if bg > 0.0 {
-        p.rect_filled(r, 8.0, theme.header.gamma_multiply(bg));
+        p.rect_filled(r, radius::M, theme.header.gamma_multiply(bg));
     }
-    let c = pos2(r.min.x + 18.0, r.center().y);
-    let track = lerp_color(theme.header, theme.border, 0.5);
-    let pct = live.and_then(pct_of);
-    match pct {
-        Some(v) => {
-            let col = context_color(v, theme);
-            ring(p, c, 12.5, v / 100.0, col, track, 2.5);
-            p.text(c, Align2::CENTER_CENTER, format!("{:.0}", v.min(999.0)), FontId::proportional(9.5), if v >= 50.0 { col } else { theme.text });
+    let x = r.min.x + tx;
+    let mut y = r.min.y + pad;
+    // The tool's icon, beside the first line, with its state's mark.
+    let c = pos2(r.min.x + 17.0, y + title.size().y / 2.0);
+    tool_glyph(a.tool, p, c, 4.6, theme.ink.tertiary, if idle { 0.0 } else { 1.0 });
+    match st {
+        State::Working => {
+            let spin = if animate { ui.input(|i| i.time) as f32 * 4.0 } else { 0.0 };
+            p.circle_stroke(c, 10.5, Stroke::new(1.5_f32, theme.ink.tertiary.gamma_multiply(0.35)));
+            let arc: Vec<Pos2> = (0..=10).map(|k| c + egui::Vec2::angled(spin + k as f32 * 0.17) * 10.5).collect();
+            p.add(Shape::line(arc, Stroke::new(1.5_f32, theme.accent)));
+            if animate {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+            }
         }
-        None => {
-            ring(p, c, 12.5, 0.0, track, track, 2.5);
-            icon(p, c, 4.2);
+        State::Blocked | State::Error | State::Done if st != State::Done || a.unseen => {
+            let col = match st {
+                State::Blocked => theme.tone.warning.fill,
+                State::Error => theme.tone.bad.fill,
+                _ => theme.tone.good.fill,
+            };
+            let at = pos2(c.x + 8.0, c.y - 6.0);
+            p.circle_filled(at, 4.2, theme.bar);
+            p.circle_filled(at, 3.2, col);
         }
+        _ => {}
     }
-    let x = r.min.x + 44.0;
-    let working = agent_working(a, live, now);
-    let waits = a.state == Some(crate::status::State::Blocked);
-    let amber = crate::theme::c32(theme.palette[3]);
-    if working {
-        working_dot(ui, p, pos2(r.max.x - 6.0, r.min.y + 13.0), theme);
-    } else if waits {
-        p.circle_filled(pos2(r.max.x - 6.0, r.min.y + 13.0), 3.5, amber);
+    if let Some(cg) = cost {
+        let cw = cg.size().x;
+        p.galley(pos2(r.max.x - 4.0 - cw, y + (title.size().y - cg.size().y) / 2.0), cg, theme.ink.primary);
     }
-    let label = agent_label(a, d);
-    let place = match a.window {
-        _ if focused => "this pane".to_string(),
-        Some(_) => format!("other window, tab {}", a.tab + 1),
-        None => format!("tab {}", a.tab + 1),
-    };
-    let ctx_s = live.map(|l| match l.context_size {
-        Some(sz) => format!("{} / {}", tokens(l.context_tokens), tokens(sz)),
-        None => format!("{} tokens", tokens(l.context_tokens)),
-    });
-    let detail = match (live, d) {
-        (Some(l), _) => format!("{}  ·  {}  ·  {place}", ctx_s.clone().unwrap_or_default(), model_name(&l.model)),
-        (None, Some(_)) => format!("no reply yet  ·  {place}"),
-        (None, None) => format!("reading…  ·  {place}"),
-    };
-    let ask = a.msg.as_deref().map_or(String::new(), |m| format!(": {m}"));
-    let (detail, detail_col) = if waits { (format!("waits for you{ask}"), amber) } else { (detail, theme.muted) };
-    let clip = p.with_clip_rect(Rect::from_min_max(pos2(x, r.min.y), pos2(r.max.x - 14.0, r.max.y)));
-    clip.text(pos2(x, r.min.y + 13.0), Align2::LEFT_CENTER, &label, FontId::proportional(12.0), theme.text);
-    clip.text(pos2(x, r.min.y + 28.5), Align2::LEFT_CENTER, detail, FontId::proportional(10.5), detail_col);
+    let th = title.size().y;
+    p.galley(pos2(x, y), title, theme.ink.primary);
+    y += th + lead;
+    if let Some(g) = said_g {
+        let gh = g.size().y;
+        let first = g.rows.first().map_or(gh, |r| r.rect.height());
+        if let Some(t) = when.clone() {
+            p.galley(pos2(r.max.x - 4.0 - t.size().x, y + (first - t.size().y) / 2.0), t, theme.ink.secondary);
+        }
+        p.galley(pos2(x, y), g, text_col);
+        y += gh + lead;
+    } else if let Some(t) = when.clone() {
+        p.galley(pos2(r.max.x - 4.0 - t.size().x, y + (meta.size().y - t.size().y) / 2.0), t, theme.ink.secondary);
+    }
+    p.galley(pos2(x, y), meta, theme.ink.secondary);
 
+    // The tooltip has what doesn't fit: the whole question, the folder, the tokens.
     let mut tip = vec![label];
-    if waits {
-        tip.push(format!("Waits for you{ask}"));
+    if !idle {
+        tip.push(text);
     }
-    let folder = d.and_then(|d| d.folder.as_deref()).map_or(String::new(), |f| format!("{f}  ·  "));
-    let window = if a.window.is_some() { "another S-term window, " } else { "" };
-    tip.push(format!("{folder}{window}tab {}{}", a.tab + 1, if working { "  ·  working" } else { "" }));
+    if let Some(f) = d.and_then(|d| d.folder.as_deref()) {
+        tip.push(format!("In {f}{}", if a.window.is_some() { ", in another S-term window" } else { "" }));
+    }
     if let Some(l) = live {
-        let used = ctx_s.unwrap_or_default();
-        tip.push(match pct {
-            Some(v) => format!("Context window: {v:.0}% used ({used})  ·  {}", model_name(&l.model)),
-            None => format!("Context: {used}  ·  {}", model_name(&l.model)),
-        });
-        tip.push(format!("Last reply {}  ·  {} this session", ago(now, l.last_ts), tokens(l.totals.iter().map(|m| m.total()).sum())));
-        if let Some(v) = pct.filter(|v| *v >= 50.0) {
-            tip.push(if v >= 75.0 { "Context is nearly full: start a new session or /compact" } else { "Good moment to /compact" }.into());
-        }
+        tip.push(format!("{} tokens in this conversation, {} replies; last reply {}", tokens(l.totals.iter().map(|m| m.total()).sum()), l.requests, ago(now, l.last_ts)));
     }
     tip.push(if focused { "This is the focused pane".into() } else { "Click to go to this pane".into() });
     resp.on_hover_text(tip.join("\n"))
@@ -909,19 +1077,20 @@ pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state:
     .map(|(_, st, n, i, k)| (st, n, i, k))
     .collect();
 
-    // ---- now: each tool, folding a row per agent it runs in S-term's panes (in any tab)
+    // ---- now: the agents in S-term's panes (any tab, any window) by what they need, then the tools with none
     ui.add_space(-10.0);
     section(ui, theme, "NOW", |_| {});
     let data = state.demo.as_ref().unwrap_or(&s.agents);
     let mut go = None;
+    let shown = agents.iter().filter(|a| tools.iter().any(|t| t.3 == a.tool));
+    for (g, rows) in now_groups(shown, data, s.now) {
+        go = agent_group(ui, theme, g, &rows, data, s.now, focused, cfg.animations).or(go);
+    }
     for (st, name, icon, key) in &tools {
-        let mine: Vec<&AgentPane> = agents.iter().filter(|a| a.tool == *key).collect();
-        if mine.is_empty() {
+        if !running(key) {
             idle_row(ui, theme, *icon, name, st.last_active, s.now);
-        } else {
-            go = agent_group(ui, theme, *icon, name, &mine, data, s.now, focused).or(go);
+            ui.add_space(2.0);
         }
-        ui.add_space(2.0);
     }
 
     // ---- plan limits: Claude Code's from its status line, Antigravity's from `agy -p /usage`.
@@ -1185,7 +1354,107 @@ fn meter_tool(fg: Option<&str>, tools: [(bool, bool); 3]) -> Option<&'static str
 
 #[cfg(test)]
 mod tests {
-    use super::{meter_tool, usd};
+    use super::*;
+
+    use crate::status::State;
+
+    /// A Claude Code agent in this window's pane `pane` (tab order is pane order), reporting `state` since `since`.
+    fn agent(pane: u64, state: Option<State>, since: Option<i64>, unseen: bool) -> AgentPane {
+        AgentPane { window: None, pane, tool: "claude", pgid: pane as u32, tab: 0, title: "Task".into(), state, wait: None, msg: None, since, unseen }
+    }
+
+    /// Its conversation, last replied to at `last_ts`.
+    fn replied(a: &AgentPane, last_ts: i64) -> (u32, PaneAgent) {
+        let live = Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts, requests: 1, totals: Vec::new(), here: false };
+        (a.pgid, PaneAgent { tool: a.tool, folder: None, live: Some(live) })
+    }
+
+    fn panes(groups: &[(Group, Vec<(&AgentPane, State)>)]) -> Vec<(Group, Vec<u64>)> {
+        groups.iter().map(|(g, rows)| (*g, rows.iter().map(|(a, _)| a.pane).collect())).collect()
+    }
+
+    const NOW: i64 = 1_765_000_000;
+
+    #[test]
+    fn now_list_is_grouped_by_what_each_agent_needs() {
+        use Group::*;
+        // Waiting agents come first, the one that has waited longest at the top (the order Ctrl+Shift+J
+        // goes in), then a failure the user hasn't seen; empty groups are left out.
+        let agents = [
+            agent(1, Some(State::Working), Some(NOW - 60), false),
+            agent(2, Some(State::Blocked), Some(NOW - 30), false),
+            agent(3, Some(State::Blocked), Some(NOW - 300), false),
+            agent(4, Some(State::Error), Some(NOW - 10), true),
+        ];
+        let g = now_groups(&agents, &HashMap::new(), NOW);
+        assert_eq!(panes(&g), vec![(NeedsYou, vec![3, 2, 4]), (Working, vec![1])]);
+        assert_eq!(g[0].1[2].1, State::Error);
+        // A program that reports idle, or that finished and was seen, never waits for the user.
+        let agents = [agent(1, Some(State::Idle), Some(NOW - 5), false), agent(2, Some(State::Done), Some(NOW - 5), false)];
+        assert_eq!(panes(&now_groups(&agents, &HashMap::new(), NOW)), vec![(Done, vec![2]), (Idle, vec![1])]);
+        assert!(now_groups(&[], &HashMap::new(), NOW).is_empty());
+    }
+
+    #[test]
+    fn done_shows_what_the_user_hasnt_seen_first() {
+        // An unseen failure needs the user (above); of the finished, unseen first, then the ones already
+        // seen, newest first.
+        let agents = [
+            agent(1, Some(State::Done), Some(NOW - 900), false),
+            agent(2, Some(State::Done), Some(NOW - 5), false),
+            agent(3, Some(State::Done), Some(NOW - 600), true),
+            agent(4, Some(State::Error), Some(NOW - 1200), true),
+            agent(5, Some(State::Error), Some(NOW - 1), false),
+            agent(6, Some(State::Done), Some(NOW - 30), true),
+        ];
+        assert_eq!(panes(&now_groups(&agents, &HashMap::new(), NOW)), vec![(Group::NeedsYou, vec![4]), (Group::Done, vec![6, 3, 5, 2, 1])]);
+    }
+
+    #[test]
+    fn agents_that_never_report_are_guessed() {
+        use Group::*;
+        let mut spinner = agent(1, None, None, false);
+        spinner.title = "⠂ Add a dark mode toggle".into();
+        let mut ready = agent(2, None, None, false);
+        ready.title = "✳ Fix the login redirect".into();
+        let mut codex = agent(3, None, None, false);
+        codex.tool = "codex";
+        let mut quiet = agent(4, None, None, false);
+        quiet.tool = "codex";
+        // A report beats every guess: idle while it replied a moment ago, working without a spinner.
+        let reported_idle = agent(5, Some(State::Idle), Some(NOW - 50), false);
+        let mut reported_working = agent(6, Some(State::Working), Some(NOW - 50), false);
+        reported_working.title = "✳ Claude Code".into();
+        let other = agent(7, None, None, false);
+        let agents = [spinner, ready, codex, quiet, reported_idle, reported_working, other];
+        // Claude Code's `✳` says it's at its prompt even if it replied a moment ago; the others count as
+        // working for two minutes after a reply.
+        let mut data: HashMap<u32, PaneAgent> = [replied(&agents[1], NOW - 5), replied(&agents[2], NOW - 30), replied(&agents[3], NOW - 600), replied(&agents[4], NOW - 3)].into_iter().collect();
+        // What the snapshot has for another tool in the same process group isn't this agent's reply.
+        let (pgid, mut e) = replied(&agents[6], NOW - 5);
+        e.tool = "codex";
+        data.insert(pgid, e);
+        let g = now_groups(&agents, &data, NOW);
+        assert_eq!(panes(&g), vec![(Working, vec![6, 1, 3]), (Idle, vec![5, 2, 4, 7])]);
+    }
+
+    #[test]
+    fn unknown_times_go_last_and_ties_keep_tab_order() {
+        use Group::*;
+        let agents = [
+            agent(1, Some(State::Working), None, false),
+            agent(2, Some(State::Working), Some(NOW - 10), false),
+            agent(3, Some(State::Working), Some(NOW - 10), false),
+            agent(4, Some(State::Blocked), None, false),
+            agent(5, Some(State::Blocked), Some(NOW - 1), false),
+            agent(6, None, None, false),
+            agent(7, Some(State::Idle), Some(NOW - 50), false),
+            agent(8, None, None, false),
+        ];
+        // Idle ones by their last sign of life: an idle report or the last reply, whichever is newer.
+        let data: HashMap<u32, PaneAgent> = [replied(&agents[7], NOW - 400)].into_iter().collect();
+        assert_eq!(panes(&now_groups(&agents, &data, NOW)), vec![(NeedsYou, vec![5, 4]), (Working, vec![2, 3, 1]), (Idle, vec![7, 8, 6])]);
+    }
 
     #[test]
     fn usd_format() {

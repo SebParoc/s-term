@@ -182,6 +182,8 @@ pub struct Pane {
     exit_file: Option<PathBuf>,
     /// Claude Code spinner tracking: when the current working turn started.
     agent_working_since: Option<std::time::Instant>,
+    /// When the program's run of `working` reports began, for the AI view.
+    reported_working_since: Option<std::time::Instant>,
     /// Recent PTY output burst tracking (for `agy` / `codex` turn completion).
     out_burst_start: Option<std::time::Instant>,
     out_last: Option<std::time::Instant>,
@@ -262,6 +264,7 @@ impl Pane {
             pending_done: None,
             exit_file,
             agent_working_since: None,
+            reported_working_since: None,
             out_burst_start: None,
             out_last: None,
             out_events: 0,
@@ -434,6 +437,23 @@ impl Pane {
         }
         let spinner = self.title.chars().next().is_some_and(|c| ('\u{2800}'..='\u{28FF}').contains(&c));
         (!self.status.used() && spinner && self.ai_tool() == Some("claude")).then_some(State::Working)
+    }
+
+    /// Since when the program has been in the state it reports, for the AI view; for Claude Code before it
+    /// reports, since its title's spinner began. Working keeps the start of the turn while the program says
+    /// what it's doing (each new line is a new report with its own time); a new question starts a new wait.
+    pub fn agent_since(&mut self) -> Option<std::time::Instant> {
+        use crate::status::State;
+        let Some(s) = self.status.summary() else {
+            self.reported_working_since = None;
+            return self.agent_working_since;
+        };
+        let start = match self.reported_working_since {
+            Some(t) if s.state == State::Working => t,
+            _ => s.at,
+        };
+        self.reported_working_since = (s.state == State::Working).then_some(start);
+        Some(start)
     }
 
     /// The process group in the foreground of the terminal when it isn't the shell's own: the

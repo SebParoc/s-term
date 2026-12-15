@@ -101,7 +101,8 @@ should talk to. Both are optional, and you can change them later in Settings.
   Antigravity. Drag empty space to move the window, and double-click it to maximize. Settings → Appearance → *System
   title bar* uses your desktop's title bar instead.
 - **Activity rail** (left edge): Explorer, Source control (with the number of changed files), Launchpad (a green dot
-  while a launcher runs), History, and AI usage (a dot that goes green, yellow or red with Claude Code's context).
+  while a launcher runs), History, and AI usage (the number of agents that need you, in amber: waiting, or failed and not looked at yet; otherwise a dot that goes green, yellow or
+  red with Claude Code's context).
   Click an icon to open its view in the side panel, and click it again to close it. Settings is the gear at the bottom.
 - **Status bar:** branch and changes, the folder, the AI usage meter, the broadcast indicator, the number of panes in
   the tab, the grid size, and the theme and font size. Click an item to open the matching view.
@@ -290,12 +291,19 @@ It works in panes opened after S-term was updated, so restart windows that were 
 Usage tracking is optional. During setup, S-term asks which AI coding tools you use (Claude Code, Codex, Antigravity)
 and turns on the ones it finds. You can change them in Settings → AI tools. The AI view has four sections:
 
-- **Now:** each tool folds open to list its agents running in S-term, in any tab or pane of any S-term window: what
-  the pane is about, a context ring with the percentage used (yellow at 50%, red at 75%), the tokens against the
-  window, the model and the tab. A green dot pulses while one works; one that waits for you has an amber dot and
-  its question in place of the details. Click an agent to go to its pane, or a tool to
-  fold its list. An agent in another window switches that window to its pane and asks the desktop to bring the window
-  forward; GNOME on Wayland may only show an "S-term is ready" notice instead.
+- **Now:** the agents running in S-term, in any tab or pane of any S-term window, grouped by what they need from you:
+  **Needs you** (waiting for a permission, an answer or a sign-in, the longest waiting first, then a failure you
+  haven't looked at yet), **Working** (the longest running first), **Done** (finished, or failed and seen, the ones
+  you haven't looked at yet first) and **Idle**. Each
+  agent has the tool's icon with the same mark as its tab (a turning arc while it works; a dot in amber while it waits,
+  red when it failed, green when it finished and you haven't looked yet), what its pane is about, and what its
+  conversation has cost so far at API prices (its tokens when no price is known for its model). Below that, what it
+  asks (in amber), says it is doing or finished, with how long it has waited or worked, or how long ago it stopped;
+  then where it is (its tab, or another window), how full its context window is and its model. The states are what
+  the agents report themselves (OSC 7501); for one that doesn't, S-term guesses working or idle. Click an agent to go
+  to its pane, or a group to fold it. A tool with no agent in S-term says when it was last active. An agent in another
+  window switches that window to its pane and asks the desktop to bring the window forward; GNOME on Wayland may only
+  show an "S-term is ready" notice instead.
 - **Plan limits:** Claude Code's 5-hour and weekly limits, and Antigravity's for each of its model groups, with reset
   countdowns
 - **Usage:** tokens per model across the tools you turned on, for the last 5 hours, today or the last 7 days, plus a

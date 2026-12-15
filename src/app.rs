@@ -342,16 +342,20 @@ impl STerm {
     /// other S-term windows. The AI view lists them followed by the other windows' ones, and the
     /// usage worker looks up each one's conversation from its process group.
     fn track_agents(&mut self) {
+        // An instant as unix seconds, the same each time it's asked (it goes into the peers' file).
+        let unix = |t: Instant| std::time::SystemTime::now().checked_sub(t.elapsed()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
         let mut list = Vec::new();
         for (ti, tab) in self.tabs.iter().enumerate() {
             let mut leaves = Vec::new();
             tab.root.leaves(&mut leaves);
             for id in leaves {
-                let Some(p) = self.panes.get(&id) else { continue };
+                let Some(p) = self.panes.get_mut(&id) else { continue };
                 let (Some(tool), Some(pgid)) = (p.ai_tool(), p.foreground_pgid()) else { continue };
+                let since = p.agent_since().and_then(unix);
                 let s = p.status.summary();
-                let (state, msg) = (s.as_ref().map(|s| s.state), s.and_then(|s| s.msg));
-                list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone(), state, msg });
+                let (state, wait, unseen) = s.as_ref().map_or((None, None, false), |s| (Some(s.state), s.wait, s.unseen));
+                let msg = s.and_then(|s| s.msg);
+                list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone(), state, wait, msg, since, unseen });
             }
         }
         self.peers.set_mine(&list);
@@ -1236,9 +1240,10 @@ impl eframe::App for STerm {
             self.last_follow = Instant::now();
             let cwd = self.focused_cwd();
             self.sidebar.follow(cwd);
-            self.sidebar.usage.set_agy_quota(self.config.show_antigravity);
+            // Not in screenshot mode: `agy -p /usage` without a login (an empty HOME) opens a browser to sign in.
+            self.sidebar.usage.set_agy_quota(self.config.show_antigravity && self.devshot.is_none());
             // Screenshots with `agents` show sample ones instead.
-            if !self.devshot.as_ref().is_some_and(|d| d.has("agents")) {
+            if !self.devshot.as_ref().is_some_and(|d| d.agents().is_some()) {
                 self.track_agents();
             }
             self.poll_pane_activity(ctx);

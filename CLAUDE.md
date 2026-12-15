@@ -45,7 +45,7 @@ Steps, comma-separated: `ai` `changes` `files` `settings` `section=<name>` `pale
 conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split` `splitdown` `tab` `zoom`
 `theme=<id>` `folder=<dir>` `view=<file>` `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
-`agents` (sample agents in the AI view's Now list, one per open pane; add `split`/`tab` first) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
+`agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries) `restoreoffer` (the startup
 "reopen your last session?" popup) `search=<text>` (open scrollback search bar with query) `attention` (mark an
 inactive tab/pane with an attention dot). Open the PNG with the Read tool to check the result. `S_TERM_FONT="Family"`
@@ -74,7 +74,9 @@ panel, panes, viewer, settings, assistant tick, palette, setup, overlays. Each f
   to the PTY. All of this works while the window isn't drawn (a hidden window runs no `update()`); a new "waits",
   "done" or "error" state that no frame shows within 1.5 s gets its desktop notification from there
   (`Shared::watch`, `claim_notice` so the UI and the I/O thread never both send it). `Pane::agent_state` is what the
-  tab, the AI view and `Ctrl+Shift+J` go by; the title and output guesses are only for programs that never report.
+  tab and `Ctrl+Shift+J` go by; the AI view's Now list gets the report itself from `track_agents` (with
+  `Pane::agent_since`, and through `peers.rs` for other windows) and groups it in `usage_ui::now_groups`. The title
+  and output guesses are only for programs that never report.
 - Terminal events reach the UI through the `Listener`. It sends `(PaneId, Event)` on an mpsc channel and calls
   `request_repaint()`. `process_term_events` drains the channel every frame (titles, PTY replies, clipboard, child
   exit closes the pane).
@@ -125,8 +127,9 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   bytes only), Codex's `~/.codex/sessions`, and Antigravity's SQLite databases (read-only, protobuf blobs). It keeps
   its own `~/.local/share/s-term/usage-daily.json`. The data of other tools is read-only: never write to it.
   Antigravity's plan quota isn't on disk: `AgyQuotaPoll` runs `agy -p /usage --output-format json` as a background
-  child (every minute while `agy` runs, every 10 minutes otherwise, only while Antigravity is on in Settings). Don't
-  read its login from the keyring instead.
+  child (every minute while `agy` runs, every 10 minutes otherwise, only while Antigravity is on in Settings, and
+  never in screenshot mode: without a login, `agy` opens a browser to sign in). Don't read its login from the
+  keyring instead.
   `usage_ui.rs` draws the AI view and the status-bar meter.
 - **Peers** (`peers.rs`, thread `s-term-peers`): each window is its own process. It writes its agent panes (from
   `track_agents`, every 500 ms) to `$XDG_RUNTIME_DIR/s-term/windows/<pid>.json`, reads the other windows' files every
