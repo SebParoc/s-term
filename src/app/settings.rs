@@ -283,24 +283,31 @@ impl STerm {
         let screen = ctx.screen_rect();
         let area = screen;
         let mut close = false;
+        // A page on the stage, where the panes are (the roster stays beside it); a dialog over a dimmed window only
+        // when the stage is too small for one.
+        let page = self.central.is_positive() && self.central.width() >= 640.0 && self.central.height() >= 420.0;
 
         egui::Area::new(Id::new("s-term-settings-backdrop")).order(egui::Order::Middle).fixed_pos(area.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(area.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(130));
+            if !page {
+                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(130));
+            }
             if resp.clicked() {
                 close = true;
             }
         });
 
-        let size = vec2((area.width() - 48.0).min(980.0), (area.height() - 48.0).min(760.0));
-        // Centered in the whole window.
-        let rect = Rect::from_center_size(screen.center(), size);
+        let size = if page { self.central.size() } else { vec2((area.width() - 48.0).min(980.0), (area.height() - 48.0).min(760.0)) };
+        let rect = if page { self.central } else { Rect::from_center_size(screen.center(), size) };
+        let (round, lift) = if page { (10.0, crate::glass::Lift::Flat) } else { (22.0, crate::glass::Lift::High) };
+        let fill = if page { self.look.stage } else { Theme::preset(&self.config.theme).panel };
+        let nav_fill = if page { self.look.raised } else { Theme::preset(&self.config.theme).bar };
         let theme = Theme::preset(&self.config.theme);
         let mut cfg = self.config.clone();
         let mut reset = false;
 
         egui::Area::new(Id::new("s-term-settings")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
-            crate::glass::frame(ui, &theme, 22.0, theme.panel, crate::glass::Lift::High, 0.0, |ui| {
+            crate::glass::frame(ui, &theme, round, fill, lift, 0.0, |ui| {
                     ui.set_min_size(size);
                     ui.set_max_size(size);
                     ui.horizontal_top(|ui| {
@@ -311,13 +318,18 @@ impl STerm {
                             ui.set_width(210.0);
                             ui.set_min_height(size.y);
                             let nav = Rect::from_min_size(ui.max_rect().min, vec2(210.0, size.y));
-                            ui.painter().rect_filled(nav, egui::Rounding { nw: 22.0, sw: 22.0, ne: 0.0, se: 0.0 }, theme.bar);
-                            ui.add_space(18.0);
-                            ui.horizontal(|ui| {
+                            ui.painter().rect_filled(nav, egui::Rounding { nw: round, sw: round, ne: 0.0, se: 0.0 }, nav_fill);
+                            // On the stage, its title already says Settings.
+                            if page {
+                                ui.add_space(14.0);
+                            } else {
                                 ui.add_space(18.0);
-                                ui.label(RichText::new("Settings").size(17.0).strong().color(theme.text));
-                            });
-                            ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(18.0);
+                                    ui.label(RichText::new("Settings").size(17.0).strong().color(theme.text));
+                                });
+                                ui.add_space(14.0);
+                            }
                             for (sec, icon, label) in SECTIONS {
                                 let (r, resp) = ui.allocate_exact_size(vec2(210.0, 36.0), Sense::click());
                                 let br = r.shrink2(vec2(10.0, 2.0));
@@ -331,11 +343,13 @@ impl STerm {
                                     self.settings.confirm_reset = false;
                                 }
                             }
-                            ui.add_space(ui.available_height() - 40.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(18.0);
-                                ui.label(RichText::new("Saved automatically").size(10.5).color(theme.muted));
-                            });
+                            if !page {
+                                ui.add_space(ui.available_height() - 40.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(18.0);
+                                    ui.label(RichText::new("Saved automatically").size(10.5).color(theme.muted));
+                                });
+                            }
                         });
 
                         // ---- content

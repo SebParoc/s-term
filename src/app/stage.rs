@@ -65,7 +65,8 @@ impl STerm {
         let p = ui.painter().clone();
         let full: Vec<f32> = VIEWS.iter().map(|(v, name, _)| p.layout_no_wrap(name.to_string(), look::ui(13.0, W::Medium), look.ink2).size().x + 20.0 + if *v == View::Changes && changes > 0 { 22.0 } else { 0.0 }).collect();
         let full_w: f32 = full.iter().sum::<f32>() + 2.0 * (VIEWS.len() - 1) as f32 + 4.0;
-        let title = self.tab_name(self.active);
+        // Settings is a page on the stage: the stage is titled after it while it is open.
+        let title = if self.settings_open { "Settings".to_string() } else { self.tab_name(self.active) };
         let n = self.tab().map(|t| {
             let mut v = Vec::new();
             t.root.leaves(&mut v);
@@ -133,6 +134,7 @@ impl STerm {
             _ => caption,
         };
         let caption = if tab.is_some_and(|t| t.broadcast) { format!("{caption} · broadcasting") } else { caption };
+        let caption = if self.settings_open { "Changes apply and save as you make them".to_string() } else { caption };
         let room = (seg.min.x - 16.0 - left).max(40.0);
         // The island takes what is left between the title and the segmented control, centred on the stage if it can.
         let renaming = self.renaming_tab.as_ref().is_some_and(|(i, ..)| *i == self.active);
