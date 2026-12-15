@@ -705,6 +705,15 @@ fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a Agen
 /// icon carries the state's mark as the tab does: a turning arc while it works, a dot in amber while it
 /// waits, in red when it failed, in green when it finished and the user hasn't looked yet. Idle agents
 /// take two lines (the group says what they do).
+/// "edited panes.rs +3": the name of the file it changed last, and how many others.
+fn edited(paths: &[String]) -> String {
+    let last = paths.first().map(|p| std::path::Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    match paths.len() {
+        0 | 1 => format!("edited {last}"),
+        n => format!("edited {last} +{}", n - 1),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn agent_row(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, st: State, d: Option<&PaneAgent>, now: i64, focused: bool, animate: bool) -> egui::Response {
     let live = d.and_then(|d| d.live.as_ref());
@@ -729,16 +738,26 @@ fn agent_row(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, st: State, d: Opti
         None => format!("tab {}", a.tab + 1),
     };
     let mut segs = vec![(place, theme.ink.secondary)];
+    // What it changed, before its context and model (a narrow panel cuts those first); but a nearly full
+    // context comes before it.
+    let files = live.filter(|l| !l.changed.is_empty()).map(|l| (edited(&l.changed), theme.ink.secondary));
     let context = live.and_then(|l| match pct_of(l) {
         Some(v) => Some((format!("{v:.0}% context"), v >= 80.0)),
         None => (l.context_tokens > 0).then(|| (format!("{} context", tokens(l.context_tokens)), false)),
     });
+    let full = context.as_ref().is_some_and(|(_, full)| *full);
+    if !full {
+        segs.extend(files.clone());
+    }
     match (context, live, d) {
         // Nearly full: it will compact or stop soon. Brighter, not a colour (amber means it waits).
         (Some((c, full)), ..) => segs.push((c, if full { theme.ink.primary } else { theme.ink.secondary })),
         (None, None, Some(_)) => segs.push(("no reply yet".into(), theme.ink.secondary)),
         (None, None, None) => segs.push(("reading…".into(), theme.ink.secondary)),
         _ => {}
+    }
+    if full {
+        segs.extend(files);
     }
     if let Some(m) = live.map(|l| model_name(&l.model)).filter(|m| !m.is_empty()) {
         segs.push((m, theme.ink.secondary));
@@ -1365,7 +1384,7 @@ mod tests {
 
     /// Its conversation, last replied to at `last_ts`.
     fn replied(a: &AgentPane, last_ts: i64) -> (u32, PaneAgent) {
-        let live = Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts, requests: 1, totals: Vec::new(), here: false };
+        let live = Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts, requests: 1, totals: Vec::new(), here: false, changed: Vec::new() };
         (a.pgid, PaneAgent { tool: a.tool, folder: None, live: Some(live) })
     }
 

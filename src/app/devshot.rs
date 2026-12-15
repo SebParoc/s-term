@@ -187,7 +187,15 @@ impl STerm {
             list.push(AgentPane { window, pane: id, tool, pgid, tab: ti, title: title.into(), state, wait, msg: msg.map(str::to_string), since, unseen });
             let label = if title == "agy" { "Port the renderer to wgpu".into() } else { String::new() };
             let totals = vec![ModelTotal { model: model.into(), input: toks, requests: 12, cost: cost.map(|c| Cost { input: c, ..Default::default() }), ..Default::default() }];
-            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false });
+            // Files each Claude Code agent edited (two in one repo, different files), the latest first: only its
+            // transcripts name them so far.
+            let changed: &[&str] = match (tool, i % 3) {
+                ("claude", 0) => &["src/app/panes.rs", "src/render.rs", "src/pane.rs", "README.md"],
+                ("claude", 1) => &["src/usage_ui.rs"],
+                _ => &[],
+            };
+            let changed = changed.iter().map(|f| format!("/home/user/s-term/{f}")).collect();
+            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed });
             data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live });
         }
         self.sidebar.agents_demo(list, data);

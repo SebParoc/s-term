@@ -92,6 +92,8 @@ pub struct Live {
     pub totals: Vec<ModelTotal>,
     /// The live session belongs to the focused pane's folder.
     pub here: bool,
+    /// The files it edited or wrote (its subagents' too), the latest first.
+    pub changed: Vec<String>,
 }
 
 /// An AI CLI in a pane of any S-term window, as the UI reports it: the tool (`claude`, `codex` or
@@ -516,7 +518,12 @@ struct ClaudeFile {
     offset: u64,
     ids: HashMap<String, usize>,
     recs: Vec<Rec>,
+    /// The files its Edit, Write, MultiEdit and NotebookEdit calls named, with the time of the last, the
+    /// latest last (at most `MAX_CHANGED`).
+    changed: Vec<(String, i64)>,
 }
+
+const MAX_CHANGED: usize = 64;
 
 impl ClaudeFile {
     /// Adds up the requests older than `cutoff`, per model, into one record each, so that the cache and the
@@ -560,7 +567,7 @@ impl ClaudeFile {
 
 /// Records older than this (from the start of that day) are added up when the cache is written.
 const FOLD_SECS: i64 = 8 * 86400;
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 
 /// `~/.cache/s-term/usage-claude.json`: how far each transcript was read and what it held, so that a new window
 /// reads only what was written since (Claude Code's transcripts run to gigabytes: reading them all again took
@@ -586,6 +593,7 @@ struct IndexEntry {
     tail: u64,
     recs: Vec<IndexRec>,
     keys: Vec<(String, usize)>,
+    changed: Vec<(String, i64)>,
 }
 
 /// A record: time, model, input, output, cache read, cache write, cost (input, cache write, cache read, output),
@@ -610,7 +618,7 @@ impl IndexEntry {
         let recs = f.recs.iter().map(|r| IndexRec(r.ts, r.model.to_string(), r.input, r.output, r.cache_read, r.cache_write, r.cost.map(|c| [c.input, c.cache_write, c.cache_read, c.output]), r.n)).collect();
         let from = f.recs.len().saturating_sub(64);
         let keys = f.ids.iter().filter(|(_, &i)| i >= from).map(|(k, &i)| (k.clone(), i)).collect();
-        Some(IndexEntry { dev: m.dev(), ino: m.ino(), offset: f.offset, tail: tail_hash(path, f.offset)?, recs, keys })
+        Some(IndexEntry { dev: m.dev(), ino: m.ino(), offset: f.offset, tail: tail_hash(path, f.offset)?, recs, keys, changed: f.changed.clone() })
     }
 
     /// The file as the cache has it, if it is still the same file, grown or not.
@@ -630,7 +638,7 @@ impl IndexEntry {
             })
             .collect();
         let ids = self.keys.into_iter().filter(|(_, i)| *i < recs.len()).collect();
-        Some(ClaudeFile { offset: self.offset, ids, recs })
+        Some(ClaudeFile { offset: self.offset, ids, recs, changed: self.changed })
     }
 }
 
@@ -736,9 +744,9 @@ impl ClaudeScanner {
             }
         }
         let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let f = self.files.entry(path.to_path_buf()).or_insert_with(|| ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new() });
+        let f = self.files.entry(path.to_path_buf()).or_insert_with(|| ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new() });
         if len < f.offset {
-            *f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new() };
+            *f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new() };
         }
         self.dirty |= len != f.offset;
         if len == f.offset {
@@ -795,6 +803,18 @@ impl ClaudeScanner {
         let mult = if u["speed"] == "fast" { pricing::FAST } else { 1.0 } * if u["inference_geo"] == "us" { pricing::US_ONLY } else { 1.0 };
         let rec = rec.priced(u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0), mult);
         // A message is logged once per content block with the same usage: keep one (the latest).
+        // The files it changes (a message's blocks come on lines of their own; the same file again moves last).
+        for c in msg["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use") {
+            let name = c["name"].as_str().unwrap_or("");
+            let path = &c["input"][if name == "NotebookEdit" { "notebook_path" } else { "file_path" }];
+            if let (true, Some(path)) = (["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(&name), path.as_str()) {
+                f.changed.retain(|(p, _)| p != path);
+                f.changed.push((path.to_string(), rec.ts));
+                if f.changed.len() > MAX_CHANGED {
+                    f.changed.remove(0);
+                }
+            }
+        }
         let key = format!("{}:{}", msg["id"].as_str().unwrap_or(""), v["requestId"].as_str().unwrap_or(""));
         match f.ids.get(&key) {
             Some(&i) => f.recs[i] = rec,
@@ -859,14 +879,24 @@ impl ClaudeScanner {
             requests: f.recs.iter().map(|r| r.n).sum(),
             totals: aggregate(f.recs.iter()),
             here,
+            changed: f.changed.iter().rev().map(|(p, _)| p.clone()).collect(),
         })
     }
 
     /// Session `id` (a transcript's file name), with its status line of any age: an idle session's
     /// last one still has its window size.
     fn session(&self, id: &str, status: &HashMap<String, (i64, Value)>) -> Option<Live> {
-        let (_, f) = self.files.iter().find(|(p, _)| p.file_stem().is_some_and(|s| s == id) && !p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "subagents"))?;
-        Self::live(f, status.get(id), String::new(), false)
+        let (path, f) = self.files.iter().find(|(p, _)| p.file_stem().is_some_and(|s| s == id) && !p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "subagents"))?;
+        let mut live = Self::live(f, status.get(id), String::new(), false)?;
+        // What its subagents (`<id>/subagents/*.jsonl` beside it) changed counts as its own.
+        let subs = path.with_extension("").join("subagents");
+        let mut changed: Vec<&(String, i64)> = self.files.iter().filter(|(p, _)| p.parent() == Some(subs.as_path())).flat_map(|(_, s)| s.changed.iter()).chain(f.changed.iter()).collect();
+        if changed.len() > f.changed.len() {
+            changed.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+            let mut seen = HashSet::new();
+            live.changed = changed.into_iter().filter(|(p, _)| seen.insert(p.as_str())).map(|(p, _)| p.clone()).take(MAX_CHANGED).collect();
+        }
+        Some(live)
     }
 }
 
@@ -1163,6 +1193,7 @@ impl AgyScanner {
             requests: c.recs.len() as u32,
             totals: aggregate(c.recs.iter()),
             here,
+            changed: Vec::new(),
         })
     }
 
@@ -1424,6 +1455,7 @@ impl CodexScanner {
             requests: f.recs.len() as u32,
             totals: aggregate(f.recs.iter()),
             here,
+            changed: Vec::new(),
         })
     }
 
@@ -1866,7 +1898,7 @@ mod tests {
     #[test]
     fn claude_dedup() {
         let mut models = HashMap::new();
-        let mut f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new() };
+        let mut f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new() };
         let line = r#"{"type":"assistant","requestId":"r1","timestamp":"2026-11-23T17:41:45Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":530,"cache_read_input_tokens":100,"cache_creation_input_tokens":50}}}"#;
         ClaudeScanner::line(&mut models, &mut f, line.as_bytes());
         ClaudeScanner::line(&mut models, &mut f, line.as_bytes());
@@ -2030,6 +2062,49 @@ mod tests {
         // A damaged cache counts as none.
         std::fs::write(&index, "{not json").unwrap();
         assert_eq!(counts(&mut ClaudeScanner::with_index(index.clone(), true)), cold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_session_lists_the_files_it_and_its_subagents_changed_latest_first() {
+        let dir = std::env::temp_dir().join(format!("s-term-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, index) = (dir.join("projects"), dir.join("cache/usage-claude.json"));
+        let proj = root.join("-home-x-repo");
+        std::fs::create_dir_all(proj.join("s1/subagents")).unwrap();
+        let line = |id: &str, t: &str, tool: &str, input: serde_json::Value| {
+            let content = serde_json::json!([{"type": "tool_use", "id": format!("t{id}"), "name": tool, "input": input}]);
+            serde_json::json!({"type": "assistant", "requestId": format!("r{id}"), "timestamp": t, "cwd": "/home/x/repo",
+                "message": {"id": format!("m{id}"), "model": "claude-opus-5-5", "content": content, "usage": {"input_tokens": 1, "output_tokens": 2}}})
+            .to_string() + "\n"
+        };
+        let edit = |f: &str| serde_json::json!({"file_path": format!("/home/x/repo/{f}"), "old_string": "a", "new_string": "b"});
+        std::fs::write(proj.join("s1.jsonl"), [
+            line("1", "2026-12-14T10:00:00Z", "Edit", edit("a.rs")),
+            line("2", "2026-12-14T10:02:00Z", "Write", edit("b.rs")),
+            line("3", "2026-12-14T10:03:00Z", "Bash", serde_json::json!({"command": "cargo test"})),
+            line("4", "2026-12-14T10:04:00Z", "Edit", edit("a.rs")),
+            line("5", "2026-12-14T10:05:00Z", "NotebookEdit", serde_json::json!({"notebook_path": "/home/x/repo/n.ipynb", "new_source": "x"})),
+        ].concat()).unwrap();
+        std::fs::write(proj.join("s1/subagents/agent-1.jsonl"), line("6", "2026-12-14T10:03:30Z", "MultiEdit", edit("c.rs"))).unwrap();
+        // Another agent in the same repo, without subagents, edits d.rs twice.
+        std::fs::write(proj.join("s2.jsonl"), [
+            line("7", "2026-12-14T10:01:00Z", "Edit", edit("d.rs")),
+            line("8", "2026-12-14T10:01:30Z", "Write", edit("e.rs")),
+            line("9", "2026-12-14T10:02:00Z", "Edit", edit("d.rs")),
+        ].concat()).unwrap();
+        let now = parse_ts("2026-12-14T12:00:00Z").unwrap();
+        let changed = |s: &ClaudeScanner, id: &str| s.session(id, &HashMap::new()).map(|l| l.changed.iter().map(|p| p.rsplit('/').next().unwrap_or("").to_string()).collect::<Vec<_>>());
+        let mut cold = ClaudeScanner::with_index(index.clone(), true);
+        cold.scan_in(&root, now);
+        let s1 = Some(["n.ipynb", "a.rs", "c.rs", "b.rs"].map(String::from).to_vec());
+        assert_eq!(changed(&cold, "s1"), s1);
+        assert_eq!(changed(&cold, "s2"), Some(["d.rs", "e.rs"].map(String::from).to_vec()));
+        // A window started from the cache knows them too.
+        cold.save_index(now, true);
+        let mut warm = ClaudeScanner::with_index(index, true);
+        warm.scan_in(&root, now);
+        assert_eq!(changed(&warm, "s1"), s1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

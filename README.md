@@ -299,7 +299,9 @@ and turns on the ones it finds. You can change them in Settings → AI tools. Th
   red when it failed, green when it finished and you haven't looked yet), what its pane is about, and what its
   conversation has cost so far at API prices (its tokens when no price is known for its model). Below that, what it
   asks (in amber), says it is doing or finished, with how long it has waited or worked, or how long ago it stopped;
-  then where it is (its tab, or another window), how full its context window is and its model. The states are what
+  then where it is (its tab, or another window), the files it edited (Claude Code: the last one's name and how many
+  more, its subagents' edits included), how full its context window is and its model; a narrow panel leaves out the
+  model first, then the context, unless it is nearly full. The states are what
   the agents report themselves (OSC 7501); for one that doesn't, S-term guesses working or idle. Click an agent to go
   to its pane, or a group to fold it. A tool with no agent in S-term says when it was last active. An agent in another
   window switches that window to its pane and asks the desktop to bring the window forward; GNOME on Wayland may only
