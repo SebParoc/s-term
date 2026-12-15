@@ -313,6 +313,20 @@ Goals:
   actions inline; zoom out to all cards), INBOX (chrome-less terminal; a notification-centre drawer of what needs
   you). Started a developer-experience-designer on before-pictures and KEEP.md (~/overnight/redesign/s-term/before/).
   Next: the regions refactor (one function lays out the screen; each region draws into its rect) on night-regions.
+- 03:20 Merged 16fa57c, b489c7f (night-regions, general-purpose agent): `STerm::regions` (src/app/regions.rs) is the
+  one place that makes each container; title band, tab strip, status band, rail, side panel (Sidebar::begin /
+  panel_ui / end), panes and viewer draw into the Ui they are handed. 14 states at 1600x1000, before vs after: 0 px
+  differ apart from the clock (History's "Yesterday", git's "minutes ago"); two runs of the old binary also 0 px.
+  Tab traces identical (Settings: 19 Tabs + Space turns Animations off; plain window: no widget focused). CLAUDE.md
+  has a Regions section with what's fragile (panel order, central/rects, the five ticks, plus_rect, modal_open).
+- 03:00 Before record done (developer-experience-designer): 58 pictures, INDEX.md, KEEP.md (26 sections, every key)
+  in ~/overnight/redesign/s-term/before/. Its studio list's top: the waiting pane is the quietest thing on screen;
+  the title band has no hierarchy; three bars before the first terminal line; cards in cards; the UI in the
+  terminal's monospace. Defects: the Markdown viewer spills over rail and panel (also in the 19:34 build, so not
+  tonight's), an empty folder's Explorer shows nothing, cut text with no ellipsis (commits, launchers). Sent to style.
+- 03:31 Merged d524228 (night-brk-keys): two Tabs in one frame (key repeat while frames are slow) moved one stop in a
+  dialog. Found by a breaker on d46c776/b9ecd16/651b33c, stopped early when the quota tightened (week 79%, "one
+  subagent at a time"): its failing test was in its worktree, the fix is mine. The rest of its list wasn't reached.
 
 ## Awaiting a breaker
 
