@@ -476,8 +476,10 @@ pub fn restore_line(p: &PaneRec) -> Option<(String, bool)> {
         Some(l) => (l, true),
         None => (command_line(&p.command), false),
     };
-    // A control character (a newline) would run the line on its own.
-    (!line.is_empty() && line.len() <= MAX_COMMAND && !line.chars().any(char::is_control)).then_some((line, run))
+    // A control character (a newline) would run the line on its own. Quoting escapes them now, but a
+    // command whose arguments hold any isn't one to offer again.
+    let odd = p.command.iter().any(|a| a.chars().any(char::is_control));
+    (!odd && !line.is_empty() && line.len() <= MAX_COMMAND && !line.chars().any(char::is_control)).then_some((line, run))
 }
 
 // ------------------------------------------------------------------------------------------ files
