@@ -245,13 +245,66 @@ Goals:
   Found on the way: main's target/release is from 19:34 (merge-chain builds in the worktrees), so a "before" shot
   must use a worktree's build of night; the final checks must build in main.
 
+- 23:51 Status: week 64%, even 49%: alone. Installed alacritty (dnf 36) and perf (dnf 37) to measure goal 4
+  (SYSTEM.md; MORNING must list them).
+- 23:56 RULES.md changed (the user, 23:35): no credit lines in any commit (no Co-Authored-By: Claude etc.); the
+  commits made before are cleaned at the end of the night, not by me. Followed from 7777668 on.
+- 00:03 Merged 88476ff (night-bench): `S_TERM_STATS=1` prints frame times (update, interval; p50/p95/p99/max)
+  and VmRSS/VmHWM at the shot. out/bench/run.sh (slot bench, load 16, so noisy): `time cat` of 100,000 coloured
+  lines (8.3 MB) S-term 0.4-1.6 s vs alacritty 0.17 1.0-1.6 s; RSS with those lines in scrollback 419 vs 330 MB;
+  S-term frames while flooding p95 40-83 ms, max 49-119 ms. perf (flat, 1,386 samples): no hot spot; the UI thread
+  mostly waits. A probe (not committed): render-lock waits at most 13 ms per frame, no font installs, slow frames
+  30-49 ms even with no lock wait. Ruled out: history_tick copying scrollback (it reads without it). Next for
+  goal 4: the same runs on a quiet machine, and where the rest of a slow frame goes.
+- Round 3 ends 00:10. Audit due (every third round) but needs subagents: waits for the pace. GOALS.md got a
+  "where each goal stands" section.
+
+### Round 4 (00:10-)
+
+- 00:10 Plan, alone: goal 2's keyboard metric end to end ("10 agents, 3 wait, all 3 reached from the keyboard").
+- 00:23 Merged 651b33c (night-jump): it failed: Ctrl+Shift+J took the most urgent waiting pane that wasn't the
+  current one, so with three waiting it bounced between the first two (tab 1, tab 3, tab 1). Now each in turn
+  (`next_in_turn`, unit test failed first): tab 1, tab 3, tab 4, from ten shells in five tabs printing real OSC 7501
+  reports and three real key presses (out/agents10/run.sh). Screenshot keys now wait for S_TERM_RUN; with
+  S_TERM_STATS each logs where the focus went.
+- 00:41 Merged 47adf94 (night-askcut, backlog 13): a stream that closed mid-reply was taken as the whole
+  answer; now each API's end marker is required (message_stop; finish_reason or [DONE]; finishReason or
+  blockReason), else "The reply was cut off" and the message goes back to the box. The 5-minute timeout covered the
+  whole request, so long replies always failed: now 5 min per read (tested on a local server, 400 ms scale).
+  7 mutations caught (out/logs/askcut-mutate.log). Not done: the text that arrived before a cut is still dropped.
+- Lesson: a mutation script that restores the file with `mv` gives it an older mtime than the mutant's build, so
+  cargo keeps the mutant. The next full run failed for no reason until the file was touched. It can only cause
+  false failures, never a false pass. Scripts now `touch` after restoring.
+- 00:39 Status: week 67%, even 53%: still alone. Style's shell patch is announced in
+  ~/overnight/style/out/for-s-term/README.md but not there yet (their clone has it uncommitted): top of the backlog
+  when it comes (the user's 22:57 note).
+- 01:53 Merged b9ecd16 (night-form, goal 5): Settings couldn't be used from the keyboard at all. Tab went to
+  the tab chip behind the dialog (egui 0.29: no modal layers; the chip's context menu makes it a Tab stop) and the
+  focus was dropped a frame later. `tab_in_dialog` (raw_input_hook) now sends Tab/Shift+Tab round the dialog's
+  controls; Settings and setup use s-style's form row/switch/segmented (screen-reader names, arrows, focus ring,
+  stacking when narrow). Real keys: 19 Tabs + Space turn Animations off (out/pictures/form/pair-keys.png); before,
+  nothing. Found on the way (egui 0.29, for anyone who tries this): between frames the last frame's widgets are in
+  `prev_pass`; an Area's first frame disables its controls (sizing pass); an interactable Area registers
+  `id.with("move")` with a click sense; ScrollArea's drag surface and bars are focusable.
+- 01:56 Merged 589461f (style's patch 0001, as one merge commit; take it back with `git revert -m 1 589461f`):
+  the title band, rail and status bar from s_style::shell, the family's frame. Applied as the user asked (22:57 note);
+  tests, clippy and release passed; style's pairs (out/pictures/shell crops) show the same layout on shared axes and
+  a round pick. A blind verdict waits for the pace. Patch 0002 (tab strip) waits for s-style 3ce359c.
+- Backlog 19 measured again: `s-term usage` waits for the `agy -p /usage` child, so "4 s and 270 MB" was partly that
+  child; without it on PATH: 4.4-6.2 s wall, 0.8-1.9 s CPU, 267-275 MB peak, from reading ~670 Antigravity
+  databases (885 MB) at every start. Next: cache them like Claude's transcripts (night-agycache).
+- A refusal (01:2x): a script with `rm -rf $E` (a variable path) was stopped by the safety check. Taken as an
+  answer: the shot scripts now make one profile folder per shot and delete nothing.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,
 fixed in fix2/cfgfix); settings sync, Ctrl+Shift+C and the ledger (brk2, round 3, fixed in cfg2). Still to review
 (no subagents while the pace says so): the fixes of fix2 (1e37659, 01fe6d3), Ask approvals (dfd4134), the Now list
 (e596a29), terminal input (b497c42), the colour-query fence (7da8252), cfg2 (6baeb0f), the usage cache (e10d14c),
-Tab focus (d46c776), cfg3 (1a856a1), edited files (6fb7a69).
+Tab focus (d46c776), cfg3 (1a856a1), edited files (6fb7a69), Ctrl+Shift+J in turn (651b33c), Ask's cut stream and
+timeout (47adf94), Tab in dialogs and the form controls (b9ecd16), style's frame patch (589461f; also wants a blind
+verdict on style's pairs, out/pictures/shell).
 
 ## Decisions
 
