@@ -120,11 +120,34 @@ Goals:
   Not verified: real Claude Code's reports (running it needs the user's login: not allowed). Built from the
   spec and the binary's strings; the fake agent in out/e2e/status/bin/claude follows the spec.
 
+- 20:12 Merged fdea21e (inserted paths: control characters quoted as $'...'; git: no fsmonitor, hooks, signature
+  checks, textconv, ext-diff, buried bare repos, nor the repository's own filters: the test saw 17 runs before),
+  13809ea (titles 256 chars, no controls; Ask reads 2,000 chars a line, 32,000 in all), e408eda (History still
+  refuses commands with control characters). 104 tests, clippy clean. Security 1, 2, 5 done.
+
+### Round 2 (20:13-)
+
+- 20:12 Status: week 36%, PACE even, 2 or 3 subagents. Plan: security-engineer breaks OSC 7501 + notify +
+  harden (wt-brk7501); breaker breaks limits, History, config, keys (wt-brkstate); developer-experience-designer
+  builds goal 3's first step, the Now list grouped by state with cost and a waiting count on the rail (wt-now).
+  Me: usage ledger (backlog 3). Then the two GOALS critics.
+- 20:22 SLIP: my new ledger tests called the old `Ledger::merge`, which always wrote the real
+  ~/.local/share/s-term/usage-daily.json: test data replaced it four times. The running S-term rewrote it from its
+  own copy within seconds (checked 20:25: 23 days, 20779-20801, same first bytes as read at 20:20, no test keys;
+  its mtime moves every few seconds with no test running). Fixes: the ledger now writes only the file it loaded,
+  and every check script exports XDG_DATA_HOME/CONFIG/STATE under out/xdg-test (empty after the full run: no
+  other test uses a default path). Both breakers warned to do the same.
+- 20:31 Merged 697d6ae (backlog 3): damaged ledger moved aside, bad entries kept, unreadable file never written,
+  writes merge with what other windows wrote, temp per process. 3 of 4 tests failed before (the unreadable one
+  can't fail before: the old code read nothing and wrote over it... it passed only because the old merge wrote
+  the real path, not the test file). 108 tests, clippy clean.
+
 ## Awaiting a breaker
 
 Merged after my own review only (the pace allowed no subagents): limits (fb5df31), History (827f3ac, dfee1cd),
 config (e80cbc3, 842dd95), keys (b6402a3, 7b50c41), notify (9096d0a), OSC 7501 (9f8724c: the biggest; a
-security engineer should look at what a hostile program can do with reports). One breaker can take all four diffs: `git diff 8746e8b 7b50c41`.
+security engineer should look at what a hostile program can do with reports), harden (fdea21e, 13809ea, e408eda),
+ledger (697d6ae). 20:15: breakers running on all but the ledger. One breaker can take all four diffs: `git diff 8746e8b 7b50c41`.
 
 ## Decisions
 
