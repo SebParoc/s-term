@@ -292,8 +292,9 @@ Usage tracking is optional. During setup, S-term asks which AI coding tools you 
 and turns on the ones it finds. You can change them in Settings → AI tools. The AI view has four sections:
 
 - **Now:** the agents running in S-term, in any tab or pane of any S-term window, grouped by what they need from you:
-  **Needs you** (waiting for a permission, an answer or a sign-in, the longest waiting first), **Working** (the
-  longest running first), **Done** (finished or failed, the ones you haven't looked at yet first) and **Idle**. Each
+  **Needs you** (waiting for a permission, an answer or a sign-in, the longest waiting first, then a failure you
+  haven't looked at yet), **Working** (the longest running first), **Done** (finished, or failed and seen, the ones
+  you haven't looked at yet first) and **Idle**. Each
   agent has the tool's icon with the same mark as its tab (a turning arc while it works; a dot in amber while it waits,
   red when it failed, green when it finished and you haven't looked yet), what its pane is about, and what its
   conversation has cost so far at API prices (its tokens when no price is known for its model). Below that, what it

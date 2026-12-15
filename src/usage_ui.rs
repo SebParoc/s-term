@@ -576,8 +576,11 @@ pub fn now_groups<'a>(agents: impl IntoIterator<Item = &'a AgentPane>, data: &Ha
     let mut groups: Vec<(Group, Vec<(&AgentPane, State)>)> = [Group::NeedsYou, Group::Working, Group::Done, Group::Idle].into_iter().map(|g| (g, Vec::new())).collect();
     for a in agents {
         let st = shown_state(a, entry(data, a).and_then(|d| d.live.as_ref()), now);
+        // A failure the user hasn't seen needs them too (it stopped, maybe half way): it goes with the
+        // waiting ones, after them. Once seen, it is one of the finished.
         let g = match st {
             State::Blocked => 0,
+            State::Error if a.unseen => 0,
             State::Working => 1,
             State::Done | State::Error => 2,
             State::Idle => 3,
@@ -586,7 +589,8 @@ pub fn now_groups<'a>(agents: impl IntoIterator<Item = &'a AgentPane>, data: &Ha
     }
     for (g, rows) in &mut groups {
         match g {
-            Group::NeedsYou | Group::Working => rows.sort_by_key(|(a, _)| a.since.unwrap_or(i64::MAX)),
+            Group::NeedsYou => rows.sort_by_key(|(a, st)| (*st != State::Blocked, a.since.unwrap_or(i64::MAX))),
+            Group::Working => rows.sort_by_key(|(a, _)| a.since.unwrap_or(i64::MAX)),
             Group::Done => rows.sort_by_key(|(a, st)| (!a.unseen, !(a.unseen && *st == State::Error), Reverse(a.since.unwrap_or(i64::MIN)))),
             Group::Idle => rows.sort_by_key(|(a, _)| Reverse(last_active(a, entry(data, a).and_then(|d| d.live.as_ref())).unwrap_or(i64::MIN))),
         }
@@ -611,7 +615,8 @@ fn said(a: &AgentPane, st: State, theme: &Theme) -> (String, Color32) {
             };
             (or(ask), theme.tone.warning.fg)
         }
-        State::Working => (or("Working"), theme.ink.secondary),
+        // Under "Working", "Working" says nothing: only what the program says it does.
+        State::Working => (msg.clone().unwrap_or_default(), theme.ink.secondary),
         State::Done => (or("Finished"), if a.unseen { theme.tone.good.fg } else { theme.ink.secondary }),
         State::Error => (or("Failed"), theme.tone.bad.fg),
         State::Idle => (or("Idle"), theme.ink.tertiary),
@@ -716,7 +721,7 @@ fn agent_row(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, st: State, d: Opti
     let (text, text_col) = said(a, st, theme);
     // What the user has to read (a question, a failure, news) can take two lines.
     let rows = if matches!(st, State::Blocked | State::Error) || (st == State::Done && a.unseen) { 2 } else { 1 };
-    let said_g = (!idle).then(|| line(ui, text.clone(), FontId::proportional(text_size::SMALL), text_col, w - tx - when_w - 4.0, rows));
+    let said_g = (!idle && !text.is_empty()).then(|| line(ui, text.clone(), FontId::proportional(text_size::SMALL), text_col, w - tx - when_w - 4.0, rows));
     // Where it is, its context and model: the least needed last, as that is what a narrow panel cuts.
     let place = match a.window {
         _ if focused => "this pane".to_string(),
@@ -1374,8 +1379,7 @@ mod tests {
     fn now_list_is_grouped_by_what_each_agent_needs() {
         use Group::*;
         // Waiting agents come first, the one that has waited longest at the top (the order Ctrl+Shift+J
-        // goes in); a failed one is with those that finished, not with those that wait; empty groups are
-        // left out.
+        // goes in), then a failure the user hasn't seen; empty groups are left out.
         let agents = [
             agent(1, Some(State::Working), Some(NOW - 60), false),
             agent(2, Some(State::Blocked), Some(NOW - 30), false),
@@ -1383,8 +1387,8 @@ mod tests {
             agent(4, Some(State::Error), Some(NOW - 10), true),
         ];
         let g = now_groups(&agents, &HashMap::new(), NOW);
-        assert_eq!(panes(&g), vec![(NeedsYou, vec![3, 2]), (Working, vec![1]), (Done, vec![4])]);
-        assert_eq!(g[2].1[0].1, State::Error);
+        assert_eq!(panes(&g), vec![(NeedsYou, vec![3, 2, 4]), (Working, vec![1])]);
+        assert_eq!(g[0].1[2].1, State::Error);
         // A program that reports idle, or that finished and was seen, never waits for the user.
         let agents = [agent(1, Some(State::Idle), Some(NOW - 5), false), agent(2, Some(State::Done), Some(NOW - 5), false)];
         assert_eq!(panes(&now_groups(&agents, &HashMap::new(), NOW)), vec![(Done, vec![2]), (Idle, vec![1])]);
@@ -1393,7 +1397,8 @@ mod tests {
 
     #[test]
     fn done_shows_what_the_user_hasnt_seen_first() {
-        // Unseen first, a failure before a success among them; then the ones already seen, newest first.
+        // An unseen failure needs the user (above); of the finished, unseen first, then the ones already
+        // seen, newest first.
         let agents = [
             agent(1, Some(State::Done), Some(NOW - 900), false),
             agent(2, Some(State::Done), Some(NOW - 5), false),
@@ -1402,7 +1407,7 @@ mod tests {
             agent(5, Some(State::Error), Some(NOW - 1), false),
             agent(6, Some(State::Done), Some(NOW - 30), true),
         ];
-        assert_eq!(panes(&now_groups(&agents, &HashMap::new(), NOW)), vec![(Group::Done, vec![4, 6, 3, 5, 2, 1])]);
+        assert_eq!(panes(&now_groups(&agents, &HashMap::new(), NOW)), vec![(Group::NeedsYou, vec![4]), (Group::Done, vec![6, 3, 5, 2, 1])]);
     }
 
     #[test]
