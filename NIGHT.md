@@ -422,6 +422,12 @@ Goals:
   island and toasts, cards on raised, the current row's rim. Off is Roster. Flood bench: same frames and memory at
   every level. Asked style for a level-aware glass::frame (the other floats) and to bound the light by the panes.
 
+- 14:58 Merged ed40d0f (framing): s-style b788b52 (floats follow the level through glass::frame) and
+  set_framing(content). Frame's brightest patch 1.043:1 -> 1.015:1 over the panes; the rest of the gap is a strip
+  above the stage's corner that s-style's frame_at doesn't predict: reported to style. Note: the merge chain
+  builds release in the worktree, so main's target was 06:21; the first "before" pictures came from it and were
+  retaken from c2ccd24 built against an export of s-style b1f797d (out/before-c2ccd24/). Release built in main 15:00.
+
 ## Awaiting a breaker
 
 Reviewed by a breaker or security engineer: limits, History, config, keys, notify, OSC 7501, harden (round 2,

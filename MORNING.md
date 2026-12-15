@@ -13,11 +13,14 @@ This page is updated as the night goes on; the last update is at the bottom.
    Before/after of the same scenes: `~/overnight/redesign/s-term/pairs/` (01 is the main screen). It costs no
    speed (frames while a pane floods: the same p50 and p95) and uses 37 MB less memory (277 vs 314 MB).
 2. **Glass, your middle point** (`c2ccd24`, undo `git revert c2ccd24`): s-style's glass on the chrome, Roster's
-   structure kept. The frame takes a soft light and grain, the stage's head band and the island are glass over it,
-   and the current row catches the light. Panes and cards stay solid, and the cards' small text keeps 4.5:1.
+   structure kept. The frame takes a soft light and grain, the stage's head band, the island and every float (the
+   palette, Ask, search, setup, the restore offer: `ed40d0f`) are glass, and the current row catches the light.
+   Panes and cards stay solid, and the cards' small text keeps 4.5:1. The frame's light is held to the terminals'
+   darkness (`ed40d0f`): its brightest patch went from 1.043:1 lighter than the panes to 1.015:1.
    **Settings → Appearance → Glass**: Off (Roster exactly), A touch, Middle (the default), Rich. It costs no speed
    (flood bench: the same frame times and 277 MB at every strength). Pictures: `~/overnight/redesign/s-term/glass/`
-   (`g1-01-off`, `-touch`, `-middle`, `-rich`), pair `pairs/glass-01-main-session.jpg`, and the board's Built cell.
+   (`g1-01-off`, `-touch`, `-middle`, `-rich`; `g3-before/after-01` the frame, `-30` the palette, at Off and
+   Middle), pairs `pairs/glass-01-main-session.jpg` and `pairs/glass2-01-middle.jpg`, `glass2-30-middle.jpg`.
 3. **Answer an agent from S-term** (`3f9a46b`): the buttons read the agent's own menu off the screen and press the keys a
    person would, one at a time, checking each took; nothing is pressed if the question changed, even for another
    question with the same options (`e02b698`), nor while the card is still moving into place (`f3254d0`).
@@ -54,8 +57,8 @@ This page is updated as the night goes on; the last update is at the bottom.
 
 ## 4. Final checks
 
-At the last merge (`c2ccd24`, 14:05, in main): 174 tests pass (2 ignored live API tests not run), clippy clean,
-release builds.
+At the last merge (`ed40d0f`, 14:58): 174 tests pass (2 ignored live API tests not run), clippy clean, release
+builds; then `cargo build --release --locked` in main at `ed40d0f` (15:00).
 Not tested: X11 (Wayland only), the live provider tests, a real login to Codex or Antigravity.
 
 ## 5. What didn't work
@@ -63,9 +66,9 @@ Not tested: X11 (Wayland only), the live provider tests, a real login to Codex o
 - The "same app or new?" blind check every 2 h couldn't run after 04:11: the quota left no room for subagents.
 - The roster agent was stopped at 20 minutes for the same reason; its work was kept and finished by hand.
 - Text that arrived before a cut-off Ask reply is still dropped.
-- The floats S-term draws with `glass::frame` (palette, Ask, scrollback search, setup, the restore offer) are still
-  matte: s-style's `frame` doesn't follow the glass level yet (style was asked at 14:00). When it does, they follow
-  with no change in S-term, after a rebuild.
+- The frame is not quite at the terminals' darkness yet: a strip above the stage's top-left corner is 1.015:1
+  lighter than the panes (Neon, Middle), where s-style's own model says it shouldn't be. Reported to style with the
+  numbers (15:01); a fix there needs no change in S-term.
 
 ## 6. How the goals changed, and the next three
 
@@ -75,7 +78,7 @@ type; (2) the Ask conversation and the viewer as stage pages; (3) move the frame
 `s_style::sidebar` as style publishes them, so the family shares it.
 
 **Stopped at 06:40 by you (week 97 %), finished from 12:35.** Done since: setup's welcome (`e60d29c`), glass
-(`c2ccd24`). Left over: the matte floats above (they wait on s-style); not started, since the finish takes only what
-was under way: the blind "same app or new?" check, and breakers for the list in NIGHT.md.
+(`c2ccd24`), the floats' glass and the frame held to the terminals (`ed40d0f`). Not started, since the finish takes
+only what was under way: the blind "same app or new?" check, and breakers for the list in NIGHT.md.
 
-_Last update: 14:07._
+_Last update: 15:02._
