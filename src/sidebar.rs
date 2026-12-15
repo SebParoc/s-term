@@ -432,7 +432,7 @@ fn author_color(name: &str) -> Color32 {
 fn initials(name: &str) -> String {
     let mut it = name.split_whitespace().filter_map(|w| w.chars().next());
     let a = it.next().unwrap_or('?');
-    match it.last() {
+    match it.next_back() {
         Some(b) => format!("{}{}", a.to_uppercase(), b.to_uppercase()),
         None => a.to_uppercase().collect(),
     }
@@ -1722,10 +1722,8 @@ impl Sidebar {
             }
             let fsnap = extras.iter().find(|s| &s.root == folder);
             let head = self.folder_head(ui, theme, folder, fsnap.map(|s| &**s), collapsed);
-            if head.toggle {
-                if !self.collapsed.remove(folder) {
-                    self.collapsed.insert(folder.clone());
-                }
+            if head.toggle && !self.collapsed.remove(folder) {
+                self.collapsed.insert(folder.clone());
             }
             if head.remove {
                 remove = Some(folder.clone());
@@ -2211,8 +2209,7 @@ fn sel_text(v: &FileView, sel: Option<Sel>) -> Option<String> {
         return None;
     }
     let mut out = String::new();
-    for i in sl..=el {
-        let line = &v.lines[i].1;
+    for (i, (_, line)) in v.lines.iter().enumerate().take(el + 1).skip(sl) {
         let from = if i == sl { sc } else { 0 };
         let to = if i == el { ec } else { usize::MAX };
         out.extend(line.chars().skip(from).take(to.saturating_sub(from)));

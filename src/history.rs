@@ -158,7 +158,7 @@ impl Entry {
     fn trivial(&self) -> bool {
         match self.panes().as_slice() {
             [] => true,
-            [p] => p.command.is_empty() && p.agent.is_none() && p.cwd.as_deref().map_or(true, |d| d.parent().is_none() || home().as_deref() == Some(d)),
+            [p] => p.command.is_empty() && p.agent.is_none() && p.cwd.as_deref().is_none_or(|d| d.parent().is_none() || home().as_deref() == Some(d)),
             _ => false,
         }
     }
@@ -553,7 +553,7 @@ impl History {
         self.reload();
         f(&mut self.entries);
         // Stable: a new entry stays above older ones from the same second.
-        self.entries.sort_by(|a, b| b.closed.cmp(&a.closed));
+        self.entries.sort_by_key(|e| std::cmp::Reverse(e.closed));
         self.entries.truncate(MAX_ENTRIES);
         let Some(p) = self.file() else { return };
         let json = serde_json::to_vec_pretty(&HistoryOut { entries: &self.entries }).unwrap_or_default();

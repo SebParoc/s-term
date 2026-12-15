@@ -156,6 +156,8 @@ pub struct Pane {
 }
 
 impl Pane {
+    // One caller (`STerm::spawn_pane`), which has each of these at hand: a struct for them would only move them.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         id: PaneId,
         tx: Sender<(PaneId, Event)>,
@@ -166,8 +168,7 @@ impl Pane {
         shell: &str,
         scrollback: usize,
     ) -> anyhow::Result<Self> {
-        let mut opts = tty::Options::default();
-        opts.working_directory = cwd;
+        let mut opts = tty::Options { working_directory: cwd, ..Default::default() };
         let mut words = shell.split_whitespace().map(String::from);
         if let Some(program) = words.next() {
             opts.shell = Some(tty::Shell::new(program, words.collect()));

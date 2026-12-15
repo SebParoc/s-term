@@ -880,7 +880,8 @@ pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state:
         return None;
     }
     // (stats, name, icon, process name as `AgentPane::tool` has it)
-    let tools: Vec<(&ToolStats, &str, fn(&Painter, Pos2, f32), &str)> = [
+    type Row<'a> = (&'a ToolStats, &'a str, fn(&Painter, Pos2, f32), &'a str);
+    let tools: Vec<Row> = [
         (claude, &s.claude, "Claude Code", claude_icon as fn(&Painter, Pos2, f32), "claude"),
         (codex, &s.codex, "Codex", codex_icon as fn(&Painter, Pos2, f32), "codex"),
         (agy, &s.agy, "Antigravity", antigravity_icon as fn(&Painter, Pos2, f32), "agy"),

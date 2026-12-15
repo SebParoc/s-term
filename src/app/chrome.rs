@@ -289,8 +289,8 @@ impl STerm {
                 let ppp = ui.ctx().pixels_per_point();
                 let snap = |x: f32| (x * ppp).round() / ppp;
                 let mut tab_rects = Vec::new();
-                for i in 0..self.tabs.len() {
-                    let w = snap((ideal[i] * scale).max(64.0));
+                for &iw in ideal.iter().take(self.tabs.len()) {
+                    let w = snap((iw * scale).max(64.0));
                     tab_rects.push(Rect::from_min_size(pos2(tx, bar.center().y - 16.0), vec2(w, 32.0)));
                     tx += w + gap;
                 }

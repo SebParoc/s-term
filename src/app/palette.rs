@@ -518,7 +518,7 @@ impl STerm {
             .iter()
             .filter_map(|e| fuzzy(&self.palette.query, &format!("{} {} {}", e.label, e.group, e.search)).map(|s| (s, e)))
             .collect();
-        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.sort_by_key(|e| std::cmp::Reverse(e.0));
         // "Ask S-term" comes first for questions and sentences, second for short queries.
         let q = self.palette.query.trim().to_string();
         let ask_entry = Entry { label: format!("Ask S-term: “{q}”"), group: "Assistant", keys: "", icon: Icon::Sparkle, cmd: Cmd::Ask, search: "" };

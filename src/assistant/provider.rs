@@ -160,7 +160,7 @@ pub fn list_models(p: AiProvider, key: &str) -> Result<Vec<String>> {
                 .filter_map(|m| Some((m["created"].as_i64().unwrap_or(0), m["id"].as_str()?.to_string())))
                 .filter(|(_, id)| (id.starts_with("gpt-") || id.starts_with('o')) && !skip.iter().any(|s| id.contains(s)))
                 .collect();
-            ms.sort_by(|a, b| b.0.cmp(&a.0));
+            ms.sort_by_key(|m| std::cmp::Reverse(m.0));
             Ok(ms.into_iter().map(|(_, id)| id).collect())
         }
         AiProvider::Gemini => {

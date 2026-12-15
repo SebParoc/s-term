@@ -510,11 +510,9 @@ impl STerm {
             next_frame = next_frame.min(render::paint_terminal(&frame, &term, &mut self.glyphs, &mut pane.cursor_anim));
             drop(term);
 
-            if multi {
-                if self.config.dim_inactive {
-                    let bottom = if header_h > 0.0 { Rounding { nw: 0.0, ne: 0.0, sw: ROUND, se: ROUND } } else { Rounding::same(ROUND) };
-                    painter.rect_filled(body, bottom, Color32::from_black_alpha(((1.0 - t) * 70.0) as u8));
-                }
+            if multi && self.config.dim_inactive {
+                let bottom = if header_h > 0.0 { Rounding { nw: 0.0, ne: 0.0, sw: ROUND, se: ROUND } } else { Rounding::same(ROUND) };
+                painter.rect_filled(body, bottom, Color32::from_black_alpha(((1.0 - t) * 70.0) as u8));
             }
             crate::glass::pane_edge(&painter, r, theme, t, if multi { t } else { 0.0 });
 

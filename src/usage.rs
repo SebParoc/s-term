@@ -387,7 +387,7 @@ fn aggregate<'a>(recs: impl Iterator<Item = &'a Rec>) -> Vec<ModelTotal> {
         }
     }
     let mut v: Vec<_> = map.into_values().collect();
-    v.sort_by(|a, b| b.total().cmp(&a.total()));
+    v.sort_by_key(|t| std::cmp::Reverse(t.total()));
     v
 }
 
