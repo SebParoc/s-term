@@ -47,6 +47,7 @@ impl Ident {
     }
 
     /// "s-term ⎇ fix-meter", or the folder outside a repository.
+    #[allow(dead_code)]
     pub fn where_(&self) -> Option<String> {
         match (&self.project, &self.branch) {
             (Some(p), Some(b)) => Some(format!("{p} ⎇ {b}")),
@@ -82,14 +83,16 @@ impl STerm {
             let live = self.hist.live.get(&id);
             let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id);
             let tool = agent.map(|a| a.tool);
-            let title = super::chrome::tab_title(&p.title).trim();
+            // An agent's title is the one `track_agents` took for it (the agents name the pane after the conversation).
+            let title = super::chrome::tab_title(agent.map_or(&p.title, |a| &a.title)).trim();
             let name = match (tool, live.and_then(|l| l.command.first())) {
                 (Some(t), _) if title.is_empty() || title.eq_ignore_ascii_case(t) || title == "Claude Code" => tool_name(t).to_string(),
                 (Some(_), _) => title.to_string(),
                 (None, Some(cmd)) => Path::new(cmd).file_name().map_or_else(|| cmd.clone(), |n| n.to_string_lossy().into_owned()),
                 (None, None) => shell.clone(),
             };
-            let cwd = live.and_then(|l| l.cwd.clone());
+            // A pane opened since the History's last read (every 2 s) is read once now.
+            let cwd = live.and_then(|l| l.cwd.clone()).or_else(|| p.cwd());
             let repo = cwd.as_ref().and_then(|d| {
                 let (found, at) = ids.repos.entry(d.clone()).or_insert_with(|| (repo_of(d), Instant::now()));
                 if at.elapsed() > BRANCH_FOR {

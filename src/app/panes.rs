@@ -16,11 +16,14 @@ use crate::pane::{GridSize, Press};
 use crate::render;
 use crate::theme::{lerp_color, lerp_rect};
 
-const HEADER_H: f32 = 40.0;
-use crate::glass::PANE_GAP as GAP;
-const PAD: f32 = 6.0;
-use crate::glass::PANE_ROUND as ROUND;
-/// Pane outline width in points: under 1px, so it renders as a fainter hairline.
+/// A pane's header: who is there, where it works, what it does.
+const HEADER_H: f32 = 34.0;
+/// Panes meet at a hairline: the gap between them shows the line colour under them.
+const GAP: f32 = 1.0;
+/// The text's distance from a pane's sides, and from its header and bottom.
+const PAD: Vec2 = vec2(12.0, 8.0);
+/// The corners of the panes' area (the panes are flush inside it).
+const ROUND: f32 = 10.0;
 /// Exponential smoothing rates (1/s): higher = snappier.
 const LAYOUT_SPEED: f32 = 16.0;
 const CURSOR_SPEED: f32 = 38.0;
@@ -53,14 +56,14 @@ fn cell_at(pos: Pos2, origin: Pos2, cell: Vec2, size: GridSize) -> (usize, usize
 fn pane_parts(r: Rect, header_h: f32) -> (Rect, Rect, Rect) {
     let header = Rect::from_min_size(r.min, vec2(r.width(), header_h));
     let body = Rect::from_min_max(pos2(r.min.x, header.max.y), r.max);
-    (header, body, body.shrink2(vec2(PAD + 2.0, PAD)))
+    (header, body, body.shrink2(PAD))
 }
 
 impl STerm {
     pub(super) fn panes_ui(&mut self, ui: &mut egui::Ui) {
         let full = ui.max_rect();
         self.central = full;
-        let area = full.shrink(GAP);
+        let area = full;
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
         let Some(tab) = self.tabs.get(self.active) else { return };
@@ -156,6 +159,10 @@ impl STerm {
             self.hover_link = None;
         }
 
+        // The line colour under the flush panes shows in the gaps between them.
+        painter.rect_filled(area, ROUND, hairline(theme));
+        let usage = self.sidebar.usage.snapshot();
+        let now = crate::history::now();
         for &(id, target, r) in &shown {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
             let focused = id == focus;
@@ -436,56 +443,19 @@ impl STerm {
                 }
             }
 
-            // ---- paint
+            // ---- paint: matte and flush, the pane's ground on the line colour, rounded where it meets the area's corners
             let t = if multi { ctx.animate_bool_with_time(Id::new(("s-term-focus", id)), focused, 0.18) } else { 1.0 };
-            if multi && t > 0.01 {
-                let glow = egui::epaint::Shadow { offset: vec2(0.0, 0.0), blur: 22.0, spread: 0.0, color: theme.accent.gamma_multiply(0.16 * t) };
-                painter.add(glow.as_shape(r, ROUND));
-            }
-            // Glass, like the other panels: shadow, a soft sheen (under the text) and edge lighting.
-            crate::glass::pane_back(&painter, r, theme, t);
-
-            if header_h > 0.0 {
-                let top = Rounding { nw: ROUND, ne: ROUND, sw: 0.0, se: 0.0 };
-                painter.rect_filled(header, top, lerp_color(theme.header, theme.header_focused, t * 0.7).gamma_multiply(0.85));
-                painter.line_segment([pos2(header.min.x, header.max.y), pos2(header.max.x, header.max.y)], Stroke::new(1.0_f32, theme.border));
-                let hp = painter.with_clip_rect(header.shrink2(vec2(8.0, 0.0)));
-                let icon = if broadcast { Icon::Broadcast } else { Icon::Terminal };
-                let ic = lerp_color(theme.muted, theme.accent, t);
-                // A pane running Claude Code, Codex or Antigravity shows that tool's icon.
-                let at = pos2(header.min.x + 19.0, header.center().y);
-                if !(!broadcast).then(|| pane.ai_tool()).flatten().is_some_and(|tool| crate::usage_ui::tool_glyph(tool, &hp, at, 5.0, ic, t)) {
-                    icons::draw(&hp, icon, icons::center_rect(at, 16.0), ic);
-                }
-                let title_color = lerp_color(lerp_color(theme.muted, theme.text, 0.55), theme.text, t);
-                // The path is what matters now that the prompt is short: `user@host:` is dimmed, the path is bright.
-                // Hierarchy: `user@host:` faint, parent path muted, folder name large and bright.
-                let path = super::chrome::tab_title(&pane.title);
-                let who = &pane.title[..pane.title.len() - path.len()];
-                let split = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
-                let (parent, name) = path.split_at(split);
-                let mut job = egui::text::LayoutJob::default();
-                let fmt = |size: f32, color: Color32| egui::TextFormat { font_id: FontId::proportional(size), color, valign: egui::Align::Center, ..Default::default() };
-                job.append(who, 0.0, fmt(12.0, theme.muted.gamma_multiply(0.6)));
-                job.append(parent, 0.0, fmt(14.0, lerp_color(theme.muted, title_color, 0.35)));
-                job.append(name, 0.0, fmt(16.0, title_color));
-                let x = header.min.x + 37.0;
-                let g = hp.layout_job(job);
-                hp.galley(pos2(x, header.center().y - g.size().y / 2.0), g, title_color);
-            }
+            let corners = corners_of(target, area);
+            painter.rect_filled(r, corners, crate::theme::c32(theme.bg));
             let term = pane.term.lock();
             let offset = term.grid().display_offset();
             if header_h > 0.0 {
-                let mut right_x = header.max.x - 12.0;
-                if offset > 0 {
-                    let rr = painter.with_clip_rect(header).text(pos2(right_x, header.center().y), Align2::RIGHT_CENTER, format!("↑{offset}"), FontId::monospace(11.0), theme.muted);
-                    right_x = rr.min.x - 10.0;
-                }
-                if !focused {
-                    if let Some(att) = &pane.attention {
-                        let dot_col = crate::app::chrome::attention_color(att, theme);
-                        painter.circle_filled(pos2(right_x - 4.0, header.center().y), 4.0, dot_col);
-                    }
+                let att = (!focused).then_some(pane.attention.as_ref()).flatten().map(|a| crate::app::chrome::attention_color(a, theme));
+                let who = self.idents.by_pane.get(&id);
+                let cost = who.filter(|w| w.tool.is_some()).and_then(|_| self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id)).and_then(|a| crate::usage_ui::cost_of(usage.as_deref(), &self.sidebar.usage_ui, a));
+                let head = Head { who, focused: t, broadcast, offset, attention: att, cost, now, anim };
+                if head.paint(&painter.with_clip_rect(header), header, corners, theme) {
+                    next_frame = next_frame.min(0.05);
                 }
             } else if offset > 0 {
                 // Scrolled-back badge when there is no header.
@@ -517,10 +487,9 @@ impl STerm {
             drop(term);
 
             if multi && self.config.dim_inactive {
-                let bottom = if header_h > 0.0 { Rounding { nw: 0.0, ne: 0.0, sw: ROUND, se: ROUND } } else { Rounding::same(ROUND) };
+                let bottom = if header_h > 0.0 { Rounding { nw: 0.0, ne: 0.0, ..corners } } else { corners };
                 painter.rect_filled(body, bottom, Color32::from_black_alpha(((1.0 - t) * 70.0) as u8));
             }
-            crate::glass::pane_edge(&painter, r, theme, t, if multi { t } else { 0.0 });
 
             // ---- scrollbar: a thin floating handle over the right padding, like the side panel's.
             {
@@ -579,8 +548,8 @@ impl STerm {
             let drop_t = ctx.animate_bool_with_time(Id::new(("s-term-drop", id)), over, 0.12);
             if drop_t > 0.01 {
                 let label = if drag_dir && pane.at_empty_prompt() { "Drop to cd here" } else { "Drop to insert path" };
-                painter.rect_filled(r, ROUND, theme.accent.gamma_multiply(0.08 * drop_t));
-                painter.rect_stroke(r.shrink(1.0), ROUND, Stroke::new(2.0_f32, theme.accent.gamma_multiply(drop_t)));
+                painter.rect_filled(r, corners, theme.accent.gamma_multiply(0.08 * drop_t));
+                painter.rect_stroke(r.shrink(1.0), corners, Stroke::new(2.0_f32, theme.accent.gamma_multiply(drop_t)));
                 let g = painter.layout_no_wrap(label.into(), FontId::proportional(13.0), theme.text);
                 let br = Rect::from_center_size(pos2(r.center().x, r.max.y - 28.0), g.size() + vec2(20.0, 10.0));
                 painter.rect_filled(br, 8.0, theme.elevated.gamma_multiply(drop_t));
@@ -620,7 +589,8 @@ impl STerm {
         let mut ratio_updates = Vec::new();
         let mut dragging = false;
         for (i, d) in dividers.iter().enumerate() {
-            let r = ui.interact(d.rect.expand(2.0), Id::new(("s-term-div", self.active, i, d.path.clone())), DRAG);
+            // The line is a pixel wide; it's grabbed a few pixels either side.
+            let r = ui.interact(d.rect.expand(3.0), Id::new(("s-term-div", self.active, i, d.path.clone())), DRAG);
             let hot = ctx.animate_bool_with_time(Id::new(("s-term-div-hot", self.active, i)), r.hovered() || r.dragged(), 0.12);
             if hot > 0.01 {
                 let line = match d.orient {
@@ -688,5 +658,175 @@ impl STerm {
         } else if next_frame.is_finite() {
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(next_frame));
         }
+    }
+}
+
+/// The colour of the lines between panes and under unfocused headers: a step from the terminal's ground toward its ink.
+fn hairline(theme: &crate::theme::Theme) -> Color32 {
+    crate::theme::mix(theme.bg, theme.fg, 0.10)
+}
+
+/// A pane's corners: rounded only where it meets a corner of the panes' area.
+fn corners_of(r: Rect, area: Rect) -> Rounding {
+    let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+    let (l, t, rt, b) = (near(r.min.x, area.min.x), near(r.min.y, area.min.y), near(r.max.x, area.max.x), near(r.max.y, area.max.y));
+    let c = |on: bool| if on { ROUND } else { 0.0 };
+    Rounding { nw: c(l && t), ne: c(rt && t), sw: c(l && b), se: c(rt && b) }
+}
+
+/// What a pane's header shows.
+struct Head<'a> {
+    who: Option<&'a super::ident::Ident>,
+    /// 1 when the pane has the focus, animated.
+    focused: f32,
+    broadcast: bool,
+    /// Lines scrolled back.
+    offset: usize,
+    /// The mark of something that happened in a pane out of focus.
+    attention: Option<Color32>,
+    /// What an agent's conversation has cost.
+    cost: Option<String>,
+    now: i64,
+    anim: bool,
+}
+
+impl Head<'_> {
+    /// Paints the header: a disc in the agent's colour with its initial (a terminal icon for a shell), its name, and
+    /// "project ⎇ branch"; on the right what it does (a pill) and what it cost. An agent that waits fills the whole
+    /// header with the warning tone and says what it asks, in dark ink; the focused pane's header is raised, with an
+    /// accent line under it. Returns true while something on it turns (a working agent's arc).
+    fn paint(&self, p: &egui::Painter, h: Rect, corners: Rounding, theme: &crate::theme::Theme) -> bool {
+        use crate::status::State;
+        use crate::theme::{c32, mix};
+        let t = self.focused;
+        let semibold = |size: f32| FontId::new(size, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
+        let state = self.who.and_then(|w| w.state);
+        let waits = state == Some(State::Blocked);
+        let top = Rounding { sw: 0.0, se: 0.0, ..corners };
+        let (ink1, ink2, ink3) = if waits {
+            (theme.tone.warning.on, theme.tone.warning.on.gamma_multiply(0.85), theme.tone.warning.on.gamma_multiply(0.7))
+        } else {
+            (lerp_color(theme.ink.secondary, theme.ink.primary, t), lerp_color(theme.ink.tertiary, theme.ink.secondary, t), theme.ink.tertiary)
+        };
+        if waits {
+            p.rect_filled(h, top, theme.tone.warning.fill);
+        } else {
+            p.rect_filled(h, top, lerp_color(c32(theme.bg), mix(theme.bg, theme.fg, 0.085), t));
+            p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 1.0), h.max), 0.0, hairline(theme));
+            if t > 0.01 {
+                p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 2.0), h.max), 0.0, theme.accent.gamma_multiply(t));
+            }
+        }
+        let y = h.center().y;
+        let mut x = h.min.x + 12.0;
+        // Who: an agent's disc, else the shell's icon.
+        match self.who.and_then(|w| w.hue.map(|c| (c, w.initial()))) {
+            Some((hue, letter)) if !self.broadcast => {
+                p.circle_filled(pos2(x + 10.0, y), 10.0, hue);
+                p.text(pos2(x + 10.0, y), Align2::CENTER_CENTER, letter, semibold(10.0), Color32::from_rgb(0x0F, 0x10, 0x20));
+            }
+            _ => icons::draw(p, if self.broadcast { Icon::Broadcast } else { Icon::Terminal }, icons::center_rect(pos2(x + 10.0, y), 16.0), if self.broadcast { theme.accent } else { ink2 }),
+        }
+        x += 28.0;
+        // The right side first, so the name and place give way to it.
+        let mut right = h.max.x - 12.0;
+        let mut turning = false;
+        let at_right = |g: std::sync::Arc<egui::Galley>, color: Color32, right: &mut f32| {
+            p.galley(pos2(*right - g.size().x, y - g.size().y / 2.0), g.clone(), color);
+            *right -= g.size().x + 10.0;
+        };
+        if let Some(cost) = &self.cost {
+            at_right(p.layout_no_wrap(cost.clone(), FontId::monospace(12.0), ink3), ink3, &mut right);
+        }
+        if self.offset > 0 {
+            at_right(p.layout_no_wrap(format!("↑{}", self.offset), FontId::monospace(11.0), ink3), ink3, &mut right);
+        }
+        if let Some(dot) = self.attention {
+            p.circle_filled(pos2(right - 4.0, y), 4.0, dot);
+            right -= 18.0;
+        }
+        let since = self.who.and_then(|w| w.since).map(|s| clock(self.now - s));
+        if !waits {
+            // The state as a pill: working (with its turning arc), done, failed.
+            let pill = match state {
+                Some(State::Working) => Some((format!("Working {}", since.clone().unwrap_or_default()).trim_end().to_string(), mix(theme.bg, theme.fg, 0.13), theme.ink.primary, true)),
+                Some(State::Done) => Some(("Done".to_string(), theme.tone.good.soft, theme.tone.good.fg, false)),
+                Some(State::Error) => Some(("Failed".to_string(), theme.tone.bad.soft, theme.tone.bad.fg, false)),
+                _ => None,
+            };
+            if let Some((label, fill, ink, arc)) = pill {
+                let g = p.layout_no_wrap(label, FontId::proportional(12.0), ink);
+                let w = g.size().x + 18.0 + 18.0;
+                let pr = Rect::from_min_size(pos2(right - w, y - 11.0), vec2(w, 22.0));
+                p.rect_filled(pr, 11.0, fill);
+                let c = pos2(pr.min.x + 15.0, y);
+                if arc {
+                    let hue = self.who.and_then(|w| w.hue).unwrap_or(theme.accent);
+                    let spin = if self.anim { p.ctx().input(|i| i.time) as f32 * 4.0 } else { 0.0 };
+                    p.circle_stroke(c, 5.5, Stroke::new(1.5_f32, ink.gamma_multiply(0.15)));
+                    let pts: Vec<Pos2> = (0..=12).map(|k| c + Vec2::angled(spin + k as f32 * 0.2) * 5.5).collect();
+                    p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, hue)));
+                    turning = self.anim;
+                } else if state == Some(State::Done) {
+                    p.add(egui::Shape::line(vec![c + vec2(-3.5, 0.0), c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], Stroke::new(1.5_f32, ink)));
+                } else {
+                    p.circle_filled(c, 3.0, ink);
+                }
+                p.galley(pos2(pr.min.x + 26.0, y - g.size().y / 2.0), g, ink);
+                right = pr.min.x - 10.0;
+            }
+        }
+        // Who, then where it works ("s-term ⎇ fix-meter", a shell's folder outside a repository); an agent that waits
+        // says instead how long it has waited and what it asks.
+        let text = |s: &str, font: FontId, color: Color32, room: f32| {
+            let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), font, color);
+            job.wrap = egui::text::TextWrapping { max_width: room.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            p.layout_job(job)
+        };
+        let put = |g: std::sync::Arc<egui::Galley>, x: &mut f32, gap: f32| {
+            let w = g.size().x;
+            p.galley(pos2(*x, y - g.size().y / 2.0), g, ink1);
+            *x += w + gap;
+        };
+        let name = self.who.map_or_else(|| "shell".to_string(), |w| w.name.clone());
+        put(text(&name, semibold(13.0), ink1, right - x), &mut x, 8.0);
+        let small = || FontId::proportional(12.5);
+        if waits {
+            let asks = self.who.and_then(|w| w.msg.clone()).unwrap_or_default();
+            let line = match since {
+                Some(s) if asks.is_empty() => format!("·  waiting {s}"),
+                Some(s) => format!("·  waiting {s}  ·  {asks}"),
+                None if asks.is_empty() => "·  waiting for you".into(),
+                None => format!("·  {asks}"),
+            };
+            put(text(&line, small(), ink1, right - x), &mut x, 0.0);
+        } else if let Some(w) = self.who {
+            match (&w.project, &w.branch) {
+                (Some(project), Some(branch)) => {
+                    put(text(project, small(), ink3, right - x), &mut x, 5.0);
+                    if right - x > 28.0 {
+                        icons::draw(p, Icon::Git, icons::center_rect(pos2(x + 6.0, y), 12.0), ink3);
+                        x += 16.0;
+                        put(text(branch, small(), ink3, right - x), &mut x, 0.0);
+                    }
+                }
+                _ => {
+                    if let Some(place) = w.place.as_ref().or(w.project.as_ref()) {
+                        put(text(place, small(), ink3, right - x), &mut x, 0.0);
+                    }
+                }
+            }
+        }
+        turning
+    }
+}
+
+/// How long something has been going: "0:42", "4:12", "1:05:09".
+fn clock(secs: i64) -> String {
+    let s = secs.max(0);
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
     }
 }

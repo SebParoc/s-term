@@ -218,6 +218,8 @@ pub fn install(ctx: &egui::Context, preferred: &str, fallbacks: &Fallbacks) -> I
     ui.extend(mono);
     ui.dedup();
     defs.families.insert(FontFamily::Proportional, ui);
+    // Inter Regular and SemiBold as their own families, for s-style's type roles and the pane headers' names.
+    s_style::fonts::add_weights(&mut defs);
     ctx.set_fonts(defs);
     Installed { faux_bold }
 }

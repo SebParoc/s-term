@@ -636,6 +636,13 @@ fn elapsed(a: &AgentPane, st: State, live: Option<&Live>, now: i64) -> Option<St
     }
 }
 
+/// What an agent's conversation has cost so far ("$0.31", or its tokens when no price is known), from the snapshot.
+/// Screenshot mode's sample conversations (`UsageUi::demo`) stand in for the snapshot's.
+pub fn cost_of(snap: Option<&Snapshot>, ui: &UsageUi, a: &AgentPane) -> Option<String> {
+    let data = ui.demo.as_ref().or(snap.map(|s| &s.agents))?;
+    entry(data, a).and_then(|d| d.live.as_ref()).and_then(spent).map(|(c, _)| c)
+}
+
 /// What an agent's conversation has cost so far at API list prices, or its tokens when none of its
 /// models has a known price (then false).
 fn spent(l: &Live) -> Option<(String, bool)> {
