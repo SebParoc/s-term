@@ -293,8 +293,46 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     if *sub == "diff" {
         cmd.args(["--no-ext-diff", "--no-textconv"]);
     }
-    let out = cmd.args(rest).output().ok()?;
-    out.status.success().then_some(out.stdout)
+    // A submodule's own work tree is checked by a git inside it, which reads that submodule's config (and
+    // its filters): only a submodule moved to another commit shows.
+    if matches!(*sub, "status" | "diff") {
+        cmd.arg("--ignore-submodules=dirty");
+    }
+    run_for(cmd.args(rest), GIT_TIMEOUT)
+}
+
+/// The longest a sidebar git call may take. Git has no timeout of its own, and one folder can make it wait
+/// forever (a FIFO where `.git/info/exclude` should be): the sidebar thread would stop for good.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Runs `cmd` and returns its output if it succeeds within `limit`; otherwise kills it.
+fn run_for(cmd: &mut Command, limit: std::time::Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = cmd.stdout(Stdio::piped()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::Builder::new().name("s-term-git-out".into()).spawn(move || {
+        let mut v = Vec::new();
+        let _ = out.read_to_end(&mut v);
+        v
+    });
+    let start = std::time::Instant::now();
+    let mut nap = std::time::Duration::from_micros(500);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None; // the reader ends once whatever holds the pipe goes
+            }
+        }
+    };
+    let out = reader.ok()?.join().ok()?;
+    status.success().then_some(out)
 }
 
 /// The filter settings (`filter.<name>.clean`, `smudge`, `process`, `required`) that the repository's own
@@ -302,8 +340,9 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 fn local_filters(dir: &Path) -> Vec<std::ffi::OsString> {
     use std::os::unix::ffi::OsStrExt;
     let args = ["config", "--includes", "--show-scope", "--name-only", "-z", "--get-regexp", r"^filter\..*\.(clean|smudge|process|required)$"];
-    let Ok(out) = git_cmd(dir).args(args).output() else { return vec![] };
-    let mut parts = out.stdout.split(|&b| b == 0);
+    // (`git config` exits 1 when nothing matches: the output is read either way.)
+    let out = run_for(git_cmd(dir).args(args), GIT_TIMEOUT).unwrap_or_default();
+    let mut parts = out.split(|&b| b == 0);
     let mut keys = vec![];
     while let (Some(scope), Some(key)) = (parts.next(), parts.next()) {
         if !matches!(scope, b"global" | b"system") && !key.is_empty() {
@@ -801,8 +840,20 @@ pub fn quote(p: &str) -> String {
         }
         q.push('\'');
         q
-    } else if p.chars().any(|c| c.is_whitespace() || "'\"$`\\()&;|<>*?".contains(c)) {
-        format!("'{}'", p.replace('\'', "'\\''"))
+    } else if p.is_empty() || !p.chars().enumerate().all(|(i, c)| c.is_alphanumeric() || "_-./:@+,".contains(c) || (i > 0 && "=%".contains(c))) {
+        // Single quotes, closed around each `'` and `\` to write them escaped outside: bash and zsh read
+        // nothing inside single quotes, but fish reads `\'` and `\\` there. Everything else (`~`, `{a,b}`,
+        // `!`, `[`, `#`, `=` and `%` at the start) is quoted too: each of them expands in some shell.
+        let mut q = String::from("'");
+        for c in p.chars() {
+            match c {
+                '\'' => q.push_str("'\\''"),
+                '\\' => q.push_str("'\\\\'"),
+                c => q.push(c),
+            }
+        }
+        q.push('\'');
+        q
     } else {
         p.to_string()
     }
@@ -880,7 +931,7 @@ impl Sidebar {
                         Ok(Req::GitStage { root, rel, stage }) => {
                             let args: &[&str] = if stage { &["add", "--", &rel] } else { &["restore", "--staged", "--", &rel] };
                             // The user's own `git add`: the repository's filters run, as they would in the shell.
-                            let _ = git_cmd(&root).args(args).stdout(Stdio::null()).status();
+                            let _ = run_for(git_cmd(&root).args(args), GIT_TIMEOUT);
                             // Fall through to immediately rebuild the snapshot so the UI reflects the change.
                         }
                         Err(RecvTimeoutError::Timeout) => {}
@@ -1129,7 +1180,10 @@ impl Sidebar {
     /// Path to type into the terminal: relative to the followed folder when possible.
     fn insert_text(base: &Path, abs: &Path) -> String {
         let p = abs.strip_prefix(base).map(|p| p.to_path_buf()).unwrap_or_else(|_| abs.to_path_buf());
-        format!("{} ", quote(&p.to_string_lossy()))
+        let p = p.to_string_lossy();
+        // A name starting with `-` would be read as an option (`rm -rf`): `./-rf` is the same file.
+        let p = if p.starts_with('-') { format!("./{p}") } else { p.into_owned() };
+        format!("{} ", quote(&p))
     }
 
     fn path_menu(ui: &mut egui::Ui, base: &Path, abs: &Path, actions: &mut Vec<UiAction>) {
@@ -2446,6 +2500,30 @@ mod tests {
     fn quoting() {
         assert_eq!(quote("src/main.rs"), "src/main.rs");
         assert_eq!(quote("my file.txt"), "'my file.txt'");
+    }
+
+    #[test]
+    fn git_gives_up_on_a_folder_that_never_answers() {
+        // A FIFO where git reads its exclude file: git waits for a writer forever.
+        let dir = std::env::temp_dir().join(format!("s-term-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Command::new("git").arg("-C").arg(&dir).args(["init", "-q"]).status().unwrap().success());
+        std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+        let _ = std::fs::remove_file(dir.join(".git/info/exclude"));
+        assert!(Command::new("mkfifo").arg(dir.join(".git/info/exclude")).status().unwrap().success());
+        let start = std::time::Instant::now();
+        let out = run_for(git_cmd(&dir).args(["status", "--porcelain"]), std::time::Duration::from_millis(400));
+        assert!(out.is_none() && start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
+        // And a quick call still gives its output.
+        assert_eq!(run_for(Command::new("echo").arg("hi"), std::time::Duration::from_secs(5)).as_deref(), Some(&b"hi\n"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_inserted_name_is_never_an_option() {
+        assert_eq!(Sidebar::insert_text(Path::new("/r"), Path::new("/r/-rf")), "./-rf ");
+        assert_eq!(Sidebar::insert_text(Path::new("/r"), Path::new("/r/src/a.rs")), "src/a.rs ");
     }
 
     #[test]
