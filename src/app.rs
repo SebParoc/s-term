@@ -277,9 +277,8 @@ impl STerm {
         }
         // Screenshot runs (S_TERM_SCREENSHOT) must not touch the user's settings.
         if self.devshot.is_none() {
-            if let Some(disk) = self.config.save_changes(&self.applied) {
-                self.config_disk = disk;
-                self.config_seen = std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok();
+            if let Some((disk, written)) = self.config.save_changes(&self.applied) {
+                (self.config_disk, self.config_seen) = (disk, written);
             }
             if new.prompt != old.prompt {
                 self.config.write_prompt_flags();
@@ -309,9 +308,8 @@ impl STerm {
             // It couldn't be read (and was set aside): this window's settings go back in its place, rather
             // than a damaged file counting as every setting changed to its default.
             None => {
-                if let Some(disk) = self.applied.save_changes(&self.applied) {
-                    self.config_disk = disk;
-                    self.config_seen = std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok();
+                if let Some((disk, written)) = self.applied.save_changes(&self.applied) {
+                    (self.config_disk, self.config_seen) = (disk, written);
                 }
             }
         }

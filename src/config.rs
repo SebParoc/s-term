@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -331,13 +332,18 @@ impl Config {
         c
     }
 
+    /// Settings each window keeps for itself: zoom (Ctrl+= changes the font size or the UI scale) and the
+    /// size of the Ask popup. They are saved, for the next window, but another window's change doesn't
+    /// zoom this one.
+    const PER_WINDOW: [&'static str; 3] = ["font_size", "ui_scale", "ask_size"];
+
     /// Takes the settings that changed on disk from `was` to `now` (another window saved them), leaving
-    /// the others as this window has them.
+    /// the others, and the per-window ones, as this window has them.
     pub fn take_changes(&mut self, was: &Config, now: &Config) {
         let (Ok(Value::Object(was)), Ok(Value::Object(now)), Ok(Value::Object(mut mine))) = (serde_json::to_value(was), serde_json::to_value(now), serde_json::to_value(&*self)) else { return };
         let mut any = false;
         for k in was.keys().chain(now.keys()) {
-            if was.get(k) != now.get(k) {
+            if was.get(k) != now.get(k) && !Self::PER_WINDOW.contains(&k.as_str()) {
                 any = true;
                 match now.get(k) {
                     Some(v) => mine.insert(k.clone(), v.clone()),
@@ -382,12 +388,12 @@ impl Config {
 
     /// Saves the settings that changed since `before`, over the file as it is now: what another window
     /// saved meanwhile (a launcher it added) and settings only a newer S-term knows stay as they are.
-    /// Returns the settings now on disk (None if nothing was written and the file is as it was).
-    pub fn save_changes(&self, before: &Config) -> Option<Config> {
+    /// Returns the settings now on disk and the file's time (None if nothing was written).
+    pub fn save_changes(&self, before: &Config) -> Option<(Config, Option<SystemTime>)> {
         self.save_changes_to(&Self::path(), before)
     }
 
-    pub fn save_changes_to(&self, path: &Path, before: &Config) -> Option<Config> {
+    pub fn save_changes_to(&self, path: &Path, before: &Config) -> Option<(Config, Option<SystemTime>)> {
         let (Ok(Value::Object(new)), Ok(Value::Object(old))) = (serde_json::to_value(self), serde_json::to_value(before)) else { return None };
         let (mut file, mut changed) = match read_json(path) {
             Some(Value::Object(m)) => (m, false),
@@ -416,12 +422,18 @@ impl Config {
         }
         // Each window its own temp file: two saving at once must not write into the same one.
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path)) {
+        // The time of the file written, taken before the rename (which keeps it): after it, another
+        // window's save could already be in its place.
+        let mut written = None;
+        if let Err(e) = std::fs::write(&tmp, json).and_then(|_| {
+            written = std::fs::metadata(&tmp).and_then(|m| m.modified()).ok();
+            std::fs::rename(&tmp, path)
+        }) {
             eprintln!("s-term: settings: {}: {e}", path.display());
             let _ = std::fs::remove_file(&tmp);
             return None;
         }
-        Some(Self::from_json(Value::Object(file)))
+        Some((Self::from_json(Value::Object(file)), written))
     }
 }
 
@@ -512,7 +524,8 @@ mod tests {
         std::fs::write(&p, serde_json::to_vec(&file).unwrap()).unwrap();
         // A changes its font size: only that is written.
         let a_after = Config { font_size: 17.0, ..a_before.clone() };
-        let on_disk = a_after.save_changes_to(&p, &a_before).unwrap();
+        let (on_disk, written) = a_after.save_changes_to(&p, &a_before).unwrap();
+        assert_eq!(written, std::fs::metadata(&p).and_then(|m| m.modified()).ok());
         let file: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(file["font_size"], 17.0);
         assert_eq!(file["launchers"][0]["name"], "web");
@@ -522,6 +535,11 @@ mod tests {
         let mut a = a_after.clone();
         a.take_changes(&a_after, &on_disk);
         assert_eq!(a.launchers.len(), 1);
+        // Another window's zoom (and Ask size) stays its own; its theme reaches this window.
+        let b_now = Config { font_size: 20.0, ask_size: [900.0, 700.0], theme: "ember".into(), ..on_disk.clone() };
+        let mut a2 = a.clone();
+        a2.take_changes(&on_disk, &b_now);
+        assert_eq!((a2.font_size, a2.ask_size, a2.theme.as_str()), (a.font_size, a.ask_size, "ember"));
         // Saving what's already there writes nothing.
         assert!(a.save_changes_to(&p, &a_after).is_none());
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
