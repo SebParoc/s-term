@@ -85,7 +85,35 @@ pub struct PaneRec {
 #[serde(rename_all = "kebab-case")]
 pub enum Layout {
     Pane(PaneRec),
-    Split { side_by_side: bool, ratio: f32, a: Box<Layout>, b: Box<Layout> },
+    Split {
+        side_by_side: bool,
+        #[serde(with = "finite_ratio")]
+        ratio: f32,
+        a: Box<Layout>,
+        b: Box<Layout>,
+    },
+}
+
+/// A split's ratio as a number, always: serde_json writes NaN as `null` and can't read an f32 back from
+/// it, which would make the whole entry unreadable. Anything not a number between 0 and 1 is an even split.
+mod finite_ratio {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    fn fix(r: f32) -> f32 {
+        if r.is_finite() && r > 0.0 && r < 1.0 {
+            r
+        } else {
+            0.5
+        }
+    }
+
+    pub fn serialize<S: Serializer>(r: &f32, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f32(fix(*r))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+        Ok(fix(Option::<f32>::deserialize(d)?.unwrap_or(0.5)))
+    }
 }
 
 impl Layout {
@@ -457,12 +485,32 @@ pub fn restore_line(p: &PaneRec) -> Option<(String, bool)> {
 #[derive(Deserialize, Default)]
 struct HistoryFile {
     #[serde(default)]
-    entries: Vec<Entry>,
+    entries: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize)]
-struct HistoryOut<'a> {
-    entries: &'a [Entry],
+struct HistoryOut {
+    entries: Vec<serde_json::Value>,
+}
+
+/// Holds `history.lock` in `dir` (made if missing) while it lives, so that one window's read, change and
+/// write of `history.json` doesn't interleave with another's.
+struct FileLock {
+    /// The lock is let go when the file closes, with the window or at the end of the change.
+    _file: Option<std::fs::File>,
+}
+
+impl FileLock {
+    fn take(dir: &Path) -> Self {
+        let _ = std::fs::create_dir_all(dir);
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("history.lock")).ok();
+        if let Some(f) = &f {
+            use std::os::unix::io::AsRawFd;
+            // Blocks until the other window is done; a failure only means no lock, as before.
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        }
+        FileLock { _file: f }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -515,6 +563,11 @@ fn new_id(v: &[Entry]) -> u64 {
 pub struct History {
     /// Newest first.
     pub entries: Vec<Entry>,
+    /// Entries in the file that this version can't read (a newer S-term wrote them): kept as they are
+    /// and written back, so an older window never drops them.
+    foreign: Vec<serde_json::Value>,
+    /// The file exists but couldn't be read (not a missing file): nothing is written over it.
+    unreadable: bool,
     /// Where the files are. None keeps everything in memory (screenshots, tests).
     dir: Option<PathBuf>,
     /// `history.json`'s modification time when last read or written.
@@ -542,21 +595,70 @@ impl History {
         Some(self.dir.as_ref()?.join("sessions"))
     }
 
+    /// Reads the file. Each entry is read on its own, so one this version can't read costs only itself
+    /// (it's kept as it is, in `foreign`). A file that isn't JSON at all (cut short, say) is moved aside
+    /// as `history.json.bad-<time>` rather than written over; one that can't be read at all is left alone.
     fn reload(&mut self) {
         let Some(p) = self.file() else { return };
         self.seen = mtime(&p);
-        self.entries = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<HistoryFile>(&b).ok()).map(|f| f.entries).unwrap_or_default();
+        (self.entries, self.foreign, self.unreadable) = (Vec::new(), Vec::new(), false);
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                eprintln!("s-term: history: {}: {e}; not saving History until it can be read", p.display());
+                self.unreadable = true;
+                return;
+            }
+        };
+        match serde_json::from_slice::<HistoryFile>(&bytes) {
+            Ok(f) => {
+                for v in f.entries {
+                    match serde_json::from_value::<Entry>(v.clone()) {
+                        Ok(e) => self.entries.push(e),
+                        Err(_) => self.foreign.push(v),
+                    }
+                }
+            }
+            Err(e) => {
+                let aside = p.with_extension(format!("json.bad-{}", now()));
+                eprintln!("s-term: history: {}: {e}; moved to {}", p.display(), aside.display());
+                if std::fs::rename(&p, &aside).is_err() {
+                    self.unreadable = true;
+                }
+            }
+        }
     }
 
     /// Makes a change on top of what's on disk (another window may have written since) and saves it.
     fn change(&mut self, f: impl FnOnce(&mut Vec<Entry>)) {
+        self.change_all(|v, _| f(v));
+    }
+
+    /// `change`, with the entries this version can't read too.
+    fn change_all(&mut self, f: impl FnOnce(&mut Vec<Entry>, &mut Vec<serde_json::Value>)) {
+        let _lock = self.dir.as_deref().map(FileLock::take);
         self.reload();
-        f(&mut self.entries);
-        // Stable: a new entry stays above older ones from the same second.
-        self.entries.sort_by_key(|e| std::cmp::Reverse(e.closed));
-        self.entries.truncate(MAX_ENTRIES);
+        f(&mut self.entries, &mut self.foreign);
+        // Newest first, the ones this version can't read in their place by time. Stable: a new entry stays
+        // above older ones from the same second.
+        let closed = |v: &serde_json::Value| v["closed"].as_i64().unwrap_or(0);
+        let mut all: Vec<(i64, Result<Entry, serde_json::Value>)> =
+            self.entries.drain(..).map(|e| (e.closed, Ok(e))).chain(self.foreign.drain(..).map(|v| (closed(&v), Err(v)))).collect();
+        all.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        all.truncate(MAX_ENTRIES);
+        let entries: Vec<serde_json::Value> = all.iter().map(|(_, e)| e.as_ref().map_or_else(|v| v.clone(), |e| serde_json::to_value(e).unwrap_or_default())).collect();
+        for (_, e) in all {
+            match e {
+                Ok(e) => self.entries.push(e),
+                Err(v) => self.foreign.push(v),
+            }
+        }
         let Some(p) = self.file() else { return };
-        let json = serde_json::to_vec_pretty(&HistoryOut { entries: &self.entries }).unwrap_or_default();
+        if self.unreadable {
+            return;
+        }
+        let json = serde_json::to_vec_pretty(&HistoryOut { entries }).unwrap_or_default();
         if let Err(e) = write_private(&p, &json) {
             eprintln!("s-term: history: {}: {e}", p.display());
         }
@@ -599,7 +701,10 @@ impl History {
     }
 
     pub fn clear(&mut self) {
-        self.change(Vec::clear);
+        self.change_all(|v, foreign| {
+            v.clear();
+            foreign.clear();
+        });
     }
 
     pub fn get(&self, id: u64) -> Option<&Entry> {
@@ -672,10 +777,10 @@ impl History {
 
     /// The window is closing: its session file goes, and its open tabs become a session entry.
     pub fn end_session(&mut self, tabs: Vec<TabRec>, active: usize) {
+        self.push(Entry { kind: Kind::Session, closed: now(), tabs, active, ..Default::default() });
         if let Some(p) = self.sessions_dir().map(|d| d.join(format!("{}.json", std::process::id()))) {
             let _ = std::fs::remove_file(p);
         }
-        self.push(Entry { kind: Kind::Session, closed: now(), tabs, active, ..Default::default() });
     }
 }
 
@@ -938,10 +1043,95 @@ mod tests {
     #[test]
     fn old_and_partial_files_load() {
         let f: HistoryFile = serde_json::from_str(r#"{"entries":[{"id":3,"tabs":[{"layout":{"pane":{"cwd":"/srv"}}}]}]}"#).unwrap();
-        let e = &f.entries[0];
+        let e: &Entry = &serde_json::from_value(f.entries[0].clone()).unwrap();
         assert_eq!((e.id, e.kind, e.offered), (3, Kind::Tab, false));
         assert_eq!(e.panes()[0].cwd.as_deref(), Some(Path::new("/srv")));
         assert!(serde_json::from_str::<HistoryFile>("{}").unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_not_overwritten() {
+        let dir = temp_dir("damaged");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cut = br#"{"entries":[{"id":3,"kind":"tab","closed":100,"tabs":[{"layout":{"pane":{"cwd":"/srv"#;
+        std::fs::write(dir.join("history.json"), cut).unwrap();
+        let mut h = History::open(Some(dir.clone()));
+        assert!(h.entries.is_empty());
+        h.push(entry(Kind::Tab, 200, vec![pane("/srv/web", &[])]));
+        assert_eq!(History::open(Some(dir.clone())).entries.len(), 1);
+        // What couldn't be read is still there, byte for byte, beside the new file.
+        let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("history.json.bad-")).collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read(aside[0].path()).unwrap(), cut);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entries_this_version_cant_read_are_kept() {
+        let dir = temp_dir("foreign");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A newer S-term wrote a kind this one doesn't know, next to an ordinary entry.
+        let newer = serde_json::json!({"id": 9, "kind": "window", "closed": 300, "tabs": [], "screens": 2});
+        let file = serde_json::json!({"entries": [newer, {"id": 3, "kind": "tab", "closed": 100, "tabs": [{"layout": {"pane": {"cwd": "/srv/a"}}}]}]});
+        std::fs::write(dir.join("history.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+        let mut h = History::open(Some(dir.clone()));
+        assert_eq!(h.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [3]);
+        h.push(entry(Kind::Tab, 200, vec![pane("/srv/web", &[])]));
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("history.json")).unwrap()).unwrap();
+        let saved = saved["entries"].as_array().unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0], newer, "kept as it was, in its place (newest first)");
+        // "Clear history" clears those too.
+        h.clear();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("history.json")).unwrap()).unwrap();
+        assert!(saved["entries"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_is_never_written() {
+        let dir = temp_dir("unreadable");
+        std::fs::create_dir_all(dir.join("history.json")).unwrap();
+        let mut h = History::open(Some(dir.clone()));
+        h.push(entry(Kind::Tab, 200, vec![pane("/srv/web", &[])]));
+        assert!(dir.join("history.json").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_ratios_are_always_numbers() {
+        // serde_json writes NaN as null, and an f32 can't be read back from null.
+        let mut e = entry(Kind::Tab, 1, vec![pane("/srv/a", &[]), pane("/srv/b", &[])]);
+        if let Layout::Split { ratio, .. } = &mut e.tabs[0].layout {
+            *ratio = f32::NAN;
+        }
+        let json = serde_json::to_string(&e).unwrap();
+        let back: Entry = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back.tabs[0].layout, Layout::Split { ratio, .. } if ratio == 0.5));
+        let old = r#"{"id":1,"tabs":[{"layout":{"split":{"side_by_side":true,"ratio":null,"a":{"pane":{}},"b":{"pane":{}}}}}]}"#;
+        let back: Entry = serde_json::from_str(old).unwrap();
+        assert!(matches!(back.tabs[0].layout, Layout::Split { ratio, .. } if ratio == 0.5));
+    }
+
+    #[test]
+    fn windows_closing_panes_at_once_lose_nothing() {
+        let dir = temp_dir("race");
+        let workers: Vec<_> = (0..4)
+            .map(|w| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let mut h = History::open(Some(dir));
+                    for i in 0..12 {
+                        h.push(entry(Kind::Tab, 100 + i, vec![pane(&format!("/srv/w{w}-{i}"), &[])]));
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(History::open(Some(dir.clone())).entries.len(), 48);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
