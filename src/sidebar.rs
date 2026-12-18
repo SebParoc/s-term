@@ -1,8 +1,13 @@
-//! Side panel: git changes, file tree and a diff/file viewer for the focused pane's folder, plus the
-//! Launchpad, History and AI usage views (drawn by `launchpad.rs`, `history.rs` and `usage_ui.rs`).
+//! Side panel: the file tree (`explorer.rs`) and git changes of the focused pane's folder, and the viewer for files and
+//! diffs (`viewer.rs`), plus the Launchpad, History and AI usage views (drawn by `launchpad.rs`, `history.rs`
+//! and `usage_ui.rs`).
 //!
-//! All filesystem and git work happens on a background thread that refreshes about once a
-//! second; the UI only reads the latest snapshot, so it never blocks rendering.
+//! All filesystem and git work happens on background threads: one refreshes the snapshot about once a second, the
+//! viewer has its own, and each file operation runs on one. The UI only reads what they leave, so it never waits.
+
+mod explorer;
+mod parts;
+mod viewer;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,20 +20,23 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense};
 
 use crate::theme::{c32, lerp_color, Theme};
 
+pub use explorer::chip_label;
+#[cfg(test)]
+use viewer::{classify, load_diff, load_preview, sel_text, word_at, LineKind};
+
 const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
+const CLICK_DRAG: Sense = Sense { click: true, drag: true, focusable: false };
 const ROW_H: f32 = 22.0;
 const RECENT_SECS: f32 = 90.0;
 const MAX_CHANGES: usize = 500;
 const MAX_DIR_ENTRIES: usize = 2000;
-const MAX_VIEW_LINES: usize = 20_000;
-const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
-const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
-/// Larger images are downscaled before upload (GPU texture limits, memory).
-const MAX_IMAGE_SIDE: u32 = 4096;
+/// Untracked files up to this long have their lines counted.
+const MAX_COUNTED_BYTES: u64 = 512 * 1024;
+/// Files the search looks through: in a repository, and in a plain folder (which may be the home folder).
+const MAX_FILES: usize = 50_000;
+const MAX_FILES_PLAIN: usize = 20_000;
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "tif", "tiff", "avif", "heic"];
-/// The subset we can decode for the viewer.
-const DECODABLE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"];
 
 fn ext_in(p: &Path, list: &[&str]) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| list.iter().any(|x| x.eq_ignore_ascii_case(e)))
@@ -75,7 +83,7 @@ pub fn file_icon(path: &Path, is_dir: bool, open: bool, theme: &Theme) -> (crate
         "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "mp4" | "mkv" | "webm" | "mov" | "avi" => (Icon::Media, pal(13)),
         "ttf" | "otf" | "woff" | "woff2" => (Icon::Font, pal(14)),
         _ if is_image(path) => (Icon::Image, theme.accent2),
-        _ => (Icon::File, Color32::from_gray(150)),
+        _ => (Icon::File, theme.muted),
     }
 }
 
@@ -118,6 +126,18 @@ impl ChangeKind {
             Self::Untracked => "U",
             Self::Conflict => "!",
             Self::Other => "•",
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Modified => "Modified",
+            Self::Added => "Added",
+            Self::Deleted => "Deleted",
+            Self::Renamed => "Renamed",
+            Self::Untracked => "New, not in git yet",
+            Self::Conflict => "In conflict",
+            Self::Other => "Changed",
         }
     }
 
@@ -190,12 +210,16 @@ pub struct GitInfo {
     pub ignored: HashSet<PathBuf>,
     /// Absolute path -> change kind (colors the tree).
     pub by_path: HashMap<PathBuf, ChangeKind>,
+    /// Folders with a change somewhere in them.
+    pub dirty: HashSet<PathBuf>,
 }
 
 pub struct Entry {
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
+    pub link: bool,
+    pub size: u64,
     pub mtime: Option<SystemTime>,
 }
 
@@ -206,36 +230,9 @@ pub struct Snapshot {
     pub root: PathBuf,
     pub git: Option<GitInfo>,
     pub tree: HashMap<PathBuf, Vec<Entry>>,
-    /// Flat list of files under `root` (for the Explorer quick-filter box).
-    pub all_files: Vec<PathBuf>,
+    /// Every file under `root`, while the Explorer's search is in use (`Watch::files`).
+    pub all_files: Arc<Vec<PathBuf>>,
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LineKind {
-    Meta,
-    Hunk,
-    Add,
-    Del,
-    Context,
-}
-
-pub struct FileView {
-    pub title: String,
-    pub abs: PathBuf,
-    pub is_diff: bool,
-    pub lines: Vec<(LineKind, String)>,
-    pub max_len: usize,
-    pub adds: u32,
-    pub dels: u32,
-    pub note: Option<String>,
-    /// Decoded image (image files only); uploaded to a texture by the UI.
-    pub image: Option<egui::ColorImage>,
-    /// Markdown source, for `.md` files (shown rendered when the toggle is on).
-    pub markdown: Option<String>,
-}
-
-/// Text selection in the viewer: anchor and cursor, each `(line, column)` in chars.
-type Sel = ((usize, usize), (usize, usize));
 
 // ---------------------------------------------------------------------------------------- worker
 
@@ -249,12 +246,14 @@ struct Watch {
     /// Extra Explorer folders (each shown as its own section).
     extras: Vec<PathBuf>,
     show_hidden: bool,
+    /// List every file too, for the Explorer's search.
+    files: bool,
 }
 
 enum Req {
     Watch(Watch),
-    Diff { root: PathBuf, rel: String, untracked: bool },
-    Preview(PathBuf, String),
+    /// Look again now: files were changed from the Explorer.
+    Refresh,
     /// Stage (`stage = true`) or unstage (`stage = false`) a file in `root`.
     GitStage { root: PathBuf, rel: String, stage: bool },
 }
@@ -399,7 +398,7 @@ fn numstat(root: &Path, args: &[&str], out: &mut HashMap<String, (Option<u32>, O
 
 fn count_lines(p: &Path) -> Option<u32> {
     let meta = std::fs::metadata(p).ok()?;
-    if !meta.is_file() || meta.len() > MAX_PREVIEW_BYTES {
+    if !meta.is_file() || meta.len() > MAX_COUNTED_BYTES {
         return None;
     }
     let bytes = std::fs::read(p).ok()?;
@@ -468,7 +467,8 @@ fn git_info(root: &Path) -> Option<GitInfo> {
         .map(|raw| nul_split(&raw).into_iter().map(|p| root.join(p.trim_end_matches('/'))).collect())
         .unwrap_or_default();
 
-    Some(GitInfo { branch, ahead, behind, changes, truncated, commits, ignored, by_path })
+    let dirty = by_path.keys().flat_map(|p| p.ancestors().skip(1).take_while(|a| *a != root)).map(Path::to_path_buf).collect();
+    Some(GitInfo { branch, ahead, behind, changes, truncated, commits, ignored, by_path, dirty })
 }
 
 fn parse_commit(c: &str) -> Option<Commit> {
@@ -526,6 +526,8 @@ fn list_dir(dir: &Path, show_hidden: bool) -> Vec<Entry> {
         .map(|e| {
             let meta = std::fs::metadata(e.path()).ok();
             Entry {
+                link: e.file_type().is_ok_and(|t| t.is_symlink()),
+                size: meta.as_ref().map_or(0, |m| m.len()),
                 name: e.file_name().to_string_lossy().into_owned(),
                 path: e.path(),
                 is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
@@ -550,24 +552,25 @@ fn list_tree(root: &Path, expanded: &[PathBuf], show_hidden: bool) -> HashMap<Pa
     tree
 }
 
-/// Fast flat list of files under `root` for Explorer quick-filter (uses `git ls-files` in repos).
+/// Every file under `root`, for the Explorer's search: what git lists (nothing ignored) in a repository.
 fn collect_all_files(root: &Path, is_repo: bool, show_hidden: bool) -> Vec<PathBuf> {
     if is_repo {
         if let Some(raw) = git(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]) {
-            return nul_split(&raw).into_iter().take(4000).map(|p| root.join(p)).collect();
+            return nul_split(&raw).into_iter().take(MAX_FILES).map(|p| root.join(p)).collect();
         }
     }
+    // The nearest folders first, so that a limit cuts the deepest. (Links aren't followed: they may go round.)
     let mut out = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        if out.len() >= 2000 || depth > 5 {
-            continue;
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        if out.len() >= MAX_FILES_PLAIN {
+            break;
         }
         for e in list_dir(&dir, show_hidden) {
-            if e.is_dir {
-                stack.push((e.path, depth + 1));
-            } else {
+            if !e.is_dir {
                 out.push(e.path);
+            } else if depth < 8 && !e.link && !matches!(e.name.as_str(), "node_modules" | "target" | ".cache") {
+                queue.push_back((e.path, depth + 1));
             }
         }
     }
@@ -575,136 +578,23 @@ fn collect_all_files(root: &Path, is_repo: bool, show_hidden: bool) -> Vec<PathB
 }
 
 /// The followed folder: its tree starts at the repository root.
-fn build_snapshot(dir: &Path, expanded: &[PathBuf], show_hidden: bool) -> Snapshot {
+fn build_snapshot(dir: &Path, w: &Watch) -> Snapshot {
     let repo = repo_root(dir);
     let git = repo.as_deref().and_then(git_info);
     let is_repo = repo.is_some();
     let root = repo.unwrap_or_else(|| dir.to_path_buf());
-    let tree = list_tree(&root, expanded, show_hidden);
-    let all_files = collect_all_files(&root, is_repo, show_hidden);
-    Snapshot { dir: dir.to_path_buf(), root, git, tree, all_files }
+    let tree = list_tree(&root, &w.expanded, w.show_hidden);
+    let all_files = if w.files { collect_all_files(&root, is_repo, w.show_hidden) } else { vec![] };
+    Snapshot { dir: dir.to_path_buf(), root, git, tree, all_files: all_files.into() }
 }
 
 /// An extra Explorer folder: its tree starts at the folder itself, colored by its repo's status.
-fn build_folder(root: &Path, expanded: &[PathBuf], show_hidden: bool) -> Snapshot {
-    let git = repo_root(root).as_deref().and_then(git_info);
-    let tree = list_tree(root, expanded, show_hidden);
-    Snapshot { dir: root.to_path_buf(), root: root.to_path_buf(), git, tree, all_files: Vec::new() }
-}
-
-fn classify(lines: impl Iterator<Item = String>, diff: bool) -> FileView {
-    let mut out = Vec::new();
-    let (mut adds, mut dels, mut max_len) = (0, 0, 0);
-    for l in lines.take(MAX_VIEW_LINES) {
-        let l = l.replace('\t', "    ");
-        let kind = if !diff {
-            LineKind::Context
-        } else if l.starts_with("+++") || l.starts_with("---") || l.starts_with("diff ") || l.starts_with("index ") {
-            LineKind::Meta
-        } else if l.starts_with("@@") {
-            LineKind::Hunk
-        } else if l.starts_with('+') {
-            adds += 1;
-            LineKind::Add
-        } else if l.starts_with('-') {
-            dels += 1;
-            LineKind::Del
-        } else {
-            LineKind::Context
-        };
-        max_len = max_len.max(l.chars().count());
-        out.push((kind, l));
-    }
-    FileView { title: String::new(), abs: PathBuf::new(), is_diff: diff, lines: out, max_len, adds, dels, note: None, image: None, markdown: None }
-}
-
-fn load_text(abs: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(abs).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_PREVIEW_BYTES {
-        return Err(format!("File is large ({} KB); open it in an editor.", meta.len() / 1024));
-    }
-    let bytes = std::fs::read(abs).map_err(|e| e.to_string())?;
-    if bytes.contains(&0) {
-        return Err("Binary file.".into());
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn load_diff(root: &Path, rel: &str, untracked: bool) -> FileView {
-    let abs = root.join(rel);
-    let mut view = if untracked {
-        match load_text(&abs) {
-            Ok(t) => {
-                let header = [format!("new file: {rel}"), format!("@@ +1,{} @@", t.lines().count())];
-                classify(header.into_iter().chain(t.lines().map(|l| format!("+{l}"))), true)
-            }
-            Err(e) => FileView { note: Some(e), ..classify(std::iter::empty(), true) },
-        }
-    } else {
-        let text = [&["diff", "--no-color", "HEAD", "--", rel][..], &["diff", "--no-color", "--cached", "--", rel], &["diff", "--no-color", "--", rel]]
-            .iter()
-            .filter_map(|args| git(root, args))
-            .map(|o| String::from_utf8_lossy(&o).into_owned())
-            .find(|s| !s.trim().is_empty())
-            .unwrap_or_default();
-        let mut v = classify(text.lines().map(String::from), true);
-        if v.lines.is_empty() {
-            v.note = Some("No textual diff (binary file, or mode change only).".into());
-        }
-        v
-    };
-    view.title = rel.to_string();
-    view.abs = abs;
-    view
-}
-
-fn load_image(abs: &Path) -> Result<(egui::ColorImage, String), String> {
-    let meta = std::fs::metadata(abs).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_IMAGE_BYTES {
-        return Err(format!("Image is large ({} MB); open it externally.", meta.len() / (1024 * 1024)));
-    }
-    let img = image::ImageReader::open(abs)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| format!("Can't decode image: {e}"))?;
-    let (w, h) = (img.width(), img.height());
-    let img = if w.max(h) > MAX_IMAGE_SIDE { img.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE) } else { img };
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    let kb = meta.len() / 1024;
-    let info = if kb >= 1024 { format!("{w}×{h} · {:.1} MB", kb as f32 / 1024.0) } else { format!("{w}×{h} · {kb} KB") };
-    Ok((egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), info))
-}
-
-fn load_preview(abs: &Path, title: String) -> FileView {
-    if ext_in(abs, DECODABLE_EXTS) {
-        let mut view = classify(std::iter::empty(), false);
-        match load_image(abs) {
-            Ok((img, info)) => {
-                view.image = Some(img);
-                view.note = Some(info);
-            }
-            Err(e) => view.note = Some(e),
-        }
-        view.title = title;
-        view.abs = abs.to_path_buf();
-        return view;
-    }
-    let is_md = ext_in(abs, &["md", "markdown", "mdx"]);
-    let mut view = match load_text(abs) {
-        Ok(t) => {
-            let mut v = classify(t.lines().map(String::from), false);
-            if is_md {
-                v.markdown = Some(t);
-            }
-            v
-        }
-        Err(e) => FileView { note: Some(e), ..classify(std::iter::empty(), false) },
-    };
-    view.title = title;
-    view.abs = abs.to_path_buf();
-    view
+fn build_folder(root: &Path, w: &Watch) -> Snapshot {
+    let repo = repo_root(root);
+    let git = repo.as_deref().and_then(git_info);
+    let tree = list_tree(root, &w.expanded, w.show_hidden);
+    let all_files = if w.files { collect_all_files(root, repo.is_some(), w.show_hidden) } else { vec![] };
+    Snapshot { dir: root.to_path_buf(), root: root.to_path_buf(), git, tree, all_files: all_files.into() }
 }
 
 // --------------------------------------------------------------------------------------- UI state
@@ -723,9 +613,22 @@ pub enum UiAction {
     /// Type text into the focused terminal.
     Insert(String),
     Copy(String),
+    /// Open a file or folder in the desktop's program for it.
     OpenExternal(PathBuf),
-    /// A file was dragged out of the panel and released at this screen position.
-    Drop(PathBuf, egui::Pos2),
+    /// Open a web address.
+    OpenUrl(String),
+    /// Open the file manager where this file is, with it selected.
+    ShowInFolder(PathBuf),
+    /// Open a file in the user's editor, at a line.
+    Edit(PathBuf, Option<usize>),
+    /// Show a file in the viewer, at a line.
+    ViewAt(PathBuf, Option<usize>),
+    /// Show a file or folder in the Explorer.
+    Reveal(PathBuf),
+    /// A shell in this folder, beside the focused pane.
+    Terminal(PathBuf),
+    /// Files were dragged out of the panel and released at this screen position.
+    Drop(Vec<PathBuf>, egui::Pos2),
     /// Run, stop, show… a Launchpad launcher (by id).
     Launcher(u64, crate::launchpad::Op),
     /// Reopen, delete… a History entry (by id).
@@ -737,6 +640,7 @@ pub enum UiAction {
 }
 
 pub struct Sidebar {
+    ctx: egui::Context,
     pub open: bool,
     tab: Tab,
     expanded: HashSet<PathBuf>,
@@ -762,28 +666,19 @@ pub struct Sidebar {
     watching: Option<PathBuf>,
     /// The focused pane's cwd, as last reported by `follow` (the Explorer may be browsing above it).
     cwd: Option<PathBuf>,
-    /// Folders the Explorer showed before each "up", most recent last ("down" returns to them).
-    up_stack: Vec<PathBuf>,
     watched_root: Option<PathBuf>,
     /// The snapshot this frame's panel shows, taken in `begin`.
     shown: Option<Arc<Snapshot>>,
     last_follow: Instant,
     tx: Sender<Req>,
     snap: Arc<Mutex<Option<Arc<Snapshot>>>>,
-    loaded_view: Arc<Mutex<Option<FileView>>>,
-    pub viewer: Option<FileView>,
-    viewer_loading: bool,
-    viewer_tex: Option<egui::TextureHandle>,
-    viewer_sel: Option<Sel>,
-    /// 1-based line to scroll to once the file loads (Ctrl+click on `path:line`).
-    viewer_jump_line: Option<usize>,
-    /// 1-based line highlighted in the viewer (from `open_preview_at`).
-    viewer_highlight_line: Option<usize>,
-    /// Markdown files: show them rendered instead of as source.
-    md_rendered: bool,
-    md_cache: egui_commonmark::CommonMarkCache,
-    /// File being dragged out of the panel (towards a pane).
-    dragging: Option<PathBuf>,
+    /// The Explorer's own: what is picked, typed, searched and done there.
+    ex: explorer::Explorer,
+    view: viewer::Viewer,
+    /// Files being dragged out of the panel (towards a pane, a folder, or another window).
+    drag: Option<explorer::Drag>,
+    /// Clicks in the panel's heading, for `panel_ui` to hand on.
+    later: Vec<UiAction>,
     pub usage: crate::usage::Usage,
     pub usage_ui: crate::usage_ui::UsageUi,
     /// The AI CLIs in S-term's panes, this window's first, for the AI view (kept up to date by the app).
@@ -863,58 +758,14 @@ pub fn quote(p: &str) -> String {
     }
 }
 
-const EXTRA_HEAD_H: f32 = 30.0;
-/// Smallest height an Explorer pane can be dragged down to.
-const PANE_MIN_H: f32 = 60.0;
-
-/// What a click on an extra folder's header asks for.
-#[derive(Default)]
-struct FolderHead {
-    toggle: bool,
-    remove: bool,
-    action: Option<UiAction>,
-}
-
-/// Everything one Explorer tree needs while it is drawn, and what it asks for.
-struct TreeCx<'a> {
-    theme: &'a Theme,
-    snap: &'a Snapshot,
-    /// Typed paths are relative to this folder (the focused pane's).
-    base: &'a Path,
-    expanded: &'a HashSet<PathBuf>,
-    hide_ignored: bool,
-    actions: &'a mut Vec<UiAction>,
-    dragging: &'a mut Option<PathBuf>,
-    toggled: Option<PathBuf>,
-    preview: Option<(PathBuf, String)>,
-    /// A folder to add as its own Explorer section.
-    pin: Option<PathBuf>,
-    /// A folder to make a Launchpad launcher for.
-    launcher: Option<PathBuf>,
-}
-
-impl<'a> TreeCx<'a> {
-    fn new(
-        theme: &'a Theme,
-        snap: &'a Snapshot,
-        base: &'a Path,
-        expanded: &'a HashSet<PathBuf>,
-        hide_ignored: bool,
-        actions: &'a mut Vec<UiAction>,
-        dragging: &'a mut Option<PathBuf>,
-    ) -> Self {
-        Self { theme, snap, base, expanded, hide_ignored, actions, dragging, toggled: None, preview: None, pin: None, launcher: None }
-    }
-}
-
 impl Sidebar {
     pub fn new(ctx: egui::Context) -> Self {
         let (tx, rx) = channel::<Req>();
         let snap: Arc<Mutex<Option<Arc<Snapshot>>>> = Arc::default();
-        let loaded_view: Arc<Mutex<Option<FileView>>> = Arc::default();
         let usage = crate::usage::Usage::new(ctx.clone());
         let extra_snaps: Arc<Mutex<Vec<Arc<Snapshot>>>> = Arc::default();
-        let (snap2, view2, extra2) = (snap.clone(), loaded_view.clone(), extra_snaps.clone());
+        let (snap2, extra2, view) = (snap.clone(), extra_snaps.clone(), viewer::Viewer::new(ctx.clone()));
+        let ctx2 = ctx.clone();
         std::thread::Builder::new()
             .name("s-term-sidebar".into())
             .spawn(move || {
@@ -922,16 +773,7 @@ impl Sidebar {
                 loop {
                     match rx.recv_timeout(Duration::from_millis(1200)) {
                         Ok(Req::Watch(new)) => w = new,
-                        Ok(Req::Diff { root, rel, untracked }) => {
-                            *lock(&view2) = Some(load_diff(&root, &rel, untracked));
-                            ctx.request_repaint();
-                            continue;
-                        }
-                        Ok(Req::Preview(p, title)) => {
-                            *lock(&view2) = Some(load_preview(&p, title));
-                            ctx.request_repaint();
-                            continue;
-                        }
+                        Ok(Req::Refresh) => {}
                         Ok(Req::GitStage { root, rel, stage }) => {
                             let args: &[&str] = if stage { &["add", "--", &rel] } else { &["restore", "--staged", "--", &rel] };
                             // The user's own `git add`: the repository's filters run, as they would in the shell.
@@ -942,11 +784,17 @@ impl Sidebar {
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                     if let Some(d) = &w.dir {
-                        let s = build_snapshot(d, &w.expanded, w.show_hidden);
-                        *lock(&snap2) = Some(Arc::new(s));
+                        let mut s = build_snapshot(d, &w);
+                        let mut now = lock(&snap2);
+                        // (The same list keeps its address, so that the search isn't run again for nothing.)
+                        if let Some(old) = now.as_ref().filter(|o| *o.all_files == *s.all_files) {
+                            s.all_files = old.all_files.clone();
+                        }
+                        *now = Some(Arc::new(s));
+                        drop(now);
                         ctx.request_repaint();
                     }
-                    let extras: Vec<Arc<Snapshot>> = w.extras.iter().filter(|f| f.is_dir()).map(|f| Arc::new(build_folder(f, &w.expanded, w.show_hidden))).collect();
+                    let extras: Vec<Arc<Snapshot>> = w.extras.iter().filter(|f| f.is_dir()).map(|f| Arc::new(build_folder(f, &w))).collect();
                     if !extras.is_empty() || !lock(&extra2).is_empty() {
                         *lock(&extra2) = extras;
                         ctx.request_repaint();
@@ -956,6 +804,7 @@ impl Sidebar {
             .expect("spawn sidebar thread");
 
         Self {
+            ctx: ctx2,
             open: false,
             tab: Tab::Changes,
             expanded: HashSet::new(),
@@ -971,22 +820,15 @@ impl Sidebar {
             picked: Arc::default(),
             watching: None,
             cwd: None,
-            up_stack: Vec::new(),
             watched_root: None,
             shown: None,
             last_follow: Instant::now() - Duration::from_secs(10),
             tx,
             snap,
-            loaded_view,
-            viewer: None,
-            viewer_loading: false,
-            viewer_tex: None,
-            viewer_sel: None,
-            viewer_jump_line: None,
-            viewer_highlight_line: None,
-            md_rendered: true,
-            md_cache: Default::default(),
-            dragging: None,
+            ex: Default::default(),
+            view,
+            drag: None,
+            later: Vec::new(),
             usage,
             usage_ui: Default::default(),
             agents: Vec::new(),
@@ -1056,30 +898,10 @@ impl Sidebar {
         // A new cwd ends any browsing above it: the Explorer jumps back to the pane's folder.
         if cwd.is_some() && cwd != self.cwd {
             self.cwd = cwd.clone();
-            self.up_stack.clear();
             if cwd != self.watching {
                 self.watching = cwd;
                 self.send_watch();
             }
-        }
-    }
-
-    /// Explorer "up": show the parent of the tree's current top folder.
-    fn go_up(&mut self) {
-        let Some(top) = self.snapshot().map(|s| s.root.clone()).or_else(|| self.watching.clone()) else { return };
-        if let Some(parent) = top.parent() {
-            if let Some(w) = self.watching.replace(parent.to_path_buf()) {
-                self.up_stack.push(w);
-            }
-            self.send_watch();
-        }
-    }
-
-    /// Explorer "down": undo the last "up".
-    fn go_down(&mut self) {
-        if let Some(prev) = self.up_stack.pop() {
-            self.watching = Some(prev);
-            self.send_watch();
         }
     }
 
@@ -1109,87 +931,6 @@ impl Sidebar {
         self.adding_focus = true;
     }
 
-    fn open_diff(&mut self, root: &Path, c: &Change) {
-        self.viewer_loading = true;
-        let untracked = c.kind == ChangeKind::Untracked;
-        let _ = self.tx.send(Req::Diff { root: root.to_path_buf(), rel: c.rel.clone(), untracked });
-    }
-
-    /// The file currently being dragged out of the panel, if any.
-    pub fn dragging(&self) -> Option<&Path> {
-        self.dragging.as_deref()
-    }
-
-    /// Makes a row a drag source: dragging it carries `path`; releasing emits `UiAction::Drop`.
-    fn drag_source(dragging: &mut Option<PathBuf>, resp: &egui::Response, path: &Path, actions: &mut Vec<UiAction>) {
-        if resp.drag_started() {
-            *dragging = Some(path.to_path_buf());
-        }
-        if resp.drag_stopped() {
-            *dragging = None;
-            if let Some(pos) = resp.ctx.input(|i| i.pointer.latest_pos()) {
-                actions.push(UiAction::Drop(path.to_path_buf(), pos));
-            }
-        }
-    }
-
-    /// Floating chip that follows the pointer while a file is dragged.
-    fn drag_chip(&self, ctx: &egui::Context, theme: &Theme) {
-        let (Some(path), Some(pos)) = (&self.dragging, ctx.pointer_latest_pos()) else { return };
-        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("s-term-drag-chip")));
-        let g = p.layout_no_wrap(name, FontId::monospace(12.0), theme.text);
-        let r = Rect::from_min_size(pos + vec2(14.0, 10.0), g.size() + vec2(34.0, 10.0));
-        p.rect_filled(r, 7.0, theme.elevated);
-        p.rect_stroke(r, 7.0, egui::Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.8)));
-        let (icon, ic) = file_icon(path, path.is_dir(), false, theme);
-        crate::icons::draw(&p, icon, crate::icons::center_rect(pos2(r.min.x + 13.0, r.center().y), 14.0), ic);
-        p.galley(pos2(r.min.x + 26.0, r.center().y - g.size().y / 2.0), g, theme.text);
-    }
-
-    /// Opens the file viewer on `path` (used by the dev screenshot tool).
-    pub fn open_preview(&mut self, path: PathBuf) {
-        self.open_preview_at(path, None);
-    }
-
-    /// Opens the file viewer on `path`, optionally scrolling to and highlighting a 1-based `line`.
-    pub fn open_preview_at(&mut self, path: PathBuf, line: Option<usize>) {
-        self.viewer_loading = true;
-        self.viewer_jump_line = line;
-        self.viewer_highlight_line = line;
-        if line.is_some() {
-            // Show raw source with line numbers when jumping to a specific line in Markdown.
-            self.md_rendered = false;
-        }
-        let title = match line {
-            Some(l) => format!("{}:{l}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
-            None => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        };
-        let _ = self.tx.send(Req::Preview(path, title));
-    }
-
-    fn set_view(&mut self, v: FileView) {
-        self.viewer_tex = None;
-        self.viewer_sel = None;
-        self.md_cache = Default::default();
-        self.viewer = Some(v);
-        self.viewer_loading = false;
-    }
-
-    pub fn close_viewer(&mut self) {
-        self.viewer_tex = None;
-        self.viewer_sel = None;
-        self.viewer_jump_line = None;
-        self.viewer_highlight_line = None;
-        self.viewer = None;
-        self.viewer_loading = false;
-    }
-
-    pub fn viewer_active(&self) -> bool {
-        self.viewer.is_some() || self.viewer_loading
-    }
-
     /// Path to type into the terminal: relative to the followed folder when possible.
     fn insert_text(base: &Path, abs: &Path) -> String {
         let p = abs.strip_prefix(base).map(|p| p.to_path_buf()).unwrap_or_else(|_| abs.to_path_buf());
@@ -1199,18 +940,35 @@ impl Sidebar {
         format!("{} ", quote(&p))
     }
 
-    fn path_menu(ui: &mut egui::Ui, base: &Path, abs: &Path, actions: &mut Vec<UiAction>) {
-        if ui.button("Insert path into terminal").clicked() {
-            actions.push(UiAction::Insert(Self::insert_text(base, abs)));
-            ui.close_menu();
+    /// What the right-click menu of every file and folder has, wherever it is listed. `root`: its project, for the
+    /// path from there.
+    fn path_menu(ui: &mut egui::Ui, base: &Path, root: Option<&Path>, abs: &Path, is_dir: bool, actions: &mut Vec<UiAction>) {
+        let mut item = |ui: &mut egui::Ui, label: &str, act: UiAction| {
+            if ui.button(label).clicked() {
+                actions.push(act);
+                ui.close_menu();
+            }
+        };
+        let p = || abs.to_path_buf();
+        if is_dir {
+            item(ui, "Open in the file manager", UiAction::OpenExternal(p()));
+            item(ui, "Open a terminal here", UiAction::Terminal(p()));
+        } else {
+            item(ui, "View", UiAction::ViewAt(p(), None));
+            item(ui, "Edit", UiAction::Edit(p(), None));
+            item(ui, "Open with its program", UiAction::OpenExternal(p()));
+            item(ui, "Open its folder in the file manager", UiAction::ShowInFolder(p()));
+            match root {
+                // (Listed outside the tree: the way to it there.)
+                None => item(ui, "Show in the Explorer", UiAction::Reveal(p())),
+                Some(_) => item(ui, "Open a terminal in its folder", UiAction::Terminal(abs.parent().unwrap_or(abs).to_path_buf())),
+            }
         }
-        if ui.button("Copy path").clicked() {
-            actions.push(UiAction::Copy(abs.to_string_lossy().into_owned()));
-            ui.close_menu();
-        }
-        if ui.button("Open with default app").clicked() {
-            actions.push(UiAction::OpenExternal(abs.to_path_buf()));
-            ui.close_menu();
+        ui.separator();
+        item(ui, "Insert path into the terminal", UiAction::Insert(Self::insert_text(base, abs)));
+        item(ui, "Copy path", UiAction::Copy(abs.to_string_lossy().into_owned()));
+        if let Some(rel) = root.and_then(|r| abs.strip_prefix(r).ok()).filter(|r| !r.as_os_str().is_empty()) {
+            item(ui, "Copy path from the project", UiAction::Copy(rel.to_string_lossy().into_owned()));
         }
     }
 
@@ -1223,14 +981,16 @@ impl Sidebar {
         self.typing = false;
         self.launchpad.typing = false;
         self.take_loaded();
+        self.take_done();
         self.drag_chip(ctx, theme);
+        self.ex.drop_dir = None;
         self.sync_settings(cfg);
         self.shown = self.snapshot();
         if let Some(s) = &self.shown {
             if self.watched_root.as_ref() != Some(&s.root) {
                 // New project: start with a collapsed tree.
                 self.watched_root = Some(s.root.clone());
-                self.expanded.clear();
+                self.fold_all();
             }
         }
     }
@@ -1259,32 +1019,7 @@ impl Sidebar {
                     self.open = false;
                 }
                 if self.tab == Tab::Files {
-                    let top = snap.as_ref().map(|s| s.root.clone());
-                    let can_up = top.as_ref().is_some_and(|t| t.parent().is_some());
-                    let tip = match top.as_ref().and_then(|t| t.parent()) {
-                        Some(p) => format!("Up to {}  ·  cd in the terminal to come back", p.display()),
-                        None => "Already at the top".into(),
-                    };
-                    let color = if can_up { theme.muted } else { theme.muted.gamma_multiply(0.4) };
-                    if crate::icons::button(ui, crate::icons::Icon::ArrowUp, 22.0, color, theme.header, false, Id::new("s-term-sb-up"))
-                        .on_hover_text(tip)
-                        .clicked()
-                        && can_up
-                    {
-                        self.go_up();
-                    }
-                    let can_down = !self.up_stack.is_empty();
-                    let tip = match self.up_stack.last() {
-                        Some(p) => format!("Back to {}", p.display()),
-                        None => "Already at the terminal's folder".into(),
-                    };
-                    let color = if can_down { theme.muted } else { theme.muted.gamma_multiply(0.4) };
-                    if crate::icons::button(ui, crate::icons::Icon::ArrowDown, 22.0, color, theme.header, false, Id::new("s-term-sb-down"))
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        self.go_down();
-                    }
+                    self.explorer_tools(ui, theme, snap.as_deref(), cfg);
                 }
                 if self.tab == Tab::History
                     && !hist.entries.is_empty()
@@ -1305,17 +1040,10 @@ impl Sidebar {
                         self.launchpad.new_draft(self.cwd.as_deref());
                     }
                 }
-                if self.tab == Tab::Files
-                    && crate::icons::button(ui, crate::icons::Icon::Plus, 22.0, theme.muted, theme.header, self.adding.is_some(), Id::new("s-term-sb-add"))
-                        .on_hover_text("Add a folder to the Explorer")
-                        .clicked()
-                {
-                    self.adding = if self.adding.is_some() { None } else { Some(String::new()) };
-                    self.adding_focus = self.adding.is_some();
-                }
             });
         });
         ui.add_space(8.0);
+        actions.append(&mut self.later);
 
         if self.tab == Tab::Ai {
             let usage = self.usage.snapshot();
@@ -1354,12 +1082,10 @@ impl Sidebar {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.changes(ui, theme, &snap, actions));
     }
 
-    /// Every frame, after the panel's contents: clears a drag whose row vanished (panel closed, folder collapsed), now
-    /// that the rows had their chance to report the drop, so the chip doesn't stick to the pointer.
-    pub fn end(&mut self, ctx: &egui::Context) {
-        if self.dragging.is_some() && !ctx.input(|i| i.pointer.any_down()) {
-            self.dragging = None;
-        }
+    /// Every frame, after the panel's contents: a drag that was let go goes where it was let go, whether or not the row
+    /// it began on is still there.
+    pub fn end(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        self.settle_drag(ctx, actions);
     }
 
     /// Project card: folder icon, name, branch chip, path.
@@ -1382,36 +1108,41 @@ impl Sidebar {
             });
             if let Some(g) = &snap.git {
                 ui.add_space(6.0);
-                // Right side (change count, ahead/behind) is placed first; the branch gets the space that's
-                // left and ends in "…" when it doesn't fit, so a long branch name never runs into it.
-                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-                let p = ui.painter();
-                let cy = r.center().y;
-                let n = g.changes.len();
-                let (txt, col) = if n == 0 { ("clean".to_string(), c32(theme.palette[2])) } else { (format!("{n} changed"), c32(theme.palette[3])) };
-                let rg = p.layout_no_wrap(txt, FontId::proportional(11.0), col);
-                let mut x = r.max.x - rg.size().x;
-                p.galley(pos2(x, cy - rg.size().y / 2.0), rg, col);
-                let mut ab = Vec::new();
-                if g.ahead > 0 {
-                    ab.push(format!("↑{}", g.ahead));
-                }
-                if g.behind > 0 {
-                    ab.push(format!("↓{}", g.behind));
-                }
-                if !ab.is_empty() {
-                    let ag = p.layout_no_wrap(ab.join(" "), FontId::monospace(11.5), theme.muted);
-                    x -= ag.size().x + 8.0;
-                    p.galley(pos2(x, cy - ag.size().y / 2.0), ag, theme.muted);
-                }
-                crate::icons::draw(p, crate::icons::Icon::Git, crate::icons::center_rect(pos2(r.min.x + 7.0, cy), 14.0), theme.accent2);
-                let mut job = egui::text::LayoutJob::simple_singleline(g.branch.clone(), FontId::monospace(12.0), theme.accent2);
-                job.wrap = egui::text::TextWrapping { max_width: (x - 12.0 - (r.min.x + 20.0)).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                let bg = p.layout_job(job);
-                p.galley(pos2(r.min.x + 20.0, cy - bg.size().y / 2.0), bg, theme.accent2);
-                resp.on_hover_text(&g.branch);
+                Self::branch_line(ui, theme, g);
             }
         });
+    }
+
+    /// The branch, how far it is from its remote, and how many files changed.
+    fn branch_line(ui: &mut egui::Ui, theme: &Theme, g: &GitInfo) {
+        // Right side (change count, ahead/behind) is placed first; the branch gets the space that's
+        // left and ends in "…" when it doesn't fit, so a long branch name never runs into it.
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+        let p = ui.painter();
+        let cy = r.center().y;
+        let n = g.changes.len();
+        let (txt, col) = if n == 0 { ("clean".to_string(), c32(theme.palette[2])) } else { (format!("{n} changed"), c32(theme.palette[3])) };
+        let rg = p.layout_no_wrap(txt, FontId::proportional(11.0), col);
+        let mut x = r.max.x - rg.size().x;
+        p.galley(pos2(x, cy - rg.size().y / 2.0), rg, col);
+        let mut ab = Vec::new();
+        if g.ahead > 0 {
+            ab.push(format!("↑{}", g.ahead));
+        }
+        if g.behind > 0 {
+            ab.push(format!("↓{}", g.behind));
+        }
+        if !ab.is_empty() {
+            let ag = p.layout_no_wrap(ab.join(" "), FontId::monospace(11.5), theme.muted);
+            x -= ag.size().x + 8.0;
+            p.galley(pos2(x, cy - ag.size().y / 2.0), ag, theme.muted);
+        }
+        crate::icons::draw(p, crate::icons::Icon::Git, crate::icons::center_rect(pos2(r.min.x + 7.0, cy), 14.0), theme.accent2);
+        let mut job = egui::text::LayoutJob::simple_singleline(g.branch.clone(), FontId::monospace(12.0), theme.accent2);
+        job.wrap = egui::text::TextWrapping { max_width: (x - 12.0 - (r.min.x + 20.0)).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let bg = p.layout_job(job);
+        p.galley(pos2(r.min.x + 20.0, cy - bg.size().y / 2.0), bg, theme.accent2);
+        resp.on_hover_text(&g.branch);
     }
 
     fn section(ui: &mut egui::Ui, theme: &Theme, text: &str) {
@@ -1421,15 +1152,23 @@ impl Sidebar {
     }
 
     /// One list row; returns its response. `paint` draws the content inside the row rect.
-    fn row(ui: &mut egui::Ui, theme: &Theme, id: Id, paint: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
-        // Stable id (not a positional one) so a drag survives the tree refreshing under it.
+    fn row(ui: &mut egui::Ui, theme: &Theme, id: Id, on: bool, paint: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
         let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
-        let resp = ui.interact(rect, id.with("row"), Sense::click_and_drag());
+        Self::row_at(ui, theme, rect, id, on, paint)
+    }
+
+    /// A list row in `rect`; `on`: picked.
+    fn row_at(ui: &mut egui::Ui, theme: &Theme, rect: Rect, id: Id, on: bool, paint: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
+        // Stable id (not a positional one) so a drag survives the tree refreshing under it.
+        let resp = ui.interact(rect, id.with("row"), CLICK_DRAG);
         let hover = ui.ctx().animate_bool_with_time(id, resp.hovered(), 0.1);
-        if hover > 0.0 {
+        if on {
+            ui.painter().rect_filled(rect, 5.0, lerp_color(theme.header_focused.gamma_multiply(0.8), theme.header_focused, hover));
+        } else if hover > 0.0 {
             ui.painter().rect_filled(rect, 5.0, lerp_color(Color32::TRANSPARENT, theme.header, hover));
         }
-        paint(&ui.painter().with_clip_rect(rect), rect);
+        let clip = rect.intersect(ui.clip_rect());
+        paint(&ui.painter().with_clip_rect(clip), rect);
         resp
     }
 
@@ -1455,7 +1194,7 @@ impl Sidebar {
                 Some((d, n)) => (format!("{d}/"), n.to_string()),
                 None => (String::new(), c.rel.clone()),
             };
-            let resp = Self::row(ui, theme, Id::new(("s-term-ch", &c.rel)), |p, r| {
+            let resp = Self::row(ui, theme, Id::new(("s-term-ch", &c.rel)), self.view.doc.as_ref().is_some_and(|d| d.abs == snap.root.join(&c.rel)), |p, r| {
                 let kc = c.kind.color(theme);
                 let badge = Rect::from_min_size(pos2(r.min.x + 6.0, r.center().y - 8.0), vec2(16.0, 16.0));
                 p.rect_filled(badge, 4.0, kc.gamma_multiply(0.18));
@@ -1504,7 +1243,7 @@ impl Sidebar {
             if resp.middle_clicked() {
                 actions.push(UiAction::Insert(Self::insert_text(&snap.dir, &snap.root.join(&c.rel))));
             }
-            Self::drag_source(&mut self.dragging, &resp, &snap.root.join(&c.rel), actions);
+            self.drag_source(&resp, &snap.root.join(&c.rel));
             resp.context_menu(|ui| {
                 if c.unstaged && ui.button("Stage file  (git add)").clicked() {
                     stage_req = Some((c.rel.clone(), true));
@@ -1515,15 +1254,13 @@ impl Sidebar {
                     ui.close_menu();
                 }
                 ui.separator();
-                Self::path_menu(ui, &snap.dir, &snap.root.join(&c.rel), actions);
+                Self::path_menu(ui, &snap.dir, None, &snap.root.join(&c.rel), false, actions);
             });
         }
         if let Some((rel, stage)) = stage_req {
             let _ = self.tx.send(Req::GitStage { root: snap.root.clone(), rel, stage });
         }
         if let Some(c) = open {
-            self.viewer_jump_line = None;
-            self.viewer_highlight_line = None;
             self.open_diff(&snap.root, c);
         }
         if g.truncated {
@@ -1612,738 +1349,6 @@ impl Sidebar {
             }
         });
     }
-
-    fn tree(ui: &mut egui::Ui, cx: &mut TreeCx<'_>, dir: &Path, depth: usize) {
-        let (theme, snap) = (cx.theme, cx.snap);
-        let Some(entries) = snap.tree.get(dir) else {
-            if depth > 0 {
-                ui.label(RichText::new("    …").color(theme.muted));
-            }
-            return;
-        };
-        // Names in the interface's face and ink, as Roster sets every row; the icon and git's colours say what each is.
-        let font = FontId::proportional(13.0);
-        let small = FontId::proportional(11.5);
-        let mut shown = 0;
-        for e in entries {
-            let is_open = e.is_dir && cx.expanded.contains(&e.path);
-            let git = snap.git.as_ref();
-            let ignored = git.is_some_and(|g| g.ignored.contains(&e.path));
-            if ignored && cx.hide_ignored {
-                continue;
-            }
-            shown += 1;
-            let kind = git.and_then(|g| g.by_path.get(&e.path).copied());
-            // A folder is "dirty" if anything inside it changed.
-            let dirty_dir = e.is_dir && git.is_some_and(|g| g.by_path.keys().any(|p| p.starts_with(&e.path)));
-            let (when, age) = ago(e.mtime);
-            let recent = if e.is_dir { 0.0 } else { (1.0 - age / RECENT_SECS).clamp(0.0, 1.0) };
-
-            let resp = Self::row(ui, theme, Id::new(("s-term-tree", &e.path)), |p, r| {
-                let x = r.min.x + 8.0 + depth as f32 * 14.0;
-                let y = r.center().y;
-                let mut color = theme.text;
-                if let Some(k) = kind {
-                    color = k.color(theme);
-                } else if dirty_dir {
-                    color = lerp_color(color, c32(theme.palette[3]), 0.6);
-                }
-                if ignored {
-                    color = theme.muted.gamma_multiply(0.7);
-                }
-                if e.is_dir {
-                    let chev = if is_open { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ChevronRight };
-                    crate::icons::draw(p, chev, crate::icons::center_rect(pos2(x + 3.0, y), 10.0), theme.muted);
-                }
-                let (icon, ic) = file_icon(&e.path, e.is_dir, is_open, theme);
-                let ic = if ignored { color } else { ic.gamma_multiply(0.9) };
-                crate::icons::draw(p, icon, crate::icons::center_rect(pos2(x + 16.0, y), 13.0), ic);
-                let nr = p.text(pos2(x + 27.0, y), Align2::LEFT_CENTER, &e.name, font.clone(), color);
-                if let Some(k) = kind {
-                    p.text(pos2(nr.max.x + 6.0, y), Align2::LEFT_CENTER, k.badge(), small.clone(), k.color(theme));
-                }
-                if recent > 0.0 {
-                    p.text(pos2(r.max.x - 6.0, y), Align2::RIGHT_CENTER, &when, small.clone(), theme.accent.gamma_multiply(recent.max(0.4)));
-                    p.circle_filled(pos2(r.min.x + 2.0, y), 2.5, theme.accent.gamma_multiply(recent));
-                }
-            });
-            if resp.clicked() {
-                if e.is_dir {
-                    cx.toggled = Some(e.path.clone());
-                } else {
-                    let title = e.path.strip_prefix(&snap.root).unwrap_or(&e.path).to_string_lossy().into_owned();
-                    cx.preview = Some((e.path.clone(), title));
-                }
-            }
-            if resp.middle_clicked() {
-                cx.actions.push(UiAction::Insert(Self::insert_text(cx.base, &e.path)));
-            }
-            Self::drag_source(cx.dragging, &resp, &e.path, cx.actions);
-            let resp = if resp.dragged() { resp } else { resp.on_hover_text(if e.is_dir { "Drag into a pane to cd there (or insert the path after a command) · onto + for a new tab" } else { "Drag into a pane to insert the path" }) };
-            resp.context_menu(|ui| {
-                Self::path_menu(ui, cx.base, &e.path, cx.actions);
-                if e.is_dir && ui.button("Add to Explorer as a section").clicked() {
-                    cx.pin = Some(e.path.clone());
-                    ui.close_menu();
-                }
-                if e.is_dir && ui.button("New launcher for this folder…").clicked() {
-                    cx.launcher = Some(e.path.clone());
-                    ui.close_menu();
-                }
-            });
-            if is_open {
-                Self::tree(ui, cx, &e.path, depth + 1);
-            }
-        }
-        if let Some(note) = empty_note(entries.len(), shown).filter(|_| depth == 0) {
-            ui.add_space(18.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new(note).size(12.5).color(theme.ink.secondary)));
-        }
-    }
-
-    /// The Files tab: the followed project on top, then one section per extra folder,
-    /// stacked and sharing the height.
-    fn files(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, cfg: &mut crate::config::Config, actions: &mut Vec<UiAction>) {
-        if let Some(p) = lock(&self.picked).take() {
-            Self::add_folder(cfg, p);
-            self.adding = None;
-        }
-        if self.adding.is_some() {
-            self.add_row(ui, theme, cfg);
-            ui.add_space(8.0);
-        }
-        let base = self.cwd.clone().or_else(|| snap.map(|s| s.dir.clone())).unwrap_or_default();
-        let folders = cfg.explorer_folders.clone();
-        let extras = lock(&self.extra_snaps).clone();
-        let gap = 8.0;
-        let width = ui.available_width();
-        let mut preview = None;
-        let mut pin = None;
-        let mut launcher = None;
-
-        // ---- followed project (its card sits above the shared area, so every tree gets the same height)
-        if let Some(snap) = snap {
-            self.header(ui, theme, snap);
-            ui.add_space(6.0);
-            // Quick-filter box across the whole repo/folder.
-            egui::Frame::none()
-                .fill(theme.bar)
-                .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                .rounding(8.0)
-                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
-                        crate::icons::draw(ui.painter(), crate::icons::Icon::Search, crate::icons::center_rect(ir.center(), 12.0), theme.muted);
-                        let fw = (ui.available_width() - if self.filter.is_empty() { 4.0 } else { 22.0 }).max(40.0);
-                        let resp = ui.add(egui::TextEdit::singleline(&mut self.filter).id(Id::new("s-term-files-filter")).hint_text("Filter files…").frame(false).desired_width(fw).font(FontId::proportional(13.0)));
-                        self.typing |= ui.memory(|m| m.has_focus(resp.id));
-                        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.filter.clear();
-                            resp.surrender_focus();
-                        }
-                        if !self.filter.is_empty()
-                            && crate::icons::button(ui, crate::icons::Icon::Close, 18.0, theme.muted, theme.header, false, Id::new("s-term-files-filter-x")).clicked()
-                        {
-                            self.filter.clear();
-                        }
-                    });
-                });
-            ui.add_space(8.0);
-        }
-        let q = self.filter.trim().to_lowercase();
-        if !q.is_empty() {
-            if let Some(snap) = snap {
-                let mut hits: Vec<(&PathBuf, String)> = snap
-                    .all_files
-                    .iter()
-                    .filter_map(|p| {
-                        let rel = p.strip_prefix(&snap.root).unwrap_or(p).to_string_lossy().into_owned();
-                        rel.to_lowercase().contains(&q).then_some((p, rel))
-                    })
-                    .take(150)
-                    .collect();
-                hits.sort_by_key(|(_, rel)| rel.len());
-                egui::ScrollArea::vertical().id_salt("s-term-files-filtered").auto_shrink(false).show(ui, |ui| {
-                    if hits.is_empty() {
-                        ui.add_space(12.0);
-                        ui.vertical_centered(|ui| ui.label(RichText::new("No matching files").color(theme.muted)));
-                    }
-                    let font = FontId::proportional(13.0);
-                    let small = FontId::proportional(11.5);
-                    for (path, rel) in hits {
-                        let (dir, name) = match rel.rsplit_once('/') {
-                            Some((d, n)) => (format!("{d}/"), n.to_string()),
-                            None => (String::new(), rel.clone()),
-                        };
-                        let resp = Self::row(ui, theme, Id::new(("s-term-flt", path)), |p, r| {
-                            let (icon, ic) = file_icon(path, false, false, theme);
-                            crate::icons::draw(p, icon, crate::icons::center_rect(pos2(r.min.x + 12.0, r.center().y), 13.0), ic);
-                            let nr = p.text(pos2(r.min.x + 24.0, r.center().y), Align2::LEFT_CENTER, &name, font.clone(), theme.text);
-                            if !dir.is_empty() {
-                                p.text(pos2(nr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, &dir, small.clone(), theme.muted);
-                            }
-                        });
-                        if resp.clicked() {
-                            preview = Some((path.clone(), rel));
-                        }
-                        if resp.middle_clicked() {
-                            actions.push(UiAction::Insert(Self::insert_text(&base, path)));
-                        }
-                        Self::drag_source(&mut self.dragging, &resp, path, actions);
-                        resp.context_menu(|ui| Self::path_menu(ui, &base, path, actions));
-                    }
-                });
-            }
-            if let Some((p, t)) = preview {
-                self.viewer_loading = true;
-                self.viewer_jump_line = None;
-                self.viewer_highlight_line = None;
-                let _ = self.tx.send(Req::Preview(p, t));
-            }
-            return;
-        }
-        let heads = folders.len() as f32 * (EXTRA_HEAD_H + gap);
-        let main_key = PathBuf::new();
-        let open_keys: Vec<PathBuf> =
-            std::iter::once(main_key.clone()).chain(folders.iter().filter(|f| !self.collapsed.contains(*f)).cloned()).collect();
-        let trees_h = (ui.available_height() - heads).max(PANE_MIN_H * open_keys.len() as f32);
-        let total_w: f32 = open_keys.iter().map(|k| self.pane_weight(k)).sum();
-        let height_of = |w: f32| (trees_h * w / total_w).max(PANE_MIN_H);
-        let each = height_of(self.pane_weight(&main_key));
-        ui.allocate_ui(vec2(width, each), |ui| {
-            let Some(snap) = snap else {
-                ui.add_space(20.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
-                ui.allocate_space(ui.available_size());
-                return;
-            };
-            egui::ScrollArea::vertical().id_salt("s-term-files-main").auto_shrink(false).show(ui, |ui| {
-                let mut cx = TreeCx::new(theme, snap, &base, &self.expanded, cfg.hide_ignored, actions, &mut self.dragging);
-                Self::tree(ui, &mut cx, &snap.root, 0);
-                (preview, pin, launcher) = (cx.preview.take().or(preview.take()), cx.pin.take(), cx.launcher.take());
-                if let Some(d) = cx.toggled.take() {
-                    if !self.expanded.remove(&d) {
-                        self.expanded.insert(d);
-                    }
-                    self.send_watch();
-                }
-            });
-        });
-
-        // ---- extra folders
-        let mut remove = None;
-        let mut above = main_key;
-        for (i, folder) in folders.iter().enumerate() {
-            // Splitter between the open pane above and the next open pane below.
-            let below = folders[i..].iter().find(|f| !self.collapsed.contains(*f)).cloned();
-            let (delta, reset) = Self::pane_splitter(ui, theme, gap, ("s-term-files-split", folder), below.is_some());
-            if reset {
-                self.pane_weights.clear();
-            } else if let (Some(below), true) = (&below, delta != 0.0) {
-                let (a, b) = (self.pane_weight(&above), self.pane_weight(below));
-                let min_w = PANE_MIN_H * total_w / trees_h;
-                if a + b > 2.0 * min_w {
-                    let dw = (delta * total_w / trees_h).clamp(min_w - a, b - min_w);
-                    self.pane_weights.insert(above.clone(), a + dw);
-                    self.pane_weights.insert(below.clone(), b - dw);
-                }
-            }
-            let collapsed = self.collapsed.contains(folder);
-            if !collapsed {
-                above = folder.clone();
-            }
-            let fsnap = extras.iter().find(|s| &s.root == folder);
-            let head = self.folder_head(ui, theme, folder, fsnap.map(|s| &**s), collapsed);
-            if head.toggle && !self.collapsed.remove(folder) {
-                self.collapsed.insert(folder.clone());
-            }
-            if head.remove {
-                remove = Some(folder.clone());
-            }
-            if let Some(a) = head.action {
-                actions.push(a);
-            }
-            if collapsed {
-                continue;
-            }
-            let each = height_of(self.pane_weight(folder));
-            ui.allocate_ui(vec2(width, each), |ui| {
-                let Some(fsnap) = fsnap else {
-                    let msg = if folder.is_dir() { "Loading…" } else { "Folder not found" };
-                    ui.add_space(8.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new(msg).color(theme.muted)));
-                    ui.allocate_space(ui.available_size());
-                    return;
-                };
-                egui::ScrollArea::vertical().id_salt(("s-term-files", folder)).auto_shrink(false).show(ui, |ui| {
-                    let mut cx = TreeCx::new(theme, fsnap, &base, &self.extra_expanded, cfg.hide_ignored, actions, &mut self.dragging);
-                    Self::tree(ui, &mut cx, &fsnap.root, 0);
-                    if let Some(p) = cx.preview.take() {
-                        preview = Some(p);
-                    }
-                    if let Some(p) = cx.pin.take() {
-                        pin = Some(p);
-                    }
-                    if let Some(p) = cx.launcher.take() {
-                        launcher = Some(p);
-                    }
-                    if let Some(d) = cx.toggled.take() {
-                        if !self.extra_expanded.remove(&d) {
-                            self.extra_expanded.insert(d);
-                        }
-                        self.send_watch();
-                    }
-                });
-            });
-        }
-        if let Some(f) = remove {
-            cfg.explorer_folders.retain(|x| *x != f);
-            self.collapsed.remove(&f);
-            self.pane_weights.remove(&f);
-        }
-        if let Some(p) = pin {
-            Self::add_folder(cfg, p);
-        }
-        if let Some(p) = launcher {
-            self.new_launcher(Some(p));
-        }
-        if let Some((p, t)) = preview {
-            self.viewer_loading = true;
-            self.viewer_jump_line = None;
-            self.viewer_highlight_line = None;
-            let _ = self.tx.send(Req::Preview(p, t));
-        }
-    }
-
-    fn pane_weight(&self, key: &Path) -> f32 {
-        self.pane_weights.get(key).copied().unwrap_or(1.0)
-    }
-
-    /// A hairline between two Explorer panes; drag it to resize them, double-click to even them out.
-    /// Returns the vertical drag delta and whether a reset was asked for.
-    fn pane_splitter(ui: &mut egui::Ui, theme: &Theme, h: f32, id: impl std::hash::Hash, active: bool) -> (f32, bool) {
-        let sense = if active { Sense::click_and_drag() } else { Sense::hover() };
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-        // A slightly taller grab zone than the gap itself, so the line is easy to hit.
-        let resp = ui.interact(r.expand2(vec2(0.0, 2.0)), Id::new(id), sense);
-        let hot = active && (resp.hovered() || resp.dragged());
-        let t = ui.ctx().animate_bool_with_time(resp.id, hot, 0.12);
-        if hot {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        }
-        let y = r.center().y;
-        let inset = 10.0 * (1.0 - t);
-        let color = lerp_color(theme.border.gamma_multiply(0.55), theme.accent.gamma_multiply(0.8), t);
-        ui.painter().hline(r.min.x + inset..=r.max.x - inset, y, egui::Stroke::new(1.0 + t, color));
-        if !active {
-            return (0.0, false);
-        }
-        let resp = resp.on_hover_text("Drag to resize · double-click to reset");
-        (resp.drag_delta().y, resp.double_clicked())
-    }
-
-    /// Adds `p` to the Explorer's extra folders (no duplicates, `~` expanded).
-    pub fn add_folder(cfg: &mut crate::config::Config, p: PathBuf) {
-        let p = match (p.strip_prefix("~"), std::env::var_os("HOME")) {
-            (Ok(rest), Some(h)) => PathBuf::from(h).join(rest),
-            _ => p,
-        };
-        let p = std::fs::canonicalize(&p).unwrap_or(p);
-        if !cfg.explorer_folders.contains(&p) {
-            cfg.explorer_folders.push(p);
-        }
-    }
-
-    /// Inline "add folder" field: type a path, or browse.
-    fn add_row(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut crate::config::Config) {
-        let Some(text) = self.adding.as_mut() else { return };
-        let mut done = false;
-        let mut browse = false;
-        crate::usage_ui::card(ui, theme, |ui| {
-            ui.label(RichText::new("Add a folder to the Explorer").size(12.0).color(theme.text));
-            ui.add_space(4.0);
-            let r = ui.add(egui::TextEdit::singleline(text).hint_text("~/projects/other").desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-            if std::mem::take(&mut self.adding_focus) {
-                r.request_focus();
-            }
-            self.typing = ui.memory(|m| m.has_focus(r.id));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let path = PathBuf::from(text.trim());
-            let expanded = match (path.strip_prefix("~"), std::env::var_os("HOME")) {
-                (Ok(rest), Some(h)) => PathBuf::from(h).join(rest),
-                _ => path.clone(),
-            };
-            let valid = !text.trim().is_empty() && expanded.is_dir();
-            if !text.trim().is_empty() && !valid {
-                ui.label(RichText::new("Not a folder").size(10.5).color(c32(theme.palette[1])));
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.add_enabled(valid, egui::Button::new("Add")).clicked() || (enter && valid) {
-                    Self::add_folder(cfg, path.clone());
-                    done = true;
-                }
-                if ui.button("Browse…").clicked() {
-                    browse = true;
-                }
-                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    done = true;
-                }
-            });
-        });
-        if browse {
-            pick_folder("Add folder to Explorer", self.picked.clone());
-        }
-        if done {
-            self.adding = None;
-        }
-    }
-
-    /// Header of an extra Explorer section: fold arrow, folder name, path, branch and a remove button.
-    fn folder_head(&self, ui: &mut egui::Ui, theme: &Theme, folder: &Path, snap: Option<&Snapshot>, collapsed: bool) -> FolderHead {
-        let mut out = FolderHead::default();
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), EXTRA_HEAD_H), Sense::click());
-        let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-xhead", folder)), resp.hovered(), 0.1);
-        let p = ui.painter().with_clip_rect(r);
-        p.rect_filled(r, 8.0, lerp_color(theme.header.gamma_multiply(0.5), theme.header, hover));
-        let y = r.center().y;
-        let chev = if collapsed { crate::icons::Icon::ChevronRight } else { crate::icons::Icon::ChevronDown };
-        crate::icons::draw(&p, chev, crate::icons::center_rect(pos2(r.min.x + 12.0, y), 11.0), theme.muted);
-        crate::icons::draw(&p, crate::icons::Icon::Folder, crate::icons::center_rect(pos2(r.min.x + 30.0, y), 14.0), theme.accent);
-        let close = Rect::from_center_size(pos2(r.max.x - 14.0, y), vec2(20.0, 20.0));
-        let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.to_string_lossy().into_owned());
-        let nr = p.text(pos2(r.min.x + 44.0, y), Align2::LEFT_CENTER, &name, FontId::proportional(13.0), theme.text);
-        let tail = match snap.and_then(|s| s.git.as_ref()) {
-            Some(g) if !g.changes.is_empty() => format!("{} · {} changed", g.branch, g.changes.len()),
-            Some(g) => g.branch.clone(),
-            None => String::new(),
-        };
-        p.with_clip_rect(Rect::from_min_max(r.min, pos2(close.min.x - 4.0, r.max.y)))
-            .text(pos2(nr.max.x + 8.0, y), Align2::LEFT_CENTER, tail, FontId::monospace(10.5), theme.accent2.gamma_multiply(0.85));
-        let x = ui.interact(close, Id::new(("s-term-xhead-rm", folder)), CLICK);
-        let xc = if x.hovered() { c32(theme.palette[1]) } else { theme.muted.gamma_multiply(0.4 + 0.6 * hover) };
-        crate::icons::draw(&p, crate::icons::Icon::Close, crate::icons::center_rect(close.center(), 12.0), xc);
-        if x.on_hover_text("Remove from Explorer").clicked() {
-            out.remove = true;
-        } else if resp.clicked() {
-            out.toggle = true;
-        }
-        let resp = resp.on_hover_text(folder.to_string_lossy());
-        resp.context_menu(|ui| {
-            if ui.button("Copy path").clicked() {
-                out.action = Some(UiAction::Copy(folder.to_string_lossy().into_owned()));
-                ui.close_menu();
-            }
-            if ui.button("Open with default app").clicked() {
-                out.action = Some(UiAction::OpenExternal(folder.to_path_buf()));
-                ui.close_menu();
-            }
-            if ui.button("Remove from Explorer").clicked() {
-                out.remove = true;
-                ui.close_menu();
-            }
-        });
-        out
-    }
-
-    // ------------------------------------------------------------------------------ viewer UI
-
-    /// Takes a file or diff the worker has loaded for the viewer.
-    pub fn take_loaded(&mut self) {
-        let loaded = lock(&self.loaded_view).take();
-        if let Some(v) = loaded {
-            self.set_view(v);
-        }
-    }
-
-    /// The viewer's contents in `ui`, sized by its container: the kind, the title and the buttons, then the file, diff,
-    /// image or Markdown. Clicks the app carries out go to `actions`. Returns true when it asks to be closed.
-    pub fn viewer_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, actions: &mut Vec<UiAction>) -> bool {
-        let mut close = false;
-        let Some(v) = &self.viewer else {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
-            return false;
-        };
-        ui.horizontal(|ui| {
-            let kind = if v.is_diff { "DIFF" } else if v.image.is_some() { "IMAGE" } else { "FILE" };
-            // What it is, quietly, then its name in the theme's ink (white vanished on a light theme).
-            ui.label(RichText::new(kind).size(11.0).strong().color(theme.ink.tertiary));
-            ui.label(RichText::new(&v.title).monospace().strong().size(13.5).color(theme.text));
-            if v.is_diff {
-                ui.label(RichText::new(format!("+{}", v.adds)).monospace().color(c32(theme.palette[2])));
-                ui.label(RichText::new(format!("−{}", v.dels)).monospace().color(c32(theme.palette[1])));
-            }
-            if v.markdown.is_some() {
-                ui.add_space(8.0);
-                if ui.selectable_label(self.md_rendered, "Preview").on_hover_text("Show the Markdown formatted").clicked() {
-                    self.md_rendered = true;
-                }
-                if ui.selectable_label(!self.md_rendered, "Source").on_hover_text("Show the raw Markdown").clicked() {
-                    self.md_rendered = false;
-                    self.viewer_sel = None;
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("✕  Esc").clicked() {
-                    close = true;
-                }
-                if v.image.is_none() {
-                    let rendered = v.markdown.is_some() && self.md_rendered;
-                    let sel = if rendered { None } else { sel_text(v, self.viewer_sel) };
-                    let label = if sel.is_some() { "Copy selection" } else { "Copy all" };
-                    if ui.button(label).on_hover_text("Copy the text to the clipboard").clicked() {
-                        let all = || v.markdown.clone().unwrap_or_else(|| v.lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
-                        actions.push(UiAction::Copy(sel.unwrap_or_else(all)));
-                    }
-                }
-                if ui.button("Open").on_hover_text("Open with the default app").clicked() {
-                    actions.push(UiAction::OpenExternal(v.abs.clone()));
-                }
-                if ui.button("Copy path").clicked() {
-                    actions.push(UiAction::Copy(v.abs.to_string_lossy().into_owned()));
-                }
-                if ui.button("Insert path").on_hover_text("Type the path into the focused terminal").clicked() {
-                    if let Some(s) = lock(&self.snap).clone() {
-                        actions.push(UiAction::Insert(Self::insert_text(&s.dir, &v.abs)));
-                    }
-                    close = true;
-                }
-            });
-        });
-        ui.add_space(6.0);
-        if let Some(n) = &v.note {
-            ui.label(RichText::new(n).color(theme.muted));
-        }
-        if let Some(img) = &v.image {
-            let tex = self.viewer_tex.get_or_insert_with(|| {
-                ui.ctx().load_texture("s-term-viewer-image", img.clone(), egui::TextureOptions::LINEAR)
-            });
-            Self::image(ui, theme, tex);
-        } else if let (Some(md), true) = (&v.markdown, self.md_rendered) {
-            Self::markdown(ui, &mut self.md_cache, md);
-        } else if let Some(t) = Self::lines(ui, theme, v, &mut self.viewer_sel, &mut self.viewer_jump_line, self.viewer_highlight_line) {
-            actions.push(UiAction::Copy(t));
-        }
-        close
-    }
-
-    /// Image fitted into the remaining space (never upscaled past 2×), on a checkerboard.
-    fn image(ui: &mut egui::Ui, theme: &Theme, tex: &egui::TextureHandle) {
-        let avail = ui.available_rect_before_wrap();
-        ui.allocate_rect(avail, Sense::hover());
-        let size = tex.size_vec2() / ui.ctx().pixels_per_point();
-        let scale = (avail.width() / size.x).min(avail.height() / size.y).min(2.0);
-        let r = Rect::from_center_size(avail.center(), size * scale);
-        let p = ui.painter().with_clip_rect(avail);
-        // Checkerboard so transparency is visible.
-        let cell = 10.0;
-        p.rect_filled(r, 0.0, Color32::from_gray(38));
-        let (nx, ny) = ((r.width() / cell).ceil() as i32, (r.height() / cell).ceil() as i32);
-        if nx * ny < 40_000 {
-            for j in 0..ny {
-                for i in (j % 2..nx).step_by(2) {
-                    let c = Rect::from_min_size(r.min + vec2(i as f32 * cell, j as f32 * cell), vec2(cell, cell)).intersect(r);
-                    p.rect_filled(c, 0.0, Color32::from_gray(48));
-                }
-            }
-        }
-        p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        p.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, theme.rim));
-    }
-
-    /// Rendered Markdown in a readable centered column; its text is selectable like any label.
-    /// A code line or table row wider than the column scrolls sideways inside the viewer instead of widening it.
-    fn markdown(ui: &mut egui::Ui, cache: &mut egui_commonmark::CommonMarkCache, md: &str) {
-        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-            let avail = ui.available_width();
-            let w = avail.min(920.0);
-            ui.horizontal_top(|ui| {
-                ui.add_space(((avail - w) / 2.0).max(0.0));
-                ui.vertical(|ui| {
-                    ui.set_width(w);
-                    ui.style_mut().interaction.selectable_labels = true;
-                    egui_commonmark::CommonMarkViewer::new().show(ui, cache, md);
-                    ui.add_space(24.0);
-                });
-            });
-        });
-    }
-
-    /// File/diff lines with mouse selection (drag, double-click word, triple-click line,
-    /// shift-click to extend, Ctrl+A). Returns the selected text when the user copies.
-    fn lines(ui: &mut egui::Ui, theme: &Theme, v: &FileView, sel: &mut Option<Sel>, jump_line: &mut Option<usize>, highlight_line: Option<usize>) -> Option<String> {
-        let font = FontId::monospace(13.0);
-        let (cw, row_h) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) + 2.0));
-        let gutter = if v.is_diff { 6.0 } else { cw * (v.lines.len().max(1).ilog10() as f32 + 2.0) + 8.0 };
-        let content_w = (gutter + v.max_len as f32 * cw + 24.0).max(ui.available_width());
-        let green = c32(theme.palette[2]);
-        let red = c32(theme.palette[1]);
-        let n = v.lines.len();
-        if n == 0 {
-            return None;
-        }
-        let len = |i: usize| v.lines[i].1.chars().count();
-
-        let (copy_ev, select_all, shift) = ui.input(|i| {
-            (i.events.iter().any(|e| matches!(e, egui::Event::Copy)), i.modifiers.command && i.key_pressed(egui::Key::A), i.modifiers.shift)
-        });
-        if select_all {
-            *sel = Some(((0, 0), (n - 1, len(n - 1))));
-        }
-        let copy = if copy_ev { sel_text(v, *sel) } else { None };
-
-        let mut scroll = egui::ScrollArea::both().auto_shrink(false).drag_to_scroll(false);
-        if let Some(target) = jump_line.take() {
-            let idx = target.saturating_sub(1).min(n - 1);
-            let avail_h = ui.available_height();
-            let offset_y = (idx as f32 * row_h - avail_h * 0.3).max(0.0);
-            scroll = scroll.vertical_scroll_offset(offset_y);
-        }
-        scroll.show_viewport(ui, |ui, viewport| {
-            let origin = ui.max_rect().min;
-            let total = vec2(content_w, row_h * n as f32);
-            ui.allocate_rect(Rect::from_min_size(origin, total), Sense::hover());
-            let hit_rect = Rect::from_min_size(origin, total.max(viewport.max.to_vec2()));
-            let resp = ui.interact(hit_rect, ui.id().with("s-term-viewer-sel"), Sense::click_and_drag());
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-            }
-            let hit = |p: egui::Pos2| -> (usize, usize) {
-                let y = p.y - origin.y;
-                if y < 0.0 {
-                    return (0, 0);
-                }
-                let line = (y / row_h) as usize;
-                if line >= n {
-                    return (n - 1, len(n - 1));
-                }
-                let col = ((p.x - origin.x - gutter) / cw).round().max(0.0) as usize;
-                (line, col.min(len(line)))
-            };
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let at = hit(pos);
-                if resp.triple_clicked() {
-                    *sel = Some(((at.0, 0), (at.0, len(at.0))));
-                } else if resp.double_clicked() {
-                    let (a, b) = word_at(&v.lines[at.0].1, at.1);
-                    *sel = Some(((at.0, a), (at.0, b)));
-                } else if resp.drag_started() {
-                    let from = ui.input(|i| i.pointer.press_origin()).map(hit).unwrap_or(at);
-                    let anchor = match *sel {
-                        Some((a, _)) if shift => a,
-                        _ => from,
-                    };
-                    *sel = Some((anchor, at));
-                } else if resp.dragged() {
-                    if let Some(s) = sel.as_mut() {
-                        s.1 = at;
-                    }
-                    // Keep scrolling while the pointer is held past the top/bottom edge.
-                    let clip = ui.clip_rect();
-                    let dy = if pos.y < clip.top() { clip.top() - pos.y } else if pos.y > clip.bottom() { clip.bottom() - pos.y } else { 0.0 };
-                    if dy != 0.0 {
-                        ui.scroll_with_delta(vec2(0.0, dy.clamp(-60.0, 60.0)));
-                        ui.ctx().request_repaint();
-                    }
-                } else if resp.clicked() {
-                    *sel = match *sel {
-                        Some((a, _)) if shift => Some((a, at)),
-                        _ => None,
-                    };
-                }
-            }
-
-            let ordered = sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }).filter(|(a, b)| a != b);
-            let sel_fill = theme.accent.gamma_multiply(0.32);
-            let first = ((viewport.min.y / row_h).floor().max(0.0) as usize).min(n);
-            let last = ((viewport.max.y / row_h).ceil() as usize + 1).min(n);
-            let lang = if v.is_diff { crate::syntax::Lang::Plain } else { crate::syntax::Lang::from_path(&v.abs) };
-            let p = ui.painter();
-            for i in first..last {
-                let (kind, text) = &v.lines[i];
-                let r = Rect::from_min_size(origin + vec2(0.0, i as f32 * row_h), vec2(content_w, row_h));
-                let (bg, fg) = match kind {
-                    LineKind::Add => (Some(green.gamma_multiply(0.12)), lerp_color(green, Color32::WHITE, 0.3)),
-                    LineKind::Del => (Some(red.gamma_multiply(0.12)), lerp_color(red, Color32::WHITE, 0.3)),
-                    LineKind::Hunk => (Some(theme.accent2.gamma_multiply(0.08)), theme.accent2),
-                    LineKind::Meta => (None, theme.muted),
-                    LineKind::Context => (None, Color32::from_gray(205)),
-                };
-                let is_hi = !v.is_diff && highlight_line == Some(i + 1);
-                if let Some(bg) = bg {
-                    p.rect_filled(r, 0.0, bg);
-                } else if is_hi {
-                    p.rect_filled(r, 0.0, theme.accent.gamma_multiply(0.16));
-                }
-                if let Some(((sl, sc), (el, ec))) = ordered {
-                    if (sl..=el).contains(&i) {
-                        let a = if i == sl { sc } else { 0 } as f32;
-                        // Past the line end, a half cell stands for the selected newline.
-                        let b = if i == el { ec as f32 } else { len(i) as f32 + 0.5 };
-                        if b > a {
-                            let x0 = r.min.x + gutter + a * cw;
-                            p.rect_filled(Rect::from_x_y_ranges(x0..=r.min.x + gutter + b * cw, r.y_range()), 0.0, sel_fill);
-                        }
-                    }
-                }
-                if !v.is_diff {
-                    let num_col = if is_hi { theme.accent } else { theme.muted.gamma_multiply(0.7) };
-                    p.text(pos2(r.min.x + gutter - 12.0, r.center().y), Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), num_col);
-                }
-                if lang != crate::syntax::Lang::Plain {
-                    let job = crate::syntax::layout_line(text, lang, font.clone(), theme);
-                    let g = p.layout_job(job);
-                    p.galley(pos2(r.min.x + gutter, r.center().y - g.size().y * 0.5), g, fg);
-                } else {
-                    p.text(pos2(r.min.x + gutter, r.center().y), Align2::LEFT_CENTER, text, font.clone(), fg);
-                }
-            }
-        });
-        copy
-    }
-}
-
-/// The selected text, or `None` when nothing is selected.
-fn sel_text(v: &FileView, sel: Option<Sel>) -> Option<String> {
-    let (a, b) = sel?;
-    let ((sl, sc), (el, ec)) = if a <= b { (a, b) } else { (b, a) };
-    if (sl, sc) == (el, ec) || el >= v.lines.len() {
-        return None;
-    }
-    let mut out = String::new();
-    for (i, (_, line)) in v.lines.iter().enumerate().take(el + 1).skip(sl) {
-        let from = if i == sl { sc } else { 0 };
-        let to = if i == el { ec } else { usize::MAX };
-        out.extend(line.chars().skip(from).take(to.saturating_sub(from)));
-        if i != el {
-            out.push('\n');
-        }
-    }
-    Some(out)
-}
-
-/// Char range of the word (or run of spaces / punctuation) around `col`.
-fn word_at(line: &str, col: usize) -> (usize, usize) {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() {
-        return (0, 0);
-    }
-    let class = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
-    let i = col.min(chars.len() - 1);
-    let k = class(chars[i]);
-    let a = (0..i).rev().take_while(|&j| class(chars[j]) == k).last().unwrap_or(i);
-    let b = (i..chars.len()).take_while(|&j| class(chars[j]) == k).last().map_or(i, |j| j + 1);
-    (a, b)
-}
-
-/// What a folder's tree says when it shows nothing: `total` entries, `shown` of them not hidden as ignored.
-fn empty_note(total: usize, shown: usize) -> Option<&'static str> {
-    match (total, shown) {
-        (0, _) => Some("This folder is empty"),
-        (_, 0) => Some("Only files git ignores are here. Settings → Explorer → Hide ignored files shows them."),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -2351,6 +1356,7 @@ mod tests {
     /// A folder that shows nothing says why, instead of an empty panel.
     #[test]
     fn an_empty_tree_says_why() {
+        use explorer::empty_note;
         assert_eq!(empty_note(0, 0), Some("This folder is empty"));
         assert_eq!(empty_note(3, 0), Some("Only files git ignores are here. Settings → Explorer → Hide ignored files shows them."));
         assert_eq!(empty_note(3, 1), None);
@@ -2372,7 +1378,7 @@ mod tests {
                 egui::Area::new(Id::new("card")).fixed_pos(pos2(100.0, 50.0)).show(ctx, |ui| {
                     ui.set_min_size(vec2(500.0, 400.0));
                     ui.set_max_size(vec2(500.0, 400.0));
-                    Sidebar::markdown(ui, &mut cache, &md);
+                    viewer::markdown(ui, &Theme::preset("graphite"), &mut cache, &md, Path::new("a.md"), None);
                     used = ui.min_rect();
                 });
             });
@@ -2381,6 +1387,11 @@ mod tests {
     }
 
     use super::*;
+
+    /// Everything the worker can be asked for.
+    fn all_of() -> Watch {
+        Watch { show_hidden: true, files: true, ..Default::default() }
+    }
 
     #[test]
     fn viewer_selection() {
@@ -2426,7 +1437,7 @@ mod tests {
         std::fs::write(dir.join("new file.txt"), "x\ny\n").unwrap();
         std::fs::create_dir_all(dir.join("target")).unwrap();
 
-        let snap = build_snapshot(&dir.join("src"), &[], true);
+        let snap = build_snapshot(&dir.join("src"), &all_of());
         assert_eq!(snap.root.canonicalize().unwrap(), dir.canonicalize().unwrap());
         let g = snap.git.as_ref().unwrap();
         assert_eq!(g.branch, "main");
@@ -2436,6 +1447,8 @@ mod tests {
         assert!(n.kind == ChangeKind::Untracked && n.adds == Some(2));
         assert_eq!(g.commits[0].subject, "first commit");
         assert!(g.ignored.iter().any(|p| p.ends_with("target")));
+        assert!(g.dirty.contains(&snap.root.join("src")) && !g.dirty.contains(&snap.root));
+        assert!(snap.all_files.contains(&snap.root.join("new file.txt")) && snap.all_files.contains(&snap.root.join("src/a.rs")));
         assert!(snap.tree[&snap.root].iter().any(|e| e.name == "src" && e.is_dir));
 
         std::fs::write(dir.join("b.txt"), "b\n").unwrap();
@@ -2472,10 +1485,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("s-term-img-{}.png", std::process::id()));
         image::RgbaImage::from_pixel(3, 2, image::Rgba([255, 0, 0, 128])).save(&path).unwrap();
         assert!(is_image(&path) && !is_image(Path::new("a.rs")));
-        let v = load_preview(&path, "x".into());
+        let v = load_preview(&path);
+        assert_eq!(v.dims(), (3, 2));
         let img = v.image.expect("decoded");
         assert_eq!(img.size, [3, 2]);
-        assert!(v.note.unwrap().starts_with("3×2"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2509,7 +1522,7 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 sb.begin(ctx, &theme, &cfg);
                 egui::SidePanel::left("s-term-sidebar").default_width(340.0).show(ctx, |ui| sb.panel_ui(ui, &theme, &mut cfg, &Default::default(), &Default::default(), all));
-                sb.end(ctx);
+                sb.end(ctx, all);
             });
         };
         for _ in 0..5 {
@@ -2528,7 +1541,7 @@ mod tests {
 
         let drops: Vec<_> = all.iter().filter_map(|a| match a { UiAction::Drop(p, pos) => Some((p.clone(), *pos)), _ => None }).collect();
         assert_eq!(drops.len(), 1, "expected exactly one drop");
-        assert_eq!(drops[0].0, file);
+        assert_eq!(drops[0].0, [file]);
         assert!((drops[0].1 - target).length() < 1.0);
         assert!(sb.dragging().is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2597,7 +1610,7 @@ mod tests {
         std::fs::create_dir_all(bare.join("refs/heads")).unwrap();
         std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(bare.join("config"), format!("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = {evil}\n")).unwrap();
-        let _ = build_snapshot(&bare, &[], true);
+        let _ = build_snapshot(&bare, &all_of());
 
         // 2. A repository from an archive brings its own .git/config: filters, fsmonitor, diff programs.
         let repo = dir.join("archive");
@@ -2613,7 +1626,7 @@ mod tests {
             sh(&repo, &["config", k, v]);
         }
         std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
-        let snap = build_snapshot(&repo, &[], true);
+        let snap = build_snapshot(&repo, &all_of());
         let view = load_diff(&repo, "a.txt", false);
 
         let ran = std::fs::read_to_string(&marker).unwrap_or_default();
@@ -2651,7 +1664,7 @@ mod tests {
         sh(&sup, &["commit", "-q", "-m", "first"]);
         // As unpacked from an archive: the file's stat no longer matches the submodule's index.
         std::fs::write(sub.join("a.txt"), "one\n").unwrap();
-        let _ = build_snapshot(&sup, &[], true);
+        let _ = build_snapshot(&sup, &all_of());
         let ran = std::fs::read_to_string(&marker).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(ran, "", "git ran the submodule's clean filter");

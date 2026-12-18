@@ -44,6 +44,8 @@ pub enum Action {
     /// Reopen the newest History entry.
     ReopenClosed,
     ShowHistory,
+    /// The Explorer, with the keyboard in its search.
+    GoToFile,
     Find,
     AskSelection,
     OpenPalette,
@@ -169,6 +171,7 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("close-pane", "Close pane", "Ctrl+Shift+W", Action::ClosePane),
     ("reopen-closed", "Reopen closed tab", "Ctrl+Shift+R", Action::ReopenClosed),
     ("history", "History", "Ctrl+Shift+H", Action::ShowHistory),
+    ("go-to-file", "Go to file", "Ctrl+Shift+G", Action::GoToFile),
     ("find", "Find in scrollback", "Ctrl+Shift+F", Action::Find),
     ("ask-selection", "Ask S-term about selection", "Ctrl+Shift+A", Action::AskSelection),
     ("copy-last-output", "Copy last command output", "Ctrl+Shift+L", Action::CopyLastOutput),
@@ -250,6 +253,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::B => Some(ToggleSidebar),
             Key::R => Some(ReopenClosed),
             Key::H => Some(ShowHistory),
+            Key::G => Some(GoToFile),
             Key::F => Some(Find),
             Key::A => Some(AskSelection),
             Key::L => Some(CopyLastOutput),

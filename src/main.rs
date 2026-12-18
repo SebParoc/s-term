@@ -20,6 +20,8 @@ mod app;
 mod assistant;
 mod config;
 mod ctl;
+mod dnd;
+mod files;
 mod fonts;
 mod glass;
 mod history;

@@ -234,6 +234,7 @@ fn entries(app: &STerm) -> Vec<Entry> {
         e("Clear scrollback", "Terminal", "", Icon::Text, Cmd::ClearScrollback),
         e("Scroll to top", "Terminal", "Shift+Home", Icon::ChevronRight, Cmd::Act(Action::ScrollTop)),
         e("Scroll to bottom", "Terminal", "Shift+End", Icon::ChevronRight, Cmd::Act(Action::ScrollBottom)),
+        e("Go to file…", "View", "Ctrl+Shift+G", Icon::Search, Cmd::Act(Action::GoToFile)),
         e("Show Explorer", "View", "", Icon::Files, Cmd::View(View::Files)),
         e("Explorer: add folder…", "View", "", Icon::Folder, Cmd::AddFolder),
         e(&format!("Explorer: toggle hidden files ({})", on_off(c.show_hidden)), "View", "", Icon::Files, Cmd::ToggleHidden),

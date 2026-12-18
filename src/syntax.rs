@@ -55,7 +55,7 @@ pub enum Tok {
 impl Tok {
     fn color(self, theme: &Theme) -> Color32 {
         match self {
-            Tok::Plain => Color32::from_gray(210),
+            Tok::Plain => theme.text,
             Tok::Keyword => c32(theme.palette[5]),
             Tok::Type => c32(theme.palette[6]),
             Tok::String => c32(theme.palette[2]),

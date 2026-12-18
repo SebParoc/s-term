@@ -34,6 +34,8 @@ ureq = { version = "2", features = ["json"] }
 egui_commonmark = "0.18"
 # Already in the tree through eframe/winit: Wayland xdg_activation_v1 window raising when a notification is clicked.
 raw-window-handle = "0.6"
+# Already in the tree through egui-winit: the Wayland clipboard, here with drag and drop added (dnd.rs, [patch] below).
+smithay-clipboard = "0.7.3"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = { version = "0.31", features = ["system"] }
 # "unstable" has zwp_primary_selection_v1: the primary selection, which egui doesn't expose (primary.rs).
@@ -46,3 +48,7 @@ lto = "thin"
 # Keep our own crate quick to compile, but make the dependencies fast even in debug builds.
 [profile.dev.package."*"]
 opt-level = 2
+
+# egui-winit's clipboard with drag and drop on the same wl_data_device; vendor/smithay-clipboard/README.md says why.
+[patch.crates-io]
+smithay-clipboard = { path = "vendor/smithay-clipboard" }

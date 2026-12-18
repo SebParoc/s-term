@@ -208,6 +208,8 @@ pub struct Config {
     pub show_hidden: bool,
     /// Explorer leaves out git-ignored files instead of dimming them.
     pub hide_ignored: bool,
+    /// Command that "Edit" opens files with; empty: $VISUAL, $EDITOR or the first of nano and vim there is.
+    pub editor: String,
     /// Open the side panel when S-term starts.
     pub panel_on_start: bool,
     /// The first-run setup screen has been completed (or skipped).
@@ -280,6 +282,7 @@ impl Default for Config {
             explorer_folders: Vec::new(),
             show_hidden: true,
             hide_ignored: false,
+            editor: String::new(),
             panel_on_start: false,
             setup_done: false,
             ai_provider: AiProvider::Anthropic,

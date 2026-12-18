@@ -10,9 +10,9 @@ use std::sync::mpsc::Sender;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use wayland_client::backend::{Backend, ObjectId};
-use wayland_client::protocol::{wl_registry, wl_surface::WlSurface};
+use wayland_client::protocol::{wl_registry, wl_seat::WlSeat, wl_surface::WlSurface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1::{self, XdgActivationTokenV1}, xdg_activation_v1::XdgActivationV1};
 
 use crate::config::NotificationTone;
 use crate::pane::PaneId;
@@ -47,7 +47,38 @@ impl Dispatch<XdgActivationV1, ()> for RegState {
     fn event(_: &mut Self, _: &XdgActivationV1, _: <XdgActivationV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
+/// Waits for the token of `WaylandActivator::token`.
+#[derive(Default)]
+struct TokenState(Option<String>);
+
+impl Dispatch<XdgActivationTokenV1, ()> for TokenState {
+    fn event(state: &mut Self, _: &XdgActivationTokenV1, event: xdg_activation_token_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            state.0 = Some(token);
+        }
+    }
+}
+
 impl WaylandActivator {
+    /// A token that lets a program S-term opens (the file manager, a browser) come to the front, since the user just
+    /// clicked or pressed a key here. Asks the compositor: not on the UI thread.
+    pub fn token(&self) -> Option<String> {
+        let (seat, serial) = smithay_clipboard::dnd::last_input()?;
+        // Safety: the seat the clipboard's client last heard of; it forgets one that is removed.
+        let id = unsafe { ObjectId::from_ptr(WlSeat::interface(), seat as *mut _).ok()? };
+        let seat = WlSeat::from_id(&self.conn, id).ok()?;
+        let mut queue = self.conn.new_event_queue::<TokenState>();
+        let token = self.activation.get_activation_token(&queue.handle(), ());
+        token.set_serial(serial, &seat);
+        token.set_surface(&self.surface);
+        token.commit();
+        let mut state = TokenState::default();
+        // (It is answered at once, before the round trip ends.)
+        queue.roundtrip(&mut state).ok()?;
+        token.destroy();
+        state.0.filter(|t| !t.is_empty())
+    }
+
     /// Binds `xdg_activation_v1` for the eframe window on Wayland. Returns `None` on X11 or if
     /// the compositor doesn't advertise `xdg_activation_v1`.
     pub fn from_creation(cc: &eframe::CreationContext<'_>) -> Option<Self> {

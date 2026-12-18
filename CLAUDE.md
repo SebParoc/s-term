@@ -43,7 +43,9 @@ S_TERM_SCREENSHOT=target/shots/x.png S_TERM_DEMO=split,ai ./target/release/s-ter
 
 Steps, comma-separated: `ai` `changes` `files` `settings` `section=<name>` `palette` `commands` `ask` (a sample
 conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split` `splitdown` `tab` `zoom`
-`theme=<id>` `glass=<off|touch|middle|rich>` `folder=<dir>` `view=<file>` `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
+`theme=<id>` `glass=<off|touch|middle|rich>` `folder=<dir>` `view=<file>` (or
+`view=<file>:<line>`) `viewfind=<text>` (find in it) `filter=<text>` (the Explorer's search) `reveal=<path>` (its row in the
+tree) `filenotice` (the notice with Undo) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
@@ -98,7 +100,7 @@ before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the
 | Inspector | `SidePanel::right("s-term-sidebar")` shown inside the stage's body (`show_animated_inside` on `sidebar.open`), 360 at first, resizable 280 to 900 (egui keeps the width under its id), raised, 8 px from the panes | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |
 | Panes | a child `Ui` over what the inspector leaves of the stage's body (inset 8 from the stage, under its head) | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
 | Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
-| Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)`, after `take_loaded` | the loaded file or diff, `snap` for Insert path | `UiAction`s, and true to close |
+| Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)` (`sidebar/viewer.rs`), after `take_loaded` | the loaded file or diff, the snapshot for its diff and Insert path | `UiAction`s, and true to close |
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
 | Settings, setup | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)` | `config` | |
 | Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`, `ask.rs`) | | |
@@ -117,8 +119,8 @@ To move or replace one:
 - Keep a panel's id when it moves (`"s-term-sidebar"` holds the width the user dragged); change it to start fresh.
 - Dropping a region's container must not drop its upkeep: `ai_view_fallback` (the inspector's view falls back from
   the AI view when no AI tool is on) runs before anything shows that view, and `Sidebar::begin` and `end` run every
-  frame whether or not the inspector shows (they reset `typing`, draw the chip of a dragged file and end a stale
-  drag). Whatever draws "New session" sets `plus_rect` (files dropped on it open tabs); without one, set it to
+  frame whether or not the inspector shows (they reset `typing`, take in finished file operations, draw the
+  chip of dragged files and say where a drag that was let go went). Whatever draws "New session" sets `plus_rect` (files dropped on it open tabs); without one, set it to
   `Rect::NOTHING`.
 - Floating parts that anchor on the terminal area (`terminal` in `regions`) come after the `CentralPanel`, since
   `panes_ui` sets `central` and `rects` from the rect it is given. The search bar, file drops and the keys that
@@ -126,7 +128,7 @@ To move or replace one:
 - Within one egui `Order`, Areas stack by when they first showed and which was clicked last, not by the order they
   are made in. The dialogs and the viewer's card are `Foreground`, their backdrops `Middle`, toasts and the zoom HUD
   `Tooltip`.
-- `os_file_drops`, `launch_tick`, `history_tick`, `ask_tick` and `ask_keep_size` sit among the overlays but draw
+- `os_file_drops`, `drag_out`, `launch_tick`, `type_tick`, `history_tick`, `ask_tick` and `ask_keep_size` sit among the overlays but draw
   nothing: they act on this frame's pane rects, and the popups after them show what they did in the same frame.
   Keep them after the `CentralPanel` and in that order.
 - Keyboard: a text field in a region must set a flag that `handle_keyboard` checks (`Sidebar::typing()`,
@@ -203,9 +205,16 @@ Nothing slow runs on the UI thread. Each worker publishes a snapshot (usually `A
 or sends on a channel, then calls `ctx.request_repaint()`:
 
 - **Sidebar** (`sidebar.rs`, thread `s-term-sidebar`; the inspector shows its views): a git and file-tree snapshot of the focused pane's folder
-  about every 1.2 s, plus diff and preview loads on request (`Req`). The UI sends `follow(cwd)` every 500 ms. Every
+  about every 1.2 s, and at once after a file operation (`Req::Refresh`). Every file is listed only while the
+  Explorer's search is in use (`Watch::files`). The UI sends `follow(cwd)` every 500 ms. Every
   git call sets `GIT_OPTIONAL_LOCKS=0` so it never takes `index.lock` while an agent runs git in a pane. Keep that
   setting.
+- **Viewer** (`sidebar/viewer.rs`, thread `s-term-viewer`): loads what is shown and, every 600 ms, loads it again if it
+  changed. It opens only regular files (a pipe would never end) and reads at most 4 MB.
+- **File operations** (`files.rs`, a thread `s-term-files` each, through `Sidebar::run`): they never overwrite
+  (`renameat2` with `RENAME_NOREPLACE`) and delete only to the trash (`gio trash`). Each gives a `Done` with its words for
+  the notice and its `Undo`. Opening other programs (`STerm::external`) has a thread too, since it asks the compositor
+  for an activation token first.
 - **Usage** (`usage.rs`, 3 s refresh): reads Claude Code's `~/.claude/projects/**.jsonl` incrementally (appended
   bytes only), Codex's `~/.codex/sessions`, and Antigravity's SQLite databases (read-only, protobuf blobs). It keeps
   its own `~/.local/share/s-term/usage-daily.json`. The data of other tools is read-only: never write to it.
@@ -248,6 +257,17 @@ reads in a row before a run counts as finished.
 While a text field in the side panel has focus, `Sidebar::typing()` is true and `handle_keyboard` keeps keys away
 from the shell. Any new panel text field must set it (read the focus from `ui.memory`, so focus requested in the same
 frame counts).
+
+### Dragging files (`src/sidebar/explorer.rs`, `src/dnd.rs`, `vendor/smithay-clipboard`)
+
+- A drag from the panel is `Sidebar::drag`. The tree, drawn while it goes on, sets `drop_dir` to the folder it would go
+  into; `Sidebar::end` settles it on release, not the row it began on, which may be gone by then.
+- winit 0.30 has no drag and drop on Wayland. `Dnd::feed` (from `raw_input_hook`) turns the compositor's events into the
+  `hovered_files`, `dropped_files` and pointer moves egui gets elsewhere; they must be set each frame. `STerm::drag_out`
+  hands a drag to the compositor once the pointer leaves the window with the button down. The compositor then keeps the
+  button's release, so `feed` tells egui of one. A drag that comes back is still the panel's (`Event::Enter { own }`).
+- All of it has to go through the one `wl_data_device` egui-winit's clipboard makes: `vendor/smithay-clipboard/README.md`
+  says why. That crate is patched in with `[patch.crates-io]`; a change there can break copy and paste, so try both.
 
 ### History (`src/history.rs` + `src/app/history.rs`)
 

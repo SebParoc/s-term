@@ -153,6 +153,12 @@ pub struct STerm {
     notify_rx: Receiver<PaneId>,
     /// Wayland `xdg_activation_v1` handle so clicking a notification raises a hidden/unfocused window.
     activator: Option<crate::notify::WaylandActivator>,
+    /// Files dragged to and from other programs (Wayland only).
+    dnd: Option<crate::dnd::Dnd>,
+    /// Command lines for panes just opened, each typed once its shell is at a prompt (`type_tick`).
+    to_type: Vec<(PaneId, String, Instant)>,
+    /// The link a pane's right-click menu was opened on.
+    menu_link: Option<(PaneId, crate::links::LinkTarget)>,
     /// The primary selection: set by selecting in a pane, pasted by middle-click and Shift+Insert.
     primary: crate::primary::Primary,
     /// The pane last told it has the keyboard (focus reporting, mode 1004); None while the window hasn't it.
@@ -190,6 +196,7 @@ impl STerm {
         let (tx, rx) = channel();
         let (notify_tx, notify_rx) = channel();
         let activator = crate::notify::WaylandActivator::from_creation(cc);
+        let dnd = crate::dnd::Dnd::from_creation(cc);
         let mut app = Self {
             ctx: ctx.clone(),
             theme,
@@ -249,6 +256,9 @@ impl STerm {
             notify_tx,
             notify_rx,
             activator,
+            dnd,
+            to_type: Vec::new(),
+            menu_link: None,
             primary: crate::primary::Primary::new(ctx.clone(), {
                 use raw_window_handle::HasDisplayHandle;
                 cc.display_handle().ok().map(|d| d.as_raw())
@@ -759,6 +769,7 @@ impl STerm {
             Action::ToggleSidebar => self.sidebar.toggle(),
             Action::ReopenClosed => self.reopen_last(),
             Action::NextWaiting => self.next_waiting(),
+            Action::GoToFile => self.sidebar.go_to_file(),
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
             Action::Find => self.open_search(),
             Action::AskSelection => self.ask_about_selection(),
@@ -978,7 +989,8 @@ impl STerm {
             }
         }
         // So does a text field in the side panel, search bar, or tab rename (they report this from the last frame).
-        if self.modal_open() || self.sidebar.typing() || self.search.typing || self.tab_typing {
+        // And while files are dragged, Esc lets go of them.
+        if self.modal_open() || self.sidebar.typing() || self.sidebar.dragging().is_some() || self.search.typing || self.tab_typing {
             // Overlays own the keyboard: Esc closes the top one, nothing reaches the shell.
             for ev in events {
                 if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
@@ -992,11 +1004,15 @@ impl STerm {
                             self.settings_open = !self.settings_open;
                         }
                         Some(Action::Find) if self.search.typing => self.open_search(),
+                        Some(Action::GoToFile) if !self.palette.open && !self.settings_open => self.sidebar.go_to_file(),
                         _ if key == Key::Escape => {
-                            if self.palette.open {
+                            if self.sidebar.cancel_drag() {
+                            } else if self.palette.open {
                                 self.palette.open = false;
+                            } else if self.sidebar.typing() {
+                                // (The field takes it.)
                             } else if self.sidebar.viewer_active() {
-                                self.sidebar.close_viewer();
+                                self.sidebar.viewer_escape();
                             } else if self.settings_open {
                                 self.settings_open = false;
                             } else if self.search.open {
@@ -1149,12 +1165,14 @@ impl STerm {
             match a {
                 UiAction::Insert(text) => self.send_input(text.into_bytes()),
                 UiAction::Copy(text) => ctx.output_mut(|o| o.copied_text = text),
-                UiAction::OpenExternal(path) => {
-                    if let Err(e) = std::process::Command::new("xdg-open").arg(&path).spawn() {
-                        eprintln!("s-term: xdg-open {}: {e}", path.display());
-                    }
-                }
-                UiAction::Drop(path, pos) => self.drop_paths(&[path], pos),
+                UiAction::OpenExternal(path) => self.external(move |token| crate::files::open_external(path.as_os_str(), token)),
+                UiAction::OpenUrl(url) => self.external(move |token| crate::files::open_external(url.as_ref(), token)),
+                UiAction::ShowInFolder(path) => self.external(move |token| crate::files::show_in_folder(&path, token)),
+                UiAction::ViewAt(path, line) => self.sidebar.open_preview_at(path, line),
+                UiAction::Reveal(path) => self.sidebar.reveal(&path),
+                UiAction::Edit(path, line) => self.edit_file(&path, line),
+                UiAction::Terminal(dir) => drop(self.split_at(Orientation::SideBySide, Some(dir))),
+                UiAction::Drop(paths, pos) => self.drop_paths(&paths, pos),
                 UiAction::Launcher(id, op) => self.launch_op(id, op),
                 UiAction::History(id, op) => self.history_op(id, op),
                 UiAction::FocusPane(None, id) => {
@@ -1184,7 +1202,59 @@ impl STerm {
         self.rects.iter().find(|(_, r)| r.contains(pos)).map(|(id, _)| *id)
     }
 
+    /// Runs `open` on a thread of its own, with what lets the program it opens come to the front.
+    fn external(&self, open: impl FnOnce(crate::files::Token) + Send + 'static) {
+        let activator = self.activator.clone();
+        let _ = std::thread::Builder::new().name("s-term-open".into()).spawn(move || open(activator.and_then(|a| a.token())));
+    }
+
+    /// Opens a file in the user's editor: one that runs in a terminal gets a pane beside the focused one.
+    fn edit_file(&mut self, path: &std::path::Path, line: Option<usize>) {
+        let (cmd, window) = crate::files::editor_command(&crate::files::editor(&self.config.editor), path, line);
+        if window {
+            self.external(move |token| crate::files::run_editor(&cmd, token));
+        } else if let Some(pane) = self.split_at(Orientation::SideBySide, path.parent().map(|d| d.to_path_buf())) {
+            self.to_type.push((pane, cmd, Instant::now()));
+        }
+    }
+
+    /// Types the command lines waiting for a new pane's prompt.
+    fn type_tick(&mut self, ctx: &egui::Context) {
+        let panes = &self.panes;
+        self.to_type.retain(|(id, line, since)| {
+            let Some(p) = panes.get(id) else { return false };
+            // (A prompt the heuristic doesn't know counts after a moment, as for the Launchpad.)
+            let ready = p.at_empty_prompt() || (since.elapsed() > Duration::from_millis(1500) && p.foreground().1);
+            if ready {
+                p.write(format!("{line}\r").into_bytes());
+            }
+            !ready && since.elapsed() < Duration::from_secs(10)
+        });
+        if !self.to_type.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// Files dragged out of the panel and past the window's edge go to the compositor, which other programs take them
+    /// from; and a drag from another program learns whether it can be let go where it is.
+    fn drag_out(&mut self, ctx: &egui::Context) {
+        let can = |app: &Self, p: egui::Pos2| app.sidebar.drop_dir().is_some() || app.pane_at(p).is_some() || app.plus_rect.expand(4.0).contains(p);
+        let over = self.dnd.as_ref().and_then(|d| d.over()).map(|p| can(self, p));
+        let Some(dnd) = &mut self.dnd else { return };
+        if let Some(yes) = over {
+            dnd.accept(yes);
+            return;
+        }
+        let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        let (Some(paths), Some(pos)) = (self.sidebar.dragging(), pos) else { return };
+        if down && !ctx.screen_rect().contains(pos) && dnd.start(paths, pos, ctx.pixels_per_point(), &self.theme) {
+            self.sidebar.drag_went_out();
+            ctx.request_repaint();
+        }
+    }
+
     /// Paths dropped somewhere in the window.
+    /// - On the viewer: it shows the file.
     /// - On the tab bar's "+": one new tab per folder (a file opens its parent folder).
     /// - On a pane at an empty shell prompt, a single folder: `cd` into it. With something
     ///   typed already (say `cp -r `), the path is pasted instead.
@@ -1199,6 +1269,14 @@ impl STerm {
             return;
         }
         let Some(id) = self.pane_at(pos) else { return };
+        if self.sidebar.viewer_active() {
+            match paths.first() {
+                Some(p) if p.is_dir() => self.sidebar.reveal(p),
+                Some(p) => self.sidebar.open_preview(p.clone()),
+                None => {}
+            }
+            return;
+        }
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.focus = id;
         }
@@ -1223,6 +1301,9 @@ impl STerm {
         if paths.is_empty() {
             return;
         }
+        if let Some(dir) = self.sidebar.drop_dir().map(|d| d.to_path_buf()) {
+            return self.sidebar.copy_in(paths, dir);
+        }
         let pos = pos.or_else(|| self.rects.iter().find(|(id, _)| Some(*id) == self.tab().map(|t| t.focus)).map(|(_, r)| r.center()));
         if let Some(pos) = pos {
             self.drop_paths(&paths, pos);
@@ -1238,6 +1319,8 @@ impl STerm {
         if std::mem::take(&mut self.fonts_changed) {
             self.metrics_for = (0.0, 0.0, 0.0);
         }
+        let seen = self.sidebar.new_chars();
+        self.fallbacks.want_text(ctx, &seen);
         for c in self.glyphs.missing.drain(..) {
             self.fallbacks.want(c);
         }
@@ -1387,6 +1470,9 @@ impl eframe::App for STerm {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(d) = &mut self.devshot {
             d.feed(raw);
+        }
+        if let Some(d) = &mut self.dnd {
+            d.feed(ctx.zoom_factor(), raw, &mut self.sidebar);
         }
         if let Some(layer) = self.dialog_layer() {
             tab_in_dialog(ctx, layer, raw);

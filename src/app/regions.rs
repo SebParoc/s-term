@@ -3,7 +3,7 @@
 //! other. What a region draws is a method that takes the `Ui` (or the rect) it is given and returns its clicks; the
 //! "Regions" section of CLAUDE.md lists them and says how to move or replace one.
 
-use egui::{pos2, vec2, Color32, Id, Rect, ViewportCommand};
+use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, ViewportCommand};
 
 use super::roster::{NARROW, RAIL_W, ROSTER_W};
 use super::stage::HEAD_H;
@@ -85,7 +85,7 @@ impl STerm {
                 acts
             })
             .inner;
-        self.sidebar.end(ctx);
+        self.sidebar.end(ctx, &mut actions);
         self.apply_acts(acts);
         self.run_sidebar_actions(ctx, actions);
         let terminal = self.central;
@@ -116,6 +116,13 @@ impl STerm {
                         close |= self.sidebar.viewer_ui(ui, &self.theme, &mut actions);
                     });
             });
+            // Files dragged over it: letting go shows them here.
+            let dragged = self.sidebar.dragging().is_some() || ctx.input(|i| !i.raw.hovered_files.is_empty());
+            if dragged && ctx.pointer_latest_pos().is_some_and(|p| terminal.contains(p)) {
+                let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("s-term-viewer-drop")));
+                p.rect(card, 14.0, c32(self.theme.bg).gamma_multiply(0.75), egui::Stroke::new(2.0_f32, self.theme.accent));
+                p.text(card.center(), Align2::CENTER_CENTER, "Drop to view it here", FontId::proportional(18.0), self.theme.ink.primary);
+            }
             if close {
                 self.sidebar.close_viewer();
             }
@@ -124,7 +131,9 @@ impl STerm {
         // Not regions, but their place in the order counts: they act on this frame's pane rects, and the popups below
         // show what they did in the same frame.
         self.os_file_drops(ctx);
+        self.drag_out(ctx);
         self.launch_tick(ctx);
+        self.type_tick(ctx);
         self.history_tick(ctx);
         self.restore_offer(ctx, terminal);
         if self.settings_open {

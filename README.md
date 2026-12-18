@@ -137,7 +137,7 @@ the panes. There is no title bar, tab strip or status bar.
   in*). `Ctrl+Shift+N` opens a new window in that folder.
 - `Ctrl+Shift+W` closes the pane, and `Ctrl+Shift+R` brings it back (see [History](#history)). Closing the last pane
   closes the window.
-- **Drag and drop:** drop files on a pane to paste their quoted paths. Claude Code turns a pasted image path into an
+- **Drag and drop:** drop files from another program or from the [Explorer](#explorer) on a pane to paste their quoted paths. Claude Code turns a pasted image path into an
   attachment. Drop a single folder on a pane that's at an empty prompt to `cd` into it. Drop folders on the **+** to
   open a tab in each one.
 - **Copy and paste:** `Ctrl+Shift+C` and `Ctrl+Shift+V`. Plain `Ctrl+C` interrupts as usual, and plain `Ctrl+V` goes
@@ -146,9 +146,12 @@ the panes. There is no title bar, tab strip or status bar.
 - **Find in scrollback:** `Ctrl+Shift+F` opens a floating search bar on the focused pane (prefilled from your
   selection if you have one). Matches highlight across wrapped lines; press `Enter` / `Shift+Enter` to step through
   them, toggle `Aa` for case sensitivity, and press `Esc` to close.
-- **Clickable URLs and file paths:** hold `Ctrl` and hover a URL, OSC 8 hyperlink, or local file path (such as
-  `src/app.rs:42` in compiler or agent output) to underline it, then `Ctrl+Click` to open URLs in your browser or open
-  local files right inside S-term's built-in file viewer scrolled to that line.
+- **Links:** hold `Ctrl` and hover a web address, an OSC 8 hyperlink, a file or a folder to underline it, then
+  `Ctrl+Click`: an address opens in your browser, a file in the [viewer](#the-viewer) at its line, and a folder shows in
+  the Explorer. Files are found as programs print them: `src/app.rs:42:7`, `app.rs(12,5)`, `File "x.py", line 3`,
+  `app.rs#L42`, bare names, quoted names with spaces, and paths from the top of the repository when the pane is in a
+  folder of it. **Right-click** a link for the rest: copy it, edit the file, open it with its program, open its folder in the
+  file manager, or show it in the Explorer.
 - **Which agent needs you:** S-term speaks the Program Status Protocol (OSC 7501), through which Claude Code (2.1.295
   and later) and the Antigravity CLI say whether they are working, waiting for you (for a permission, an answer or a
   sign-in, with the question) or done. A tab shows its agent's icon, split or not, with a turning arc while it works
@@ -213,16 +216,41 @@ it won't get in the way of git commands an agent is running.
 The project tree of the focused pane's folder. Changed files are colored, and git-ignored files are dimmed (or hidden,
 see Settings → Explorer).
 
-- **Click a file** to preview it with syntax highlighting. Markdown opens formatted, with a toggle for the source. PNG, JPEG, GIF, WebP, BMP
-  and ICO files open as images. The viewer can copy the selection or the whole file, open the file in its default
-  app, and copy the path or type it into the terminal. `Esc` closes it.
-- **Filter files:** type in the filter box under the project card to search every file in the repo or folder instantly.
-- **Middle-click a file** to type its path into the terminal. **Right-click** it to do the same, copy the path, or
-  open it in the default app. Right-click a folder to add it as its own section, or to make a launcher for it.
-- **Drag a file** onto a pane to paste its path.
-- **More folders:** add one with the **+** in the Explorer header, by right-clicking a folder, or in Settings →
+- **Click a file** to see it in [the viewer](#the-viewer). `Ctrl+Click` and `Shift+Click` pick several rows, to drag them or
+  right-click them together.
+- **Go to file:** `Ctrl+Shift+G`, or the field above the tree, searches every file of the project and of the folders beside
+  it. Part of a name, some of its letters in order (`apprs`) or words of the path (`side view`) will do. `↑` and `↓` choose,
+  `Enter` opens, `Shift+Enter` types the path into the terminal, and `Esc` clears it.
+- **Drag files:**
+  - onto a folder in the tree, to move them there. With `Ctrl`, to copy them.
+  - out of the window, into your file manager, a browser or any program that takes files (on Wayland; not on X11).
+  - from another program into the tree, to copy them into the folder you let them go on. A closed folder opens when you wait
+    over it.
+  - onto a pane, to paste their paths, or onto the viewer, to see them.
+- **New files and folders:** the two buttons in the heading, or right-click a folder. `sub/name.txt` makes the folder too.
+- **Right-click** a row to edit it, open it with its program, open its folder in the file manager, open a terminal there,
+  insert or copy its path, rename it, duplicate it, or move it to the trash. Nothing is ever overwritten, and the notice
+  that follows has an **Undo**.
+- **Where the tree is:** click a folder of the path at the top to show that one instead. The terminal button beside it goes
+  back to the pane's folder.
+- **Middle-click a file** to type its path into the terminal.
+- **More folders:** add one from the **⋯** menu in the heading, by right-clicking a folder, or in Settings →
   Explorer. Each folder gets a section under the focused pane's project, which you can fold or remove. Drag the line
   between two sections to resize them, and double-click it to reset.
+
+### The viewer
+
+A card over the panes for files, diffs, Markdown and images. It reads the file again whenever it changes.
+
+- **Open folder** shows the file in your file manager, selected there. **Open** uses the desktop's program for it, and
+  **Edit** your editor: the one in Settings → Explorer, or else `$VISUAL` or `$EDITOR`. One that runs in a terminal gets a
+  pane beside the focused one.
+- Click a folder of the path under the name to see it in the Explorer.
+- The switch changes between the file (Markdown: formatted or source) and its diff since the last commit.
+- `Ctrl+F` finds in the file, `Alt+Z` wraps long lines, `Alt+↑` and `Alt+↓` go to the folder's previous and next file (in
+  a diff: the previous and next change), and `Alt+←` and `Alt+→` go back and forward. `Esc` closes it.
+- Select text as in a pane, and `Ctrl+C` copies it. `Ctrl+Click` follows an address or a path in the text.
+- PNG, JPEG, GIF, WebP, BMP and ICO files show as images: scroll to zoom, drag to move, double-click for its own size and back.
 
 ### Source control
 
@@ -393,7 +421,7 @@ controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change 
 |---|---|
 | Appearance | Theme (Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon), glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
 | Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, remembering closed tabs, reopening the last session at startup, desktop notifications |
-| Explorer | Extra folders, hidden files, git-ignored files, opening the panel at startup |
+| Explorer | Extra folders, hidden files, git-ignored files, the editor, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |
 | AI tools | Which tools to track, what the activity heatmap measures, letting agents message each other, the Claude Code status-line hook |
 | Keybindings | Every shortcut |
@@ -438,17 +466,19 @@ Settings → Terminal → *Before the ❯* adds the folder (`~/s-term ❯`), or 
 | `Ctrl+,` | Settings |
 | `Ctrl+Shift+B` | Show or hide the inspector (the side panel at the stage's right) |
 | `Ctrl+Shift+H` | Show or hide History |
+| `Ctrl+Shift+G` | Go to file: search the project's files in the Explorer |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Shift+Insert` / middle-click | Paste the primary selection (the text last selected, in S-term or any other program; selecting in a pane sets it) |
 | `Ctrl+Shift+F` | Find in scrollback (`Enter` / `Shift+Enter` for next / previous match) |
 | `Ctrl+Shift+A` | Ask S-term about the current terminal selection |
 | `Ctrl+Shift+L` | Copy last completed command's output |
 | `Ctrl+Alt+↑/↓` | Jump to previous / next shell prompt |
-| `Ctrl+Click` | Open URL in browser, or open local file path (`path:line`) in S-term's viewer |
+| `Ctrl+Click` | Open an address in the browser, a file (`path:line`) in the viewer, or a folder in the Explorer |
+| `Ctrl+F`, `Alt+Z`, `Alt+↑/↓`, `Alt+←/→` | In the viewer: find, wrap long lines, previous / next file, back / forward |
 | `Shift+PageUp/PageDown/Home/End` | Scroll back |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl` + wheel | Zoom in / out / reset (terminal text, or the whole interface: Settings → Appearance) |
 | `Shift+Enter` or `Alt+Enter` | Newline without submitting (sends `ESC CR`, which Claude Code understands) |
-| `Esc` | Close the diff or file viewer, the palette or Settings |
+| `Esc` | Close the viewer, the palette or Settings, or let go of a drag |
 | `Ctrl+Shift+Q` | Quit |
 
 **Mouse:** click a pane to focus it, drag to select, double-click to select a word and triple-click to select a line.
@@ -551,13 +581,19 @@ glibc as new as yours.
 | `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows. Its socket also answers `s-term read` and `send` |
 | `src/layout.rs` | The split tree |
 | `src/search.rs` | Scrollback search across wrapped lines |
-| `src/links.rs` | URL, OSC 8 hyperlink, and local file path (`path:line`) detection |
-| `src/notify.rs` | Click-to-focus desktop notifications (with Wayland `xdg_activation_v1`) and synthesized sound presets |
+| `src/links.rs` | Finding the web address, OSC 8 hyperlink, file (`path:line` and the like) or folder at a place in the text |
+| `src/notify.rs` | Click-to-focus desktop notifications (with Wayland `xdg_activation_v1`), the token that lets a program S-term opens come to the front, and synthesized sound presets |
+| `src/dnd.rs` | Files dragged to and from other programs on Wayland, through `vendor/smithay-clipboard` |
+| `src/files.rs` | What is done to files (new, rename, move, copy, trash, undo), opening them in other programs, and the editor |
 | `src/primary.rs` | The primary selection (middle-click, `Shift+Insert`): a `zwp_primary_selection_v1` client on Wayland, xclip or xsel on X11 |
 | `src/syntax.rs` | Lightweight per-line syntax highlighter for the built-in file viewer |
 | `src/render.rs` | Grid painting (italics, bold, undercurls, colored underlines, search & link highlights) |
 | `src/input.rs` | Keybindings, and keys to escape sequences |
-| `src/sidebar.rs` | Side panel: git and files on a background thread, Explorer, Source control, and the diff/file viewer |
+| `src/sidebar.rs` | Side panel: git and files on a background thread, and Source control |
+| `src/sidebar/explorer.rs` | The Explorer: the trees, picking and dragging, names typed in place, the search |
+| `src/sidebar/viewer.rs` | The viewer for files, diffs, Markdown and images |
+| `src/sidebar/parts.rs` | The buttons, switches and clickable paths the two share |
+| `vendor/smithay-clipboard/` | The clipboard crate egui uses on Wayland, with drag and drop added (its README says why) |
 | `src/launchpad.rs` | Launchpad view: the launcher list and editor, and the command lines they type |
 | `src/history.rs` | History: entries and their files, reading what a pane runs (agent conversation ids), the History view |
 | `src/usage.rs` | Claude Code, Codex and Antigravity usage readers |

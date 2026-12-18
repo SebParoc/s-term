@@ -128,7 +128,7 @@ impl STerm {
         let drop_pos = if self.sidebar.dragging().is_some() || os_drag { ctx.pointer_latest_pos() } else { None };
         // A single folder dropped on a pane at an empty shell prompt cds there (see `drop_paths`).
         let drag_dir = match self.sidebar.dragging() {
-            Some(p) => p.is_dir(),
+            Some(p) => matches!(p, [d] if d.is_dir()),
             None => ctx.input(|i| matches!(&i.raw.hovered_files[..], [f] if f.path.as_ref().is_some_and(|p| p.is_dir()))),
         };
         let theme = &self.theme;
@@ -153,6 +153,7 @@ impl STerm {
         let mut open_link: Option<crate::links::LinkTarget> = None;
         let mut link_hint: Option<(Rect, String)> = None;
         let mut ctx_action: Option<(crate::pane::PaneId, &'static str)> = None;
+        let mut link_acts: Vec<crate::sidebar::UiAction> = vec![];
         let modal = self.modal_open();
         let ctrl_held = ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt);
         if !ctrl_held || modal {
@@ -205,6 +206,7 @@ impl STerm {
                 let verb = match l.target {
                     crate::links::LinkTarget::Url(_) => "Open",
                     crate::links::LinkTarget::File { .. } => "View",
+                    crate::links::LinkTarget::Dir(_) => "Show",
                 };
                 link_hint = Some((body, format!("{verb} {}", l.display)));
             }
@@ -226,6 +228,10 @@ impl STerm {
 
                 // Right-click context menu when the foreground app isn't capturing mouse events (or Shift is held).
                 let allow_ctx_menu = !app_mouse || mods.shift;
+                if resp.secondary_clicked() {
+                    let at = resp.interact_pointer_pos().filter(|p| body.contains(*p)).map(|p| at(p).0);
+                    self.menu_link = at.and_then(|pt| crate::links::link_at(&term, pt, pane.cwd().as_deref())).map(|l| (id, l.target));
+                }
                 drop(term);
                 if allow_ctx_menu {
                     resp.context_menu(|ui| {
@@ -236,6 +242,10 @@ impl STerm {
                             }
                             hit
                         };
+                        if let Some((_, link)) = self.menu_link.as_ref().filter(|(p, _)| *p == id) {
+                            link_menu(ui, link, &mut link_acts);
+                            ui.separator();
+                        }
                         if item(ui, has_sel, "Copy  (Ctrl+Shift+C)") {
                             ctx_action = Some((id, "copy"));
                         }
@@ -573,15 +583,11 @@ impl STerm {
         }
         if let Some(target) = open_link {
             match target {
-                crate::links::LinkTarget::Url(url) => {
-                    match std::process::Command::new("xdg-open").arg(&url).spawn() {
-                        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-                        Err(e) => eprintln!("s-term: xdg-open {url}: {e}"),
-                    }
-                }
+                crate::links::LinkTarget::Url(url) => link_acts.push(crate::sidebar::UiAction::OpenUrl(url)),
                 crate::links::LinkTarget::File { path, line, .. } => {
                     self.sidebar.open_preview_at(path, line);
                 }
+                crate::links::LinkTarget::Dir(p) => self.sidebar.reveal(&p),
             }
         }
 
@@ -636,6 +642,7 @@ impl STerm {
             self.paste_primary();
         }
         self.rects = targets;
+        self.run_sidebar_actions(&ctx, link_acts);
         if let Some((pid, act)) = ctx_action {
             if let Some(tab) = self.tabs.get_mut(self.active) {
                 tab.focus = pid;
@@ -657,6 +664,38 @@ impl STerm {
             ctx.request_repaint();
         } else if next_frame.is_finite() {
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(next_frame));
+        }
+    }
+}
+
+/// What a pane's right-click menu has for the link under it.
+fn link_menu(ui: &mut egui::Ui, link: &crate::links::LinkTarget, acts: &mut Vec<crate::sidebar::UiAction>) {
+    use crate::{links::LinkTarget, sidebar::UiAction};
+    let mut item = |ui: &mut egui::Ui, label: &str, act: UiAction| {
+        if ui.button(label).clicked() {
+            acts.push(act);
+            ui.close_menu();
+        }
+    };
+    match link {
+        LinkTarget::Url(u) => {
+            item(ui, "Open link", UiAction::OpenUrl(u.clone()));
+            item(ui, "Copy link address", UiAction::Copy(u.clone()));
+        }
+        LinkTarget::File { path, line, .. } => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            item(ui, &format!("View {name}"), UiAction::ViewAt(path.clone(), *line));
+            item(ui, "Edit", UiAction::Edit(path.clone(), *line));
+            item(ui, "Open with its program", UiAction::OpenExternal(path.clone()));
+            item(ui, "Open its folder in the file manager", UiAction::ShowInFolder(path.clone()));
+            item(ui, "Show in the Explorer", UiAction::Reveal(path.clone()));
+            item(ui, "Copy full path", UiAction::Copy(link.address()));
+        }
+        LinkTarget::Dir(path) => {
+            item(ui, "Show folder in the Explorer", UiAction::Reveal(path.clone()));
+            item(ui, "Open in the file manager", UiAction::OpenExternal(path.clone()));
+            item(ui, "Open a terminal there", UiAction::Terminal(path.clone()));
+            item(ui, "Copy full path", UiAction::Copy(link.address()));
         }
     }
 }

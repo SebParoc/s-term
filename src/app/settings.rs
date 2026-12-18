@@ -79,6 +79,7 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("explorer", "Explorer", "Explorer folders", "add folder files"),
     ("explorer", "Explorer", "Show hidden files", "dotfiles"),
     ("explorer", "Explorer", "Hide ignored files", "gitignore"),
+    ("explorer", "Explorer", "Editor", "edit files vim nano code open"),
     ("explorer", "Explorer", "Open panel at startup", "sidebar"),
     ("assistant", "Assistant", "Provider and key", "api key anthropic openai"),
     ("assistant", "Assistant", "Model", "assistant ai"),
@@ -172,7 +173,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+Arrows", "Resize pane"),
     ("Ctrl+PgUp / PgDn, Ctrl+Tab", "Previous / next tab"),
     ("Ctrl+Shift+C / V", "Copy / paste"),
-    ("Ctrl+Click", "Open URL or view file path"),
+    ("Ctrl+Click", "Open a link, view a file, show a folder"),
     ("Shift+PgUp / PgDn / Home / End", "Scroll back"),
     ("Ctrl+= / Ctrl+- / Ctrl+0", "Font bigger / smaller / reset"),
     ("Shift+Enter", "Newline without submitting (Claude Code)"),
@@ -590,7 +591,7 @@ impl STerm {
                 };
                 let valid = !new.trim().is_empty() && full.is_dir();
                 let mut add = false;
-                row(ui, theme, "Add folder", if new.trim().is_empty() || valid { "A path, or use + in the Explorer to browse." } else { "Not a folder." }, |ui| {
+                row(ui, theme, "Add folder", if new.trim().is_empty() || valid { "A path. The Explorer's ⋯ menu can browse for one." } else { "Not a folder." }, |ui| {
                     if ui.add_enabled(valid, egui::Button::new("Add")).clicked() {
                         add = true;
                     }
@@ -609,6 +610,10 @@ impl STerm {
                 });
                 row(ui, theme, "Hide ignored files", "Leave out git-ignored files (target/, node_modules/) instead of dimming them.", |ui| {
                     form::switch(ui, theme, "Hide ignored files", &mut cfg.hide_ignored);
+                });
+                let used = if cfg.editor.trim().is_empty() { format!("What Edit opens files with. Empty: your shell's $EDITOR, now {}.", crate::files::editor("")) } else { "What Edit opens files with. One that runs in a terminal gets a pane beside the focused one.".into() };
+                row(ui, theme, "Editor", &used, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut cfg.editor).hint_text("code, nvim, zed…").desired_width(180.0));
                 });
                 group(ui, theme, "Panel");
                 row(ui, theme, "Open panel at startup", "Show the side panel when S-term starts.", |ui| {
