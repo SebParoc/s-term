@@ -553,6 +553,7 @@ glibc as new as yours.
 | `src/search.rs` | Scrollback search across wrapped lines |
 | `src/links.rs` | URL, OSC 8 hyperlink, and local file path (`path:line`) detection |
 | `src/notify.rs` | Click-to-focus desktop notifications (with Wayland `xdg_activation_v1`) and synthesized sound presets |
+| `src/primary.rs` | The primary selection (middle-click, `Shift+Insert`): a `zwp_primary_selection_v1` client on Wayland, xclip or xsel on X11 |
 | `src/syntax.rs` | Lightweight per-line syntax highlighter for the built-in file viewer |
 | `src/render.rs` | Grid painting (italics, bold, undercurls, colored underlines, search & link highlights) |
 | `src/input.rs` | Keybindings, and keys to escape sequences |

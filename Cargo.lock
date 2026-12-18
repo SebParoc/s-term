@@ -2958,7 +2958,6 @@ dependencies = [
  "s-style",
  "serde",
  "serde_json",
- "smithay-clipboard",
  "ureq",
  "wayland-backend",
  "wayland-client",
