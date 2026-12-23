@@ -1865,6 +1865,11 @@ impl Usage {
         let agy_quota: Arc<AtomicBool> = Arc::default();
         let agents: Arc<Mutex<Vec<AgentProc>>> = Arc::default();
         let agy_retry: Arc<AtomicBool> = Arc::default();
+        // Tests open side panels, several at once in one process: they must not touch the user's own ledger and caches (and
+        // two at once writing one temp file cut the ledger short, which was then set aside as damaged).
+        if cfg!(test) {
+            return Self { shared, focus, agy_quota, agy_retry, agents };
+        }
         let (s2, f2, q2, a2, r2) = (shared.clone(), focus.clone(), agy_quota.clone(), agents.clone(), agy_retry.clone());
         std::thread::Builder::new()
             .name("s-term-usage".into())
