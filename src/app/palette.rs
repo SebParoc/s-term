@@ -208,6 +208,7 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e("Show Explorer", "View", "", Icon::Files, Cmd::View(View::Files)),
         e("Explorer: add folder…", "View", "", Icon::Folder, Cmd::AddFolder),
         e(&format!("Explorer: toggle hidden files ({})", on_off(c.show_hidden)), "View", "", Icon::Files, Cmd::ToggleHidden),
+        e("Review changes", "View", "Ctrl+Shift+D", Icon::Git, Cmd::Act(Action::Review)),
         e("Show Source Control", "View", "", Icon::Git, Cmd::View(View::Changes)),
         e("New branch with an agent…", "Branches", "Ctrl+Shift+Y", Icon::Git, Cmd::Act(Action::NewBranch)),
         e("Show branches and worktrees", "Branches", "", Icon::Git, Cmd::Branches(false)),

@@ -258,6 +258,7 @@ impl Sidebar {
     pub(super) fn take_done(&mut self) {
         if let Some(r) = self.view.take_told() {
             let failed = r.is_err();
+            self.remarks_told(!failed);
             let (Ok(text) | Err(text)) = r;
             self.tell(Done { text, failed, ..Default::default() });
         }
@@ -285,7 +286,6 @@ impl Sidebar {
                 self.draft(&root.clone(), &message.clone(), false);
             }
             self.next.extend(d.next.clone());
-            self.view.again();
             if !d.text.is_empty() {
                 self.ex.notice = Some(Notice { done: d, since: Instant::now() });
             }

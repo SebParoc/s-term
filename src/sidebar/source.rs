@@ -16,14 +16,14 @@ pub(super) struct Source {
     /// The commit message being written, for each project.
     drafts: HashMap<PathBuf, String>,
     /// Only the files of this agent (its process group), or with None those of no agent.
-    only: Option<Option<u32>>,
+    pub(super) only: Option<Option<u32>>,
 }
 
 impl Sidebar {
-    /// Opens the changes, only those of this agent (its process group).
+    /// Opens Review on the changes of this agent (its process group).
     pub fn show_changes_of(&mut self, pgid: u32) {
-        (self.source.branches, self.source.only) = (false, Some(Some(pgid)));
-        self.show_view(super::Tab::Changes);
+        self.source.only = Some(Some(pgid));
+        self.show_review(None);
     }
 }
 
@@ -33,7 +33,7 @@ pub(super) struct Author {
     pub(super) name: String,
     pub(super) color: Color32,
     /// From the project's folder.
-    files: HashSet<String>,
+    pub(super) files: HashSet<String>,
 }
 
 impl Sidebar {
@@ -157,29 +157,51 @@ impl Sidebar {
     fn changes_page(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, actions: &mut Vec<UiAction>) {
         let authors = self.authors(theme, snap);
         let who = self.author_chips(ui, theme, g, &authors);
-        let shown: Vec<&Change> = g.changes.iter().filter(|c| match who {
-            None => true,
-            Some(None) => !authors.iter().any(|a| a.files.contains(&c.rel)),
-            Some(Some(pgid)) => authors.iter().any(|a| a.pgid == pgid && a.files.contains(&c.rel)),
-        }).collect();
+        let shown = self.shown_changes(g, &authors);
         if g.changes.is_empty() {
             ui.add_space(8.0);
             ui.vertical_centered(|ui| ui.label(RichText::new("✓ Working tree clean").color(c32(theme.palette[2]))));
             ui.add_space(8.0);
         } else {
+            let (adds, dels) = shown.iter().fold((0, 0), |s, c| (s.0 + c.adds.unwrap_or(0), s.1 + c.dels.unwrap_or(0)));
+            if button(ui, theme, &format!("Review {}   +{adds} −{dels}", plural(shown.len() as u32, "file")), "Every change in one scroll, beside the panes (Ctrl+Shift+D)", Tone::Main, true) {
+                self.show_review(None);
+            }
+            ui.add_space(8.0);
             let name = who.map(|w| w.and_then(|pgid| authors.iter().find(|a| a.pgid == pgid)).map_or("The others", |a| a.name.as_str()));
-            self.commit_box(ui, theme, snap, g, &shown, name);
+            self.commit_box(ui, theme, snap, g, &shown, name, 2);
         }
         if g.remote {
             self.sync_row(ui, theme, snap, g);
         }
         ui.add_space(4.0);
+        self.change_list(ui, theme, snap, g, &shown, &authors, actions);
+        if !g.commits.is_empty() {
+            Self::section(ui, theme, "RECENT COMMITS");
+            for c in &g.commits {
+                Self::commit_row(ui, theme, c, actions);
+            }
+        }
+    }
+
+    /// The changes the chips let through.
+    pub(super) fn shown_changes<'a>(&self, g: &'a GitInfo, authors: &[Author]) -> Vec<&'a Change> {
+        g.changes.iter().filter(|c| match self.source.only.filter(|_| !authors.is_empty()) {
+            None => true,
+            Some(None) => !authors.iter().any(|a| a.files.contains(&c.rel)),
+            Some(Some(pgid)) => authors.iter().any(|a| a.pgid == pgid && a.files.contains(&c.rel)),
+        }).collect()
+    }
+
+    /// A row for each changed file, which shows it in Review.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn change_list(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, shown: &[&Change], authors: &[Author], actions: &mut Vec<UiAction>) {
         let mut job = None;
-        for c in shown {
-            let resp = self.change_row(ui, theme, snap, c, &authors);
+        for &c in shown {
+            let resp = self.change_row(ui, theme, c, authors);
             let abs = snap.root.join(&c.rel);
             if resp.clicked() {
-                self.open_diff(&snap.root, c);
+                self.show_review(Some(c.rel.clone()));
             }
             if resp.middle_clicked() {
                 actions.push(UiAction::Insert(Self::insert_text(&snap.dir, &abs)));
@@ -202,28 +224,27 @@ impl Sidebar {
             });
         }
         if let Some((rel, what)) = job {
-            let root = snap.root.clone();
-            let paths = || g.changes.iter().find(|c| c.rel == rel).map(Change::paths).unwrap_or_default();
-            match what {
-                Click::Stage(on) => self.change(changes::Job::Stage { root, paths: paths(), on }),
-                Click::Discard => self.change(changes::Job::Discard { root, paths: vec![rel] }),
-                Click::Trash => self.run(crate::files::Op::Trash(vec![root.join(rel)])),
-            }
+            self.change_file(snap, &rel, what);
         }
         if g.truncated {
             ui.label(RichText::new(format!("… showing first {MAX_CHANGES}")).color(theme.muted));
         }
-        if !g.commits.is_empty() {
-            Self::section(ui, theme, "RECENT COMMITS");
-            for c in &g.commits {
-                Self::commit_row(ui, theme, c, actions);
-            }
+    }
+
+    /// Does what was clicked for a changed file.
+    pub(super) fn change_file(&mut self, snap: &Snapshot, rel: &str, what: Click) {
+        let root = snap.root.clone();
+        let paths = || snap.git.iter().flat_map(|g| &g.changes).find(|c| c.rel == rel).map(Change::paths).unwrap_or_default();
+        match what {
+            Click::Stage(on) => self.change(changes::Job::Stage { root, paths: paths(), on }),
+            Click::Discard => self.change(changes::Job::Discard { root, paths: vec![rel.into()] }),
+            Click::Trash => self.run(crate::files::Op::Trash(vec![root.join(rel)])),
         }
     }
 
     /// Whose changes to show, when agents in this project have some: all, one agent's, or those no agent made. Two agents
     /// in one folder can be looked at, and committed, one at a time.
-    fn author_chips(&mut self, ui: &mut egui::Ui, theme: &Theme, g: &GitInfo, authors: &[Author]) -> Option<Option<u32>> {
+    pub(super) fn author_chips(&mut self, ui: &mut egui::Ui, theme: &Theme, g: &GitInfo, authors: &[Author]) -> Option<Option<u32>> {
         let others = g.changes.iter().filter(|c| !authors.iter().any(|a| a.files.contains(&c.rel))).count();
         // (An agent that ended, or whose files were all committed, isn't filtered by any more.)
         self.source.only = self.source.only.filter(|w| match w {
@@ -264,15 +285,21 @@ impl Sidebar {
         self.source.only
     }
 
-    /// The message, what the commit takes, and Commit. Ctrl+Enter commits too.
-    fn commit_box(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, shown: &[&Change], who: Option<&str>) {
+    /// The message (`rows` lines high at first), what the commit takes, and Commit. Ctrl+Enter commits too.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_box(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, shown: &[&Change], who: Option<&str>, rows: usize) {
         let staged = g.changes.iter().filter(|c| c.staged).count();
         let files = |n: usize| plural(n as u32, "file");
         let (which, what, tip) = match who {
             Some(name) => (Which::Only(shown.iter().flat_map(|c| c.paths()).collect()), format!("{name}: {}", files(shown.len())), "Commits the files listed below and leaves the others as they are"),
             None if staged > 0 => (Which::Staged, format!("{} staged", files(staged)), "Commits what is staged (the green dots), and nothing else"),
             None if g.changes.len() == 1 => (Which::All, "The changed file".into(), "Commits every change"),
-            None => (Which::All, format!("All {}", files(g.changes.len())), "Commits every change. Stage some files first to commit only those"),
+            None => {
+                // (What git doesn't know yet goes in too, a log as well as a source file: that is said.)
+                let new = g.changes.iter().filter(|c| c.kind == ChangeKind::Untracked).count();
+                let new = if new > 0 { format!(", {new} new") } else { String::new() };
+                (Which::All, format!("All {}{new}", files(g.changes.len())), "Commits every change, new files too. Stage some files first to commit only those")
+            }
         };
         let clash = g.changes.iter().any(|c| c.kind == ChangeKind::Conflict);
         let id = Id::new("s-term-commit-message");
@@ -285,7 +312,7 @@ impl Sidebar {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().id_salt("s-term-commit-scroll").max_height(150.0).show(ui, |ui| {
                 let hint = RichText::new("What changed, and why").color(theme.ink.tertiary);
-                ui.add(egui::TextEdit::multiline(draft).id(id).hint_text(hint).frame(false).desired_rows(2).desired_width(f32::INFINITY).margin(egui::Margin::ZERO).font(FontId::proportional(13.0)));
+                ui.add(egui::TextEdit::multiline(draft).id(id).hint_text(hint).frame(false).desired_rows(rows).desired_width(f32::INFINITY).margin(egui::Margin::ZERO).font(FontId::proportional(13.0)));
             });
             ui.add_space(6.0);
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
@@ -319,7 +346,7 @@ impl Sidebar {
     }
 
     /// How the branch stands to the remote's, and what brings them together.
-    fn sync_row(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo) {
+    pub(super) fn sync_row(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let mut right = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
         right.spacing_mut().item_spacing.x = 6.0;
@@ -360,7 +387,8 @@ impl Sidebar {
     }
 
     /// A changed file: its kind, name and folder, its lines and its age, and a dot for each agent that edited it.
-    fn change_row(&self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, c: &Change, authors: &[Author]) -> egui::Response {
+    fn change_row(&self, ui: &mut egui::Ui, theme: &Theme, c: &Change, authors: &[Author]) -> egui::Response {
+        let read = self.review.has_read(&c.rel);
         // Names in the interface's face; the badges, counts and ages stay monospace, as figures.
         let font = FontId::proportional(13.0);
         let small = FontId::monospace(11.0);
@@ -370,7 +398,7 @@ impl Sidebar {
             Some((d, n)) => (format!("{d}/"), n.to_string()),
             None => (String::new(), c.rel.clone()),
         };
-        let resp = Self::row(ui, theme, Id::new(("s-term-ch", &c.rel)), self.view.doc.as_ref().is_some_and(|d| d.abs == snap.root.join(&c.rel)), |p, r| {
+        let resp = Self::row(ui, theme, Id::new(("s-term-ch", &c.rel)), self.reviewing() && self.review.at.as_deref() == Some(c.rel.as_str()), |p, r| {
             let kc = c.kind.color(theme);
             let badge = Rect::from_min_size(pos2(r.min.x + 6.0, r.center().y - 8.0), vec2(16.0, 16.0));
             p.rect_filled(badge, 4.0, kc.gamma_multiply(0.18));
@@ -401,7 +429,7 @@ impl Sidebar {
             // The name keeps what room there is, cut with "…"; its folder takes what is left, losing its start.
             let room = x - 4.0 - x0;
             let name = s_style::chrome::elide_title(p, &name, &font, room);
-            let nr = text_clip.text(pos2(x0, r.center().y), Align2::LEFT_CENTER, name, font.clone(), theme.text);
+            let nr = text_clip.text(pos2(x0, r.center().y), Align2::LEFT_CENTER, name, font.clone(), if read { theme.ink.tertiary } else { theme.text });
             if !dir.is_empty() && x - 4.0 - (nr.max.x + 6.0) > 24.0 {
                 let dir = s_style::chrome::elide_title(p, &format!("/{dir}"), &small, x - 4.0 - (nr.max.x + 6.0));
                 text_clip.text(pos2(nr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, dir.strip_prefix('/').unwrap_or(&dir), small.clone(), theme.muted);
@@ -452,7 +480,7 @@ impl Sidebar {
     }
 
     /// Two-line commit row: avatar, subject, then author · hash · age, with an AI badge.
-    fn commit_row(ui: &mut egui::Ui, theme: &Theme, c: &Commit, actions: &mut Vec<UiAction>) {
+    pub(super) fn commit_row(ui: &mut egui::Ui, theme: &Theme, c: &Commit, actions: &mut Vec<UiAction>) {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), CLICK);
         let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-commit", &c.hash)), resp.hovered(), 0.1);
         if hover > 0.0 {
@@ -529,7 +557,7 @@ impl Sidebar {
 
 /// What was clicked for a changed file.
 #[derive(Clone, Copy)]
-enum Click {
+pub(super) enum Click {
     Stage(bool),
     Discard,
     Trash,
@@ -542,7 +570,7 @@ impl Change {
     }
 
     /// Whether its changes can be thrown away, back to what is staged or committed.
-    fn can_discard(&self) -> bool {
+    pub(super) fn can_discard(&self) -> bool {
         self.unstaged && !matches!(self.kind, ChangeKind::Untracked | ChangeKind::Conflict)
     }
 }
@@ -595,6 +623,7 @@ mod tests {
             Theme::preset("graphite").apply_visuals(&ctx);
             let mut sb = Sidebar::new(ctx.clone());
             sb.show_view(Tab::Changes);
+            sb.review.open = false;
             sb.follow(Some(repo.root()));
             let mut r = Rig { repo, ctx, sb, cfg: Default::default(), acts: vec![], words: vec![], agents: vec![] };
             r.until("the first snapshot", |r| r.sb.snapshot().is_some());
@@ -613,7 +642,7 @@ mod tests {
             agents.push(AgentPane { window: None, pane, tool: "claude", pgid, tab: 0, title: name.into(), state: None, wait: None, msg: None, since: None, unseen: false, menu: None, hue: Some(agents.len()), name: name.into() });
             let mut data = self.sb.usage_ui.demo.take().unwrap_or_default();
             data.insert(pgid, PaneAgent { tool: "claude", folder: None, live: Some(live) });
-            self.sb.agents_demo(agents, data);
+            self.sb.agents_demo(agents, data, None);
         }
 
         fn frame(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
@@ -627,10 +656,15 @@ mod tests {
                     sb.viewer_escape();
                 }
                 sb.begin(ctx, &theme, cfg);
-                egui::SidePanel::left("s-term-sidebar").default_width(380.0).show(ctx, |ui| sb.panel_ui(ui, &theme, cfg, &Default::default(), &Default::default(), acts));
+                let review = sb.reviewing();
+                if !review {
+                    egui::SidePanel::left("s-term-sidebar").default_width(380.0).show(ctx, |ui| sb.panel_ui(ui, &theme, cfg, &Default::default(), &Default::default(), acts));
+                }
                 sb.take_loaded();
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    if sb.viewer_active() && sb.viewer_ui(ui, &theme, acts) {
+                    if review {
+                        sb.review_ui(ui, &theme, acts);
+                    } else if sb.viewer_active() && sb.viewer_ui(ui, &theme, acts) {
                         sb.close_viewer();
                     }
                 });
@@ -746,39 +780,64 @@ mod tests {
     }
 
     #[test]
-    fn selected_lines_go_to_the_agent_that_wrote_them() {
-        let mut r = Rig::new("ui-tell", "sed -i 's/^3$/three/' a.txt");
-        r.agent("Another task", &[]);
+    fn remarks_on_lines_go_to_the_agent_that_wrote_them() {
+        let mut r = Rig::new("ui-tell", "sed -i 's/^3$/three/' a.txt; echo new > b.txt");
+        r.agent("Another task", &["b.txt"]);
         r.agent("Fix the login", &["a.txt"]);
         r.settle();
         r.click("a.txt", 0);
         r.until("the diff", |r| r.sees("three"));
-        let bar = |r: &Rig| r.words.iter().any(|w| w.0 == "Fix the login");
-        assert!(!bar(&r), "the bar shows with nothing selected");
+        assert!(!r.sees("Send to"), "there is nothing to send yet");
         // Dragging over the changed line selects it.
         let at = r.words.iter().find(|w| w.0.contains("three")).unwrap().1;
         for (i, pos) in [at.left_center(), at.right_center() + vec2(30.0, 0.0)].into_iter().enumerate() {
             r.frame(vec![egui::Event::PointerMoved(pos)], Default::default());
             r.frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: i == 0, modifiers: Default::default() }], Default::default());
         }
-        r.until("whom it goes to", bar);
-        r.click("Write to it about line 3", 0);
-        // (With the keys the viewer has for itself: `f` is one.)
-        r.text("why not four?");
-        r.key(egui::Key::Escape, Default::default());
         r.settle();
-        assert!(r.sb.viewer_active() && r.sees("why not four?"), "Esc lost the comment");
-        r.click("why not four?", 0);
+        assert_eq!(r.sb.review_selection().as_deref(), Some("three"));
+        assert!(!r.sb.typing(), "selecting takes the keyboard from the shell");
+        r.click("Write a remark", 0);
+        r.until("the field", |r| r.sees("What should be different here?"));
+        assert!(r.sb.typing(), "the keys would reach the shell");
+        r.text("why not four?");
         r.key(egui::Key::Enter, Default::default());
+        r.until("it is kept", |r| r.sees("1 remark") && r.sees("Send to Fix the login"));
+        assert!(!r.sb.typing() && r.acts.iter().all(|a| !matches!(a, UiAction::Tell(..))), "it was sent before the user said so");
+        // The file changes above it: the remark stays with its line.
+        r.repo.sh("sed -i '1i zero' a.txt");
+        r.until("the new diff", |r| r.sees("zero"));
+        assert!(r.sees("why not four?") && !r.sees("On lines that changed since"));
+        r.click("Send to Fix the login", 0);
         let told = r.acts.iter().find_map(|a| if let UiAction::Tell(p, t) = a { Some((*p, t.clone())) } else { None }).expect("nothing was sent");
-        assert!(told.0 == 11 && told.1.contains("a.txt") && told.1.contains("three") && told.1.contains("why not four?"), "{told:?}");
-        // Not sent: the text stays. Sent: it goes.
+        assert!(told.0 == 11 && told.1.contains("a.txt, line 4") && told.1.contains("three") && told.1.contains("why not four?"), "{told:?}");
+        // Not sent: it stays. Sent: it goes.
         r.sb.told()(Err("It is busy.".into()));
         r.settle();
         assert!(r.sees("It is busy.") && r.sees("why not four?"));
+        r.click("Send to Fix the login", 0);
         r.sb.told()(Ok("Sent.".into()));
         r.settle();
-        assert!(r.sees("Sent.") && !r.sees("why not four?"));
+        assert!(r.sees("Sent.") && !r.sees("why not four?") && !r.sees("1 remark"));
+    }
+
+    #[test]
+    fn review_puts_each_agents_files_together_and_folds_what_was_read() {
+        let mut r = Rig::new("ui-review", "echo 11 >> a.txt; echo login > login.rs; echo cart > cart.rs");
+        r.agent("Build the cart", &["cart.rs"]);
+        r.agent("Fix the login", &["login.rs", "a.txt"]);
+        r.settle();
+        r.sb.toggle_review();
+        r.until("every change", |r| r.sees("login") && r.sees("cart") && r.sees("11"));
+        // By agent, not by name.
+        let y = |r: &Rig, t: &str| r.words.iter().filter(|w| w.0 == t).map(|w| w.1).max_by(|a, b| a.min.x.total_cmp(&b.min.x)).unwrap().min.y;
+        assert!(y(&r, "cart.rs") < y(&r, "a.txt") && y(&r, "a.txt") < y(&r, "login.rs"), "{:?}", r.words);
+        r.click("Read", 0);
+        r.until("it folds", |r| r.sees("1 of 3 read") && !r.words.iter().any(|w| w.0 == "cart"));
+        // An agent goes on with it: there is something to read again.
+        r.repo.sh("echo more >> cart.rs");
+        r.until("it is back", |r| r.sees("changed since you read it") && r.words.iter().any(|w| w.0 == "more"));
+        assert!(!r.sees("of 3 read"));
     }
 
     #[test]

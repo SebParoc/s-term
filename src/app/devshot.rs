@@ -224,6 +224,8 @@ impl STerm {
             ("claude", "Update the shortcut table", "claude-haiku-4-5", 12_000, 200_000, 2400, Some(State::Done), None, Some("Added the Ctrl+Shift+J row to the README"), 2400, false, Some(0.04), 90_000),
             ("agy", "Write the Gemini provider tests", "gemini-4-neon-high", 92_000, 1_000_000, 8, Some(State::Working), None, Some("Running cargo test (3 of 9)"), 140, false, None, 600_000),
         ];
+        let here = std::env::current_dir().ok().filter(|d| d.join(".git").exists());
+        let real: Vec<String> = here.as_ref().and_then(|d| Some(crate::git::nul_split(&crate::git::git(d, &["status", "--porcelain", "-z", "-uall"])?).iter().filter_map(|l| Some(d.join(l.get(3..)?).to_string_lossy().into_owned())).collect())).unwrap_or_default();
         let (mut list, mut data) = (Vec::new(), std::collections::HashMap::new());
         let mut panes = Vec::new();
         for (ti, tab) in self.tabs.iter().enumerate() {
@@ -254,8 +256,9 @@ impl STerm {
                 ("claude", 1) => &["src/usage_ui.rs"],
                 _ => &[],
             };
+            // (In a repository with changes, they share those out: the first two of them.)
+            let changed: Vec<String> = if real.is_empty() { changed.iter().map(|f| format!("/home/user/s-term/{f}")).collect() } else { real.iter().enumerate().filter(|(k, _)| i < 2 && k % 5 % 2 == i).map(|(_, f)| f.clone()).collect() };
             let changed_at = changed.iter().map(|_| now - 200).collect();
-            let changed = changed.iter().map(|f| format!("/home/user/s-term/{f}")).collect();
             let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed, changed_at });
             data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live });
         }
@@ -264,7 +267,7 @@ impl STerm {
         for a in list.iter_mut().filter(|a| a.window.is_none()) {
             a.hue = Some(self.idents.slot(a.pane, others.iter().copied()));
         }
-        self.sidebar.agents_demo(list, data);
+        self.sidebar.agents_demo(list, data, here);
         // The roster's foot: a plan at 41 % that resets at the next noon, and a day's cost.
         let local = now + crate::usage::local_offset(now);
         let noon = local - local.rem_euclid(86400) + 12 * 3600;
@@ -282,12 +285,23 @@ impl STerm {
                 d.demo.remove(i);
             }
         }
+        // (So do remarks: `remark=<file>:<n>:<text>`, on its nth added line; `remarking=` is still being written.)
+        if let Some(i) = d.demo.iter().position(|s| s.starts_with("remark")).filter(|_| d.frame > 6) {
+            let step = d.demo[i].clone();
+            let parts: Vec<&str> = step.split_once('=').map_or("", |s| s.1).splitn(3, ':').collect();
+            if let [file, n, text] = parts[..] {
+                if self.sidebar.remark_demo(file, n.parse().unwrap_or(0), text, step.starts_with("remarking")) {
+                    d.demo.remove(i);
+                }
+            }
+        }
         if d.frame == 3 {
             for step in d.demo.clone() {
                 match step.as_str() {
                     "ai" => self.sidebar.show_view(View::Ai),
                     s if s == "agents" || s.starts_with("agents=") => self.agents_demo(d.agents().unwrap_or(6)),
-                    "changes" => self.sidebar.show_view(View::Changes),
+                    "changes" => self.sidebar.show_changes_list(),
+                    "review" => self.sidebar.show_review(None),
                     "files" => self.sidebar.show_view(View::Files),
                     "branches" => self.sidebar.show_branches(false, None),
                     "cleanup" => self.sidebar.show_branches(true, None),

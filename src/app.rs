@@ -660,7 +660,7 @@ impl STerm {
     }
 
     fn copy_selection(&self, ctx: &egui::Context) {
-        if let Some(s) = self.focused().and_then(|p| p.term.lock().selection_to_string()) {
+        if let Some(s) = self.sidebar.review_selection().or_else(|| self.focused().and_then(|p| p.term.lock().selection_to_string())) {
             ctx.output_mut(|o| o.copied_text = s);
         }
     }
@@ -813,6 +813,9 @@ impl STerm {
             Action::ReopenClosed => self.reopen_last(),
             Action::NextWaiting => self.next_waiting(),
             Action::GoToFile => self.sidebar.go_to_file(),
+            Action::Review => self.sidebar.toggle_review(),
+            Action::ReviewNext => self.sidebar.step_review(1),
+            Action::ReviewPrev => self.sidebar.step_review(-1),
             Action::NewBranch => self.new_branch(None),
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
             Action::Find => self.open_search(),

@@ -8,6 +8,7 @@
 mod branches;
 mod explorer;
 mod parts;
+mod review;
 mod source;
 mod viewer;
 
@@ -619,6 +620,7 @@ pub struct Sidebar {
     /// The folder each agent in a pane runs in, and when that was looked up.
     agent_dirs: (HashMap<u32, PathBuf>, Option<Instant>),
     view: viewer::Viewer,
+    review: review::Review,
     /// Files being dragged out of the panel (towards a pane, a folder, or another window).
     drag: Option<explorer::Drag>,
     /// Clicks in the panel's heading, for `panel_ui` to hand on.
@@ -710,7 +712,7 @@ impl Sidebar {
         let snap: Arc<Mutex<Option<Arc<Snapshot>>>> = Arc::default();
         let usage = crate::usage::Usage::new(ctx.clone());
         let extra_snaps: Arc<Mutex<Vec<Arc<Snapshot>>>> = Arc::default();
-        let (snap2, extra2, view) = (snap.clone(), extra_snaps.clone(), viewer::Viewer::new(ctx.clone()));
+        let (snap2, extra2, view, review) = (snap.clone(), extra_snaps.clone(), viewer::Viewer::new(ctx.clone()), review::Review::new(ctx.clone()));
         let (ctx2, trees) = (ctx.clone(), crate::worktrees::Trees::new(ctx.clone()));
         std::thread::Builder::new()
             .name("s-term-sidebar".into())
@@ -773,6 +775,7 @@ impl Sidebar {
             viewed: vec![],
             agent_dirs: Default::default(),
             view,
+            review,
             drag: None,
             later: Vec::new(),
             next: Vec::new(),
@@ -820,8 +823,12 @@ impl Sidebar {
         self.launchpad.new_draft(dir.as_deref());
     }
 
-    /// Screenshot mode: sample agents in the AI view, in place of the real ones.
-    pub fn agents_demo(&mut self, agents: Vec<crate::usage_ui::AgentPane>, data: HashMap<u32, crate::usage::PaneAgent>) {
+    /// Screenshot mode: sample agents, in place of the real ones; those of this window work in `dir`.
+    pub fn agents_demo(&mut self, agents: Vec<crate::usage_ui::AgentPane>, data: HashMap<u32, crate::usage::PaneAgent>, dir: Option<PathBuf>) {
+        if let Some(d) = dir {
+            // (Not looked up again: there are no such processes.)
+            self.agent_dirs = (agents.iter().map(|a| (a.pgid, d.clone())).collect(), Some(Instant::now() + Duration::from_secs(1_000_000)));
+        }
         self.agents = agents;
         self.usage_ui.demo = Some(data);
     }

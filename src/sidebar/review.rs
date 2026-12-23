@@ -1,0 +1,1431 @@
+//! Review: everything that changed in the project in one scroll, beside the panes, which stay in view and keep the
+//! keyboard. The files of each agent come together, in the colours of their language, with the words that changed marked;
+//! a remark can be left on any line, and all of them go to the agent as one message; a file that was read folds away and
+//! comes back when it changes again. Source control's list and commit box are part of it. A thread of its own reads the
+//! diffs (`viewer::load_diff`), only those that changed.
+
+use super::parts::{button, tool, Pic, Tone};
+use super::source::{Author, Click};
+use super::viewer::{load_diff, FileView, LineKind};
+use super::*;
+use crate::changes::{How, Side};
+use crate::icons::{self, Icon};
+use crate::pane::PaneId;
+
+const ROW: f32 = 19.0;
+const HUNK_H: f32 = 30.0;
+const FILE_H: f32 = 36.0;
+const GROUP_H: f32 = 34.0;
+const MSG_H: f32 = 40.0;
+/// Between a file and the next.
+const GAP: f32 = 12.0;
+/// A diff longer than this starts folded: a lock file or a log, more often than not.
+const LONG: usize = 600;
+/// From this width on, the list of files and the commit box stand beside the diffs.
+const INDEX_FROM: f32 = 900.0;
+const INDEX_W: f32 = 268.0;
+const MAX_PICTURE_H: f32 = 340.0;
+
+/// A changed file as it is shown.
+struct Diff {
+    rel: String,
+    v: FileView,
+    /// Of each line: the characters that differ from the line it replaces, or was replaced by.
+    words: Vec<Vec<(u32, u32)>>,
+    /// Tells one state of it from another, for "read".
+    hash: u64,
+    picture: Option<egui::ColorImage>,
+}
+
+/// What tells that a diff has to be read again.
+#[derive(Clone, PartialEq)]
+struct Key {
+    rel: String,
+    untracked: bool,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    index: Option<SystemTime>,
+    head: String,
+}
+
+struct Want {
+    root: PathBuf,
+    head: String,
+    files: Vec<(String, bool)>,
+}
+
+struct Ready {
+    root: PathBuf,
+    files: Vec<Arc<Diff>>,
+}
+
+/// A remark on some lines, until it is sent.
+struct Note {
+    id: u64,
+    rel: String,
+    /// The lines in the file's diff now, and in the file; what they say, which is how they are found again.
+    at: (usize, usize),
+    nums: (u32, u32),
+    lines: Vec<String>,
+    text: String,
+    /// Whom it goes to, when that isn't the first who edited the file.
+    to: Option<PaneId>,
+    /// Those lines changed since.
+    lost: bool,
+}
+
+struct Draft {
+    rel: String,
+    at: (usize, usize),
+    text: String,
+    focus: bool,
+    /// The remark it changes.
+    of: Option<u64>,
+}
+
+/// Lines `a.0..=b.0` of a file, from character `a.1` to `b.1`.
+#[derive(Clone, PartialEq)]
+struct Picked {
+    rel: String,
+    a: (usize, usize),
+    b: (usize, usize),
+}
+
+impl Picked {
+    fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        if self.a <= self.b { (self.a, self.b) } else { (self.b, self.a) }
+    }
+}
+
+pub(super) struct Review {
+    /// Source control shows as Review, not as a list alone.
+    pub(super) open: bool,
+    tx: Sender<Want>,
+    ready: Arc<Mutex<Option<Ready>>>,
+    root: PathBuf,
+    files: Vec<Arc<Diff>>,
+    loaded: bool,
+    /// The list it asked for last.
+    asked: Option<Arc<Snapshot>>,
+    /// Files that were read, by the state they were read in.
+    read: HashMap<String, u64>,
+    /// Folded by hand, or opened though they are long.
+    folds: HashMap<String, bool>,
+    notes: Vec<Note>,
+    next_note: u64,
+    draft: Option<Draft>,
+    /// The remarks being sent.
+    sending: Vec<u64>,
+    picked: Option<Picked>,
+    copied: Option<Instant>,
+    /// The file at the top of the view, and where to go once it is there.
+    pub(super) at: Option<String>,
+    go: Option<Go>,
+    offset: f32,
+    page: f32,
+    /// How high remarks and the draft were drawn (the draft is 0).
+    heights: HashMap<u64, f32>,
+    pictures: HashMap<(String, u64), egui::TextureHandle>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Go {
+    File(String),
+    /// The change after (1) or before (-1) the one at the top.
+    Change(i32),
+}
+
+/// A strip of the scroll.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    Group(usize),
+    File(usize),
+    /// Why there is nothing to read of it.
+    Msg(usize),
+    Picture(usize),
+    /// Where one change begins (a line of the diff), and which part of the file that is.
+    Hunk(usize, usize),
+    /// "Staged" and "Not staged", when a file has both.
+    Half(usize, usize),
+    Line(usize, usize),
+    Note(usize),
+    Draft,
+}
+
+struct Strip {
+    y: f32,
+    h: f32,
+    part: Part,
+}
+
+/// Files that belong together: an agent's, or nobody's.
+struct Group {
+    name: String,
+    color: Option<Color32>,
+    files: usize,
+    adds: u32,
+    dels: u32,
+}
+
+enum Do {
+    Fold(String, bool),
+    Read(String, bool),
+    Part(usize, usize, How),
+    File(String, Click),
+    View(PathBuf),
+    Edit(PathBuf, Option<usize>),
+    Open(PathBuf),
+    /// Write a remark on these lines.
+    Write(String, (usize, usize)),
+    Change(u64),
+    Drop(u64),
+    To(u64, PaneId),
+    /// The draft is done.
+    Add,
+    Cancel,
+    Copy(String),
+}
+
+// ---------------------------------------------------------------------------------------- loading
+
+/// The pieces two versions of a line are compared by: words, and every other character by itself.
+fn tokens(s: &str) -> Vec<(u32, u32, &str)> {
+    let mut out: Vec<(u32, u32, &str)> = vec![];
+    let (mut start, mut n, mut wordy) = (0, 0u32, false);
+    let mut from = 0;
+    for (i, c) in s.char_indices() {
+        let w = c.is_alphanumeric() || c == '_';
+        if !(w && wordy) && i > start {
+            out.push((from, n, &s[start..i]));
+            (start, from) = (i, n);
+        }
+        wordy = w;
+        n += 1;
+    }
+    if start < s.len() {
+        out.push((from, n, &s[start..]));
+    }
+    out
+}
+
+/// What differs between a line and the one that replaced it, as characters of each; None when they have too little in
+/// common for that to say anything.
+#[allow(clippy::type_complexity)]
+fn differing(old: &str, new: &str) -> Option<(Vec<(u32, u32)>, Vec<(u32, u32)>)> {
+    let (a, b) = (tokens(old), tokens(new));
+    if a.len() > 240 || b.len() > 240 {
+        return None;
+    }
+    // The longest common run of pieces.
+    let w = b.len() + 1;
+    let mut best = vec![0u32; (a.len() + 1) * w];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            best[i * w + j] = if a[i].2 == b[j].2 { best[(i + 1) * w + j + 1] + a[i].2.trim().len() as u32 + 1 } else { best[(i + 1) * w + j].max(best[i * w + j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut same) = (0, 0, 0);
+    let (mut x, mut y): (Vec<(u32, u32)>, Vec<(u32, u32)>) = (vec![], vec![]);
+    let push = |v: &mut Vec<(u32, u32)>, t: &(u32, u32, &str)| match v.last_mut() {
+        Some(l) if l.1 == t.0 => l.1 = t.1,
+        _ => v.push((t.0, t.1)),
+    };
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i].2 == b[j].2 {
+            same += a[i].2.trim().len();
+            (i, j) = (i + 1, j + 1);
+        } else if j == b.len() || (i < a.len() && best[(i + 1) * w + j] >= best[i * w + j + 1]) {
+            push(&mut x, &a[i]);
+            i += 1;
+        } else {
+            push(&mut y, &b[j]);
+            j += 1;
+        }
+    }
+    let ink = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    (same * 5 >= ink(old).max(ink(new)) * 2).then_some((x, y))
+}
+
+/// Each line's characters that changed: a removed line is set against the added one after it that is most like it.
+fn changed_words(v: &FileView) -> Vec<Vec<(u32, u32)>> {
+    let mut out = vec![vec![]; v.lines.len()];
+    let mut i = 0;
+    while i < v.lines.len() {
+        if v.lines[i].0 != LineKind::Del {
+            i += 1;
+            continue;
+        }
+        let run = |from: usize, kind: LineKind| from + v.lines[from..].iter().take_while(|l| l.0 == kind).count();
+        let mid = run(i, LineKind::Del);
+        let end = run(mid, LineKind::Add);
+        // (A long run is a rewrite.)
+        if mid - i <= 30 && end - mid <= 60 {
+            let mut next = mid;
+            for d in i..mid {
+                let found = (next..end).find_map(|k| differing(&v.lines[d].1[1..], &v.lines[k].1[1..]).map(|x| (k, x)));
+                if let Some((k, (x, y))) = found {
+                    (out[d], out[k]) = (x, y);
+                    next = k + 1;
+                }
+            }
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+fn read_diff(root: &Path, rel: &str, untracked: bool) -> Diff {
+    use std::hash::{Hash, Hasher};
+    let mut v = load_diff(root, rel, untracked);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // (Which half a line is in, staged or not, doesn't make it another change to read.)
+    v.lines.iter().filter(|l| matches!(l.0, LineKind::Add | LineKind::Del)).for_each(|l| l.1.hash(&mut h));
+    let picture = v.is_binary().then(|| load_preview_image(&root.join(rel))).flatten();
+    if picture.is_some() {
+        v.note = None;
+    }
+    if v.is_binary() {
+        std::fs::metadata(root.join(rel)).ok().and_then(|m| m.modified().ok()).hash(&mut h);
+    }
+    let words = changed_words(&v);
+    Diff { rel: rel.into(), words, hash: h.finish(), picture, v }
+}
+
+fn load_preview_image(p: &Path) -> Option<egui::ColorImage> {
+    super::viewer::load_preview(p).image
+}
+
+fn worker(rx: std::sync::mpsc::Receiver<Want>, out: Arc<Mutex<Option<Ready>>>, ctx: egui::Context) {
+    let mut have: HashMap<PathBuf, (Key, Arc<Diff>)> = HashMap::new();
+    let mut last: (PathBuf, Vec<String>) = Default::default();
+    while let Ok(first) = rx.recv() {
+        // (Only the last of several.)
+        let w = rx.try_iter().last().unwrap_or(first);
+        if last.0 != w.root {
+            have.clear();
+        }
+        let index = crate::git::git_dir(&w.root).and_then(|d| std::fs::metadata(d.join("index")).ok()?.modified().ok());
+        let keys: Vec<Key> = w.files.iter().map(|(rel, untracked)| Key {
+            rel: rel.clone(),
+            untracked: *untracked,
+            stamp: std::fs::metadata(w.root.join(rel)).ok().map(|m| (m.modified().ok(), m.len())),
+            index,
+            head: w.head.clone(),
+        }).collect();
+        let todo: Vec<&Key> = keys.iter().filter(|k| have.get(Path::new(&k.rel)).is_none_or(|h| h.0 != **k)).collect();
+        let names: Vec<String> = w.files.iter().map(|f| f.0.clone()).collect();
+        let first_time = last.0 != w.root;
+        if todo.is_empty() && !first_time && last.1 == names {
+            continue;
+        }
+        // Several at a time: each asks git twice.
+        let lanes = todo.len().clamp(1, 6);
+        let read: Vec<(Key, Arc<Diff>)> = std::thread::scope(|s| {
+            let hands: Vec<_> = (0..lanes)
+                .map(|n| {
+                    let (todo, root) = (&todo, &w.root);
+                    s.spawn(move || todo.iter().skip(n).step_by(lanes).map(|k| ((*k).clone(), Arc::new(read_diff(root, &k.rel, k.untracked)))).collect::<Vec<_>>())
+                })
+                .collect();
+            hands.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        have.retain(|p, _| w.files.iter().any(|f| Path::new(&f.0) == p));
+        for (k, d) in read {
+            // (Staging what was read, or a commit elsewhere, reads it again to find the same.)
+            have.insert(k.rel.clone().into(), (k, d));
+        }
+        last = (w.root.clone(), names);
+        let files = w.files.iter().filter_map(|f| have.get(Path::new(&f.0)).map(|h| h.1.clone())).collect();
+        *lock(&out) = Some(Ready { root: w.root, files });
+        ctx.request_repaint();
+    }
+}
+
+// ------------------------------------------------------------------------------------------ state
+
+impl Review {
+    pub(super) fn new(ctx: egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let ready: Arc<Mutex<Option<Ready>>> = Arc::default();
+        let out = ready.clone();
+        std::thread::Builder::new().name("s-term-review".into()).spawn(move || worker(rx, out, ctx)).expect("spawn review thread");
+        Self {
+            open: true, tx, ready, root: PathBuf::new(), files: vec![], loaded: false, asked: None, read: HashMap::new(), folds: HashMap::new(), notes: vec![], next_note: 1, draft: None,
+            sending: vec![], picked: None, copied: None, at: None, go: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
+        }
+    }
+
+    /// Asks for the diffs of what `snap` lists, and takes those that were read.
+    fn follow(&mut self, snap: &Arc<Snapshot>) {
+        if self.asked.as_ref().is_none_or(|a| !Arc::ptr_eq(a, snap)) {
+            self.asked = Some(snap.clone());
+            if let Some(g) = &snap.git {
+                let files = g.changes.iter().map(|c| (c.rel.clone(), c.kind == ChangeKind::Untracked)).collect();
+                let head = g.commits.first().map(|c| c.hash.clone()).unwrap_or_default();
+                let _ = self.tx.send(Want { root: snap.root.clone(), head, files });
+            }
+            if self.root != snap.root {
+                self.files.clear();
+                self.loaded = false;
+            }
+        }
+        let Some(r) = lock(&self.ready).take().filter(|r| r.root == snap.root) else { return };
+        (self.root, self.files, self.loaded) = (r.root, r.files, true);
+        self.picked = None;
+        let files = &self.files;
+        // Remarks stay with their lines, wherever those are now.
+        for n in &mut self.notes {
+            let Some(d) = files.iter().find(|d| d.rel == n.rel) else {
+                n.lost = true;
+                continue;
+            };
+            match find_again(&d.v, &n.lines, n.at.0) {
+                Some(at) => (n.at, n.nums, n.lost) = ((at, at + n.lines.len() - 1), d.v.numbers(at, at + n.lines.len() - 1), false),
+                None => n.lost = true,
+            }
+        }
+        if let Some(dr) = &mut self.draft {
+            let len = files.iter().find(|d| d.rel == dr.rel).map_or(0, |d| d.v.lines.len());
+            dr.at = (dr.at.0.min(len.saturating_sub(1)), dr.at.1.min(len.saturating_sub(1)));
+        }
+        self.pictures.retain(|(rel, hash), _| files.iter().any(|d| d.rel == *rel && d.hash == *hash));
+    }
+
+    fn is_read(&self, d: &Diff) -> bool {
+        self.read.get(&d.rel) == Some(&d.hash)
+    }
+
+    pub(super) fn has_read(&self, rel: &str) -> bool {
+        self.files.iter().any(|d| d.rel == rel && self.is_read(d))
+    }
+
+    fn folded(&self, d: &Diff) -> bool {
+        self.folds.get(&d.rel).copied().unwrap_or_else(|| self.is_read(d) || d.v.lines.len() > LONG)
+    }
+
+    fn picked_text(&self) -> Option<String> {
+        let p = self.picked.as_ref()?;
+        let d = self.files.iter().find(|d| d.rel == p.rel)?;
+        let (a, b) = p.ordered();
+        let cut = |i: usize| {
+            let l = d.v.lines[i].1.get(1..).unwrap_or("");
+            let (from, to) = (if i == a.0 { a.1 } else { 0 }, if i == b.0 { b.1 } else { usize::MAX });
+            l.chars().take(to).skip(from).collect::<String>()
+        };
+        let text = (a.0..=b.0.min(d.v.lines.len().checked_sub(1)?)).filter(|&i| is_code(d.v.lines[i].0)).map(cut).collect::<Vec<_>>().join("\n");
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The strips of the scroll, from the top, for text `cols` characters wide.
+    fn strips(&self, order: &[usize], starts: &[(usize, usize)], cols: usize) -> (Vec<Strip>, f32) {
+        let (mut out, mut y) = (vec![], 0.0f32);
+        let mut push = |y: &mut f32, h: f32, part: Part| {
+            out.push(Strip { y: *y, h, part });
+            *y += h;
+        };
+        for (k, &f) in order.iter().enumerate() {
+            if let Some(&(_, g)) = starts.iter().find(|s| s.0 == k) {
+                push(&mut y, GROUP_H, Part::Group(g));
+            }
+            let d = &self.files[f];
+            push(&mut y, FILE_H, Part::File(f));
+            if self.folded(d) {
+                y += GAP;
+                continue;
+            }
+            let notes = || self.notes.iter().enumerate().filter(|(_, n)| n.rel == d.rel);
+            for (i, n) in notes().filter(|(_, n)| n.lost) {
+                push(&mut y, self.heights.get(&n.id).copied().unwrap_or(70.0), Part::Note(i));
+            }
+            if d.picture.is_some() {
+                push(&mut y, picture_size(d, f32::INFINITY).y + 24.0, Part::Picture(f));
+            } else if d.v.is_binary() || d.v.note.is_some() {
+                push(&mut y, MSG_H, Part::Msg(f));
+            }
+            let plain_new = d.v.lines.first().is_some_and(|l| l.1.starts_with("new file:"));
+            for i in 0..d.v.lines.len() {
+                match d.v.lines[i].0 {
+                    LineKind::Hunk if plain_new => continue,
+                    LineKind::Hunk => push(&mut y, HUNK_H, Part::Hunk(f, i)),
+                    LineKind::Meta if d.v.lines[i].1.starts_with("Staged,") || d.v.lines[i].1 == "Not staged" => push(&mut y, 26.0, Part::Half(f, i)),
+                    LineKind::Meta => continue,
+                    _ => {
+                        let rows = (d.v.len(i).saturating_sub(1)).div_ceil(cols).max(1);
+                        push(&mut y, rows as f32 * ROW, Part::Line(f, i));
+                    }
+                }
+                for (k, n) in notes().filter(|(_, n)| !n.lost && n.at.1 == i && self.draft.as_ref().is_none_or(|d| d.of != Some(n.id))) {
+                    push(&mut y, self.heights.get(&n.id).copied().unwrap_or(70.0), Part::Note(k));
+                }
+                if self.draft.as_ref().is_some_and(|dr| dr.rel == d.rel && dr.at.1 == i) {
+                    push(&mut y, self.heights.get(&0).copied().unwrap_or(104.0), Part::Draft);
+                }
+            }
+            y += GAP;
+        }
+        (out, y)
+    }
+}
+
+fn is_code(k: LineKind) -> bool {
+    matches!(k, LineKind::Add | LineKind::Del | LineKind::Context)
+}
+
+/// Where `lines` are in the diff now: the place nearest to `was`.
+fn find_again(v: &FileView, lines: &[String], was: usize) -> Option<usize> {
+    let n = lines.len();
+    (0..(v.lines.len() + 1).saturating_sub(n)).filter(|&i| v.lines[i..i + n].iter().zip(lines).all(|(a, b)| a.1 == *b)).min_by_key(|&i| i.abs_diff(was))
+}
+
+fn picture_size(d: &Diff, max_w: f32) -> egui::Vec2 {
+    let Some(p) = &d.picture else { return egui::Vec2::ZERO };
+    let s = vec2(p.width().max(1) as f32, p.height().max(1) as f32);
+    s * (MAX_PICTURE_H / s.y).min(max_w / s.x).min(1.0)
+}
+
+/// The function or heading git names after a change's line numbers, and the line it begins at.
+fn hunk_words(l: &str) -> (String, String) {
+    let mut parts = l.splitn(3, "@@");
+    let (nums, what) = (parts.nth(1).unwrap_or(""), parts.next().unwrap_or("").trim());
+    let line = nums.split('+').nth(1).and_then(|s| s.split([',', ' ']).next()).unwrap_or("");
+    (what.to_string(), if line.is_empty() || line == "0" { String::new() } else { format!("line {line}") })
+}
+
+/// Every remark for one agent, as one message.
+fn letter(notes: &[(String, (u32, u32), Vec<String>, String)]) -> String {
+    let one = |n: &(String, (u32, u32), Vec<String>, String)| crate::changes::comment(&n.0, n.1, &n.2, &n.3);
+    match notes {
+        [n] => one(n),
+        _ => format!("{} remarks on your changes:\n\n{}", notes.len(), notes.iter().enumerate().map(|(i, n)| format!("{}. {}", i + 1, one(n))).collect::<Vec<_>>().join("\n\n")),
+    }
+}
+
+impl Sidebar {
+    /// The inspector shows Review: it wants the room for it.
+    pub fn reviewing(&self) -> bool {
+        self.open && self.tab == Tab::Changes && self.review.open && !self.source.branches
+    }
+
+    /// Shows Review, at this file of the project (its path from the project's folder) if there is one.
+    pub fn show_review(&mut self, rel: Option<String>) {
+        self.show_view(Tab::Changes);
+        self.source.branches = false;
+        self.review.open = true;
+        if let Some(rel) = rel {
+            // (A file that was read is looked at again.)
+            self.review.folds.insert(rel.clone(), false);
+            self.review.go = Some(Go::File(rel));
+        }
+    }
+
+    /// Shows the list of changes alone, in the narrow panel.
+    pub fn show_changes_list(&mut self) {
+        self.show_view(Tab::Changes);
+        self.review.open = false;
+    }
+
+    /// The key for it: opens Review, or closes it with the panel.
+    pub fn toggle_review(&mut self) {
+        if self.reviewing() {
+            self.open = false;
+        } else {
+            self.show_review(None);
+        }
+    }
+
+    /// Scrolls Review to the change after (1) or before (-1) the one at its top; opens it if it isn't.
+    pub fn step_review(&mut self, by: i32) {
+        if self.reviewing() {
+            self.review.go = Some(Go::Change(by));
+        } else {
+            self.show_review(None);
+        }
+    }
+
+    /// The text selected in Review.
+    pub fn review_selection(&self) -> Option<String> {
+        self.review.picked_text().filter(|_| self.reviewing())
+    }
+
+    /// Screenshot mode: a remark on the `n`th added line of a file; written, or (`open`) still being written.
+    pub fn remark_demo(&mut self, rel: &str, n: usize, text: &str, open: bool) -> bool {
+        let Some(d) = self.review.files.iter().find(|d| d.rel == rel) else { return false };
+        let Some(i) = (0..d.v.lines.len()).filter(|&i| d.v.lines[i].0 == LineKind::Add).nth(n) else { return false };
+        self.review.draft = Some(Draft { rel: rel.into(), at: (i, i), text: text.into(), focus: open, of: None });
+        if !open {
+            self.review.add_note();
+        }
+        true
+    }
+
+    /// Sending remarks came to something: those that arrived go.
+    pub(super) fn remarks_told(&mut self, ok: bool) {
+        let sent = std::mem::take(&mut self.review.sending);
+        if ok {
+            self.review.notes.retain(|n| !sent.contains(&n.id));
+        }
+    }
+
+    /// Review, in `ui`: its heading, the list and the commit box beside the diffs (under them when it is narrow), and
+    /// what was remarked. Clicks the app carries out go to `actions`.
+    pub fn review_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, actions: &mut Vec<UiAction>) {
+        actions.append(&mut self.later);
+        let Some(snap) = self.shown.clone() else {
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
+            return;
+        };
+        self.review.follow(&snap);
+        let Some(g) = &snap.git else {
+            self.review_head(ui, theme, &snap, &[]);
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("This folder isn't in a git repository, so there are no changes to review.").color(theme.ink.secondary)));
+            return;
+        };
+        let authors = self.authors(theme, &snap);
+        // The files shown, those of each agent together, in the order of the list.
+        let (order, starts, groups) = self.in_groups(g, &authors);
+        self.review_head(ui, theme, &snap, &order);
+        ui.add_space(8.0);
+        let all = ui.available_rect_before_wrap();
+        ui.allocate_rect(all, Sense::hover());
+        let notice_h = self.notice_height(ui, all.width());
+        if notice_h > 0.0 {
+            self.notice(ui, theme, Rect::from_min_max(pos2(all.min.x, all.max.y - notice_h + 6.0), all.max));
+        }
+        let mut area = Rect::from_min_max(all.min, pos2(all.max.x, all.max.y - notice_h));
+        let beside = all.width() >= INDEX_FROM;
+        if beside {
+            let index = Rect::from_min_max(area.min, pos2(area.min.x + INDEX_W, area.max.y));
+            area.min.x = index.max.x + 14.0;
+            let mut col = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-index").max_rect(index));
+            self.review_index(&mut col, theme, &snap, g, &authors, actions);
+        } else if !g.changes.is_empty() {
+            // The commit box, under the diffs.
+            let foot = egui::TopBottomPanel::bottom("s-term-review-foot").frame(egui::Frame::none().inner_margin(egui::Margin { top: 8.0, ..Default::default() })).show_separator_line(false).resizable(false);
+            let mut low = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-low").max_rect(area));
+            foot.show_inside(&mut low, |ui| {
+                let shown = self.shown_changes(g, &authors);
+                self.commit_box(ui, theme, &snap, g, &shown, self.source.only.map(|w| who_name(w, &authors)).as_deref(), 1);
+            });
+            area = low.available_rect_before_wrap();
+        }
+        // ---- the remarks waiting to be sent, under the diffs
+        if !self.review.notes.is_empty() {
+            let bar = Rect::from_min_max(pos2(area.min.x, area.max.y - 42.0), area.max);
+            area.max.y = bar.min.y - 8.0;
+            self.remarks_bar(ui, theme, bar, actions);
+        }
+        if g.changes.is_empty() {
+            let mut mid = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            mid.add_space(area.height() * 0.3);
+            mid.vertical_centered(|ui| {
+                ui.label(RichText::new("Nothing to review").size(16.0).color(theme.ink.primary));
+                ui.add_space(4.0);
+                ui.label(RichText::new("What you or an agent changes shows up here by itself.").size(12.5).color(theme.ink.secondary));
+            });
+            return;
+        }
+        if !self.review.loaded {
+            let mut mid = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            mid.centered_and_justified(|ui| ui.label(RichText::new("Reading the changes…").color(theme.muted)));
+            return;
+        }
+        let mut body = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-body").max_rect(area));
+        body.set_clip_rect(area.expand2(vec2(1.0, 0.0)).intersect(ui.clip_rect()));
+        let mut todo = vec![];
+        self.diffs(&mut body, theme, &snap, &authors, &order, &starts, &groups, &mut todo);
+        self.carry_out(&snap, todo, actions);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn in_groups(&self, g: &GitInfo, authors: &[Author]) -> (Vec<usize>, Vec<(usize, usize)>, Vec<Group>) {
+        let shown = self.shown_changes(g, authors);
+        let of = |rel: &str| authors.iter().position(|a| a.files.contains(rel)).unwrap_or(authors.len());
+        let mut order: Vec<(usize, usize)> = shown.iter().filter_map(|c| Some((of(&c.rel), self.review.files.iter().position(|d| d.rel == c.rel)?))).collect();
+        order.sort_by_key(|o| o.0);
+        let (mut starts, mut groups) = (vec![], vec![]);
+        if !authors.is_empty() {
+            for (k, &(a, f)) in order.iter().enumerate() {
+                if k == 0 || order[k - 1].0 != a {
+                    starts.push((k, groups.len()));
+                    groups.push(Group { name: authors.get(a).map_or("No agent in a pane".into(), |a| a.name.clone()), color: authors.get(a).map(|a| a.color), files: 0, adds: 0, dels: 0 });
+                }
+                let (g, d) = (groups.last_mut().unwrap(), &self.review.files[f]);
+                (g.files, g.adds, g.dels) = (g.files + 1, g.adds + d.v.adds, g.dels + d.v.dels);
+            }
+        }
+        (order.into_iter().map(|o| o.1).collect(), starts, groups)
+    }
+
+    fn review_head(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, order: &[usize]) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        bar.spacing_mut().item_spacing.x = 4.0;
+        if tool(&mut bar, theme, Pic::I(Icon::Close), "Close (Ctrl+Shift+D)", (true, false)).clicked() {
+            self.open = false;
+        }
+        if tool(&mut bar, theme, Pic::I(Icon::Panel), "Only the list, in a narrow panel", (true, false)).clicked() {
+            self.review.open = false;
+        }
+        if tool(&mut bar, theme, Pic::I(Icon::Git), "Branches and worktrees", (true, false)).clicked() {
+            self.source.branches = true;
+            self.source.b = Default::default();
+        }
+        bar.add_space(6.0);
+        let any = !order.is_empty();
+        if tool(&mut bar, theme, Pic::I(Icon::ArrowDown), "Next change (Ctrl+Shift+PageDown)", (any, false)).clicked() {
+            self.review.go = Some(Go::Change(1));
+        }
+        if tool(&mut bar, theme, Pic::I(Icon::ArrowUp), "Previous change (Ctrl+Shift+PageUp)", (any, false)).clicked() {
+            self.review.go = Some(Go::Change(-1));
+        }
+        let open = order.iter().any(|&f| !self.review.folded(&self.review.files[f]));
+        if tool(&mut bar, theme, Pic::Collapse, if open { "Fold every file" } else { "Open every file" }, (any, false)).clicked() {
+            for &f in order {
+                let rel = self.review.files[f].rel.clone();
+                self.review.folds.insert(rel, open);
+            }
+        }
+        let end = bar.min_rect().min.x - 10.0;
+        let p = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(end, r.max.y)));
+        let semi = FontId::new(15.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
+        let t = p.text(r.left_center(), Align2::LEFT_CENTER, "Review", semi, theme.ink.primary);
+        let small = FontId::proportional(12.5);
+        let (adds, dels) = order.iter().map(|&f| &self.review.files[f].v).fold((0, 0), |s, v| (s.0 + v.adds, s.1 + v.dels));
+        let read = order.iter().filter(|&&f| self.review.is_read(&self.review.files[f])).count();
+        let name = snap.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let what = snap.git.as_ref().map_or(name.clone(), |g| format!("{name} · {}", g.branch));
+        let mut x = t.max.x + 12.0;
+        if any {
+            let words = if read > 0 { format!("{read} of {} read", order.len()) } else { crate::worktrees::plural(order.len() as u32, "file") };
+            x = p.text(pos2(x, r.center().y + 0.5), Align2::LEFT_CENTER, words, small.clone(), theme.ink.secondary).max.x + 10.0;
+            x = counts(&p, theme, pos2(x, r.center().y + 0.5), adds, dels) + 14.0;
+        }
+        if end - x > 60.0 {
+            p.text(pos2(x, r.center().y + 0.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, &what, &small, end - x), small, theme.ink.tertiary);
+        }
+    }
+
+    /// The list of files with whose they are, and the commit box under it.
+    fn review_index(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, authors: &[Author], actions: &mut Vec<UiAction>) {
+        egui::TopBottomPanel::bottom("s-term-review-commit").frame(egui::Frame::none()).show_separator_line(false).resizable(false).show_inside(ui, |ui| {
+            ui.add_space(10.0);
+            if !g.changes.is_empty() {
+                let shown = self.shown_changes(g, authors);
+                self.commit_box(ui, theme, snap, g, &shown, self.source.only.map(|w| who_name(w, authors)).as_deref(), 3);
+            }
+            if g.remote {
+                self.sync_row(ui, theme, snap, g);
+            }
+        });
+        egui::ScrollArea::vertical().id_salt("s-term-review-list").auto_shrink(false).show(ui, |ui| {
+            self.author_chips(ui, theme, g, authors);
+            let shown = self.shown_changes(g, authors);
+            self.change_list(ui, theme, snap, g, &shown, authors, actions);
+            if !g.commits.is_empty() {
+                Self::section(ui, theme, "RECENT COMMITS");
+                g.commits.iter().for_each(|c| Self::commit_row(ui, theme, c, actions));
+            }
+        });
+    }
+
+    /// The remarks that wait, and whom they go to.
+    fn remarks_bar(&mut self, ui: &mut egui::Ui, theme: &Theme, r: Rect, actions: &mut Vec<UiAction>) {
+        let mut to: Vec<(PaneId, String, Color32, Vec<u64>, PathBuf)> = vec![];
+        let mut nobody = 0;
+        for n in &self.review.notes {
+            let readers = self.readers(theme, &self.review.root.join(&n.rel));
+            let Some(who) = readers.iter().find(|r| Some(r.pane) == n.to).or(readers.first()) else {
+                nobody += 1;
+                continue;
+            };
+            match to.iter_mut().find(|t| t.0 == who.pane) {
+                Some(t) => t.3.push(n.id),
+                None => to.push((who.pane, who.name.clone(), who.color, vec![n.id], who.dir.clone())),
+            }
+        }
+        ui.painter().rect_filled(r, 10.0, theme.header);
+        let mut bar = ui.new_child(egui::UiBuilder::new().id_salt("s-term-remarks").max_rect(r.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        bar.spacing_mut().item_spacing.x = 8.0;
+        let free = self.review.sending.is_empty();
+        let mut send = None;
+        for (i, (pane, name, color, ids, dir)) in to.iter().enumerate() {
+            let short = s_style::chrome::elide_title(bar.painter(), name, &FontId::proportional(12.5), 180.0);
+            let label = if !free { "Sending…".into() } else if to.len() > 1 { format!("Send {} to {short}", ids.len()) } else { format!("Send to {short}") };
+            if button(&mut bar, theme, &label, "Types them into the agent's input box as one message, each with its file and lines", if i == 0 { Tone::Main } else { Tone::Plain }, free) {
+                send = Some((*pane, ids.clone(), dir.clone()));
+            }
+            let (dot, _) = bar.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+            bar.painter().circle_filled(dot.center(), 4.0, *color);
+        }
+        let copied = self.review.copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
+        if button(&mut bar, theme, if copied { "Copied" } else { "Copy" }, "Copies them as one message, each with its file and lines", if to.is_empty() { Tone::Main } else { Tone::Plain }, true) {
+            let all: Vec<_> = self.review.notes.iter().map(|n| (n.rel.clone(), n.nums, n.lines.clone(), n.text.clone())).collect();
+            actions.push(UiAction::Copy(letter(&all)));
+            self.review.copied = Some(Instant::now());
+            ui.ctx().request_repaint_after(Duration::from_millis(1500));
+        }
+        let left = Rect::from_min_max(r.min + vec2(14.0, 0.0), pos2(bar.min_rect().min.x - 8.0, r.max.y));
+        let n = self.review.notes.len() as u32;
+        let words = format!("{}{}", crate::worktrees::plural(n, "remark"), if nobody > 0 && to.is_empty() { " · no agent works in this project" } else { "" });
+        let font = FontId::proportional(13.0);
+        ui.painter().text(left.left_center(), Align2::LEFT_CENTER, s_style::chrome::elide_title(ui.painter(), &words, &font, left.width()), font, theme.ink.primary);
+        if let Some((pane, ids, dir)) = send {
+            let path = |rel: &str| self.review.root.join(rel).strip_prefix(&dir).map_or(rel.to_string(), |p| p.to_string_lossy().into_owned());
+            let all: Vec<_> = self.review.notes.iter().filter(|n| ids.contains(&n.id)).map(|n| (path(&n.rel), n.nums, n.lines.clone(), n.text.clone())).collect();
+            actions.push(UiAction::Tell(pane, letter(&all)));
+            self.review.sending = ids;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diffs(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, authors: &[Author], order: &[usize], starts: &[(usize, usize)], groups: &[Group], todo: &mut Vec<Do>) {
+        let font = FontId::monospace(13.0);
+        let ppp = ui.ctx().pixels_per_point();
+        let cw = (ui.fonts(|f| f.glyph_width(&font, 'M')) * ppp).round() / ppp;
+        let width = ui.available_width() - 10.0;
+        let most = order.iter().flat_map(|&f| self.review.files[f].v.last_number()).max().unwrap_or(1).max(1);
+        // The numbers, the sign, then the code.
+        let gutter = cw * (most.ilog10() as f32 + 1.0) + 40.0;
+        let cols = (((width - gutter - 10.0) / cw) as usize).max(20);
+        let (strips, total) = self.review.strips(order, starts, cols);
+        let view_h = ui.available_height();
+        // ---- where to go
+        let head = |rel: &str| strips.iter().find(|s| matches!(s.part, Part::File(f) if self.review.files[f].rel == rel)).map(|s| s.y);
+        let to = match &self.review.go {
+            Some(Go::File(rel)) => head(rel),
+            Some(Go::Change(by)) => {
+                // (The line the heading of the file leaves free.)
+                let line = self.review.offset + FILE_H;
+                let ys: Vec<f32> = strips.iter().enumerate().filter(|(i, s)| matches!(s.part, Part::Hunk(..)) || matches!((s.part, strips.get(i + 1).map(|n| n.part)), (Part::File(_), n) if !matches!(n, Some(Part::Hunk(..) | Part::Half(..))))).map(|(_, s)| if matches!(s.part, Part::File(_)) { s.y + FILE_H } else { s.y }).collect();
+                let y = if *by > 0 { ys.iter().copied().find(|y| *y > line + 2.0) } else { ys.iter().copied().rev().find(|y| *y < line - 2.0) };
+                y.map(|y| y - FILE_H)
+            }
+            None => None,
+        };
+        // (A file whose diff isn't read yet is waited for.)
+        if to.is_some() || !matches!(self.review.go, Some(Go::File(_))) || self.review.loaded && snap.git.as_ref().is_none_or(|g| g.changes.len() == self.review.files.len()) {
+            self.review.go = None;
+        }
+        let room = view_h * 0.6;
+        let readers: HashMap<u64, Vec<super::viewer::Reader>> = self.review.notes.iter().map(|n| (n.id, self.readers(theme, &self.review.root.join(&n.rel)))).collect();
+        let mut scroll = egui::ScrollArea::vertical().id_salt("s-term-review-scroll").auto_shrink(false).drag_to_scroll(false);
+        if let Some(y) = to {
+            scroll = scroll.vertical_scroll_offset(y.clamp(0.0, (total + room - view_h).max(0.0)));
+        }
+        let mods = ui.input(|i| i.modifiers);
+        let review = &mut self.review;
+        let mut heights: Vec<(u64, f32)> = vec![];
+        let mut typing = false;
+        let mut at = None;
+        let mut picked = review.picked.clone();
+        let mut draft = review.draft.take();
+        let out = scroll.show_viewport(ui, |ui, vp| {
+            let origin = ui.max_rect().min;
+            // (Room under the last file, for it to reach the top.)
+            ui.allocate_rect(Rect::from_min_size(origin, vec2(width, total + if order.len() > 1 { room } else { 0.0 })), Sense::hover());
+            let whole = Rect::from_min_size(origin, vec2(width, total.max(vp.max.y)));
+            let resp = ui.interact(whole, ui.id().with("s-term-review-text"), CLICK_DRAG);
+            let strip_at = |y: f32| strips.partition_point(|s| s.y <= y).checked_sub(1).map(|i| &strips[i]).filter(|s| y < s.y + s.h);
+            let char_at = |p: egui::Pos2, round: f32| match strip_at(p.y - origin.y) {
+                Some(s) => match s.part {
+                    Part::Line(f, i) => {
+                        let row = ((p.y - origin.y - s.y) / ROW) as usize;
+                        let x = ((p.x - origin.x - gutter) / cw + round).floor().max(0.0) as usize;
+                        Some((f, i, (row * cols + x.min(cols)).min(review.files[f].v.len(i).saturating_sub(1))))
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
+            // ---- selecting text, within a file
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let here = char_at(pos, 0.5);
+                if resp.triple_clicked() {
+                    picked = here.map(|(f, i, _)| Picked { rel: review.files[f].rel.clone(), a: (i, 0), b: (i, review.files[f].v.len(i).saturating_sub(1)) });
+                } else if resp.double_clicked() {
+                    picked = char_at(pos, 0.0).map(|(f, i, c)| {
+                        let (a, b) = super::viewer::word_at(&review.files[f].v.lines[i].1[1..], c);
+                        Picked { rel: review.files[f].rel.clone(), a: (i, a), b: (i, b) }
+                    });
+                } else if resp.drag_started() {
+                    let from = ui.input(|i| i.pointer.press_origin()).and_then(|p| char_at(p, 0.5));
+                    picked = from.map(|(f, i, c)| Picked { rel: review.files[f].rel.clone(), a: (i, c), b: (i, c) });
+                } else if resp.dragged() {
+                    if let (Some(p), Some((f, i, c))) = (&mut picked, here) {
+                        if review.files[f].rel == p.rel {
+                            p.b = (i, c);
+                        }
+                    }
+                    let clip = ui.clip_rect();
+                    let dy = if pos.y < clip.top() { clip.top() - pos.y } else if pos.y > clip.bottom() { clip.bottom() - pos.y } else { 0.0 };
+                    if dy != 0.0 {
+                        ui.scroll_with_delta(vec2(0.0, dy.clamp(-60.0, 60.0)));
+                        ui.ctx().request_repaint();
+                    }
+                } else if resp.clicked() {
+                    picked = match (picked.take(), here) {
+                        (Some(mut p), Some((f, i, c))) if mods.shift && review.files[f].rel == p.rel => {
+                            p.b = (i, c);
+                            Some(p)
+                        }
+                        _ => None,
+                    };
+                }
+            } else if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !ui.clip_rect().contains(p))) {
+                // (Something is clicked elsewhere: a pane, most likely.)
+                picked = None;
+            }
+            let over = resp.hover_pos().and_then(|p| strip_at(p.y - origin.y)).and_then(|s| if let Part::Line(f, i) = s.part { Some((f, i)) } else { None });
+            if over.is_some() && resp.hover_pos().is_some_and(|p| p.x > origin.x + gutter - 8.0) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
+            let sel = picked.as_ref().filter(|p| p.a != p.b).and_then(|p| Some((review.files.iter().position(|d| d.rel == p.rel)?, p.ordered())));
+
+            // ---- the file at the top keeps its heading there
+            let top = strips.iter().take_while(|s| s.y <= vp.min.y + 0.5).filter(|s| matches!(s.part, Part::File(_) | Part::Group(_))).last().and_then(|s| if let Part::File(f) = s.part { Some(f) } else { None });
+            at = top.or_else(|| strips.iter().find_map(|s| if let Part::File(f) = s.part { Some(f) } else { None })).map(|f| review.files[f].rel.clone());
+            let first = strips.partition_point(|s| s.y + s.h <= vp.min.y);
+            let last = strips.partition_point(|s| s.y < vp.max.y);
+            let (green, red) = (c32(theme.palette[2]), c32(theme.palette[1]));
+            let p = ui.painter().clone();
+            let x0 = origin.x;
+            for s in &strips[first..last] {
+                let r = Rect::from_min_size(pos2(x0, origin.y + s.y), vec2(width, s.h));
+                match s.part {
+                    Part::Line(f, i) => {
+                        let d = &review.files[f];
+                        let (kind, text) = &d.v.lines[i];
+                        let text = text.get(1..).unwrap_or("");
+                        let tone = match kind {
+                            LineKind::Add => Some((green, "+")),
+                            LineKind::Del => Some((red, "−")),
+                            _ => None,
+                        };
+                        if let Some((c, sign)) = tone {
+                            p.rect_filled(r, 0.0, c.gamma_multiply(0.10));
+                            p.text(pos2(x0 + gutter - 16.0, r.min.y + ROW / 2.0), Align2::CENTER_CENTER, sign, font.clone(), c);
+                        }
+                        let span = |a: f32, b: f32, color: Color32, round: f32| {
+                            let n = (s.h / ROW).round() as usize;
+                            for row in 0..n {
+                                let from = (row * cols) as f32;
+                                let (x, y) = (a.max(from), b.min(if row + 1 == n { f32::INFINITY } else { from + cols as f32 }));
+                                if y > x {
+                                    let at = pos2(x0 + gutter + (x - from) * cw, r.min.y + row as f32 * ROW);
+                                    p.rect_filled(Rect::from_min_size(at, vec2((y - x) * cw, ROW)), round, color);
+                                }
+                            }
+                        };
+                        if let Some((c, _)) = tone {
+                            for &(a, b) in &d.words[i] {
+                                span(a as f32, b as f32, c.gamma_multiply(0.26), 3.0);
+                            }
+                        }
+                        if let Some((_, (a, b))) = sel.filter(|(sf, (a, b))| *sf == f && (a.0..=b.0).contains(&i)) {
+                            let from = if i == a.0 { a.1 as f32 } else { 0.0 };
+                            let to = if i == b.0 { b.1 as f32 } else { d.v.len(i) as f32 - 0.5 };
+                            span(from, to, theme.accent.gamma_multiply(0.34), 0.0);
+                        }
+                        let noted = review.notes.iter().any(|n| !n.lost && n.rel == d.rel && (n.at.0..=n.at.1).contains(&i)) || draft.as_ref().is_some_and(|n| n.rel == d.rel && (n.at.0..=n.at.1).contains(&i));
+                        if noted {
+                            p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, theme.accent);
+                        }
+                        let num = d.v.number(i);
+                        if num > 0 {
+                            p.text(pos2(x0 + gutter - 26.0, r.min.y + ROW / 2.0), Align2::RIGHT_CENTER, num.to_string(), FontId::monospace(11.5), theme.muted.gamma_multiply(0.75));
+                        }
+                        let lang = crate::syntax::Lang::from_path(&d.v.abs);
+                        let mut job = if lang == crate::syntax::Lang::Plain || text.len() > 2000 { egui::text::LayoutJob::simple_singleline(text.to_string(), font.clone(), theme.text) } else { crate::syntax::layout_line(text, lang, font.clone(), theme) };
+                        job.sections.iter_mut().for_each(|s| s.format.line_height = Some(ROW));
+                        job.break_on_newline = false;
+                        job.wrap = egui::text::TextWrapping { max_width: (cols as f32 + 0.5) * cw, break_anywhere: true, ..Default::default() };
+                        let g = p.layout_job(job);
+                        p.galley(pos2(x0 + gutter, r.min.y - 0.5), g, theme.text);
+                        // The way to a remark, on the line under the pointer.
+                        if over == Some((f, i)) && !resp.dragged() {
+                            let b = Rect::from_center_size(pos2(x0 + 11.0, r.min.y + ROW / 2.0), vec2(18.0, 18.0));
+                            let hit = ui.interact(b.expand(2.0), ui.id().with(("s-term-review-add", f, i)), CLICK);
+                            hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Remark"));
+                            p.rect_filled(b, 5.0, if hit.hovered() { theme.accent } else { theme.header_focused });
+                            icons::draw(&p, Icon::Plus, b.shrink(3.0), if hit.hovered() { theme.bar } else { theme.ink.primary });
+                            let lines = sel.filter(|(sf, (a, b))| *sf == f && (a.0..=b.0).contains(&i)).map_or((i, i), |(_, (a, b))| (a.0, b.0));
+                            if hit.on_hover_text(if lines.0 < lines.1 { "Write a remark on the selected lines" } else { "Write a remark on this line" }).clicked() {
+                                todo.push(Do::Write(d.rel.clone(), lines));
+                            }
+                        }
+                    }
+                    Part::Hunk(f, i) => {
+                        let d = &review.files[f];
+                        let (what, line) = hunk_words(&d.v.lines[i].1);
+                        let cy = r.center().y;
+                        p.hline(egui::Rangef::new(x0, x0 + width), r.min.y + 1.0, egui::Stroke::new(1.0_f32, theme.border.gamma_multiply(0.6)));
+                        let mut x = r.max.x - 6.0;
+                        let acts: &[(&str, How, &str)] = match d.v.side(i) {
+                            Some(Side::Unstaged) => &[("Stage", How::Stage, "Puts this part in the next commit"), ("Discard", How::Discard, "Throws away this part of the changes (Undo brings it back)")],
+                            Some(Side::Staged) => &[("Unstage", How::Unstage, "Takes this part out of the next commit")],
+                            None => &[],
+                        };
+                        for (label, how, tip) in acts {
+                            let g = p.layout_no_wrap(label.to_string(), FontId::proportional(12.0), theme.ink.secondary);
+                            let b = Rect::from_min_max(pos2(x - g.size().x - 14.0, cy - 10.0), pos2(x, cy + 10.0));
+                            x = b.min.x - 4.0;
+                            let hit = ui.interact(b, ui.id().with(("s-term-review-part", &d.rel, i, *label)), CLICK);
+                            hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *label));
+                            let danger = *how == How::Discard;
+                            if hit.hovered() {
+                                p.rect_filled(b, 6.0, if danger { red.gamma_multiply(0.22) } else { theme.header_focused });
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let ink = if hit.hovered() { theme.ink.primary } else { theme.ink.secondary };
+                            p.galley_with_override_text_color(pos2(b.min.x + 7.0, cy - g.size().y / 2.0), g, ink);
+                            if hit.on_hover_text(*tip).clicked() {
+                                todo.push(Do::Part(f, i, *how));
+                            }
+                        }
+                        let small = FontId::monospace(11.5);
+                        let a = p.text(pos2(x0 + gutter, cy), Align2::LEFT_CENTER, &line, small.clone(), theme.ink.tertiary);
+                        if !what.is_empty() {
+                            let room = x - a.max.x - 20.0;
+                            p.text(pos2(a.max.x + 10.0, cy), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, &what, &small, room.max(20.0)), small, theme.ink.secondary);
+                        }
+                    }
+                    Part::Half(f, i) => {
+                        let on = review.files[f].v.lines[i].1.starts_with("Staged");
+                        let c = if on { green } else { theme.ink.tertiary };
+                        p.circle_filled(pos2(x0 + gutter + 4.0, r.center().y), 3.0, c);
+                        p.text(pos2(x0 + gutter + 14.0, r.center().y), Align2::LEFT_CENTER, &review.files[f].v.lines[i].1, FontId::proportional(12.0), theme.ink.secondary);
+                    }
+                    Part::Msg(f) => {
+                        let d = &review.files[f];
+                        let words = d.v.note.clone().unwrap_or_else(|| "Not text: open it to see it.".into());
+                        p.text(pos2(x0 + gutter, r.center().y), Align2::LEFT_CENTER, words, FontId::proportional(12.5), theme.ink.secondary);
+                    }
+                    Part::Picture(f) => {
+                        let d = &review.files[f];
+                        let Some(img) = &d.picture else { continue };
+                        let tex = review.pictures.entry((d.rel.clone(), d.hash)).or_insert_with(|| ui.ctx().load_texture("s-term-review-image", img.clone(), egui::TextureOptions::LINEAR));
+                        let size = picture_size(d, width - 24.0);
+                        let at = Rect::from_min_size(pos2(x0 + 12.0, r.min.y + 12.0), size);
+                        p.image(tex.id(), at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        p.rect_stroke(at, 0.0, egui::Stroke::new(1.0_f32, theme.border));
+                    }
+                    Part::Group(g) => {
+                        let g = &groups[g];
+                        let cy = r.max.y - 14.0;
+                        let mut x = x0 + 4.0;
+                        if let Some(c) = g.color {
+                            p.circle_filled(pos2(x + 5.0, cy), 5.0, c);
+                            x += 18.0;
+                        }
+                        let semi = FontId::new(13.5, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
+                        let name = s_style::chrome::elide_title(&p, &g.name, &semi, width * 0.6);
+                        let a = p.text(pos2(x, cy), Align2::LEFT_CENTER, name, semi, theme.ink.primary);
+                        let b = p.text(pos2(a.max.x + 10.0, cy), Align2::LEFT_CENTER, crate::worktrees::plural(g.files as u32, "file"), FontId::proportional(12.0), theme.ink.tertiary);
+                        counts(&p, theme, pos2(b.max.x + 10.0, cy), g.adds, g.dels);
+                    }
+                    Part::Note(k) => {
+                        let n = &review.notes[k];
+                        let h = note_card(ui, theme, r, gutter, n, readers.get(&n.id).map_or(&[], |r| r), todo);
+                        heights.push((n.id, h));
+                    }
+                    Part::Draft => {
+                        if let Some(d) = &mut draft {
+                            let (h, on) = draft_card(ui, theme, r, gutter, d, todo);
+                            heights.push((0, h));
+                            typing |= on;
+                        }
+                    }
+                    // (Drawn after the lines, which pass under them.)
+                    Part::File(_) => {}
+                }
+            }
+            for (k, s) in strips.iter().enumerate().skip(first).take(last - first) {
+                if let Part::File(f) = s.part {
+                    if top != Some(f) {
+                        let more = !review.folded(&review.files[f]) && strips.get(k + 1).is_some();
+                        file_head(ui, theme, Rect::from_min_size(pos2(x0, origin.y + s.y), vec2(width, FILE_H)), review, f, authors, snap, more, todo);
+                    }
+                }
+            }
+            if let Some(f) = top {
+                let next = strips.iter().find(|s| s.y > vp.min.y + 0.5 && matches!(s.part, Part::File(_) | Part::Group(_))).map_or(f32::INFINITY, |s| s.y);
+                let own = strips.iter().find(|s| s.part == Part::File(f)).map_or(0.0, |s| s.y);
+                // (A folded one goes with the scroll.)
+                let y = if review.folded(&review.files[f]) { own } else { vp.min.y.min(next - FILE_H - GAP).max(own) };
+                let r = Rect::from_min_size(pos2(x0, origin.y + y), vec2(width, FILE_H));
+                if y > own {
+                    p.rect_filled(r.expand2(vec2(1.0, 0.0)), 0.0, c32(theme.bg));
+                }
+                file_head(ui, theme, r, review, f, authors, snap, true, todo);
+            }
+
+            // ---- what can be done with the selection, by its end
+            if let Some((f, (a, b))) = sel.filter(|_| !resp.dragged()) {
+                let end = strips.iter().find(|s| s.part == Part::Line(f, b.0)).map(|s| s.y + s.h);
+                if let Some(y) = end.filter(|y| (vp.min.y..vp.max.y).contains(y)) {
+                    let at = pos2(x0 + gutter, (origin.y + y + 4.0).min(ui.clip_rect().max.y - 34.0));
+                    let mut pill = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-pill").max_rect(Rect::from_min_size(at, vec2(260.0, 32.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    let back = pill.painter().add(egui::Shape::Noop);
+                    pill.spacing_mut().item_spacing.x = 4.0;
+                    pill.add_space(4.0);
+                    if button(&mut pill, theme, "Write a remark", "On the selected lines, for the agent", Tone::Main, true) {
+                        todo.push(Do::Write(review.files[f].rel.clone(), (a.0, b.0)));
+                    }
+                    if button(&mut pill, theme, "Copy", "Copy the selected text (Ctrl+Shift+C)", Tone::Plain, true) {
+                        todo.extend(review.picked_text().map(Do::Copy));
+                    }
+                    let r = pill.min_rect().expand2(vec2(4.0, 3.0));
+                    pill.painter().set(back, egui::epaint::RectShape::new(r, 9.0, theme.elevated, egui::Stroke::new(1.0_f32, theme.border)));
+                }
+            }
+        });
+        (review.offset, review.page) = (out.state.offset.y, out.inner_rect.height());
+        review.at = at;
+        review.picked = picked;
+        // (A draft whose file isn't there any more, or is folded, is kept.)
+        review.draft = draft;
+        for (id, h) in heights {
+            if review.heights.insert(id, h) != Some(h) {
+                ui.ctx().request_repaint();
+            }
+        }
+        self.typing |= typing;
+    }
+
+    fn carry_out(&mut self, snap: &Snapshot, todo: Vec<Do>, actions: &mut Vec<UiAction>) {
+        for d in todo {
+            match d {
+                Do::Fold(rel, on) => {
+                    self.review.keep_head(&rel);
+                    self.review.folds.insert(rel, on);
+                }
+                Do::Read(rel, on) => {
+                    let Some(hash) = self.review.files.iter().find(|d| d.rel == rel).map(|d| d.hash) else { continue };
+                    self.review.keep_head(&rel);
+                    self.review.folds.remove(&rel);
+                    if on {
+                        self.review.read.insert(rel, hash);
+                    } else {
+                        self.review.read.remove(&rel);
+                        self.review.folds.insert(rel, false);
+                    }
+                }
+                Do::Part(f, i, how) => {
+                    let d = &self.review.files[f];
+                    if let Some(hunk) = d.v.hunk(i) {
+                        self.change(crate::changes::Job::Hunk { root: snap.root.clone(), rel: d.rel.clone(), hunk, how });
+                    }
+                }
+                Do::File(rel, what) => self.change_file(snap, &rel, what),
+                Do::View(p) => actions.push(UiAction::ViewAt(p, None)),
+                Do::Edit(p, line) => actions.push(UiAction::Edit(p, line)),
+                Do::Open(p) => actions.push(UiAction::OpenExternal(p)),
+                Do::Write(rel, at) => {
+                    // (One at a time: what was being written is kept as a remark.)
+                    self.review.add_note();
+                    self.review.draft = Some(Draft { rel, at, text: String::new(), focus: true, of: None });
+                    self.review.picked = None;
+                }
+                Do::Change(id) => {
+                    self.review.add_note();
+                    if let Some(n) = self.review.notes.iter().find(|n| n.id == id) {
+                        self.review.draft = Some(Draft { rel: n.rel.clone(), at: n.at, text: n.text.clone(), focus: true, of: Some(id) });
+                    }
+                }
+                Do::Drop(id) => self.review.notes.retain(|n| n.id != id),
+                Do::To(id, pane) => {
+                    if let Some(n) = self.review.notes.iter_mut().find(|n| n.id == id) {
+                        n.to = Some(pane);
+                    }
+                }
+                Do::Add => self.review.add_note(),
+                Do::Cancel => self.review.draft = None,
+                Do::Copy(s) => actions.push(UiAction::Copy(s)),
+            }
+        }
+    }
+}
+
+impl Review {
+    /// What is being written becomes a remark (or changes the one it was).
+    fn add_note(&mut self) {
+        let Some(d) = self.draft.take() else { return };
+        let text = d.text.trim().to_string();
+        if let Some(n) = d.of.and_then(|id| self.notes.iter_mut().find(|n| n.id == id)) {
+            if !text.is_empty() {
+                n.text = text;
+            }
+            return;
+        }
+        let Some(f) = self.files.iter().find(|f| f.rel == d.rel).filter(|_| !text.is_empty()) else { return };
+        let lines = f.v.lines.get(d.at.0..=d.at.1).unwrap_or_default().iter().map(|l| l.1.clone()).collect();
+        self.notes.push(Note { id: self.next_note, rel: d.rel, at: d.at, nums: f.v.numbers(d.at.0, d.at.1), lines, text, to: None, lost: false });
+        self.next_note += 1;
+    }
+
+    /// The file is about to fold while its heading is held at the top: it stays in view.
+    fn keep_head(&mut self, rel: &str) {
+        if self.at.as_deref() == Some(rel) {
+            self.go = Some(Go::File(rel.into()));
+        }
+    }
+}
+
+fn who_name(who: Option<u32>, authors: &[Author]) -> String {
+    who.and_then(|pgid| authors.iter().find(|a| a.pgid == pgid)).map_or("The others".into(), |a| a.name.clone())
+}
+
+/// "+12 −3" from `at` (its left, middle) on; where it ends.
+fn counts(p: &egui::Painter, theme: &Theme, at: egui::Pos2, adds: u32, dels: u32) -> f32 {
+    let font = FontId::monospace(12.0);
+    let mut x = at.x;
+    for (n, sign, c) in [(adds, "+", theme.palette[2]), (dels, "−", theme.palette[1])] {
+        if n > 0 {
+            x = p.text(pos2(x, at.y), Align2::LEFT_CENTER, format!("{sign}{n}"), font.clone(), c32(c)).max.x + 6.0;
+        }
+    }
+    x - 6.0
+}
+
+/// A file's heading: folds it, says what it is and whose, and what can be done with all of it.
+#[allow(clippy::too_many_arguments)]
+fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usize, authors: &[Author], snap: &Snapshot, more: bool, todo: &mut Vec<Do>) {
+    let d = &review.files[f];
+    let folded = review.folded(d);
+    let read = review.is_read(d);
+    let change = snap.git.as_ref().and_then(|g| g.changes.iter().find(|c| c.rel == d.rel));
+    let id = Id::new(("s-term-review-file", &d.rel));
+    let resp = ui.interact(r, id, CLICK);
+    let hover = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
+    let round = if folded || !more { egui::Rounding::same(8.0) } else { egui::Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 } };
+    ui.painter().rect_filled(r, round, lerp_color(theme.header, theme.header_focused, hover * 0.5));
+    // ---- from the right: read, and what can be done
+    let mut bar = ui.new_child(egui::UiBuilder::new().id_salt(id.with("bar")).max_rect(r.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    bar.spacing_mut().item_spacing.x = 2.0;
+    let wide = r.width() > 520.0;
+    {
+        let g = bar.painter().layout_no_wrap("Read".into(), FontId::proportional(12.5), theme.ink.secondary);
+        let (cr, hit) = bar.allocate_exact_size(vec2(g.size().x + 28.0, 24.0), CLICK);
+        hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, read, "Read"));
+        let ink = if hit.hovered() || read { theme.ink.primary } else { theme.ink.secondary };
+        let b = Rect::from_center_size(pos2(cr.min.x + 11.0, cr.center().y), vec2(15.0, 15.0));
+        if read {
+            bar.painter().rect_filled(b, 4.0, theme.accent);
+            icons::draw(bar.painter(), Icon::Check, b.shrink(1.5), theme.bar);
+        } else {
+            bar.painter().rect_stroke(b, 4.0, egui::Stroke::new(1.2_f32, ink));
+        }
+        bar.painter().galley_with_override_text_color(pos2(cr.min.x + 23.0, cr.center().y - g.size().y / 2.0), g, ink);
+        if hit.on_hover_text("Folds it away. It comes back if it changes again").clicked() {
+            todo.push(Do::Read(d.rel.clone(), !read));
+        }
+    }
+    bar.add_space(4.0);
+    let gone = change.is_some_and(|c| c.kind == ChangeKind::Deleted);
+    if !gone {
+        if wide && tool(&mut bar, theme, Pic::I(Icon::Pencil), "Edit it in your editor, in a pane beside", (true, false)).clicked() {
+            todo.push(Do::Edit(d.v.abs.clone(), d.v.first_change()));
+        }
+        let md = ext_in(&d.v.abs, &["md", "markdown", "mdx"]);
+        if md && tool(&mut bar, theme, Pic::External, "Open it with the program your desktop uses for Markdown", (true, false)).clicked() {
+            todo.push(Do::Open(d.v.abs.clone()));
+        }
+        if tool(&mut bar, theme, Pic::I(Icon::FileText), "See the whole file", (true, false)).clicked() {
+            todo.push(Do::View(d.v.abs.clone()));
+        }
+    }
+    if let Some(c) = change {
+        if c.kind == ChangeKind::Untracked {
+            if tool(&mut bar, theme, Pic::I(Icon::Trash), "Move it to the trash", (true, false)).clicked() {
+                todo.push(Do::File(d.rel.clone(), Click::Trash));
+            }
+        } else if c.can_discard() && tool(&mut bar, theme, Pic::I(Icon::Undo), "Throw away its changes (Undo brings them back)", (true, false)).clicked() {
+            todo.push(Do::File(d.rel.clone(), Click::Discard));
+        }
+        if c.unstaged {
+            if tool(&mut bar, theme, Pic::I(Icon::Plus), "Stage it for the next commit", (true, false)).clicked() {
+                todo.push(Do::File(d.rel.clone(), Click::Stage(true)));
+            }
+        } else if c.staged && tool(&mut bar, theme, Pic::Minus, "Take it out of the next commit", (true, false)).clicked() {
+            todo.push(Do::File(d.rel.clone(), Click::Stage(false)));
+        }
+    }
+    let end = bar.min_rect().min.x - 8.0;
+    // ---- what it is
+    let p = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(end, r.max.y)).intersect(ui.clip_rect()));
+    let cy = r.center().y;
+    icons::draw(&p, if folded { Icon::ChevronRight } else { Icon::ChevronDown }, icons::center_rect(pos2(r.min.x + 14.0, cy), 10.0), theme.ink.secondary);
+    let (icon, ic) = file_icon(&d.v.abs, false, false, theme);
+    icons::draw(&p, icon, icons::center_rect(pos2(r.min.x + 33.0, cy), 15.0), ic);
+    let (dir, name) = d.rel.rsplit_once('/').map_or((String::new(), d.rel.as_str()), |(a, b)| (format!("{a}/"), b));
+    let semi = FontId::new(13.5, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
+    let small = FontId::proportional(12.0);
+    let mut x = r.min.x + 46.0;
+    let ink = if read { theme.ink.tertiary } else { theme.ink.primary };
+    let nr = p.text(pos2(x, cy), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, name, &semi, (end - x).max(30.0)), semi, ink);
+    x = counts(&p, theme, pos2(nr.max.x + 10.0, cy + 0.5), d.v.adds, d.v.dels) + 10.0;
+    let mut word = |s: &str, c: Color32| {
+        if end - x > 30.0 {
+            x = p.text(pos2(x, cy + 0.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, s, &small, end - x), small.clone(), c).max.x + 10.0;
+        }
+    };
+    if let Some(c) = change {
+        match c.kind {
+            ChangeKind::Untracked | ChangeKind::Added => word("new", c.kind.color(theme)),
+            ChangeKind::Deleted | ChangeKind::Conflict | ChangeKind::Renamed => word(&c.kind.word().to_lowercase(), c.kind.color(theme)),
+            _ => {}
+        }
+        if c.staged {
+            word(if c.unstaged { "partly staged" } else { "staged" }, c32(theme.palette[2]));
+        }
+    }
+    if review.read.contains_key(&d.rel) && !read {
+        word("changed since you read it", theme.accent);
+    }
+    if folded && !read && d.v.lines.len() > LONG && !review.folds.contains_key(&d.rel) {
+        word(&format!("{} lines, folded", d.v.lines.len()), theme.ink.tertiary);
+    }
+    let by: Vec<&Author> = authors.iter().filter(|a| a.files.contains(&d.rel)).collect();
+    if by.len() > 1 {
+        word(&format!("edited by {} agents", by.len()), theme.ink.secondary);
+    }
+    if !dir.is_empty() {
+        word(&dir, theme.ink.tertiary);
+    }
+    let resp = resp.on_hover_text(format!("{}{}", d.rel, by.iter().map(|a| format!("\nEdited by {}", a.name)).collect::<String>()));
+    if resp.clicked() {
+        todo.push(Do::Fold(d.rel.clone(), !folded));
+    }
+}
+
+/// A remark under its lines. Returns how high it is.
+fn note_card(ui: &mut egui::Ui, theme: &Theme, r: Rect, gutter: f32, n: &Note, readers: &[super::viewer::Reader], todo: &mut Vec<Do>) -> f32 {
+    let at = Rect::from_min_max(pos2(r.min.x + gutter - 8.0, r.min.y + 4.0), pos2(r.max.x - 8.0, r.max.y));
+    let mut card = ui.new_child(egui::UiBuilder::new().id_salt(("s-term-note", n.id)).max_rect(at));
+    let out = egui::Frame::none().fill(theme.elevated).stroke(egui::Stroke::new(1.0_f32, theme.border)).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 7.0)).show(&mut card, |ui| {
+        ui.set_width(ui.available_width());
+        if n.lost {
+            let was: String = n.lines.iter().find(|l| l.len() > 1).map(|l| l[1..].trim().chars().take(60).collect()).unwrap_or_default();
+            ui.label(RichText::new(format!("On lines that changed since:  {was}")).size(11.5).color(theme.ink.tertiary));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if tool(ui, theme, Pic::I(Icon::Trash), "Delete this remark", (true, false)).clicked() {
+                todo.push(Do::Drop(n.id));
+            }
+            if !n.lost && tool(ui, theme, Pic::I(Icon::Pencil), "Change it", (true, false)).clicked() {
+                todo.push(Do::Change(n.id));
+            }
+            // Whom it goes to, when there is a choice; a click goes to the next one.
+            if let Some(who) = readers.iter().find(|r| Some(r.pane) == n.to).or(readers.first()).filter(|_| readers.len() > 1) {
+                let font = FontId::proportional(12.0);
+                let name = s_style::chrome::elide_title(ui.painter(), &format!("to {}", who.name), &font, 170.0);
+                let g = ui.painter().layout_no_wrap(name, font, theme.ink.secondary);
+                let (r, hit) = ui.allocate_exact_size(vec2(g.size().x + 24.0, 24.0), CLICK);
+                hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &who.name));
+                if hit.hovered() {
+                    ui.painter().rect_filled(r, 6.0, theme.header_focused);
+                }
+                ui.painter().circle_filled(pos2(r.min.x + 9.0, r.center().y), 3.5, who.color);
+                ui.painter().galley(pos2(r.min.x + 17.0, r.center().y - g.size().y / 2.0), g, theme.ink.secondary);
+                if hit.on_hover_text("The agent it goes to. Click for another one in this project").clicked() {
+                    todo.extend(readers.iter().cycle().skip_while(|r| r.pane != who.pane).nth(1).map(|r| Do::To(n.id, r.pane)));
+                }
+            }
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(&n.text).size(13.0).color(theme.ink.primary)).wrap());
+            });
+        });
+    });
+    out.response.rect.height() + 10.0
+}
+
+/// The remark being written, under its lines. Returns how high it is, and whether it has the keyboard.
+fn draft_card(ui: &mut egui::Ui, theme: &Theme, r: Rect, gutter: f32, d: &mut Draft, todo: &mut Vec<Do>) -> (f32, bool) {
+    let id = Id::new("s-term-review-remark");
+    let on = ui.memory(|m| m.has_focus(id));
+    // Enter keeps it, Shift+Enter begins a line, Esc lets go of it (and drops an empty one).
+    let hit = |ui: &egui::Ui, k| on && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+    let mut add = hit(ui, egui::Key::Enter);
+    if hit(ui, egui::Key::Escape) {
+        if d.text.trim().is_empty() { todo.push(Do::Cancel) } else { ui.memory_mut(|m| m.surrender_focus(id)) }
+    }
+    let at = Rect::from_min_max(pos2(r.min.x + gutter - 8.0, r.min.y + 4.0), pos2(r.max.x - 8.0, r.max.y));
+    let mut card = ui.new_child(egui::UiBuilder::new().id_salt("s-term-draft").max_rect(at));
+    let stroke = egui::Stroke::new(1.0_f32, if on { theme.accent } else { theme.border });
+    let out = egui::Frame::none().fill(theme.elevated).stroke(stroke).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(&mut card, |ui| {
+        ui.set_width(ui.available_width());
+        let hint = RichText::new("What should be different here?").color(theme.ink.tertiary);
+        let newline = egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
+        let field = ui.add(egui::TextEdit::multiline(&mut d.text).id(id).hint_text(hint).frame(false).desired_rows(2).desired_width(f32::INFINITY).margin(egui::Margin::ZERO).return_key(newline).font(FontId::proportional(13.0)));
+        if std::mem::take(&mut d.focus) {
+            field.request_focus();
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            add |= button(ui, theme, if d.of.is_some() { "Save" } else { "Add remark" }, "Keeps it here until you send them all (Enter). Shift+Enter begins a new line", Tone::Main, !d.text.trim().is_empty());
+            if button(ui, theme, "Cancel", "", Tone::Plain, true) {
+                todo.push(Do::Cancel);
+            }
+        });
+    });
+    if add && !d.text.trim().is_empty() {
+        todo.push(Do::Add);
+    }
+    (out.response.rect.height() + 12.0, ui.memory(|m| m.has_focus(id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cut(s: &str, r: &[(u32, u32)]) -> Vec<String> {
+        r.iter().map(|&(a, b)| s.chars().skip(a as usize).take((b - a) as usize).collect()).collect()
+    }
+
+    #[test]
+    fn only_the_words_that_changed_are_marked() {
+        let (a, b) = ("    scores = q @ k / math.sqrt(d)", "    scores = q @ k / math.sqrt(abs(d))");
+        let (x, y) = differing(a, b).unwrap();
+        assert!(x.is_empty() && cut(b, &y).concat() == "abs()", "{:?} {:?}", cut(a, &x), cut(b, &y));
+        let (x, y) = differing("let größe = 1;", "let größe = 22;").unwrap();
+        assert_eq!((cut("let größe = 1;", &x), cut("let größe = 22;", &y)), (vec!["1".to_string()], vec!["22".to_string()]));
+        // Two lines with nothing in common are just two lines.
+        assert!(differing("import os", "return self.drop(y)").is_none());
+    }
+
+    #[test]
+    fn a_removed_line_is_set_against_the_one_most_like_it() {
+        let v = super::super::viewer::classify(["@@ -1,2 +1,3 @@", "-a = one(1)", "-b = two(2)", "+# new", "+a = one(3)", "+b = two(4)"].into_iter().map(String::from), true);
+        let w = changed_words(&v);
+        assert_eq!((cut("a = one(1)", &w[1]), cut("a = one(3)", &w[4])), (vec!["1".to_string()], vec!["3".to_string()]));
+        assert_eq!((cut("b = two(2)", &w[2]), cut("b = two(4)", &w[5])), (vec!["2".to_string()], vec!["4".to_string()]));
+        assert!(w[3].is_empty());
+    }
+
+    #[test]
+    fn a_remark_finds_its_lines_again() {
+        let of = |s: &[&str]| super::super::viewer::classify(s.iter().map(|l| l.to_string()), true);
+        let v = of(&["@@ -1 +1,4 @@", "+x", "+y", "+x", "+z"]);
+        assert_eq!(find_again(&v, &["+x".into()], 3), Some(3));
+        assert_eq!(find_again(&v, &["+x".into(), "+z".into()], 1), Some(3));
+        assert_eq!(find_again(&v, &["+gone".into()], 1), None);
+    }
+
+    #[test]
+    fn remarks_go_as_one_message() {
+        let n = |rel: &str, line: u32, text: &str| (rel.to_string(), (line, line), vec!["+a".to_string()], text.to_string());
+        let one = letter(&[n("a.py", 3, "why?")]);
+        assert!(one.starts_with("About a.py, line 3:\n> +a\n") && one.ends_with("why?"), "{one}");
+        let two = letter(&[n("a.py", 3, "why?"), n("b.py", 9, "no")]);
+        assert!(two.starts_with("2 remarks on your changes:") && two.contains("1. About a.py, line 3") && two.contains("2. About b.py, line 9"), "{two}");
+    }
+
+    #[test]
+    fn a_change_says_where_it_is() {
+        assert_eq!(hunk_words("@@ -8,7 +8,9 @@ def scaled_dot(q, k):"), ("def scaled_dot(q, k):".into(), "line 8".into()));
+        assert_eq!(hunk_words("@@ -1 +1 @@"), (String::new(), "line 1".into()));
+    }
+}

@@ -14,6 +14,9 @@ use crate::theme::c32;
 const INSET: f32 = 8.0;
 /// The inspector: its width at first and the range it can be dragged to (egui keeps it under the panel's id).
 const INSPECTOR_W: f32 = 360.0;
+/// Review's part of the stage at first, and what it always leaves to the panes.
+const REVIEW_PART: f32 = 0.62;
+const REVIEW_LEAVES: f32 = 300.0;
 
 impl STerm {
     /// Lays the window out and draws it, after the keyboard (`handle_keyboard`) and before the focus rules at the end of
@@ -69,15 +72,29 @@ impl STerm {
                 // The inspector: the side panel's views as a sheet at the stage's right, its width dragged by its
                 // left edge (in the gap before the panes) and kept by egui.
                 let look = self.look.clone();
-                egui::SidePanel::right("s-term-sidebar")
-                    .resizable(true)
-                    .default_width(INSPECTOR_W)
-                    .width_range(280.0..=900.0_f32.min(body.width() * 0.7).max(280.0))
-                    .show_separator_line(false)
-                    .frame(egui::Frame::none().fill(look.raised).rounding(10.0).inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 10.0 }).outer_margin(egui::Margin { left: INSET, ..Default::default() }))
-                    .show_animated_inside(&mut body_ui, self.sidebar.open, |ui| {
-                        self.sidebar.panel_ui(ui, &self.theme, &mut self.config, &self.launch_status, &self.hist.store, &mut actions);
-                    });
+                let sheet = |fill: Color32| egui::Frame::none().fill(fill).rounding(10.0).inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 10.0 }).outer_margin(egui::Margin { left: INSET, ..Default::default() });
+                if self.sidebar.reviewing() {
+                    // Review reads like a pane, on the panes' own ground, and takes most of the stage: they keep the
+                    // rest, and the keyboard.
+                    let most = (body.width() - REVIEW_LEAVES).max(360.0);
+                    egui::SidePanel::right("s-term-review")
+                        .resizable(true)
+                        .default_width(body.width() * REVIEW_PART)
+                        .width_range(360.0_f32.min(most)..=most)
+                        .show_separator_line(false)
+                        .frame(sheet(c32(self.theme.bg)))
+                        .show_inside(&mut body_ui, |ui| self.sidebar.review_ui(ui, &self.theme, &mut actions));
+                } else {
+                    egui::SidePanel::right("s-term-sidebar")
+                        .resizable(true)
+                        .default_width(INSPECTOR_W)
+                        .width_range(280.0..=900.0_f32.min(body.width() * 0.7).max(280.0))
+                        .show_separator_line(false)
+                        .frame(sheet(look.raised))
+                        .show_animated_inside(&mut body_ui, self.sidebar.open, |ui| {
+                            self.sidebar.panel_ui(ui, &self.theme, &mut self.config, &self.launch_status, &self.hist.store, &mut actions);
+                        });
+                }
                 // ---- panes: what the inspector leaves (`panes_ui` keeps the rect as `self.central`)
                 let rest = Rect::from_min_max(body.min, pos2(body_ui.available_rect_before_wrap().max.x, body.max.y));
                 let mut panes_ui = ui.new_child(egui::UiBuilder::new().max_rect(rest));

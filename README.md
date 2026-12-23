@@ -9,8 +9,10 @@ panes and runs commands once you say OK. All of that is optional.
 
 - **Splits and tabs**: Terminator-style splits with an animated layout, pane maximize, and typing broadcast to every
   pane in a tab
-- **Explorer and Source control**: the focused pane's project tree and git changes, with a diff, file, Markdown and
-  image viewer. Commit, push, stage parts of a file, and send a comment on some lines to the agent that wrote them
+- **Review**: everything your agents changed in one scroll beside their panes, which stay live. Each agent's files come
+  together, in colour, with the changed words marked. Leave remarks on lines and send them to the agent in one go, then
+  stage and commit there
+- **Explorer and viewer**: the focused pane's project tree, and a viewer for files, Markdown and images
 - **A branch for each agent**: one key makes a branch in a folder of its own and starts an agent there, so several can
   work on one repository at once. S-term asks about the folders that are left over, and cleans them up
 - **Launchpad**: save the commands that start a project (say `npm install`, then `npm run dev`) and run them in a new
@@ -40,7 +42,7 @@ and the PTY, and [`egui`/`eframe`](https://github.com/emilk/egui) for the window
 - [The window](#the-window)
 - [Panes and tabs](#panes-and-tabs)
 - [Ask S-term](#ask-s-term)
-- [Side panel](#side-panel): [Explorer](#explorer), [Source control](#source-control), [Branches and worktrees](#branches-and-worktrees), [Launchpad](#launchpad),
+- [Side panel](#side-panel): [Explorer](#explorer), [Review](#review), [Source control](#source-control), [Branches and worktrees](#branches-and-worktrees), [Launchpad](#launchpad),
   [History](#history), [Agents messaging each other](#agents-messaging-each-other), [AI usage](#ai-usage)
 - [The box](#the-box)
 - [Settings](#settings)
@@ -264,27 +266,46 @@ see Settings → Explorer).
 
 ### The viewer
 
-A card over the panes for files, diffs, Markdown and images. It reads the file again whenever it changes.
+A card over the panes for files, Markdown and images. It reads the file again whenever it changes.
 
 - **Open folder** shows the file in your file manager, selected there. **Open** uses the desktop's program for it, and
   **Edit** your editor: the one in Settings → Explorer, or else `$VISUAL` or `$EDITOR`. One that runs in a terminal gets a
   pane beside the focused one.
 - Click a folder of the path under the name to see it in the Explorer.
-- The switch changes between the file (Markdown: formatted or source) and its diff since the last commit.
-- `Ctrl+F` finds in the file, `Alt+Z` wraps long lines, `Alt+↑` and `Alt+↓` go to the folder's previous and next file (in
-  a diff: the previous and next change), and `Alt+←` and `Alt+→` go back and forward. `Esc` closes it.
+- The switch changes between the file (Markdown: formatted or source) and *Changes*, which shows what changed in it in [Review](#review).
+- `Ctrl+F` finds in the file, `Alt+Z` wraps long lines, `Alt+↑` and `Alt+↓` go to the folder's previous and next file, and `Alt+←` and `Alt+→` go back and forward. `Esc` closes it.
 - Select text as in a pane, and `Ctrl+C` copies it. `Ctrl+Click` follows an address or a path in the text.
-- In a diff, each part has **Stage** and **Discard**, or **Unstage**. A file that is partly staged shows both halves.
 - **Write to the agent:** select lines, and a field under them sends your comment, with the file and the lines, to the agent
   in this window that works on the project. The one that edited the file comes first; click its name for another. It is typed
   into the agent's input box and sent.
 - PNG, JPEG, GIF, WebP, BMP and ICO files show as images: scroll to zoom, drag to move, double-click for its own size and back.
 
+### Review
+
+`Ctrl+Shift+D`, or **Changes** in the stage's head: every change since the last commit in one scroll, at the right of the
+stage. The panes beside it stay live and keep the keyboard, so you can answer an agent while you read what it did. Drag the
+edge between them to share the room out.
+
+- **By agent:** the files each agent edited come together under its name. The chips over the list show only one agent's, and
+  the commit box then takes only those.
+- **Reading:** code has its colours, and in a line that changed the words that differ are marked. `Ctrl+Shift+PageDown` and
+  `Ctrl+Shift+PageUp`, or the arrows, go to the next and previous change. New pictures show as pictures. A diff over 600
+  lines (a log, a lock file) starts folded.
+- **Read** folds a file away and counts it. If it changes again, it comes back and says so.
+- **Remarks:** the **+** at a line's left, or select some lines and *Write a remark*. `Enter` keeps it, `Shift+Enter` begins
+  a new line. Remarks wait under their lines, and move with them, until **Send to …** types them all into the agent's input
+  box as one message, each with its file and lines. They go to the agent that edited the file; with several agents in the
+  project, click the name on a remark for another. **Copy** takes them anywhere else.
+- **Stage** and **Discard** (or **Unstage**) one change from its heading, or a whole file from the file's. A partly staged
+  file shows both halves.
+- The list of files and the commit box are at the left, or the commit box alone under the diffs when there is less room.
+  The panel button in the heading leaves only the list, in a narrow panel; *Review* there brings it back.
+
 ### Source control
 
-The branch (with how far it's ahead of or behind its upstream) and git status, with the most recently touched files
+What Review's list, the narrow panel and the commit box have in common. The branch (with how far it's ahead of or behind its upstream) and git status, with the most recently touched files
 first, their +/− line counts and how long ago they changed. Files changed in the last 90 seconds get an accent dot, and
-staged files get a green dot on their status badge. Click a file to see its diff. Over a row there are buttons to stage or
+staged files get a green dot on their status badge. Click a file to see its changes in Review. Over a row there are buttons to stage or
 unstage it and to throw its changes away (a new file goes to the trash).
 
 - **Commit:** write a message and press `Ctrl+Enter`. It takes the staged files, or every change when none is staged.
@@ -537,10 +558,12 @@ that use the new one.
 | `Ctrl+Shift+P` | The box: go to a pane, file, folder or command, or ask S-term |
 | `Ctrl+,` | Settings |
 | `Ctrl+Shift+B` | Show or hide the inspector (the side panel at the stage's right) |
+| `Ctrl+Shift+D` | Review: every change beside the panes. Again to close it |
+| `Ctrl+Shift+PageDown/PageUp` | In Review: the next / previous change |
 | `Ctrl+Shift+H` | Show or hide History |
 | `Ctrl+Shift+G` | Go to file: search the project's files in the Explorer |
 | `Ctrl+Shift+Y` | New branch with an agent, in a worktree of its own |
-| `Ctrl+Enter` | In Source control's message field: commit |
+| `Ctrl+Enter` | In the commit message: commit |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Shift+Insert` / middle-click | Paste the primary selection (the text last selected, in S-term or any other program; selecting in a pane sets it) |
 | `Ctrl+Shift+F` | Find in scrollback (`Enter` / `Shift+Enter` for next / previous match) |
@@ -677,7 +700,8 @@ glibc as new as yours.
 | `src/sidebar/source.rs` | Source control: the changes, by agent, the commit box, push and pull |
 | `src/sidebar/branches.rs` | The Branches page and the clean-up list |
 | `src/sidebar/explorer.rs` | The Explorer: the trees, picking and dragging, names typed in place, the search |
-| `src/sidebar/viewer.rs` | The viewer for files, diffs, Markdown and images |
+| `src/sidebar/review.rs` | Review: every change in one scroll beside the panes, and the remarks for the agents |
+| `src/sidebar/viewer.rs` | The viewer for files, Markdown and images; it reads Review's diffs too |
 | `src/sidebar/parts.rs` | The buttons, switches and clickable paths the two share |
 | `vendor/smithay-clipboard/` | The clipboard crate egui uses on Wayland, with drag and drop added (its README says why) |
 | `src/launchpad.rs` | Launchpad view: the launcher list and editor, and the command lines they type |

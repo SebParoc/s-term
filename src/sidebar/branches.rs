@@ -105,8 +105,9 @@ impl Sidebar {
         let shows = self.open && self.tab == Tab::Changes && self.source.branches;
         let root = self.shown.as_ref().filter(|s| (shows || self.want_trees) && s.git.is_some()).map(|s| s.root.clone());
         self.trees.watch(root.as_deref());
+        let wanted = shows || self.view.active() || self.reviewing();
         let (dirs, at) = &mut self.agent_dirs;
-        if (shows || self.view.active()) && at.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+        if wanted && at.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
             *dirs = self.agents.iter().filter_map(|a| Some((a.pgid, std::fs::read_link(format!("/proc/{}/cwd", a.pgid)).ok()?))).collect();
             *at = Some(Instant::now());
         }

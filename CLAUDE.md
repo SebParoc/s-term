@@ -47,7 +47,7 @@ conversation waiting for approval) `setup` `setup=<n>` `split` `splitdown` `tab`
 `view=<file>:<line>`) `viewfind=<text>` (find in it) `filter=<text>` (the Explorer's search) `reveal=<path>` (its row in the
 tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches page) `cleanup` (its clean-up list)
 `removetree=<path>` (the question before that worktree goes) `newbranch` or `newbranch=<name>` (the new-branch dialog)
-`diff=<file>` (a changed file's diff, its path from the project's folder) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
+`review` (Review; `changes` is the narrow list) `diff=<file>` (Review at a changed file, its path from the project's folder) `remark=<file>:<n>:<text>` (a remark on its nth added line; `remarking=` still being written) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
@@ -104,9 +104,10 @@ before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the
 | Stage | `CentralPanel` with no frame; the sheet is painted inset `INSET` from the window, its left edge at the roster | | | |
 | Stage head | the stage's top `HEAD_H` (56) | `stage_head(ui, head)` (`stage.rs`): window drag, the tab's name (or the rename field), the island (the palette and Ask), the segmented views, window buttons | the tab, the Ask's state, `palette.open`, changes and launches for the segment marks, `renaming_tab` | `Vec<Act>`; sets `tab_typing` |
 | Inspector | `SidePanel::right("s-term-sidebar")` shown inside the stage's body (`show_animated_inside` on `sidebar.open`), 360 at first, resizable 280 to 900 (egui keeps the width under its id), raised, 8 px from the panes | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |
+| Review | `SidePanel::right("s-term-review")` in the inspector's place while `Sidebar::reviewing()`, 62 % of the stage's body at first, on the panes' ground | `Sidebar::review_ui(ui, …)` (`sidebar/review.rs`) | the snapshot, its own diffs, the agents' logs | `UiAction`s; `typing` while a remark or the commit message is written |
 | Panes | a child `Ui` over what the inspector leaves of the stage's body (inset 8 from the stage, under its head) | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
 | Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
-| Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)` (`sidebar/viewer.rs`), after `take_loaded` | the loaded file or diff, the snapshot for its diff and Insert path | `UiAction`s, and true to close |
+| Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)` (`sidebar/viewer.rs`), after `take_loaded` | the loaded file, the snapshot for its change and Insert path | `UiAction`s, and true to close |
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
 | Leftover offer | bottom centre of the terminal area, when the restore offer isn't there | `leftover_offer(ctx, area)` (`branches.rs`) | `leftovers` | opens the Branches page on that worktree |
 | Settings, setup, new branch | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)`, `new_branch_ui(ctx)` (`branches.rs`) | `config`; `Sidebar::repo` | |
@@ -232,6 +233,10 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   repository could make git run. Keep both.
 - **Worktrees** (`worktrees::Trees`, thread `s-term-worktrees`): scans the repository only while something shows it
   (`follow_trees`, `Sidebar::want_trees`), then weighs each worktree's folder. What is known of commits is kept in `Known`.
+- **Review** (`sidebar/review.rs`, thread `s-term-review`): each new snapshot asks for the diffs of its changes; only files
+  whose time, size, index or HEAD changed are read again (six at a time). The scroll is a flat list of strips (`Part`) made
+  each frame, and only those in view are painted. It never takes the keyboard except in its text fields: the panes keep it.
+  Remarks (`Note`) find their lines again by what they say when the file changes.
 - **Viewer** (`sidebar/viewer.rs`, thread `s-term-viewer`): loads what is shown and, every 600 ms, loads it again if it
   changed. It opens only regular files (a pipe would never end) and reads at most 4 MB.
 - **File operations** (`files.rs`, a thread `s-term-files` each, through `Sidebar::run`): they never overwrite
@@ -295,7 +300,7 @@ frame counts).
   `Next` that only the app can do (open a pane, close those in a folder). Both work without the UI and are tested on real
   repositories (`git::tests::Repo`); `sidebar/source.rs` has tests that click through the panel and the viewer.
 - A part of a diff (`changes::Hunk`) is cut again from a fresh `git diff` when it is clicked, and only if its lines are still
-  what the viewer showed. Paths are always literal (`GIT_LITERAL_PATHSPECS`).
+  what Review showed. Paths are always literal (`GIT_LITERAL_PATHSPECS`).
 - Removing worktrees: never `--force`. What isn't committed goes to the stash first; a worktree that is locked, in the middle of
   a merge, or where a process runs that isn't one of this window's panes (`Finish::mine`) is refused. A branch goes only when
   its work is in the base (`Branch::landed` sees squash and rebase merges through `merge-tree`) or the user said so. What

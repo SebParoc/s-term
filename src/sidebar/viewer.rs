@@ -1,9 +1,10 @@
-//! The viewer: a file, a diff, an image or formatted Markdown over the panes. A thread of its own loads what is asked
+//! The viewer: a file, an image or formatted Markdown over the panes (what changed is Review's: `review.rs`, which reads
+//! its diffs here). A thread of its own loads what is asked
 //! for and, while it shows, loads it again when the file changes. Keys are its own while it is open (`modal_open`).
 
 use super::parts::{button, crumbs, labelled, switch, tool, Pic, Tone};
 use super::*;
-use crate::changes::{How, Hunk, Side};
+use crate::changes::{Hunk, Side};
 use crate::icons::{self, Icon};
 use crate::links::LinkTarget;
 
@@ -33,28 +34,10 @@ pub enum LineKind {
     Context,
 }
 
-/// What the viewer is asked to show.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum What {
-    File(PathBuf),
-    /// A change since the last commit: `rel` in the repository at `root`.
-    Diff { root: PathBuf, rel: String, untracked: bool },
-}
-
-impl What {
-    fn abs(&self) -> PathBuf {
-        match self {
-            What::File(p) => p.clone(),
-            What::Diff { root, rel, .. } => root.join(rel),
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct FileView {
     pub title: String,
     pub abs: PathBuf,
-    pub is_diff: bool,
     pub lines: Vec<(LineKind, String)>,
     /// Each line's length in characters.
     lens: Vec<u32>,
@@ -74,7 +57,6 @@ pub struct FileView {
     binary: bool,
     size: u64,
     mtime: Option<SystemTime>,
-    what: Option<What>,
     /// Its characters past ASCII, each once: the fonts may lack some.
     odd: String,
     /// In a diff: the lines that begin a part of it that can be staged or thrown away by itself.
@@ -87,13 +69,13 @@ type Sel = ((usize, usize), (usize, usize));
 /// A link in a line: its first character, the one after its last, and where it goes.
 type Span = (usize, usize, LinkTarget);
 
-/// What tells that a file changed: when it was written and its length; and for a diff, when the index was.
-type Stamp = (Option<(Option<SystemTime>, u64)>, Option<SystemTime>);
+/// What tells that a file changed: when it was written and its length.
+type Stamp = Option<(Option<SystemTime>, u64)>;
 
 // ---------------------------------------------------------------------------------------- loading
 
 pub(super) fn classify(lines: impl Iterator<Item = String>, diff: bool) -> FileView {
-    let mut v = FileView { is_diff: diff, ..Default::default() };
+    let mut v = FileView::default();
     // In a diff: the next line's number in the old and the new file, once inside a hunk.
     let mut at: Option<(u32, u32)> = None;
     for (i, l) in lines.take(MAX_LINES).enumerate() {
@@ -175,8 +157,8 @@ pub(super) fn load_diff(root: &Path, rel: &str, untracked: bool) -> FileView {
                 let header = [format!("new file: {rel}"), format!("@@ -0,0 +1,{} @@", t.lines().count())];
                 classify(header.into_iter().chain(t.lines().map(|l| format!("+{l}"))), true)
             }
-            Ok(Content::Binary) => FileView { is_diff: true, binary: true, ..Default::default() },
-            Err(e) => FileView { is_diff: true, note: Some(e), ..Default::default() },
+            Ok(Content::Binary) => FileView { binary: true, ..Default::default() },
+            Err(e) => FileView { note: Some(e), ..Default::default() },
         }
     } else {
         // What is staged and what isn't, one after the other, as each can be changed by itself.
@@ -189,7 +171,7 @@ pub(super) fn load_diff(root: &Path, rel: &str, untracked: bool) -> FileView {
             }
         }
         let both = halves.len() > 1;
-        let mut v = FileView { is_diff: true, ..Default::default() };
+        let mut v = FileView::default();
         for (half, side, title) in halves {
             if both {
                 v.lines.push((LineKind::Meta, title.into()));
@@ -208,7 +190,6 @@ pub(super) fn load_diff(root: &Path, rel: &str, untracked: bool) -> FileView {
         v
     };
     view.title = abs.file_name().map_or_else(|| rel.to_string(), |n| n.to_string_lossy().into_owned());
-    view.what = Some(What::Diff { root: root.to_path_buf(), rel: rel.to_string(), untracked });
     view.abs = abs;
     view.stat()
 }
@@ -253,11 +234,47 @@ pub(super) fn load_preview(abs: &Path) -> FileView {
     };
     view.title = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     view.abs = abs.to_path_buf();
-    view.what = Some(What::File(abs.to_path_buf()));
     view.stat()
 }
 
 impl FileView {
+    /// Nothing of it can be read as text.
+    pub(super) fn is_binary(&self) -> bool {
+        self.binary
+    }
+
+    /// How long line `i` is, in characters (a diff's with its sign).
+    pub(super) fn len(&self, i: usize) -> usize {
+        self.lens[i] as usize
+    }
+
+    /// Line `i`'s number in the file (a removed line's: in the old one); 0 for none.
+    pub(super) fn number(&self, i: usize) -> u32 {
+        self.nums[i]
+    }
+
+    pub(super) fn last_number(&self) -> Option<u32> {
+        self.nums.iter().copied().max()
+    }
+
+    /// From where to where lines `a..=b` of a diff are in the file now (0 when all of them were removed).
+    pub(super) fn numbers(&self, a: usize, b: usize) -> (u32, u32) {
+        let mut nums = (a..=b.min(self.lines.len().saturating_sub(1))).filter(|&i| self.lines[i].0 != LineKind::Del).map(|i| self.nums[i]).filter(|&n| n > 0);
+        let first = nums.next().unwrap_or(0);
+        (first, nums.next_back().unwrap_or(first))
+    }
+
+    /// Whether the part of a diff that begins at line `at` is staged; None when it can't be changed by itself.
+    pub(super) fn side(&self, at: usize) -> Option<Side> {
+        self.hunks.iter().find(|h| h.0 == at).map(|h| h.1)
+    }
+
+    /// The first line a diff changes, in the file as it is now.
+    pub(super) fn first_change(&self) -> Option<usize> {
+        let i = self.lines.iter().position(|l| matches!(l.0, LineKind::Add | LineKind::Del))?;
+        (i..self.lines.len()).find(|&k| self.lines[k].0 != LineKind::Del && self.nums[k] > 0).map(|k| self.nums[k] as usize)
+    }
+
     fn stat(mut self) -> Self {
         if let Ok(m) = std::fs::metadata(&self.abs) {
             (self.size, self.mtime) = (m.len(), m.modified().ok());
@@ -273,7 +290,7 @@ impl FileView {
     }
 
     /// The part of the diff that begins at line `at`.
-    fn hunk(&self, at: usize) -> Option<Hunk> {
+    pub(super) fn hunk(&self, at: usize) -> Option<Hunk> {
         let side = self.hunks.iter().find(|h| h.0 == at)?.1;
         let inside = |l: &&(LineKind, String)| !matches!(l.0, LineKind::Hunk | LineKind::Meta) || l.1.starts_with('\\');
         Some(Hunk { side, lines: self.lines[at..=at].iter().chain(self.lines[at + 1..].iter().take_while(inside)).map(|l| l.1.clone()).collect() })
@@ -283,20 +300,16 @@ impl FileView {
         self.markdown.clone().unwrap_or_else(|| self.lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"))
     }
 
-    /// The index of the line numbered `line` in the file as it is now, or the one nearest before it.
+    /// The index of the line numbered `line`.
     fn index_of(&self, line: usize) -> usize {
-        if !self.is_diff {
-            return line.saturating_sub(1).min(self.lines.len().saturating_sub(1));
-        }
-        (0..self.lines.len()).filter(|&i| self.lines[i].0 != LineKind::Del && self.nums[i] > 0).take_while(|&i| self.nums[i] as usize <= line).last().unwrap_or(0)
+        line.saturating_sub(1).min(self.lines.len().saturating_sub(1))
     }
 }
 
 enum Req {
-    Show(What, Option<usize>),
+    Show(PathBuf, Option<usize>),
     /// The file before (-1) or after (1) this one in its folder.
     Step(PathBuf, i32),
-    Again,
     Close,
 }
 
@@ -317,17 +330,8 @@ fn sibling(p: &Path, by: i32) -> Option<PathBuf> {
 }
 
 fn worker(rx: std::sync::mpsc::Receiver<Req>, out: Arc<Mutex<Option<Loaded>>>, ctx: egui::Context) {
-    let load = |w: &What| match w {
-        What::File(p) => load_preview(p),
-        What::Diff { root, rel, untracked } => load_diff(root, rel, *untracked),
-    };
-    // (Staging and committing change the index, not the file.)
-    let index = |w: &What| match w {
-        What::Diff { root, .. } => std::fs::metadata(crate::git::git_dir(root)?.join("index")).ok()?.modified().ok(),
-        What::File(_) => None,
-    };
-    let stamp = |w: &What| (std::fs::metadata(w.abs()).ok().map(|m| (m.modified().ok(), m.len())), index(w));
-    let mut cur: Option<(What, Stamp)> = None;
+    let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
+    let mut cur: Option<(PathBuf, Stamp)> = None;
     loop {
         let req = match &cur {
             Some(_) => rx.recv_timeout(FILE_CHECK),
@@ -335,14 +339,10 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>, out: Arc<Mutex<Option<Loaded>>>, c
         };
         let (what, line, again) = match req {
             // (Only the last of several.)
-            Ok(r) => match std::iter::once(r).chain(rx.try_iter()).reduce(|a, b| if matches!(b, Req::Again) { a } else { b }) {
+            Ok(r) => match std::iter::once(r).chain(rx.try_iter()).last() {
                 Some(Req::Show(w, l)) => (w, l, false),
                 Some(Req::Step(p, by)) => match sibling(&p, by) {
-                    Some(p) => (What::File(p), None, false),
-                    None => continue,
-                },
-                Some(Req::Again) => match &cur {
-                    Some((w, _)) => (w.clone(), None, true),
+                    Some(p) => (p, None, false),
                     None => continue,
                 },
                 _ => {
@@ -357,7 +357,7 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>, out: Arc<Mutex<Option<Loaded>>>, c
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let seen = stamp(&what);
-        let view = load(&what);
+        let view = load_preview(&what);
         cur = Some((what, seen));
         *lock(&out) = Some(Loaded { view, line, again });
         ctx.request_repaint();
@@ -451,8 +451,8 @@ pub(super) struct Viewer {
     pub(super) doc: Option<FileView>,
     loading: bool,
     /// Where Back and Forward go: what was shown, and the line at its top.
-    back: Vec<(What, Option<usize>)>,
-    forward: Vec<(What, Option<usize>)>,
+    back: Vec<(PathBuf, Option<usize>)>,
+    forward: Vec<(PathBuf, Option<usize>)>,
     tex: Option<egui::TextureHandle>,
     sel: Option<Sel>,
     /// 1-based line to scroll to once the file has loaded, and the one that stays marked.
@@ -484,11 +484,11 @@ pub(super) struct Viewer {
 }
 
 /// An agent a comment can go to.
-struct Reader {
-    pane: crate::pane::PaneId,
-    name: String,
-    color: Color32,
-    dir: PathBuf,
+pub(super) struct Reader {
+    pub(super) pane: crate::pane::PaneId,
+    pub(super) name: String,
+    pub(super) color: Color32,
+    pub(super) dir: PathBuf,
 }
 
 /// What a click in the viewer asks for, done once it is drawn.
@@ -497,14 +497,13 @@ enum Do {
     Back,
     Forward,
     Step(i32),
-    Show(What, Option<usize>),
+    /// What changed in it, in Review: its path from the project's folder.
+    Changes(String),
     Go(LinkTarget),
     /// A link of a Markdown file, as written.
     Link(String),
     /// Show this folder or file in the Explorer.
     Reveal(PathBuf),
-    /// Stage, unstage or throw away the part of the diff that begins at this line.
-    Part(usize, How),
     Act(UiAction),
 }
 
@@ -522,12 +521,11 @@ impl Viewer {
     }
 
     /// Where the file is scrolled to, as Back keeps it.
-    fn here(&self) -> Option<(What, Option<usize>)> {
-        let v = self.doc.as_ref()?;
-        Some((v.what.clone()?, self.mark))
+    fn here(&self) -> Option<(PathBuf, Option<usize>)> {
+        Some((self.doc.as_ref()?.abs.clone(), self.mark))
     }
 
-    pub(super) fn show(&mut self, what: What, line: Option<usize>) {
+    pub(super) fn show(&mut self, what: PathBuf, line: Option<usize>) {
         let here = self.here().filter(|(w, l)| *w != what || (line.is_some() && *l != line));
         if let Some(h) = here {
             self.back.push(h);
@@ -537,7 +535,7 @@ impl Viewer {
         self.load(what, line);
     }
 
-    fn load(&mut self, what: What, line: Option<usize>) {
+    fn load(&mut self, what: PathBuf, line: Option<usize>) {
         self.loading = true;
         let _ = self.tx.send(Req::Show(what, line));
     }
@@ -556,7 +554,7 @@ impl Viewer {
         if self.doc.is_none() && !self.loading {
             return;
         }
-        let same = self.doc.as_ref().is_some_and(|d| d.what == l.view.what);
+        let same = self.doc.as_ref().is_some_and(|d| d.abs == l.view.abs);
         if l.again && !same {
             return;
         }
@@ -582,11 +580,6 @@ impl Viewer {
         self.doc = Some(l.view);
     }
 
-    /// Reads what shows once more: the index may have changed, which the file doesn't tell.
-    pub(super) fn again(&self) {
-        let _ = self.tx.send(Req::Again);
-    }
-
     pub(super) fn close(&mut self) {
         let _ = self.tx.send(Req::Close);
         let _ = lock(&self.loaded).take();
@@ -601,11 +594,11 @@ impl Viewer {
 
     /// A file or folder that was renamed or moved: the one on show is followed.
     pub(super) fn moved(&mut self, from: &Path, to: &Path) {
-        let Some(What::File(p)) = self.doc.as_ref().and_then(|d| d.what.clone()) else { return };
+        let Some(p) = self.doc.as_ref().map(|d| d.abs.clone()) else { return };
         if let Ok(rest) = p.strip_prefix(from) {
             let now = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
             let line = self.mark;
-            self.load(What::File(now), line);
+            self.load(now, line);
         }
     }
 
@@ -623,19 +616,16 @@ impl Sidebar {
     /// Opens the viewer on `path`, optionally scrolling to and highlighting a 1-based `line`.
     pub fn open_preview_at(&mut self, path: PathBuf, line: Option<usize>) {
         self.note_viewed(&path);
-        self.view.show(What::File(path), line);
+        self.view.show(path, line);
     }
 
     /// Screenshot mode: the diff of a changed file of the project. False: the project wasn't read yet.
     pub fn diff_demo(&mut self, rel: &str) -> bool {
-        let Some(s) = self.snapshot() else { return false };
-        let Some(c) = s.git.as_ref().and_then(|g| g.changes.iter().find(|c| c.rel == rel)) else { return false };
-        self.open_diff(&s.root, c);
-        true
-    }
-
-    pub(super) fn open_diff(&mut self, root: &Path, c: &Change) {
-        self.view.show(What::Diff { root: root.to_path_buf(), rel: c.rel.clone(), untracked: c.kind == ChangeKind::Untracked }, None);
+        let there = self.snapshot().is_some_and(|s| s.git.as_ref().is_some_and(|g| g.changes.iter().any(|c| c.rel == rel)));
+        if there {
+            self.show_review(Some(rel.into()));
+        }
+        there
     }
 
     pub fn close_viewer(&mut self) {
@@ -660,7 +650,7 @@ impl Sidebar {
     }
 
     /// The agents in this window that work in the project `abs` is in, those that edited it first.
-    fn readers(&self, theme: &Theme, abs: &Path) -> Vec<Reader> {
+    pub(super) fn readers(&self, theme: &Theme, abs: &Path) -> Vec<Reader> {
         let root = |p: &Path| p.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf);
         let Some(here) = abs.parent().and_then(root) else { return vec![] };
         let usage = self.usage.snapshot();
@@ -690,24 +680,15 @@ impl Sidebar {
         self.view.find = Some(Find { query: query.into(), ..Default::default() });
     }
 
-    /// The change git sees in `abs`, as the viewer shows it.
-    fn change_of(&self, abs: &Path) -> Option<(What, ChangeKind)> {
+    /// The change git sees in `abs`: its path from the project's folder, and what it is.
+    fn change_of(&self, abs: &Path) -> Option<(String, ChangeKind)> {
         let s = self.shown.as_ref()?;
         let c = s.git.as_ref()?.changes.iter().find(|c| abs.strip_prefix(&s.root).is_ok_and(|r| r.as_os_str() == c.rel.as_str()))?;
-        Some((What::Diff { root: s.root.clone(), rel: c.rel.clone(), untracked: c.kind == ChangeKind::Untracked }, c.kind))
-    }
-
-    /// The changed file before or after the one whose diff shows.
-    fn next_change(&self, abs: &Path, by: i32) -> Option<What> {
-        let s = self.shown.as_ref()?;
-        let list = &s.git.as_ref()?.changes;
-        let at = list.iter().position(|c| s.root.join(&c.rel) == abs)? as i32 + by;
-        let c = list.get(usize::try_from(at).ok()?)?;
-        Some(What::Diff { root: s.root.clone(), rel: c.rel.clone(), untracked: c.kind == ChangeKind::Untracked })
+        Some((c.rel.clone(), c.kind))
     }
 
     /// The viewer's contents in `ui`, sized by its container: what is shown, where it is and what can be done with it, then
-    /// the file, diff, image or Markdown. Clicks the app carries out go to `actions`. Returns true when it asks to
+    /// the file, image or Markdown. Clicks the app carries out go to `actions`. Returns true when it asks to
     /// be closed.
     pub fn viewer_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, actions: &mut Vec<UiAction>) -> bool {
         if self.view.doc.is_none() {
@@ -745,34 +726,27 @@ impl Sidebar {
                 Do::Close => close = true,
                 Do::Back => self.view.travel(true),
                 Do::Forward => self.view.travel(false),
-                Do::Show(w, line) => self.view.show(w, line),
-                Do::Step(by) => match self.view.doc.as_ref().and_then(|d| d.what.clone()) {
-                    Some(What::File(p)) => drop(self.view.tx.send(Req::Step(p, by))),
-                    Some(What::Diff { .. }) => {
-                        if let Some(w) = self.view.doc.as_ref().and_then(|d| self.next_change(&d.abs, by)) {
-                            self.view.load(w, None);
-                        }
+                Do::Changes(rel) => {
+                    self.show_review(Some(rel));
+                    close = true;
+                }
+                Do::Step(by) => {
+                    if let Some(p) = self.view.doc.as_ref().map(|d| d.abs.clone()) {
+                        let _ = self.view.tx.send(Req::Step(p, by));
                     }
-                    None => {}
-                },
+                }
                 Do::Go(t) => match t {
                     LinkTarget::Url(u) => actions.push(UiAction::OpenUrl(u)),
-                    LinkTarget::File { path, line, .. } => self.view.show(What::File(path), line),
+                    LinkTarget::File { path, line, .. } => self.view.show(path, line),
                     LinkTarget::Dir(p) => self.reveal(&p),
                 },
                 Do::Link(l) => match self.view.resolve_link(&l) {
                     Some(LinkTarget::Dir(p)) => self.reveal(&p),
                     Some(LinkTarget::Url(u)) => actions.push(UiAction::OpenUrl(u)),
-                    Some(LinkTarget::File { path, line, .. }) => self.view.show(What::File(path), line),
+                    Some(LinkTarget::File { path, line, .. }) => self.view.show(path, line),
                     None => {}
                 },
                 Do::Reveal(p) => self.reveal(&p),
-                Do::Part(at, how) => {
-                    let part = self.view.doc.as_ref().and_then(|d| Some((d.what.clone()?, d.hunk(at)?)));
-                    if let Some((What::Diff { root, rel, .. }, hunk)) = part {
-                        self.change(crate::changes::Job::Hunk { root, rel, hunk, how });
-                    }
-                }
                 Do::Act(a) => {
                     close |= matches!(a, UiAction::Insert(_) | UiAction::Edit(..));
                     actions.push(a);
@@ -799,9 +773,7 @@ impl Viewer {
             b.0 -= 1;
         }
         let lines = v.lines.get(a.0..=b.0)?;
-        let mut nums = (a.0..=b.0).filter(|&i| v.lines[i].0 != LineKind::Del).map(|i| v.nums[i]).filter(|&n| n > 0);
-        let first = nums.next().unwrap_or(0);
-        Some(((first, nums.next_back().unwrap_or(first)), lines.iter().map(|l| l.1.clone()).collect()))
+        Some((v.numbers(a.0, b.0), lines.iter().map(|l| l.1.clone()).collect()))
     }
 
     /// Sending a comment came to something: words for the notice.
@@ -932,7 +904,7 @@ impl Viewer {
         }
     }
 
-    fn head(&mut self, ui: &mut egui::Ui, theme: &Theme, change: Option<(What, ChangeKind)>, base: &Path, todo: &mut Vec<Do>) {
+    fn head(&mut self, ui: &mut egui::Ui, theme: &Theme, change: Option<(String, ChangeKind)>, base: &Path, todo: &mut Vec<Do>) {
         let Some(v) = &self.doc else { return };
         let width = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
@@ -941,12 +913,12 @@ impl Viewer {
         // ---- the ways to look at it; in a narrow viewer they go under its name
         let low = width < 720.0;
         let md = ext_in(&v.abs, MARKDOWN_EXTS);
-        let diff = change.as_ref().map(|c| c.0.clone()).filter(|_| v.image.is_none() && (v.is_diff || !v.binary));
+        let diff = change.as_ref().map(|c| c.0.clone()).filter(|_| v.image.is_none() && !v.binary);
         let mut labels = if md { vec![("Preview", "The Markdown, formatted"), ("Source", "The Markdown as it is written")] } else { vec![("File", "The file as it is now")] };
         if diff.is_some() {
-            labels.push(("Diff", "What changed since the last commit"));
+            labels.push(("Changes", "What changed since the last commit, in Review"));
         }
-        let cur = if v.is_diff { labels.len() - 1 } else { usize::from(md && !self.rendered) };
+        let cur = usize::from(md && !self.rendered);
         let views = (labels.len() > 1).then_some((labels, cur));
         let mut picked = None;
         // ---- what can be done with it, from the right; the name gets the rest
@@ -1013,8 +985,7 @@ impl Viewer {
         icons::draw(ui2.painter(), icon, icons::center_rect(ir.center(), 16.0), ic);
         let font = FontId::new(15.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
         let badge = change.as_ref().map(|(_, k)| *k);
-        let counts = if v.is_diff { format!("+{}  −{}", v.adds, v.dels) } else { String::new() };
-        let room = left.max.x - ui2.cursor().min.x - if badge.is_some() { 24.0 } else { 0.0 } - counts.len() as f32 * 7.5;
+        let room = left.max.x - ui2.cursor().min.x - if badge.is_some() { 24.0 } else { 0.0 };
         // (The arrows give way to a name that would hardly be there.)
         let steps = room >= 130.0;
         let room = if steps { room - 60.0 } else { room - 4.0 };
@@ -1030,12 +1001,7 @@ impl Viewer {
             ui2.painter().text(b.center(), Align2::CENTER_CENTER, k.badge(), FontId::monospace(11.0), k.color(theme));
             resp.on_hover_text(k.word());
         }
-        if v.is_diff {
-            ui2.add_space(4.0);
-            ui2.label(RichText::new(format!("+{}", v.adds)).monospace().size(12.0).color(c32(theme.palette[2])));
-            ui2.label(RichText::new(format!("−{}", v.dels)).monospace().size(12.0).color(c32(theme.palette[1])));
-        }
-        let word = if v.is_diff { "changed file" } else if v.image.is_some() { "image in the folder" } else { "file in the folder" };
+        let word = if v.image.is_some() { "image in the folder" } else { "file in the folder" };
         if steps && tool(&mut ui2, theme, Pic::I(Icon::ArrowUp), &format!("Previous {word} (Alt+↑)"), (true, false)).clicked() {
             todo.push(Do::Step(-1));
         }
@@ -1055,7 +1021,7 @@ impl Viewer {
             let mut facts = vec![];
             if v.image.is_some() {
                 facts.push(format!("{}×{}", v.dims.0, v.dims.1));
-            } else if !v.lines.is_empty() && !v.is_diff {
+            } else if !v.lines.is_empty() {
                 facts.push(format!("{} line{}", v.lines.len(), if v.lines.len() == 1 { "" } else { "s" }));
             }
             facts.push(crate::files::size(v.size));
@@ -1081,17 +1047,11 @@ impl Viewer {
             ui.painter().galley(fr.min, facts, theme.ink.tertiary);
         });
         if let Some(i) = picked {
-            let line = self.line_in_view().filter(|&l| l > 1);
             match diff.filter(|_| i + 1 == views.map_or(0, |v| v.0.len())) {
-                Some(what) => todo.push(Do::Show(what, line)),
+                Some(rel) => todo.push(Do::Changes(rel)),
                 None => {
-                    if md {
-                        self.rendered = i == 0;
-                        self.sel = None;
-                    }
-                    if v.is_diff {
-                        todo.push(Do::Show(What::File(v.abs.clone()), line));
-                    }
+                    self.rendered = i == 0;
+                    self.sel = None;
                 }
             }
         }
@@ -1248,7 +1208,7 @@ impl Viewer {
         if let Some(m) = self.mark.filter(|&m| (top..=end).contains(&v.index_of(m))) {
             return Some(m);
         }
-        (top..=end).find(|&i| v.nums[i] > 0 && v.lines[i].0 != LineKind::Del).map(|i| v.nums[i] as usize)
+        (top < v.lines.len()).then_some(top + 1)
     }
 
     /// File or diff lines with mouse selection (drag, double-click word, triple-click line, shift-click to extend,
@@ -1293,12 +1253,12 @@ impl Viewer {
             (_, Some(y)) if y.is_nan() => self.find.as_ref().and_then(|f| f.hits.get(f.cur)).map(|h| third(h.0)),
             (_, y) => y,
         };
-        let mut scroll = egui::ScrollArea::both().id_salt(("s-term-viewer-lines", &v.abs, v.is_diff)).auto_shrink(false).drag_to_scroll(false);
+        let mut scroll = egui::ScrollArea::both().id_salt(("s-term-viewer-lines", &v.abs)).auto_shrink(false).drag_to_scroll(false);
         if let Some(y) = to {
             scroll = scroll.vertical_scroll_offset(y.clamp(0.0, (rows.total() as f32 * ROW - view_h + 12.0).max(0.0)));
         }
         let (sel, link) = (&mut self.sel, &mut self.link);
-        let (mark, find) = (self.mark.filter(|_| !v.is_diff), self.find.as_ref());
+        let (mark, find) = (self.mark, self.find.as_ref());
         let out = scroll.show_viewport(ui, |ui, viewport| {
             let origin = ui.max_rect().min;
             let total = vec2(content_w, ROW * rows.total() as f32);
@@ -1368,8 +1328,7 @@ impl Viewer {
             let ordered = sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }).filter(|(a, b)| a != b);
             let first = ((viewport.min.y / ROW).floor().max(0.0) as usize).min(rows.total());
             let last = ((viewport.max.y / ROW).ceil() as usize + 1).min(rows.total());
-            let lang = if v.is_diff { crate::syntax::Lang::Plain } else { crate::syntax::Lang::from_path(&v.abs) };
-            let (green, red) = (c32(theme.palette[2]), c32(theme.palette[1]));
+            let lang = crate::syntax::Lang::from_path(&v.abs);
             let p = ui.painter();
             // Characters `a..b` (a fraction past the end counts) of line `i`, as a rect for each of its rows in view.
             let spans = |i: usize, a: f32, b: f32, paint: &mut dyn FnMut(Rect)| {
@@ -1389,20 +1348,12 @@ impl Viewer {
                 return;
             }
             for i in rows.at(first).0..=rows.at(last - 1).0 {
-                let (kind, text) = &v.lines[i];
+                let text = &v.lines[i].1;
                 let start = rows.starts[i] as usize;
                 let r = Rect::from_min_size(origin + vec2(0.0, start as f32 * ROW), vec2(content_w, (rows.starts[i + 1] as usize - start) as f32 * ROW));
-                let (bg, fg) = match kind {
-                    LineKind::Add => (Some(green.gamma_multiply(0.12)), lerp_color(green, theme.ink.primary, 0.35)),
-                    LineKind::Del => (Some(red.gamma_multiply(0.12)), lerp_color(red, theme.ink.primary, 0.35)),
-                    LineKind::Hunk => (Some(theme.accent2.gamma_multiply(0.08)), theme.accent2),
-                    LineKind::Meta => (None, theme.muted),
-                    LineKind::Context => (None, theme.text),
-                };
+                let fg = theme.text;
                 let marked = mark.is_some_and(|m| m == i + 1);
-                if let Some(bg) = bg {
-                    p.rect_filled(r, 0.0, bg);
-                } else if marked {
+                if marked {
                     p.rect_filled(r, 0.0, theme.accent.gamma_multiply(0.16));
                 }
                 if let Some(((sl, sc), (el, ec))) = ordered.filter(|(a, b)| (a.0..=b.0).contains(&i)) {
@@ -1445,30 +1396,6 @@ impl Viewer {
                 }
                 if let Some((_, (a, b, _))) = target.filter(|t| t.0 == i) {
                     spans(i, *a as f32, *b as f32, &mut |r| { p.hline(r.x_range(), r.max.y - 2.0, egui::Stroke::new(1.0_f32, theme.accent)); });
-                }
-            }
-            // ---- what can be done with one part of a diff, at the right end of its first line
-            for &(at, side) in v.hunks.iter().filter(|h| (first..last).contains(&(rows.starts[h.0] as usize))) {
-                let y = origin.y + rows.starts[at] as f32 * ROW;
-                let mut x = origin.x + viewport.max.x - 8.0;
-                let all: &[(&str, How, &str)] = match side {
-                    Side::Unstaged => &[("Discard", How::Discard, "Throws away this part of the changes"), ("Stage", How::Stage, "Puts this part in the next commit")],
-                    Side::Staged => &[("Unstage", How::Unstage, "Takes this part out of the next commit")],
-                };
-                for (label, how, tip) in all {
-                    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), theme.ink.primary);
-                    let r = Rect::from_min_max(pos2(x - g.size().x - 14.0, y + 0.5), pos2(x, y + ROW - 0.5));
-                    x = r.min.x - 5.0;
-                    let b = ui.interact(r, ui.id().with(("s-term-hunk", at, label)), CLICK);
-                    b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *label));
-                    ui.painter().rect_filled(r, 5.0, if b.hovered() { lerp_color(theme.header_focused, theme.ink.primary, 0.12) } else { theme.header_focused });
-                    ui.painter().galley(pos2(r.min.x + 7.0, r.center().y - g.size().y / 2.0), g, if *how == How::Discard { lerp_color(red, theme.ink.primary, 0.35) } else { theme.ink.primary });
-                    if b.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if b.on_hover_text(*tip).clicked() {
-                        todo.push(Do::Part(at, *how));
-                    }
                 }
             }
             let text = sel_text(v, *sel);
@@ -1769,13 +1696,13 @@ mod tests {
         std::fs::write(&b, "bee\n").unwrap();
         let first = |v: &Viewer| v.doc.as_ref().and_then(|d| d.lines.first().map(|l| l.1.clone())).unwrap_or_default();
         let mut v = Viewer::new(egui::Context::default());
-        v.show(What::File(a.clone()), Some(1));
+        v.show(a.clone(), Some(1));
         wait(&mut v, "the file", |v| first(v) == "one");
         std::fs::write(&a, "two lines\nnow\n").unwrap();
         wait(&mut v, "the change", |v| first(v) == "two lines");
         assert_eq!(v.mark, Some(1), "it stays at its line");
         // Back and forward.
-        v.show(What::File(b.clone()), None);
+        v.show(b.clone(), None);
         wait(&mut v, "the other", |v| first(v) == "bee");
         v.travel(true);
         wait(&mut v, "back", |v| first(v) == "two lines");
@@ -1786,7 +1713,7 @@ mod tests {
         v.moved(&b, &d.0.join("c.txt"));
         wait(&mut v, "the new name", |v| v.doc.as_ref().is_some_and(|x| x.title == "c.txt"));
         // Closed while it loads, it stays closed.
-        v.show(What::File(a), None);
+        v.show(a, None);
         v.close();
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(10));
