@@ -955,7 +955,7 @@ impl Head<'_> {
             p.circle_filled(pos2(right - 4.0, y), 4.0, dot);
             right -= 18.0;
         }
-        let since = self.who.and_then(|w| w.since).map(|s| clock(self.now - s)).unwrap_or_default();
+        let since = self.who.and_then(|w| w.since).map(|s| crate::words::short(self.now - s)).unwrap_or_default();
         // The state as a pill: working (with its turning arc), waiting, done, failed.
         let pill = match state.filter(|_| self.state) {
             Some(State::Blocked) => Some((format!("Waiting {since}").trim_end().to_string(), theme.tone.warning.soft, theme.tone.warning.fg, false)),
@@ -1005,16 +1005,6 @@ impl Head<'_> {
             super::look::place_cut(p, pos2(x, y), &place, FontId::proportional(12.5), ink3, right - x);
         }
         turning
-    }
-}
-
-/// How long something has been going: "0:42", "4:12", "1:05:09".
-fn clock(secs: i64) -> String {
-    let s = secs.max(0);
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-    } else {
-        format!("{}:{:02}", s / 60, s % 60)
     }
 }
 

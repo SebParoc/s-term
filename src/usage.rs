@@ -235,25 +235,12 @@ impl QuotaGroup {
         let n = self.name.trim();
         n.strip_suffix(" Models").or_else(|| n.strip_suffix(" models")).unwrap_or(n)
     }
-
-    fn covers(&self, model: &str) -> bool {
-        let m = model_key(model);
-        self.models.iter().any(|k| !k.is_empty() && m.contains(k.as_str()))
-    }
 }
 
 /// Antigravity's plan quota, as `agy -p /usage` reports it.
 pub struct AgyQuota {
     pub groups: Vec<QuotaGroup>,
     pub updated: i64,
-}
-
-impl AgyQuota {
-    /// The group `model` belongs to, else the one whose 5-hour limit is most used.
-    pub fn group_for(&self, model: Option<&str>, now: i64) -> Option<&QuotaGroup> {
-        let used = |g: &QuotaGroup| g.five_hour.map_or(0.0, |l| l.at(now).pct);
-        model.and_then(|m| self.groups.iter().find(|g| g.covers(m))).or_else(|| self.groups.iter().max_by(|a, b| used(a).total_cmp(&used(b))))
-    }
 }
 
 /// Lowercase, with every run of other characters as one dash: "Claude Opus 5.5" -> "claude-opus-5-5".
@@ -368,11 +355,6 @@ pub fn local_offset(now: i64) -> i64 {
         }
         tm.tm_gmtoff as i64
     }
-}
-
-/// Local hour of day (0-23) of a unix time.
-pub fn hour_of(ts: i64) -> i64 {
-    (ts + local_offset(ts)).rem_euclid(86400) / 3600
 }
 
 /// Local day number of a unix time.
@@ -772,7 +754,7 @@ fn conv_name(path: &Path, len: u64) -> (Option<String>, Option<String>) {
         return (None, None);
     }
     let (mut own, mut given, mut asked, mut folder) = (None, None, None, None);
-    let has = |l: &[u8], w: &[u8]| l.windows(w.len()).any(|x| x == w);
+    let has = |l: &[u8], w: &[u8]| memchr::memmem::find(l, w).is_some();
     for l in buf.split(|&b| b == b'\n').rev() {
         if own.is_some() && folder.is_some() {
             break;
@@ -907,7 +889,7 @@ impl ClaudeScanner {
     }
 
     fn line(models: &mut HashMap<String, Arc<str>>, f: &mut ClaudeFile, line: &[u8]) {
-        if !line.windows(8).any(|w| w == b"\"usage\":") {
+        if !memchr::memmem::find(line, b"\"usage\":").is_some() {
             return;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
@@ -2412,14 +2394,6 @@ mod tests {
         assert_eq!(c.weekly.unwrap().pct, 0.0);
         assert_eq!(c.weekly.unwrap().resets_at, None);
         assert!(g.weekly.unwrap().resets_at.is_some());
-        // Model ids find their group; with none, the busiest 5-hour limit is shown.
-        let name = |m| q.group_for(m, now).map(|g| g.short_name());
-        assert_eq!(name(Some("gemini-4-neon-high")), Some("Gemini"));
-        assert_eq!(name(Some("gemini-pro-orchestrator-neon")), Some("Gemini"));
-        assert_eq!(name(Some("gemini-3.8-flash-low")), Some("Gemini"));
-        assert_eq!(name(Some("claude-opus-5-5-high")), Some("Claude and GPT"));
-        assert_eq!(name(Some("gpt-oss-120b-medium")), Some("Claude and GPT"));
-        assert_eq!(name(None), Some("Claude and GPT"));
         // After its reset time a limit is back to 0%.
         let later = parse_ts("2026-11-24T22:30:00Z").unwrap();
         assert_eq!(g.five_hour.unwrap().at(later).pct, 0.0);

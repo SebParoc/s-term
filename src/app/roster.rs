@@ -50,6 +50,8 @@ const TEXT: f32 = 24.0;
 /// A row (and a card that isn't open), and what is between two.
 const LIVE_H: f32 = 44.0;
 const GAP: f32 = 2.0;
+/// What a card that needs the user has more between it and the next.
+const CARD_GAP: f32 = 4.0;
 /// A heading: its name's line, and its branch's under it; the space over it, and under it.
 const HEAD_H: f32 = 24.0;
 const BRANCH_H: f32 = 18.0;
@@ -970,7 +972,7 @@ impl STerm {
         let span = w - NAME_X - 10.0;
         let quiet = a.ask.is_none() && matches!(a.state, None | Some(State::Idle));
         let mark = if !quiet { 30.0 } else if row.attention.is_some() { 27.0 } else { 10.0 };
-        let time = a.time.as_ref().map_or(0.0, |t| p.layout_no_wrap(t.clone(), look::mono(11.0), look.ink3).size().x + 6.0);
+        let time = a.time.as_ref().map_or(0.0, |t| p.layout_no_wrap(t.clone(), look::ui(12.0, W::Regular), look.ink3).size().x + 6.0);
         let cut = |s: &str, font, ink, w: f32, rows| {
             let mut job = egui::text::LayoutJob::simple(s.to_string(), font, ink, w.max(24.0));
             (job.wrap.max_rows, job.wrap.overflow_character) = (rows, Some('…'));
@@ -980,7 +982,7 @@ impl STerm {
         let more = if name.rows.len() > 1 { (name.size().y - name.rows[0].height()).round() } else { 0.0 };
         let shut = LIVE_H + more;
         // ---- the question, up to three lines
-        let q = a.ask.as_ref().map(|c| cut(&c.said, look::mono(12.0), if c.failed { look.bad } else { look.warn }, span, 3));
+        let q = a.ask.as_ref().map(|c| cut(&c.said, look::ui(13.0, W::Regular), look.ink1, span, 3));
         let mut y = q.as_ref().map_or(SAID_H, |q| Q_TOP + from_h(row) + q.size().y) + more;
         // ---- the answers: the first (allow) and the last (deny) side by side, the others after them, flowing onto more lines
         // when they don't fit. One that failed is told to try again, or something else; one whose program ended starts again.
@@ -1222,7 +1224,7 @@ impl STerm {
                 let lay = self.lay(ui.painter(), look, r, list.width() - 2.0 * EDGE, false);
                 match (r.agent.as_ref().and_then(|a| a.ask.as_ref()), &lay) {
                     (Some(c), Some(l)) => {
-                        taken += GAP + l.shut;
+                        taken += GAP + CARD_GAP + l.shut;
                         order.push(((c.failed, c.since.unwrap_or(i64::MAX)), (r.key(), l.h - l.shut)));
                     }
                     (_, l) => taken += GAP + l.as_ref().map_or(LIVE_H, |l| l.h),
@@ -1480,7 +1482,7 @@ impl STerm {
         let full = lay.as_ref().filter(|_| ask.is_some() || writes).map_or(life.full, |l| l.h);
         let t = ease(ctx.animate_bool_with_time(id.with("open"), open, if self.config.animations && !l.float { OPEN_S } else { 0.0 }));
         let h = lay.as_ref().map_or(LIVE_H, |l| (l.shut + (full.max(l.shut) - l.shut) * t).round());
-        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + GAP), egui::Sense::hover());
+        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + GAP + if row.raised { CARD_GAP } else { 0.0 }), egui::Sense::hover());
         let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(l.w - 2.0 * EDGE, h));
         let life = Life { full, ..life }.drawn(now, r.min.y, h);
         ctx.data_mut(|d| d.insert_temp(id, life));
@@ -1520,7 +1522,7 @@ impl STerm {
         let alone = row.tab.filter(|_| !row.split && ask.is_none());
         let x = alone.filter(|_| row.agent.is_none()).map(|ti| (ti, ui.interact(Rect::from_center_size(mark, vec2(20.0, 20.0)), id.with("x"), CLICK)));
         let p = ui.painter().clone();
-        let small = look::mono(11.0);
+        let small = look::ui(12.0, W::Regular);
         let (adds, dels, count) = row.agent.as_ref().and_then(|a| a.edits.as_ref()).map(figure).unwrap_or_default();
         let parts: Vec<Arc<egui::Galley>> = [(adds, look.good, &small), (dels, look.bad, &small), (count, look.ink3, &look::ui(11.5, W::Regular))].into_iter().filter_map(|(s, ink, font)| Some(p.layout_no_wrap(s?, font.clone(), ink.gamma_multiply(0.9)))).collect();
         let fig_w = parts.iter().map(|g| g.size().x).sum::<f32>() + 5.0 * parts.len().saturating_sub(1) as f32;
@@ -1568,8 +1570,9 @@ impl STerm {
                 p.rect_filled(r, 8.0, ground);
             }
             (ink2, ink3) = (Look::on_tint(ink2, tone, ground), Look::on_tint(ink3, tone, ground));
-            p.rect_filled(r, 8.0, Look::tint(tone).gamma_multiply(1.0 + 0.4 * hot));
-            let (w, k) = if row.focused { (1.5_f32, 1.0) } else { (1.0, 0.6) };
+            // (Quiet: the mark, the edge and its place say that it needs somebody; the question is what is to be read.)
+            p.rect_filled(r, 8.0, Look::tint(tone).gamma_multiply(0.35 + 0.35 * hot));
+            let (w, k) = if row.focused { (1.5_f32, 0.9) } else { (1.0, 0.45) };
             p.rect_stroke(r.shrink(w / 2.0), 8.0, Stroke::new(w, tone.gamma_multiply(k)));
         } else if row.focused {
             p.rect_filled(r, 8.0, look.raised);
@@ -1620,14 +1623,14 @@ impl STerm {
                 (Some(c), Some(q)) => {
                     let tone = if c.failed { look.bad } else { look.warn };
                     if t <= 0.0 {
-                        look::text_cut(&p, pos2(nx, says_y), &if sent { "Sent".to_string() } else { c.said.replace('\n', " ") }, look::mono(12.0), tone, span);
+                        look::text_cut(&p, pos2(nx, says_y), &if sent { "Sent".to_string() } else { c.said.replace('\n', " ") }, look::ui(12.0, W::Medium), tone, span);
                     } else {
                         ui.set_clip_rect(clip.intersect(r));
                         if let Some(from) = &row.from {
                             look::text_cut(ui.painter(), pos2(nx, says_y), from, look::ui(12.0, W::Regular), ink3, span);
                         }
                         let q_top = r.min.y + Q_TOP + from_h(row) + more;
-                        ui.painter().galley(pos2(nx, q_top), q.clone(), tone);
+                        ui.painter().galley(pos2(nx, q_top), q.clone(), look.ink1);
                         let mut by = q_top + q.size().y + 8.0;
                         // The number that `Ctrl+Shift` takes to each answer of the first card, shown while they are held.
                         let numbered = self.telling.needing.first() == Some(&key) && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt);
@@ -2158,7 +2161,9 @@ impl STerm {
                     p.rect_filled(bar, 1.5, look.line);
                     p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * l.part(), 3.0)), 1.5, ink.unwrap_or(look.ink2));
                     if let Some((cost, _)) = &figures.today {
-                        look::text_cut(&p, pos2(cx - 22.0, r.center().y + 12.0), cost, look::ui(11.0, W::Medium), look.ink2, 46.0);
+                        // (With tokens that have no price yet: "$5.62+".)
+                        let short = cost.split_once(" + ").map_or(cost.clone(), |(usd, _)| format!("{usd}+"));
+                        p.text(r.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, short, look::ui(11.0, W::Medium), look.ink2);
                     }
                     resp.on_hover_text(tip).clicked()
                 }

@@ -303,8 +303,8 @@ pub fn model_name(id: &str) -> String {
     if let Some(rest) = id.strip_prefix("claude-") {
         let mut parts = rest.split('-').filter(|p| !(p.len() == 8 && p.chars().all(|c| c.is_ascii_digit())));
         let family = parts.next().unwrap_or("");
-        let version: Vec<&str> = parts.collect();
-        return format!("{}{} {}", family[..1.min(family.len())].to_uppercase(), family.get(1..).unwrap_or(""), version.join(".")).trim().to_string();
+        let (version, words): (Vec<&str>, Vec<&str>) = parts.partition(|p| p.bytes().all(|c| c.is_ascii_digit()));
+        return format!("{}{} {} {}", family[..1.min(family.len())].to_uppercase(), family.get(1..).unwrap_or(""), version.join("."), words.join(" ")).trim().to_string();
     }
     if id == "gemini" || id.starts_with("gemini-") {
         let tiers = ["low", "medium", "high", "xhigh", "max"];
@@ -877,11 +877,10 @@ pub fn tab(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mu
         // ---- what is looked at now and then, folded
         let mut models = if state.demo.is_some() { model_lines(state.demo_spent.iter().flat_map(|x| &x.totals)) } else { model_lines(of(state.window)) };
         let price = |l: &ModelLine| l.t.cost.map(|c| c.total());
-        models.sort_by(|a, b| price(b).unwrap_or(f64::MAX).total_cmp(&price(a).unwrap_or(f64::MAX)));
+        models.sort_by(|a, b| price(b).unwrap_or(-1.0).total_cmp(&price(a).unwrap_or(-1.0)));
         let told = |l: &ModelLine| price(l).map_or("no price yet".to_owned(), |x| l.spend.mark(x));
         if let Some(first) = models.first() {
-            let more = if models.len() > 1 { format!("  \u{b7}  {} more", models.len() - 1) } else { String::new() };
-            let closed = format!("{} {}{more}", first.name, told(first));
+            let closed = if models.len() > 1 { format!("mostly {}", first.name) } else { first.name.clone() };
             p.section(Section::new("By model").key("models").closed().closed_note(&closed), |p| {
                 p.few("models", "models", models.len(), 5, |p, i| model(p, theme, &models[i], &told(&models[i])));
             });
