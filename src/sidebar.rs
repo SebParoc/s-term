@@ -787,8 +787,13 @@ impl Sidebar {
         }
     }
 
+    /// The side panel's key: closes whatever is open there, Review too, or opens Files.
     pub fn toggle(&mut self) {
-        self.open = !self.open;
+        if self.open {
+            self.open = false;
+        } else {
+            self.show_view(Tab::Files);
+        }
     }
 
     pub fn view(&self) -> Tab {
@@ -800,6 +805,8 @@ impl Sidebar {
         if self.open && self.tab == tab {
             self.open = false;
         } else {
+            // (Review opened by itself is about everything.)
+            self.source.only = None;
             self.open = true;
             self.tab = tab;
         }
@@ -913,7 +920,7 @@ impl Sidebar {
             item(ui, "Open its folder in the file manager", UiAction::ShowInFolder(p()));
             match root {
                 // (Listed outside the tree: the way to it there.)
-                None => item(ui, "Show in the Explorer", UiAction::Reveal(p())),
+                None => item(ui, "Show in Files", UiAction::Reveal(p())),
                 Some(_) => item(ui, "Open a terminal in its folder", UiAction::Terminal(abs.parent().unwrap_or(abs).to_path_buf())),
             }
         }
@@ -954,8 +961,8 @@ impl Sidebar {
     pub fn panel_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut crate::config::Config, runs: &crate::launchpad::Statuses, hist: &crate::history::History, actions: &mut Vec<UiAction>) {
         let snap = self.shown.clone();
         let (title, count) = match self.tab {
-            Tab::Changes => ("SOURCE CONTROL", snap.as_ref().and_then(|s| s.git.as_ref()).map(|g| g.changes.len())),
-            Tab::Files => ("EXPLORER", None),
+            Tab::Changes => (if self.source.branches { "BRANCHES" } else { "REVIEW" }, snap.as_ref().and_then(|s| s.git.as_ref()).map(|g| g.changes.len())),
+            Tab::Files => ("FILES", None),
             Tab::Launch => ("LAUNCHPAD", Some(runs.values().filter(|s| s.busy()).count())),
             Tab::History => ("HISTORY", None),
             Tab::Ai => ("AI USAGE", None),

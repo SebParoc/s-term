@@ -404,7 +404,7 @@ impl Sidebar {
         egui::popup::popup_below_widget(ui, menu, &dots, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(230.0);
             let tick = |on: bool, s: &str| format!("{}{s}", if on { "✓  " } else { "     " });
-            if ui.button("Add a folder to the Explorer…").clicked() {
+            if ui.button("Add a folder…").clicked() {
                 self.start_adding();
             }
             if let Some(top) = &top {
@@ -1012,7 +1012,7 @@ impl Sidebar {
         add(ui, "Move to the trash", &mut || Want::Run(Op::Trash(vec![e.path.clone()])));
         if e.is_dir {
             ui.separator();
-            add(ui, "Add to the Explorer as a section", &mut || Want::Pin(e.path.clone()));
+            add(ui, "Add to Files as a section", &mut || Want::Pin(e.path.clone()));
             add(ui, "New launcher for this folder…", &mut || Want::Launcher(e.path.clone()));
         }
         want.extend(acts.into_iter().map(Want::Act));
@@ -1130,7 +1130,7 @@ impl Sidebar {
         let mut done = false;
         let mut browse = false;
         crate::usage_ui::card(ui, theme, |ui| {
-            ui.label(RichText::new("Add a folder to the Explorer").size(12.0).color(theme.text));
+            ui.label(RichText::new("Add a folder to Files").size(12.0).color(theme.text));
             ui.add_space(4.0);
             let r = ui.add(egui::TextEdit::singleline(text).hint_text("~/projects/other").desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
             if std::mem::take(&mut self.adding_focus) {
@@ -1162,7 +1162,7 @@ impl Sidebar {
             });
         });
         if browse {
-            pick_folder("Add folder to Explorer", self.picked.clone());
+            pick_folder("Add a folder to Files", self.picked.clone());
         }
         if done {
             self.adding = None;
@@ -1192,7 +1192,7 @@ impl Sidebar {
         let x = ui.interact(close, Id::new(("s-term-xhead-rm", folder)), CLICK);
         let xc = if x.hovered() { c32(theme.palette[1]) } else { theme.muted.gamma_multiply(0.4 + 0.6 * hover) };
         icons::draw(&p, Icon::Close, icons::center_rect(close.center(), 12.0), xc);
-        if x.on_hover_text("Remove from Explorer").clicked() {
+        if x.on_hover_text("Remove from Files").clicked() {
             out.remove = true;
         } else if resp.clicked() {
             out.toggle = true;
@@ -1209,7 +1209,7 @@ impl Sidebar {
                     ui.close_menu();
                 }
             }
-            if ui.button("Remove from Explorer").clicked() {
+            if ui.button("Remove from Files").clicked() {
                 out.remove = true;
                 ui.close_menu();
             }

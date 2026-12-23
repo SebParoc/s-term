@@ -1433,7 +1433,7 @@ impl Viewer {
                     item(ui, true, "Copy path and line", &mut || Do::Act(UiAction::Copy(format!("{}:{l}", v.abs.display()))));
                 }
                 item(ui, true, "Open folder", &mut || Do::Act(UiAction::ShowInFolder(v.abs.clone())));
-                item(ui, true, "Show in Explorer", &mut || Do::Reveal(v.abs.clone()));
+                item(ui, true, "Show in Files", &mut || Do::Reveal(v.abs.clone()));
             });
             if !resp.context_menu_opened() {
                 let menu = ui.id().with("line");

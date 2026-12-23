@@ -170,6 +170,8 @@ pub struct STerm {
     held_for: Option<(Instant, u32)>,
     /// Floating scrollback search bar (Ctrl+Shift+F).
     search: search::Search,
+    /// What shares the stage: every pane of the tab, or Review with one of them.
+    stage: stage::Staging,
     /// Cached Ctrl+hover link detection for `(pane_id, grid_point)` so we don't stat every frame.
     hover_link: Option<(PaneId, alacritty_terminal::index::Point, Option<crate::links::LinkMatch>)>,
     /// Pane ids requested by clicking a desktop notification.
@@ -299,6 +301,7 @@ impl STerm {
             held: Vec::new(),
             held_for: None,
             search: Default::default(),
+            stage: Default::default(),
             hover_link: None,
             notify_tx,
             notify_rx,
@@ -330,7 +333,9 @@ impl STerm {
         if app.devshot.is_none() {
             app.config.write_prompt_flags();
         }
-        app.sidebar.open = app.config.panel_on_start;
+        if app.config.panel_on_start {
+            app.sidebar.toggle();
+        }
         app.sync_desk();
         if !app.config.setup_done && app.devshot.is_none() {
             app.setup = Some(Default::default());
@@ -615,9 +620,11 @@ impl STerm {
     /// Nearest pane in a direction, among those overlapping on the perpendicular axis.
     fn neighbor(&self, dir: Dir) -> Option<PaneId> {
         let focus = self.tab()?.focus;
-        let cur = self.rects.iter().find(|(id, _)| *id == focus)?.1;
+        // (Beside Review only one shows: the others are where they will be again.)
+        let rects = self.spread();
+        let cur = rects.iter().find(|(id, _)| *id == focus)?.1;
         let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
-        self.rects
+        rects
             .iter()
             .filter(|(id, _)| *id != focus)
             .filter_map(|(id, r)| {
@@ -812,7 +819,7 @@ impl STerm {
             Action::PrevPane => self.cycle_pane(false),
             Action::Focus(d) => {
                 if let Some(id) = self.neighbor(d) {
-                    self.tabs[self.active].focus = id;
+                    self.focus_pane(id);
                 }
             }
             Action::Resize(d) => {
@@ -822,13 +829,19 @@ impl STerm {
                     Dir::Up => (Orientation::Stacked, -0.05),
                     Dir::Down => (Orientation::Stacked, 0.05),
                 };
-                if let Some(tab) = self.tabs.get_mut(self.active) {
+                // (Not the splits nobody sees, behind Review.)
+                if let Some(tab) = self.tabs.get_mut(self.active).filter(|_| !self.stage.review) {
                     tab.root.adjust(tab.focus, o, delta);
                 }
             }
             Action::ToggleZoom => {
+                // Over Review it is the pane beside it that takes the stage.
+                let review = self.sidebar.reviewing();
+                if review {
+                    self.sidebar.open = false;
+                }
                 if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.zoomed = if tab.zoomed.is_some() { None } else { Some(tab.focus) };
+                    tab.zoomed = if tab.zoomed.is_some() && !review { None } else { Some(tab.focus) };
                 }
             }
             Action::FontBigger => self.zoom_step(1),
@@ -1122,7 +1135,20 @@ impl STerm {
             }
             return;
         }
-        if image_ctrl_v {
+        if events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. })) {
+            // Esc closes an open menu, and doesn't also stop the agent in the pane.
+            if ctx.memory(|m| m.any_popup_open()) {
+                // (Here too: one whose button is out of view would stay open, and keep every Esc.)
+                ctx.memory_mut(|m| m.close_popup());
+                return;
+            }
+            // With the whole stage for Review, it goes back to the panes.
+            if self.unseen() {
+                self.sidebar.open = false;
+                return;
+            }
+        }
+        if image_ctrl_v && !self.unseen() {
             self.send_input(vec![0x16]);
         }
         let mode = self.focused_mode();
@@ -1139,9 +1165,11 @@ impl STerm {
                 // interrupts the program again.
                 input::KeyOut::Bytes(b) => match self.sidebar.take_review_selection().filter(|_| b == [3]) {
                     Some(t) => ctx.output_mut(|o| o.copied_text = t),
+                    None if self.unseen() => self.say_unseen(),
                     None => self.send_input(b),
                 },
                 input::KeyOut::CopySelection => self.copy_selection(ctx),
+                input::KeyOut::Paste(_) if self.unseen() => self.say_unseen(),
                 input::KeyOut::Paste(s) => self.paste(&s),
                 input::KeyOut::CloseSearch => self.search.close(),
             }
@@ -1697,7 +1725,7 @@ impl eframe::App for STerm {
             }
             self.poll_pane_activity(ctx);
         }
-        if ctx.input(|i| i.focused) {
+        if ctx.input(|i| i.focused) && !self.unseen() {
             if let Some(id) = self.tab().map(|t| t.focus) {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.attention = None;
