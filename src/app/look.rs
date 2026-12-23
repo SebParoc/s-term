@@ -63,7 +63,6 @@ impl Look {
             ink1: theme.ink.primary,
             ink2,
             ink3,
-            off: toward(0.30),
             hair: toward(0.09),
             line: toward(0.15),
             accent: theme.tone.accent.fill,

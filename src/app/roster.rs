@@ -84,7 +84,6 @@ struct Live {
     say: String,
     time: Option<String>,
     ink: Color32,
-    cost: Option<String>,
     edits: Option<Edits>,
     ask: Option<Ask>,
 }
@@ -464,7 +463,7 @@ impl STerm {
     fn live_row(&self, look: &Look, a: &AgentPane, hue: Color32, usage: Option<&crate::usage::Snapshot>, now: i64) -> Live {
         let (say, time, ink) = caption(look, a.tool, a.state, a.msg.as_deref(), a.since, now);
         let edits = self.idents.edits.get(&a.pgid).copied().filter(|e| e.files > 0);
-        Live { tool: a.tool, pgid: a.pgid, hue, state: a.state, say, time, ink, cost: self.sidebar.agent_cost(usage, a), edits, ask: asks(a) }
+        Live { tool: a.tool, pgid: a.pgid, hue, state: a.state, say, time, ink, edits, ask: asks(a) }
     }
 
     /// What the roster shows this frame: a group per tab, then the agents of other windows.
