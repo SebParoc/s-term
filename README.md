@@ -12,7 +12,7 @@ panes and runs commands once you say OK. All of that is optional.
 - **It runs on without its window**: close the window, or lose it, and what runs in your panes goes on. Open S-term again
   and it is all where it was. S-term can restart into a new build while your agents work
 - **Tell an agent from the roster**: answer it, reply to it or give a new one its task without leaving the pane you are in
-- **Review**: everything your agents changed in one scroll beside the pane that changed it, which stays live. Each agent's files come
+- **Review**: everything your agents changed, committed or not, in one scroll beside the pane that changed it, which stays live. Each agent's files come
   together, in colour, with the changed words marked. Leave remarks on lines and send them to the agent in one go, then
   stage and commit there
 - **Pictures in the terminal**: plots and images printed with the Kitty, iTerm2 or Sixel protocols show in the pane
@@ -332,6 +332,10 @@ the keyboard, so you can answer an agent while you read what it did. The tab's o
 the header, or closing Review, brings them back); the roster still goes to any of them. Drag the edge between the two to
 share the room out, and double-click it to reset. In a narrow window Review has the stage to itself, and `Esc` goes back.
 
+- **What was committed too:** an agent that commits as it goes leaves nothing uncommitted to read. The pill at Review's title
+  goes from *Not committed* to **This branch** (all it has that the main branch hasn't, with what isn't committed) or to one of
+  the last commits. When nothing is uncommitted, a button offers it. These are read and remarked on like the rest, but not staged,
+  discarded or committed.
 - **By agent:** the files each agent edited come together under its name. The chips over the list show only one agent's, and
   the commit box then takes only those.
 - **Reading:** code has its colours, and in a line that changed the words that differ are marked. `Ctrl+Shift+PageDown` and
@@ -364,7 +368,7 @@ unstage it and to throw its changes away (a new file goes to the trash).
 - What you do here has an **Undo** in the notice that follows: a commit (until it is pushed), a discard, a staged part. Your
   hooks and commit signing run as usual.
 
-Recent commits are listed underneath. A commit is tagged when Claude or Gemini wrote it or co-wrote it, going by the
+Recent commits are listed underneath: click one to read it in [Review](#review). A commit is tagged when Claude or Gemini wrote it or co-wrote it, going by the
 author or a `Co-authored-by` line. Right-click a commit to type or copy its hash, or copy its author.
 
 ### Branches and worktrees
@@ -545,7 +549,7 @@ minute or so of signing in there. **Try again** asks once more.
 - **panes**, in any tab or window, by name, command, folder or branch; those that wait for you come first
 - **files** of the project (they open in the viewer) and **folders** you worked in lately (a new tab there)
 - **commands you ran**, here or from your shell's history: picking one types it at the prompt, and you press Enter
-- **branches** of the repository, to switch to them, and its last 300 **commits**
+- **branches** of the repository, to switch to them, and its last 300 **commits**, to read them in Review
 - **closed tabs**, to reopen them
 - **what your panes printed**, scrollback included: it goes to that pane, with the search bar on the match
 - every action, with its shortcut

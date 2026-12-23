@@ -47,7 +47,7 @@ conversation waiting for approval) `setup` `setup=<n>` `split` `splitdown` `tab`
 `view=<file>:<line>`) `viewfind=<text>` (find in it) `filter=<text>` (the Files view's search) `reveal=<path>` (its row in the
 tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches page) `cleanup` (its clean-up list)
 `removetree=<path>` (the question before that worktree goes) `newtask=<text>`, `newbranch` or `newbranch=<name>` (the New task dialog)
-`review` (Review; `changes` is the narrow list) `diff=<file>` (Review at a changed file, its path from the project's folder) `remark=<file>:<n>:<text>` (a remark on its nth added line; `remarking=` still being written) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
+`review` (Review; `changes` is the narrow list) `range=branch` or `range=commit` (after `review`: all the branch has of its own, or the last commit) `diff=<file>` (Review at a changed file, its path from the project's folder) `remark=<file>:<n>:<text>` (a remark on its nth added line; `remarking=` still being written) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `activity` (the AI view's Activity part, open; with `ai`) `agents` (six sample agents, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `reply=<text>` (after `agents`: written in a row's field) `reviewof=<n>` (after `agents`: Review of the nth one) `more` (the head's ⋯ menu) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
@@ -292,7 +292,11 @@ or sends on a channel, then calls `ctx.request_repaint()`:
 - **Review** (`sidebar/review.rs`, thread `s-term-review`): each new snapshot asks for the diffs of its changes; only files
   whose time, size, index or HEAD changed are read again (six at a time). The scroll is a flat list of strips (`Part`) made
   each frame, and only those in view are painted. It never takes the keyboard except in its text fields: the panes keep it.
-  Remarks (`Note`) find their lines again by what they say when the file changes.
+  Remarks (`Note`) find their lines again by what they say when the file changes. What it shows is a `Range`: `Open` (not committed),
+  `Branch` or `Commit`. `Sidebar::show_range` sets `Review::next`, which `follow` takes; the worker's `find_range` lists the files and
+  `viewer::load_between` reads a diff between two commits, or a commit and the disk (`load_diff` stays for what isn't committed).
+  `worktrees::OwnWork` says what a branch has of its own. Marks and remarks are kept by project and range (`Kept`). Only
+  `Range::Open` may show anything that stages, discards or commits.
 - **Viewer** (`sidebar/viewer.rs`, thread `s-term-viewer`): loads what is shown and, every 600 ms, loads it again if it
   changed. It opens only regular files (a pipe would never end) and reads at most 4 MB.
 - **File operations** (`files.rs`, a thread `s-term-files` each, through `Sidebar::run`): they never overwrite
