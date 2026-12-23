@@ -15,7 +15,7 @@ const INSET: f32 = 8.0;
 /// The inspector: its width at first and the range it can be dragged to (egui keeps it under the panel's id).
 const INSPECTOR_W: f32 = 360.0;
 /// Review's part of the stage at first, and what it always leaves to the panes.
-const REVIEW_PART: f32 = 0.62;
+const REVIEW_PART: f32 = 0.58;
 const REVIEW_LEAVES: f32 = 300.0;
 
 impl STerm {

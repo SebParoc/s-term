@@ -19,10 +19,11 @@ const GROUP_H: f32 = 34.0;
 const MSG_H: f32 = 40.0;
 /// Between a file and the next.
 const GAP: f32 = 12.0;
-/// A diff longer than this starts folded: a lock file or a log, more often than not.
+/// A diff longer than this starts folded; and one of a log, a lock file or data already when it is longer than `LONG_DATA`.
 const LONG: usize = 600;
+const LONG_DATA: usize = 80;
 /// From this width on, the list of files and the commit box stand beside the diffs.
-const INDEX_FROM: f32 = 900.0;
+const INDEX_FROM: f32 = 860.0;
 const INDEX_W: f32 = 268.0;
 const MAX_PICTURE_H: f32 = 340.0;
 
@@ -35,6 +36,15 @@ struct Diff {
     /// Tells one state of it from another, for "read".
     hash: u64,
     picture: Option<egui::ColorImage>,
+}
+
+impl Diff {
+    /// Too long to be in the way of the others unasked.
+    fn long(&self) -> bool {
+        use crate::syntax::Lang;
+        let data = matches!(Lang::from_path(&self.v.abs), Lang::Plain | Lang::Json) && !ext_in(&self.v.abs, &["md", "markdown", "mdx", "txt", "tex", "rst", "html", "css"]);
+        self.v.lines.len() > if data { LONG_DATA } else { LONG }
+    }
 }
 
 /// What tells that a diff has to be read again.
@@ -242,7 +252,7 @@ fn differing(old: &str, new: &str) -> Option<(Vec<(u32, u32)>, Vec<(u32, u32)>)>
         }
     }
     let ink = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
-    (same * 5 >= ink(old).max(ink(new)) * 2).then_some((x, y))
+    (same > 2 && same * 5 >= ink(old).min(ink(new)) * 3).then_some((x, y))
 }
 
 /// Each line's characters that changed: a removed line is set against the added one after it that is most like it.
@@ -399,7 +409,7 @@ impl Review {
     }
 
     fn folded(&self, d: &Diff) -> bool {
-        self.folds.get(&d.rel).copied().unwrap_or_else(|| self.is_read(d) || d.v.lines.len() > LONG)
+        self.folds.get(&d.rel).copied().unwrap_or_else(|| self.is_read(d) || d.long())
     }
 
     fn picked_text(&self) -> Option<String> {
@@ -599,6 +609,11 @@ impl Sidebar {
             let mut col = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-index").max_rect(index));
             self.review_index(&mut col, theme, &snap, g, &authors, actions);
         } else if !g.changes.is_empty() {
+            if !authors.is_empty() {
+                let mut top = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-chips").max_rect(area));
+                self.author_chips(&mut top, theme, g, &authors);
+                area.min.y = top.min_rect().max.y;
+            }
             // The commit box, under the diffs.
             let foot = egui::TopBottomPanel::bottom("s-term-review-foot").frame(egui::Frame::none().inner_margin(egui::Margin { top: 8.0, ..Default::default() })).show_separator_line(false).resizable(false);
             let mut low = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-low").max_rect(area));
@@ -1282,7 +1297,7 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
     if review.read.contains_key(&d.rel) && !read {
         word("changed since you read it", theme.accent);
     }
-    if folded && !read && d.v.lines.len() > LONG && !review.folds.contains_key(&d.rel) {
+    if folded && !read && d.long() && !review.folds.contains_key(&d.rel) {
         word(&format!("{} lines, folded", d.v.lines.len()), theme.ink.tertiary);
     }
     let by: Vec<&Author> = authors.iter().filter(|a| a.files.contains(&d.rel)).collect();
