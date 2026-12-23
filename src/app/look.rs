@@ -23,8 +23,6 @@ pub(super) struct Look {
     pub ink1: Color32,
     pub ink2: Color32,
     pub ink3: Color32,
-    /// Ink for what can't be used now, and the faintest hints.
-    pub off: Color32,
     pub hair: Color32,
     pub line: Color32,
     pub accent: Color32,

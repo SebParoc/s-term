@@ -125,6 +125,8 @@ pub(super) struct Review {
     draft: Option<Draft>,
     /// The remarks being sent.
     sending: Vec<u64>,
+    /// Asked whether to delete them all.
+    clearing: bool,
     picked: Option<Picked>,
     copied: Option<Instant>,
     /// The file at the top of the view, and where to go once it is there.
@@ -360,7 +362,7 @@ impl Review {
         std::thread::Builder::new().name("s-term-review".into()).spawn(move || worker(rx, out, ctx)).expect("spawn review thread");
         Self {
             open: true, tx, ready, root: PathBuf::new(), files: vec![], loaded: false, asked: None, read: HashMap::new(), folds: HashMap::new(), notes: vec![], next_note: 1, draft: None,
-            sending: vec![], picked: None, copied: None, at: None, go: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
+            sending: vec![], clearing: false, picked: None, copied: None, at: None, go: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
         }
     }
 
@@ -608,8 +610,8 @@ impl Sidebar {
             area.min.x = index.max.x + 14.0;
             let mut col = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-index").max_rect(index));
             self.review_index(&mut col, theme, &snap, g, &authors, actions);
-        } else if !g.changes.is_empty() {
-            if !authors.is_empty() {
+        } else {
+            if !authors.is_empty() && !g.changes.is_empty() {
                 let mut top = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-chips").max_rect(area));
                 self.author_chips(&mut top, theme, g, &authors);
                 area.min.y = top.min_rect().max.y;
@@ -618,8 +620,14 @@ impl Sidebar {
             let foot = egui::TopBottomPanel::bottom("s-term-review-foot").frame(egui::Frame::none().inner_margin(egui::Margin { top: 8.0, ..Default::default() })).show_separator_line(false).resizable(false);
             let mut low = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-low").max_rect(area));
             foot.show_inside(&mut low, |ui| {
-                let shown = self.shown_changes(g, &authors);
-                self.commit_box(ui, theme, &snap, g, &shown, self.source.only.map(|w| who_name(w, &authors)).as_deref(), 1);
+                if !g.changes.is_empty() {
+                    let shown = self.shown_changes(g, &authors);
+                    self.commit_box(ui, theme, &snap, g, &shown, self.source.only.map(|w| who_name(w, &authors)).as_deref(), 1);
+                }
+                // (With nothing to send or to take, its line isn't worth the room here.)
+                if g.remote && (g.ahead > 0 || g.behind > 0 || g.upstream.is_none()) {
+                    self.sync_row(ui, theme, &snap, g);
+                }
             });
             area = low.available_rect_before_wrap();
         }
@@ -778,6 +786,17 @@ impl Sidebar {
             actions.push(UiAction::Copy(letter(&all)));
             self.review.copied = Some(Instant::now());
             ui.ctx().request_repaint_after(Duration::from_millis(1500));
+        }
+        if self.review.clearing {
+            if button(&mut bar, theme, "Keep", "", Tone::Plain, true) {
+                self.review.clearing = false;
+            }
+            if button(&mut bar, theme, "Delete all", "They are gone for good", Tone::Danger, free) {
+                self.review.notes.clear();
+                self.review.clearing = false;
+            }
+        } else if tool(&mut bar, theme, Pic::I(Icon::Trash), "Delete them all…", (free, false)).clicked() {
+            self.review.clearing = true;
         }
         let left = Rect::from_min_max(r.min + vec2(14.0, 0.0), pos2(bar.min_rect().min.x - 8.0, r.max.y));
         let n = self.review.notes.len() as u32;
