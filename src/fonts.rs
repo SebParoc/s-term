@@ -132,6 +132,8 @@ impl Fallbacks {
 pub struct Installed {
     /// True when there is no separate bold face and bold must be faked.
     pub faux_bold: bool,
+    /// What each style of the terminal's text is drawn with first, for its ligatures.
+    pub faces: crate::sprites::Faces,
 }
 
 /// Installs fonts, preferring `preferred` (a family name; empty = the bundled JetBrains Mono).
@@ -207,6 +209,9 @@ pub fn install(ctx: &egui::Context, preferred: &str, fallbacks: &Fallbacks) -> I
     italic.dedup();
     bold_italic.extend(bold.iter().cloned());
     bold_italic.dedup();
+    let face = |names: &[String]| names.first().and_then(|n| defs.font_data.get(n)).map(|d| crate::sprites::Face { data: d.font.clone(), index: d.index });
+    // In the order of `sprites::style`.
+    let faces = [face(&mono), face(&bold), face(&italic), face(&bold_italic)];
     defs.families.insert(FontFamily::Monospace, mono.clone());
     defs.families.insert(FontFamily::Name(MONO_BOLD.into()), bold);
     defs.families.insert(FontFamily::Name(MONO_ITALIC.into()), italic);
@@ -221,7 +226,7 @@ pub fn install(ctx: &egui::Context, preferred: &str, fallbacks: &Fallbacks) -> I
     // Inter Regular and SemiBold, for the type roles (`s_style::tokens::Role`, the roster's names and labels).
     s_style::fonts::add_weights(&mut defs);
     ctx.set_fonts(defs);
-    Installed { faux_bold }
+    Installed { faux_bold, faces }
 }
 
 /// Installed monospace font families (for the settings picker).

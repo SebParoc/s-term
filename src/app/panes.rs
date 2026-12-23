@@ -565,6 +565,7 @@ impl STerm {
                 cell,
                 focused,
                 faux_bold: self.faux_bold,
+                ligatures: self.config.ligatures,
                 cursor_k,
                 cursor_tail_k,
                 cursor_shape,

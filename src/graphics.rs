@@ -42,7 +42,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Runs a decoder, which may give up on a broken file with a panic.
-fn safely<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+pub fn safely<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
 }
 

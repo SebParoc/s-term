@@ -247,7 +247,7 @@ impl STerm {
             applied: config.clone(),
             config_file,
             config_checked: Instant::now(),
-            glyphs: GlyphCache::new(config.font_size),
+            glyphs: GlyphCache::new(&ctx, config.font_size, font.faces),
             config,
             tabs: Vec::new(),
             active: 0,
@@ -400,7 +400,9 @@ impl STerm {
             crate::theme::apply(&self.theme, ctx);
         }
         if new.font_family != old.font_family {
-            self.faux_bold = fonts::install(ctx, &new.font_family, &self.fallbacks).faux_bold;
+            let font = fonts::install(ctx, &new.font_family, &self.fallbacks);
+            self.faux_bold = font.faux_bold;
+            self.glyphs.sprites.set_faces(font.faces);
             self.fonts_changed = true;
         }
         if new.animations != old.animations {
@@ -1557,7 +1559,9 @@ impl STerm {
             self.fallbacks.want(c);
         }
         if self.fallbacks.poll() {
-            self.faux_bold = fonts::install(ctx, &self.config.font_family, &self.fallbacks).faux_bold;
+            let font = fonts::install(ctx, &self.config.font_family, &self.fallbacks);
+            self.faux_bold = font.faux_bold;
+            self.glyphs.sprites.set_faces(font.faces);
             self.fonts_changed = true;
             ctx.request_repaint();
         }

@@ -237,6 +237,21 @@ instead, struck through and linked `s-term-image:<placement>:<row>`. That cell s
 `s-term-pictures` thread. `ScanReader::read` may give 0 bytes without being at the end, and nothing may ever wait in it for a next
 read. By hand: `scripts/dev/picture.py`.
 
+### Emoji and ligatures (`src/sprites.rs`, `src/emoji.rs`, `vendor/alacritty_terminal`)
+
+- egui draws one-colour outlines, a character at a time. What needs more is a `Sprite`: `render.rs` asks `GlyphCache::sprites` for it
+  (`emoji`, `run`), the `s-term-glyphs` thread makes each once, and `sprites::paint` draws them after the text, a mesh per
+  texture. `Entry::Waiting` leaves an emoji's cells empty and a run as plain text for a frame or two; `Entry::Nothing`
+  means it stays text for good. A new size or font (`begin`, `set_faces`) makes all of them again.
+- `emoji::is_emoji` decides by Unicode's own table: text by default stays text without U+FE0F (✳ ⏺ ✔ are Claude Code's).
+  `emoji_at` in `render.rs` groups what is in the cells: a cell with its zero-width characters, or a flag's two cells.
+- That a sequence is in one cell at all is `Term::continues_emoji` in the vendored `alacritty_terminal`: its README says what
+  differs. How wide a character is, is decided only there.
+- `emoji::Canvas` paints COLR fonts (Fedora's Noto) with tiny-skia, four times larger and brought down; fonts with PNGs are scaled.
+- `sprites::draw_run` shapes a run of punctuation with rustybuzz and draws the font's glyphs with egui's scale and its coverage
+  curve, so they weigh the same as the letters beside them. A run ends where the colour, the style, the selection or a match
+  changes, and isn't joined under the cursor.
+
 ### Input
 
 `input::action_for` maps keys to an `Action`, and `STerm::do_action` carries it out. Keys with no action go through
