@@ -967,7 +967,9 @@ impl Sidebar {
                 // (Something is clicked elsewhere: a pane, most likely.)
                 picked = None;
             }
-            let over = resp.hover_pos().and_then(|p| strip_at(p.y - origin.y)).and_then(|s| if let Part::Line(f, i) = s.part { Some((f, i)) } else { None });
+            // (The text isn't "hovered" while the pointer is on the + over it.)
+            let pointer = ui.ctx().pointer_latest_pos().filter(|_| resp.contains_pointer());
+            let over = pointer.and_then(|p| strip_at(p.y - origin.y)).and_then(|s| if let Part::Line(f, i) = s.part { Some((f, i)) } else { None });
             if over.is_some() && resp.hover_pos().is_some_and(|p| p.x > origin.x + gutter - 8.0) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             }

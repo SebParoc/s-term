@@ -822,6 +822,23 @@ mod tests {
     }
 
     #[test]
+    fn the_plus_beside_a_line_opens_a_remark_on_it() {
+        let mut r = Rig::new("ui-plus", "sed -i 's/^3$/three/' a.txt");
+        r.sb.toggle_review();
+        r.until("the diff", |r| r.sees("three"));
+        let at = r.words.iter().find(|w| w.0 == "three").unwrap().1;
+        // The pointer rests on the line, then goes to its left edge, as a hand does.
+        let left = r.words.iter().filter(|w| (w.1.center().y - at.center().y).abs() < 6.0 && w.1.min.x > 270.0).map(|w| w.1.min.x).fold(f32::INFINITY, f32::min);
+        for x in [at.center().x, left - 12.0] {
+            for _ in 0..5 {
+                r.frame(vec![egui::Event::PointerMoved(pos2(x, at.center().y))], Default::default());
+            }
+        }
+        r.click_at(pos2(left - 12.0, at.center().y));
+        assert!(r.sees("What should be different here?") && r.sb.typing(), "{:?}", r.words);
+    }
+
+    #[test]
     fn remarks_wait_in_their_own_project() {
         let mut r = Rig::new("ui-two", "sed -i 's/^3$/three/' a.txt; git worktree add -q -b wip ../wip; echo other >> ../wip/a.txt");
         r.sb.toggle_review();
