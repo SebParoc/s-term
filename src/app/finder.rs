@@ -197,14 +197,14 @@ fn read_repo(dir: &Path) -> Repo {
     let refs = String::from_utf8_lossy(&refs).into_owned();
     let branches = refs.lines().filter_map(|l| {
         let mut f = l.splitn(4, '\0').map(str::to_string);
-        Some(Branch { name: f.next().filter(|n| !n.is_empty())?, tree: f.next().filter(|t| !t.is_empty()).map(PathBuf::from), when: f.next().unwrap_or_default(), subject: f.next().unwrap_or_default() })
+        Some(Branch { name: f.next().filter(|n| !n.is_empty())?, tree: f.next().filter(|t| !t.is_empty()).map(PathBuf::from), when: f.next().map(|w| crate::sidebar::since(&w)).unwrap_or_default(), subject: f.next().unwrap_or_default() })
     });
     let branches = branches.collect();
     let log = git(&root, &["log", COMMITS, "-z", "--format=%h%x1f%s%x1f%cr"]).unwrap_or_default();
     let log = nul_split(&log);
     let commits = log.iter().filter_map(|c| {
         let mut f = c.trim_start_matches('\n').splitn(3, '\x1f').map(str::to_string);
-        Some([f.next()?, f.next()?, f.next()?])
+        Some([f.next()?, f.next()?, crate::sidebar::since(&f.next()?)])
     });
     let commits = commits.collect();
     Repo { root, branches, commits }

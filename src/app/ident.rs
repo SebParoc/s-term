@@ -80,6 +80,13 @@ fn still_ended(e: &Ended, last: Option<u64>, busy: bool) -> bool {
     !busy && (last.is_none() || e.run.is_none() || last == e.run)
 }
 
+/// Whether a command's line starts its program when it is typed again: all of it is known, and it isn't what only took a program
+/// up again that Ctrl+Z had put aside (`fg`, `%1`).
+fn starts(line: &str) -> bool {
+    let first = line.split_whitespace().next().unwrap_or_default();
+    crate::commands::whole(line) && !first.is_empty() && first != "fg" && !first.starts_with('%')
+}
+
 impl Ident {
     /// "s-term ⎇ fix-meter", or the folder outside a repository.
     #[allow(dead_code)]
@@ -264,7 +271,7 @@ impl STerm {
                         run: last.as_ref().map(|c| c.n),
                         code: last.as_ref().and_then(|c| c.code),
                         at: crate::history::now(),
-                        again: w.resume.as_ref().map(|r| r.1.clone()).or_else(|| last.as_ref().and_then(|c| c.text.clone()).filter(|t| crate::commands::whole(t))),
+                        again: w.resume.as_ref().map(|r| r.1.clone()).or_else(|| last.as_ref().and_then(|c| c.text.clone()).filter(|t| starts(t))),
                         typed: p.typed(),
                         argv: live.map(|l| l.command.clone()).unwrap_or_default(),
                     }),
@@ -386,6 +393,12 @@ fn tilde(dir: &Path, home: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_typed_to_start_an_agent_again_starts_one() {
+        assert!(["claude", "claude 'fix the login'", "agy --resume x"].into_iter().all(starts));
+        assert!(!["fg", "fg %2", "%1", "claude 'a task of …", ""].into_iter().any(starts));
+    }
 
     #[test]
     fn an_agent_goes_by_its_conversation_or_its_tool() {

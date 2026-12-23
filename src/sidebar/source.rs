@@ -581,7 +581,7 @@ impl Sidebar {
         let Some(last) = g.commits.first() else { return };
         let mut open = None;
         let now = self.review.commit().filter(|_| self.reviewing()).map(String::from);
-        p.section(Section::new("Recent commits").closed().closed_note(&format!("last {}", since(&last.when))), |p| {
+        p.section(Section::new("Recent commits").closed().closed_note(&since(&last.when)), |p| {
             for c in &g.commits {
                 let by = c.agent().map_or("", |a| if a == Agent::Claude { "Claude · " } else { "Gemini · " });
                 let when = format!("{by}{}", short_age(&c.when));
@@ -626,9 +626,9 @@ pub(super) fn shell(title: &str) -> Panel<'_> {
 }
 
 /// "22 min ago", of git's "22 minutes ago".
-fn since(when: &str) -> String {
+pub fn since(when: &str) -> String {
     match short_age(when) {
-        s if s == "now" => s,
+        s if s == "now" => "just now".into(),
         s => format!("{s} ago"),
     }
 }
