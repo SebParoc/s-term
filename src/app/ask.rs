@@ -637,7 +637,7 @@ impl STerm {
                 }
                 ui.horizontal(|ui| {
                     let run = if pend.call.name == "close_pane" { "Close ⏎" } else { "Run ⏎" };
-                    if ui.add_enabled(armed, egui::Button::new(RichText::new(run).color(theme.pick_ink)).fill(theme.accent)).clicked() {
+                    if ui.add_enabled(armed, egui::Button::new(RichText::new(run).color(theme.tone.accent.on)).fill(theme.tone.accent.fill)).clicked() {
                         decision = Some(true);
                     }
                     if ui.button("Skip").clicked() {
@@ -697,7 +697,7 @@ impl STerm {
                             ("Stop", theme.header_focused, theme.text, true)
                         } else {
                             let ok = !self.ask.input.trim().is_empty();
-                            ("Send", if ok { theme.accent } else { theme.header }, if ok { theme.pick_ink } else { theme.muted }, ok)
+                            ("Send", if ok { theme.tone.accent.fill } else { theme.header }, if ok { theme.tone.accent.on } else { theme.muted }, ok)
                         };
                         let btn = egui::Button::new(RichText::new(label).size(13.0).color(ink)).fill(fill).stroke(Stroke::NONE).rounding(10.0).min_size(vec2(60.0, 28.0));
                         if ui.add_enabled(enabled, btn).clicked() {
@@ -981,7 +981,7 @@ pub(super) fn key_field(ui: &mut egui::Ui, theme: &Theme, cfg: &mut Config, ask:
         }
         let can_save = !buf.trim().is_empty();
         let save_btn = if can_save {
-            egui::Button::new(RichText::new("Save key").color(theme.pick_ink)).fill(theme.accent)
+            egui::Button::new(RichText::new("Save key").color(theme.tone.accent.on)).fill(theme.tone.accent.fill)
         } else {
             egui::Button::new("Save key")
         };

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use egui::{pos2, vec2, Align2, Id, Pos2, Rect, Stroke};
+use egui::{pos2, vec2, Align2, Id, Pos2, Rect, Sense, Stroke};
 
 use super::blocks::Place;
 use super::look::{self, Look, W};
@@ -59,6 +59,11 @@ fn resume(e: &Entry) -> Option<String> {
     })
 }
 
+/// A session's two parts: the folders its panes were in, then how many tabs it had and when it closed.
+fn session_words(e: &Entry, ago: &str) -> (String, String) {
+    (e.describe().1, format!("{} · {ago}", hist::plural(e.tabs.len(), "tab")))
+}
+
 impl STerm {
     /// Reads what there is to offer, if it hasn't been lately.
     pub(super) fn read_start(&mut self) {
@@ -82,7 +87,9 @@ impl STerm {
                 let tool = e.panes()[0].agent.as_ref().map(|a| a.kind.id());
                 start.talks.push(Row { tool, icon: Icon::History, label, detail: ago, tip: format!("{detail}\n{line}"), act: StartAct::Run(line) });
             } else if e.kind == Kind::Session {
-                start.talks.push(Row { tool: None, icon: Icon::History, label, detail: ago, tip: format!("{detail}\nOpens its tabs again"), act: StartAct::Reopen(e.id) });
+                // Its folders name it, as they do in the History panel; how much it was comes after.
+                let (label, detail) = session_words(e, &ago);
+                start.talks.push(Row { tool: None, icon: Icon::History, tip: format!("{label}\nOpens its tabs again"), label, detail, act: StartAct::Reopen(e.id) });
             }
             if start.talks.len() >= 5 {
                 break;
@@ -94,7 +101,8 @@ impl STerm {
             let (up, name) = place.rsplit_once('/').unwrap_or(("", &place));
             Row { tool: None, icon: Icon::Folder, label: name.to_string(), detail: up.to_string(), tip: line.clone(), act: StartAct::Run(line) }
         }).collect();
-        start.launchers = c.launchers.iter().take(4).map(|l| Row { tool: None, icon: Icon::PlaySolid, label: l.name.clone(), detail: String::new(), tip: l.commands.join("\n"), act: StartAct::Launcher(l.id) }).collect();
+        // (One whose folder is gone can't do what it was made for; the Launchpad says so.)
+        start.launchers = c.launchers.iter().filter(|l| crate::launchpad::expand(&l.dir).is_none_or(|d| d.is_dir())).take(4).map(|l| Row { tool: None, icon: Icon::PlaySolid, label: l.name.clone(), detail: String::new(), tip: l.commands.join("\n"), act: StartAct::Launcher(l.id) }).collect();
         self.start = start;
     }
 
@@ -116,11 +124,15 @@ impl STerm {
     }
 }
 
-/// One row to click in `r`.
-fn row(ui: &egui::Ui, look: &Look, r: Rect, w: &Row, id: Id) -> bool {
-    let resp = ui.interact(r, id, CLICK);
+/// One row in `r`. Only its icon and words are clickable, with a little room around them: the rest of the pane is for giving
+/// it the keyboard. With `sense` a hover (the pane doesn't have the keyboard yet), the click goes through to the pane.
+fn row(ui: &egui::Ui, look: &Look, r: Rect, w: &Row, id: Id, sense: Sense) -> bool {
+    let wide = |s: &str, font: egui::FontId| ui.painter().layout_no_wrap(s.to_string(), font, look.ink1).size().x;
+    let dw = if w.detail.is_empty() { 0.0 } else { (wide(&w.detail, look::ui(12.0, W::Regular)) + 10.0).min(r.width() * 0.45) };
+    let r = r.with_max_x((r.min.x + 34.0 + wide(&w.label, look::ui(13.0, W::Medium)) + dw + 12.0).min(r.max.x));
+    let resp = ui.interact(r, id, sense);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &w.label));
-    let t = ui.ctx().animate_bool_with_time(id, resp.hovered(), 0.08);
+    let t = ui.ctx().animate_bool_with_time(id, resp.hovered() && sense.click, 0.08);
     let p = ui.painter();
     if t > 0.0 {
         p.rect_filled(r, 7.0, look.raised2.gamma_multiply(t));
@@ -131,18 +143,18 @@ fn row(ui: &egui::Ui, look: &Look, r: Rect, w: &Row, id: Id) -> bool {
         None => icons::draw(p, w.icon, icons::center_rect(c, 13.0), crate::theme::lerp_color(look.ink3, look.ink1, t)),
     }
     let x = r.min.x + 34.0;
-    let dw = if w.detail.is_empty() { 0.0 } else { (p.layout_no_wrap(w.detail.clone(), look::ui(12.0, W::Regular), look.ink3).size().x + 10.0).min(r.width() * 0.45) };
     let l = look::text_cut(p, pos2(x, r.center().y), &w.label, look::ui(13.0, W::Medium), crate::theme::lerp_color(look.ink2, look.ink1, t), r.max.x - 8.0 - x - dw);
     look::text_cut(p, pos2(l.max.x + 10.0, r.center().y), &w.detail, look::ui(12.0, W::Regular), look.ink3, r.max.x - 8.0 - l.max.x - 10.0);
-    if resp.hovered() {
+    if resp.hovered() && sense.click {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.on_hover_text(&w.tip).clicked()
 }
 
 /// Draws the offers in the pane at `at`, from `top` (under its prompt) down; only what there is room for. Returns what was
-/// clicked.
-pub(super) fn paint(ui: &mut egui::Ui, look: &Look, at: &Place, top: f32, keys: Option<&str>, start: &Start) -> Option<StartAct> {
+/// clicked: nothing unless the pane is `focused`, as the first click in another pane only gives it the keyboard.
+pub(super) fn paint(ui: &mut egui::Ui, look: &Look, at: &Place, top: f32, keys: Option<&str>, start: &Start, focused: bool) -> Option<StartAct> {
+    let sense = if focused { CLICK } else { Sense::hover() };
     let room = Rect::from_min_max(pos2(at.origin.x - 4.0, top), pos2(at.body.max.x - 16.0, at.body.max.y - 16.0));
     if room.width() < 300.0 || room.height() < 120.0 || (start.agents.is_empty() && start.talks.is_empty() && start.folders.is_empty() && start.launchers.is_empty()) {
         return None;
@@ -179,13 +191,13 @@ pub(super) fn paint(ui: &mut egui::Ui, look: &Look, at: &Place, top: f32, keys: 
         }
         let r = Rect::from_min_size(pos2(x, y), vec2(w, 34.0));
         let bid = id.with(("agent", *bin));
-        let resp = ui.interact(r, bid, CLICK);
+        let resp = ui.interact(r, bid, sense);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *name));
-        let hot = ui.ctx().animate_bool_with_time(bid, resp.hovered(), 0.08);
+        let hot = ui.ctx().animate_bool_with_time(bid, resp.hovered() && focused, 0.08);
         ui.painter().rect(r, 9.0, crate::theme::lerp_color(look.raised, look.raised2, hot), Stroke::new(1.0_f32, look.line));
         crate::usage_ui::tool_glyph(bin, ui.painter(), pos2(r.min.x + 20.0, r.center().y), 6.0, look.ink2, 1.0);
         ui.painter().text(pos2(r.min.x + 38.0, r.center().y), Align2::LEFT_CENTER, name, look::ui(13.0, W::Medium), crate::theme::lerp_color(look.ink2, look.ink1, hot));
-        if resp.hovered() {
+        if resp.hovered() && focused {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if resp.on_hover_text(format!("Start {name} in this folder")).clicked() {
@@ -206,7 +218,7 @@ pub(super) fn paint(ui: &mut egui::Ui, look: &Look, at: &Place, top: f32, keys: 
         look::overline(ui.painter(), pos2(min.x + 8.0, min.y + 8.0), title, look.ink3, col);
         let mut y = min.y + 22.0;
         for (i, r) in rows.iter().take(fit).enumerate() {
-            if row(ui, look, Rect::from_min_size(pos2(min.x, y), vec2(col, ROW)), r, id.with((title, i))) {
+            if row(ui, look, Rect::from_min_size(pos2(min.x, y), vec2(col, ROW)), r, id.with((title, i)), sense) {
                 act = Some(r.act.clone());
             }
             y += ROW;
@@ -225,9 +237,9 @@ pub(super) fn paint(ui: &mut egui::Ui, look: &Look, at: &Place, top: f32, keys: 
         let says = keys.map_or("Just type to start".to_string(), |k| format!("Just type to start, or {k} to find anything"));
         let r = look::text_cut(p, pos2(room.min.x + 8.0, y + 6.0), &says, look::ui(12.0, W::Regular), look.ink3, room.width() - 90.0);
         let hide = Rect::from_min_size(pos2(r.max.x + 12.0, y - 4.0), vec2(34.0, 20.0));
-        let resp = ui.interact(hide, id.with("hide"), CLICK);
-        p.text(hide.center(), Align2::CENTER_CENTER, "Hide", look::ui(12.0, W::Medium), if resp.hovered() { look.ink1 } else { look.ink3 });
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Don't show this in new panes").clicked() {
+        let resp = ui.interact(hide, id.with("hide"), sense);
+        p.text(hide.center(), Align2::CENTER_CENTER, "Hide", look::ui(12.0, W::Medium), if resp.hovered() && focused { look.ink1 } else { look.ink3 });
+        if resp.on_hover_cursor(if focused { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text }).on_hover_text("Don't show this in new panes").clicked() {
             act = Some(StartAct::Never);
         }
     }
@@ -244,6 +256,42 @@ mod tests {
         let agent = agent.map(|s| Agent { kind: AgentKind::Claude, session: s.into() });
         let command = if agent.is_some() { vec!["claude".into()] } else { vec!["vim".into(), "a b".into()] };
         Entry { tabs: vec![TabRec { layout: Layout::Pane(PaneRec { cwd: Some(cwd.into()), agent, command, ..Default::default() }), focus: 0 }], ..Default::default() }
+    }
+
+    #[test]
+    fn a_session_is_named_by_its_folders() {
+        let tab = |d: &str| entry(d, None).tabs.remove(0);
+        let e = Entry { kind: Kind::Session, tabs: vec![tab("/srv/tesi-attention"), tab("/srv/s-term"), tab("/srv/s-term")], ..Default::default() };
+        assert_eq!(session_words(&e, "1d ago"), ("tesi-attention, s-term".into(), "3 tabs · 1d ago".into()));
+    }
+
+    /// Real egui frames: a click beside a row's words isn't the row's, and in a pane without the keyboard none is.
+    #[test]
+    fn only_the_words_of_a_row_react() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut fonts = s_style::fonts::definitions();
+        s_style::fonts::add_weights(&mut fonts);
+        ctx.set_fonts(fonts);
+        let look = Look::default();
+        let w = Row { tool: None, icon: Icon::PlaySolid, label: "HMI".into(), detail: String::new(), tip: "make".into(), act: StartAct::Launcher(1) };
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(370.0, ROW));
+        let mut frame = |events: Vec<Event>, sense: Sense| {
+            let mut hit = false;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| drop(egui::CentralPanel::default().show(ctx, |ui| hit |= row(ui, &look, r, &w, Id::new("row"), sense))));
+            hit
+        };
+        let mut click = |x: f32, sense: Sense| {
+            let pos = pos2(x, r.center().y);
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(vec![Event::PointerMoved(pos)], sense);
+            frame(vec![button(true)], sense);
+            frame(vec![button(false)], sense)
+        };
+        assert!(click(r.min.x + 40.0, CLICK), "on its words");
+        assert!(!click(r.min.x + 300.0, CLICK), "far to the right of them");
+        assert!(!click(r.min.x + 40.0, Sense::hover()), "the pane hasn't the keyboard");
     }
 
     #[test]

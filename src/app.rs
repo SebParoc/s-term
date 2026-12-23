@@ -156,8 +156,13 @@ pub struct STerm {
     idents: ident::Idents,
     /// The other S-term windows: their agents, and requests to show one of this window's panes.
     peers: crate::peers::Peers,
-    /// A V press or a Paste event arrived since the last V release (see `handle_keyboard`).
+    /// A V press or a Paste event arrived since the last V release, and a Ctrl+V that sent neither came (`feed_keys`).
     v_seen: bool,
+    image_v: bool,
+    /// Keys typed after a shortcut in the same frame, for a later one (`keys_after`); since when, and for how many frames,
+    /// they wait for a text field to have the focus (None: the next frame takes them).
+    held: Vec<egui::Event>,
+    held_for: Option<(Instant, u32)>,
     /// Floating scrollback search bar (Ctrl+Shift+F).
     search: search::Search,
     /// Cached Ctrl+hover link detection for `(pane_id, grid_point)` so we don't stat every frame.
@@ -280,6 +285,9 @@ impl STerm {
             closing: Default::default(),
             idents: Default::default(),
             v_seen: false,
+            image_v: false,
+            held: Vec::new(),
+            held_for: None,
             search: Default::default(),
             hover_link: None,
             notify_tx,
@@ -1028,23 +1036,12 @@ impl STerm {
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
-        // egui-winit swallows a Ctrl+V press whole and sends a Paste event only when the clipboard
-        // has text, so with just an image on it (a screenshot) nothing arrives and Claude Code never
-        // gets its Ctrl+V. The V release still comes through: one with no press or Paste before it
-        // is that Ctrl+V. (Tracked here, before the modal check, so the pairs stay in step.)
-        let mut image_ctrl_v = false;
-        for ev in &events {
-            match ev {
-                egui::Event::Key { key: Key::V, pressed: true, .. } | egui::Event::Paste(_) => self.v_seen = true,
-                egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } => image_ctrl_v |= !std::mem::take(&mut self.v_seen) && !modifiers.shift,
-                _ => {}
-            }
-        }
+        let image_ctrl_v = std::mem::take(&mut self.image_v);
         // So does a text field in the side panel, search bar, or tab rename (they report this from the last frame).
         // And while files are dragged, Esc lets go of them.
         if self.modal_open() || self.sidebar.typing() || self.sidebar.dragging().is_some() || self.search.typing || self.tab_typing {
             // Overlays own the keyboard: Esc closes the top one, nothing reaches the shell.
-            for ev in events {
+            for (i, ev) in events.into_iter().enumerate() {
                 if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
                     if self.closing.open() {
                         if key == Key::Escape {
@@ -1056,13 +1053,21 @@ impl STerm {
                         continue;
                     }
                     match input::action_for_with(key, modifiers, &self.config.keybindings) {
-                        Some(Action::OpenPalette) => self.toggle_finder(),
+                        Some(Action::OpenPalette) => {
+                            self.toggle_finder();
+                            self.hold_keys(ctx, i + 1, self.palette.open);
+                            return;
+                        }
                         Some(Action::OpenSettings) => {
                             self.palette.open = false;
                             self.settings_open = !self.settings_open;
                         }
                         Some(Action::Find) if self.search.typing => self.open_search(),
-                        Some(Action::GoToFile) if !self.palette.open && !self.settings_open => self.sidebar.go_to_file(),
+                        Some(Action::GoToFile) if !self.palette.open && !self.settings_open => {
+                            self.sidebar.go_to_file();
+                            self.hold_keys(ctx, i + 1, true);
+                            return;
+                        }
                         _ if key == Key::Escape => {
                             if self.sidebar.cancel_drag() {
                             } else if self.branching.is_some() {
@@ -1093,13 +1098,91 @@ impl STerm {
         }
         let mode = self.focused_mode();
         let to = input::KeyTarget { app_cursor: mode.contains(TermMode::APP_CURSOR), alt_screen: mode.contains(TermMode::ALT_SCREEN), search_open: self.search.open };
-        for out in input::keyboard_frame(&events, mods, &self.config.keybindings, to) {
+        for (next, out) in input::keyboard_frame(&events, mods, &self.config.keybindings, to) {
             match out {
-                input::KeyOut::Action(a) => self.do_action(a, ctx),
+                input::KeyOut::Action(a) => {
+                    self.do_action(a, ctx);
+                    if self.keys_moved(ctx, next, a) {
+                        break;
+                    }
+                }
                 input::KeyOut::Bytes(b) => self.send_input(b),
                 input::KeyOut::CopySelection => self.copy_selection(ctx),
                 input::KeyOut::Paste(s) => self.paste(&s),
                 input::KeyOut::CloseSearch => self.search.close(),
+            }
+        }
+    }
+
+    /// Whether the shortcut `a` opened something that takes the keyboard. What was typed after it in the same frame (a frame
+    /// can last a second on a busy PC), from the event `next` on, is for that and not for the shell: the box and other text
+    /// fields get it as typed. A page or a question gets none of it, since nobody has seen it yet.
+    fn keys_moved(&mut self, ctx: &egui::Context, next: usize, a: Action) -> bool {
+        let the_box = self.palette.open && self.palette.mode == palette::Mode::Commands;
+        if the_box || self.branching.is_some() || a == Action::GoToFile || (a == Action::Find && self.search.open) {
+            self.hold_keys(ctx, next, true);
+            return true;
+        }
+        if !self.modal_open() && a != Action::AskSelection {
+            return false;
+        }
+        let keys = ctx.input_mut(|i| input::keys_after(&mut i.events, next));
+        if self.palette.open {
+            // (The assistant's field may be in a window of its own.)
+            input::type_into(&mut self.ask.input, &keys);
+        }
+        true
+    }
+
+    /// Takes the keys from the event `next` on out of this frame, for the next one, or for the first in which a text field
+    /// has the focus.
+    fn hold_keys(&mut self, ctx: &egui::Context, next: usize, field: bool) {
+        let mut keys = ctx.input_mut(|i| input::keys_after(&mut i.events, next));
+        // (Those the box had left for later came after these.)
+        keys.append(&mut self.held);
+        self.held = keys;
+        self.held_for = (field && !self.held.is_empty()).then(|| (Instant::now(), 0));
+        if !self.held.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Before a frame: gives it the keys that were held back, ahead of its own, and holds back those the box can't take yet.
+    fn feed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // egui-winit swallows a Ctrl+V press whole and sends a Paste event only when the clipboard
+        // has text, so with just an image on it (a screenshot) nothing arrives and Claude Code never
+        // gets its Ctrl+V. The V release still comes through: one with no press or Paste before it
+        // is that Ctrl+V. (Tracked here, where each event passes once, so the pairs stay in step.)
+        for ev in &raw.events {
+            match ev {
+                egui::Event::Key { key: Key::V, pressed: true, .. } | egui::Event::Paste(_) => self.v_seen = true,
+                egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } => self.image_v |= !std::mem::take(&mut self.v_seen) && !modifiers.shift,
+                _ => {}
+            }
+        }
+        if !self.held.is_empty() {
+            if let Some((since, frames)) = self.held_for {
+                let ready = ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+                if !ready && (frames < 20 || since.elapsed() < Duration::from_secs(1)) {
+                    // The field isn't there yet (a side panel slides in first): this frame's keys queue behind them.
+                    self.held_for = Some((since, frames + 1));
+                    self.held.extend(input::keys_after(&mut raw.events, 0));
+                    ctx.request_repaint();
+                    return;
+                }
+                if !ready {
+                    // It never came. They were typed for it: the shell doesn't get them instead.
+                    self.held.clear();
+                }
+                self.held_for = None;
+            }
+            drop(raw.events.splice(0..0, self.held.drain(..)));
+        }
+        if self.palette.open && self.palette.mode == palette::Mode::Commands {
+            let cut = input::box_cut(&raw.events);
+            self.held = input::keys_after(&mut raw.events, cut);
+            if !self.held.is_empty() {
+                ctx.request_repaint();
             }
         }
     }
@@ -1546,6 +1629,7 @@ impl eframe::App for STerm {
         if let Some(d) = &mut self.dnd {
             d.feed(ctx.zoom_factor(), raw, &mut self.sidebar);
         }
+        self.feed_keys(ctx, raw);
         if let Some(layer) = self.dialog_layer() {
             tab_in_dialog(ctx, layer, raw);
         }

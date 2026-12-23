@@ -53,6 +53,8 @@ pub struct FileView {
     dims: (u32, u32),
     /// Markdown source, for `.md` files (shown formatted when the switch says so).
     pub markdown: Option<String>,
+    /// The program the desktop opens it with, by name (Markdown only).
+    opens_in: Option<String>,
     /// Nothing in it can be shown: a card says what it is.
     binary: bool,
     size: u64,
@@ -226,6 +228,7 @@ pub(super) fn load_preview(abs: &Path) -> FileView {
                 let mut v = classify(t.lines().map(String::from), false);
                 v.note = cut.then(|| format!("Only the first {} lines are shown.", v.lines.len()));
                 v.markdown = ext_in(abs, MARKDOWN_EXTS).then_some(t);
+                v.opens_in = v.markdown.as_ref().and_then(|_| crate::files::default_app(&["text/markdown", "text/plain"]));
                 v
             }
             Ok(Content::Binary) => FileView { binary: true, ..Default::default() },
@@ -929,7 +932,7 @@ impl Viewer {
             if tool(ui, theme, Pic::I(Icon::Close), "Close (Esc)", (true, false)).clicked() {
                 todo.push(Do::Close);
             }
-            if labelled(ui, theme, Pic::External, "Open", "with the program your desktop uses for it", short) {
+            if !md && labelled(ui, theme, Pic::External, "Open", "with the program your desktop uses for it", short) {
                 todo.push(Do::Act(UiAction::OpenExternal(v.abs.clone())));
             }
             if labelled(ui, theme, Pic::I(Icon::FolderOpen), "Open folder", "in the file manager, with this file selected", tiny) {
@@ -961,6 +964,12 @@ impl Viewer {
                         self.find = if self.find.is_some() { None } else { Some(Find { focus: true, ..Default::default() }) };
                     }
                 }
+            }
+            // Markdown is worked on in a program of its own: the way there is the first button, by that program's name.
+            let there = v.opens_in.as_ref().map_or_else(|| "Open".to_string(), |n| format!("Open in {n}"));
+            let tip = "with the program your desktop uses for Markdown";
+            if md && if tiny { labelled(ui, theme, Pic::External, &there, tip, true) } else { button(ui, theme, &there, tip, Tone::Main, true) } {
+                todo.push(Do::Act(UiAction::OpenExternal(v.abs.clone())));
             }
             ui.add_space(4.0);
             if !low {

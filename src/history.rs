@@ -257,7 +257,7 @@ impl Entry {
     }
 }
 
-fn plural(n: usize, what: &str) -> String {
+pub(crate) fn plural(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -304,7 +304,7 @@ fn program(p: &PaneRec) -> Option<String> {
 /// which agent); a pane that ran nothing is its folder, then the folder's path.
 fn pane_lines(p: &PaneRec) -> (String, String) {
     let folder = folder_name(p.cwd.as_deref());
-    match (&p.agent, p.command.is_empty()) {
+    match (&p.agent, nothing_to_type(&p.command)) {
         (Some(a), _) => match clean_title(&p.title) {
             Some(t) => (t, format!("{} · {folder}", a.kind.name())),
             None => (format!("{} conversation", a.kind.name()), folder),
@@ -485,11 +485,22 @@ pub fn resume_line(agent: &Agent, argv: &[String]) -> Option<String> {
     Some(command_line(&out))
 }
 
+/// Whether what a pane had in front is nothing to run again: no program, a shell by itself (the new pane is one), or the
+/// distribution's helper that offers to install a command that isn't there.
+fn nothing_to_type(argv: &[String]) -> bool {
+    let base = |a: &String| Path::new(a).file_name().map_or_else(|| a.clone(), |n| n.to_string_lossy().into_owned());
+    let Some((name, args)) = argv.split_first() else { return true };
+    let shell = matches!(base(name).trim_start_matches('-'), "bash" | "zsh" | "fish" | "sh" | "dash" | "ksh" | "nu") && args.iter().all(|a| a.starts_with("--") || (a.starts_with('-') && !a.contains('c')));
+    // (A helper that is a script comes after its interpreter.)
+    shell || argv.iter().take(2).any(|a| matches!(base(a).as_str(), "pk-command-not-found" | "command-not-found" | "cnf-lookup" | "cnf"))
+}
+
 /// What to type into a restored pane, and whether to run it. An agent's conversation resumes;
 /// any other program is only typed at the prompt, so it doesn't run again by surprise.
 pub fn restore_line(p: &PaneRec) -> Option<(String, bool)> {
     let (line, run) = match p.agent.as_ref().and_then(|a| resume_line(a, &p.command)) {
         Some(l) => (l, true),
+        None if nothing_to_type(&p.command) => return None,
         None => (command_line(&p.command), false),
     };
     // A control character (a newline) would run the line on its own. Quoting escapes them now, but a
@@ -1481,6 +1492,18 @@ mod tests {
         assert_eq!(entry(Kind::Pane, 0, vec![p.clone()]).describe(), ("Fix the login bug".into(), "Claude Code · web".into()));
         let split = entry(Kind::Tab, 0, vec![p, pane("/srv/api", &["cargo", "run"]), pane("/srv/web", &[])]);
         assert_eq!(split.describe(), ("web + api".into(), "3 panes · claude, cargo".into()));
+    }
+
+    /// A pane closed at its prompt, or while Fedora offered to install a command, comes back with an empty prompt.
+    #[test]
+    fn a_shell_or_the_missing_command_helper_is_not_typed() {
+        for argv in [&["/bin/bash"][..], &["-bash"], &["bash", "--login", "-i"], &["/usr/libexec/pk-command-not-found", "sl"], &["/bin/bash", "/usr/libexec/pk-command-not-found", "sl"], &["/usr/bin/python3", "/usr/lib/command-not-found", "--", "sl"], &[]] {
+            assert_eq!(restore_line(&pane("/srv/web", argv)), None, "{argv:?}");
+            assert_eq!(entry(Kind::Pane, 0, vec![pane("/srv/web", argv)]).describe().0, "web", "{argv:?}");
+        }
+        for argv in [&["bash", "build.sh"][..], &["bash", "-c", "make"], &["vim", "cnf.md"]] {
+            assert!(restore_line(&pane("/srv/web", argv)).is_some(), "{argv:?}");
+        }
     }
 
     /// Drives real egui frames: a click on a row reopens it, its × deletes it.

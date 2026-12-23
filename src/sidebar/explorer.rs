@@ -1329,6 +1329,11 @@ impl Sidebar {
         }
     }
 
+    /// Whether the files it asked for are there.
+    pub fn files_listed(&self) -> bool {
+        self.snapshot().is_some_and(|s| !s.all_files.is_empty())
+    }
+
     /// The files of the project and of the folders beside it that match, the best first: each with its path from the
     /// project's folder and the characters that match.
     pub fn find_files(&self, query: &str) -> Vec<(PathBuf, String, Vec<usize>)> {
