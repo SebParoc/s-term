@@ -232,7 +232,7 @@ impl Log {
     }
 
     /// The same, also when its line was never read (a program that clears the screen at once takes it away).
-    pub fn last(&self) -> Option<&Command> {
+    pub fn last_run(&self) -> Option<&Command> {
         self.list.iter().rev().find(|c| c.started.is_some() || c.done())
     }
 

@@ -249,7 +249,7 @@ impl STerm {
             };
             // An agent that just ended, or did before and nothing ran since.
             let was = ids.by_pane.get(&id);
-            let last = p.status.log().last().cloned();
+            let last = p.status.log().last_run().cloned();
             let ended = match (agent, was) {
                 (None, Some(w)) => match (w.tool, &w.ended) {
                     (Some(tool), _) => Some(Ended {
