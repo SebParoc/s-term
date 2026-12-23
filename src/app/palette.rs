@@ -125,6 +125,8 @@ pub(super) enum Cmd {
     /// Run a Launchpad launcher (by id).
     Launch(u64),
     NewLauncher,
+    /// The focused pane to another tab (by its `Tab::id`).
+    PaneTo(crate::pane::PaneId),
 }
 
 pub(super) struct Entry {
@@ -246,6 +248,16 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
     if c.any_ai_tool() {
         v.push(e("Show AI Usage", "View", "", Icon::Sparkle, Cmd::View(View::Ai)));
     }
+    let words = "swap exchange rearrange layout dock";
+    if app.tab().is_some_and(|t| matches!(t.root, crate::layout::Node::Split { .. })) {
+        for (way, keys, d) in [("left", "Alt+Shift+←", Dir::Left), ("right", "Alt+Shift+→", Dir::Right), ("up", "Alt+Shift+↑", Dir::Up), ("down", "Alt+Shift+↓", Dir::Down)] {
+            v.push(Entry { label: format!("Move pane {way}"), group: "Terminal", keys, icon: Icon::SplitRight, cmd: Cmd::Act(Action::MovePane(d)), search: words });
+        }
+        v.push(Entry { label: "Move pane to a new tab".into(), group: "Terminal", keys: "", icon: Icon::Plus, cmd: Cmd::Act(Action::PaneToTab), search: words });
+    }
+    for (id, name) in app.other_tabs() {
+        v.push(Entry { label: format!("Move pane to the tab “{name}”"), group: "Terminal", keys: "", icon: Icon::SplitRight, cmd: Cmd::PaneTo(id), search: words });
+    }
     for l in &c.launchers {
         v.push(Entry { label: format!("Run: {}", l.name), group: "Launchpad", keys: "", icon: Icon::PlaySolid, cmd: Cmd::Launch(l.id), search: "launcher start" });
     }
@@ -278,6 +290,11 @@ impl STerm {
         match cmd {
             Cmd::Act(a) => self.do_action(a, ctx),
             Cmd::View(v) => self.sidebar.show_view(v),
+            Cmd::PaneTo(tab) => {
+                if let Some(id) = self.tab().map(|t| t.focus) {
+                    self.pane_to_tab(id, tab);
+                }
+            }
             Cmd::Settings => self.settings_open = true,
             Cmd::SettingsAt(id) => {
                 self.settings_section_by_name(id);

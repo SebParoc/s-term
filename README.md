@@ -172,6 +172,10 @@ the panes. There is no title bar, tab strip or status bar.
   now. Any key puts it away. Settings → Keybindings → *Show the shortcuts* turns it off.
 - `Ctrl+Shift+E` splits side by side and `Ctrl+Shift+O` splits top and bottom. The new pane opens in the focused
   pane's folder. Drag a divider or press `Ctrl+Shift+Arrows` to resize, and press `Alt+Arrows` to move focus.
+- **Move a pane** by dragging its title bar onto another pane: near a side it takes that half of the other's place, in the middle
+  the two change places, and what letting go would do shows as you go. `Esc` leaves it where it was. `Alt+Shift+Arrows` do it from
+  the keyboard: the pane changes places with its neighbour that way, or goes along that whole edge when there is none. The
+  right-click menu and [the box](#the-box) also send a pane to a new tab or to another one. What runs in it goes on.
 - `Ctrl+Shift+X` maximizes the focused pane, and pressing it again restores the layout.
 - `Alt+A` sends what you type to every pane in the tab, and `Alt+O` stops.
 - `Ctrl+Shift+T` opens a tab in the focused pane's folder (or your home folder: Settings → Terminal → *New tabs open
@@ -622,6 +626,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+J` | Go to the next agent that waits for you (then to one that failed or finished), in any tab or window |
 | `Alt+←/→/↑/↓` | Focus the neighboring pane |
 | `Ctrl+Shift+←/→/↑/↓` | Resize pane |
+| `Alt+Shift+←/→/↑/↓` | Move the pane: change places with its neighbour, or go along that edge of the tab |
 | `Ctrl+Shift+X` | Maximize or restore pane |
 | `Alt+A` / `Alt+O` | Start / stop broadcasting typing to every pane in the tab |
 | `Ctrl+Shift+T` | New tab |
@@ -664,8 +669,8 @@ Other shells (nushell, for example) and a shell command with options of its own 
 Scroll for scrollback; scroll with the button still held, or drag past the top or bottom of the text, to stretch the
 selection through it (the further out, the faster it scrolls). Programs that ask for
 mouse input (Claude Code's fullscreen view, vim with `mouse=a`, htop) get the clicks, drags and wheel and select text
-themselves, so hold `Shift` to use S-term's selection (and scrollback) in them anyway. Drag a divider to resize panes,
-and middle-click a tab to close it.
+themselves, so hold `Shift` to use S-term's selection (and scrollback) in them anyway. Drag a divider to resize panes and a
+pane's title bar to move it, and middle-click a tab to close it.
 
 ## Files and privacy
 
@@ -754,6 +759,7 @@ glibc as new as yours.
 | `src/app/palette.rs` | The list of commands the box searches, and the Ask S-term popup |
 | `src/app/blocks.rs` | What a pane shows of each command (its line, mark, time, buttons, the command kept at the top) |
 | `src/app/start.rs` | What a new pane offers until something is typed |
+| `src/app/moving.rs` | Moving a pane by its title bar or the keyboard, and to another tab |
 | `src/app/pick.rs` | Letters on what can be picked in a pane (`Ctrl+Shift+Space`) |
 | `src/app/away.rs` | The note of what an agent did while its pane was out of sight |
 | `src/app/hints.rs` | The shortcuts shown while `Ctrl+Shift` is held |

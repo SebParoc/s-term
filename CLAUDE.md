@@ -53,7 +53,7 @@ tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches 
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `activity` (the AI view's Activity part, open; with `ai`) `agents` (six sample agents, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `reply=<text>` (after `agents`: written in a row's field) `reviewof=<n>` (after `agents`: Review of the nth one) `more` (the head's ⋯ menu) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries)
 `closing` (the question before the active tab closes, as if each of its panes ran something: the sample agents after
-`agents`, else sample programs; `closing=window` for the window) `away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card)
+`agents`, else sample programs; `closing=window` for the window) `away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card) `moving=<left|right|top|bottom|middle>` (after `split`: the focused pane dragged there on the next one)
 `fold=<n>` (fold the output of command n) `scroll=<n>` (scroll back n lines) `find=<query>` (the
 box with this typed), those three after the `S_TERM_RUN` lines; `point=<x>x<y>` (the pointer rests there) `until=<file>` (prints
 `s-term: ready`, then shoots once that file exists, for a script that drives real input) `restoreoffer` (the startup
@@ -123,6 +123,7 @@ paints floats on light itself (s-style's cast a black shadow) and veils the back
 | Panes | a child `Ui` over what the inspector leaves of the stage's body (inset 8 from the stage, under its head) | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
 | Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
 | Picker | over the focused pane | `pick_ui(ctx)` (`pick.rs`) | `rects`, `anim_rects`, what `links::picks` finds in the pane's view | acts on the letter in `pick_keys` |
+| Moving a pane | over the panes, and a chip by the pointer | `moving_ui(ctx)` (`moving.rs`), while `STerm::moving` | `rects`, `idents.by_pane` | changes the tab's split tree when the button is let go |
 | Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)` (`sidebar/viewer.rs`), after `take_loaded` | the loaded file, the snapshot for its change and Insert path | `UiAction`s, and true to close |
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
 | New build offer | bottom centre of the terminal area, when no other offer is there | `build_offer(ctx, area)` (`app/hold.rs`) | whether the program's file was replaced | `STerm::restart` |
@@ -203,6 +204,9 @@ To move or replace one:
   `click_keys` says what a click in an unfinished command sends: `typing` lists every place the shell's cursor can stand, from the
   prompt's last tagged cell on, so the arrows are the places between; fish 4 (`click_events=1` in its `A`) gets the click itself. An
   arrow too many would accept fish's suggestion, which is why `faint` cells after the cursor and a prompt on the right are left out.
+- **Moving panes** (`app/moving.rs`) only changes the split tree, through `Node::dock`, `swap`, `to_edge` and `take_out`, none of which
+  can lose a leaf. A press on a pane's header is `Press::Link` (it selects nothing), and a drag from there sets `STerm::moving`; not
+  beside Review nor maximized, where one pane shows. A tab made for a pane needs a new `Tab::id`: the old tab may have the pane's.
 - `Pane::write` is for what the user (or S-term for them) types: it counts (`typed`, `untouched`), and the new pane's
   offers and the away note go by that. At a `\r` it notes the line at the prompt (`note_entered`; it locks the `Term`, so don't call
   `write` with the lock held), which names a command whose output pushed its prompt out of the scrollback. What a program asked for (focus reports, `PtyWrite`) goes through `Pane::answer`.

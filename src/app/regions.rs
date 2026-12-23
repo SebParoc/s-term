@@ -120,6 +120,7 @@ impl STerm {
         // ---- over the panes. The search bar follows its pane (`self.rects`); settings and setup are centred on the window.
         self.search_bar_ui(ctx);
         self.pick_ui(ctx);
+        self.moving_ui(ctx);
         // The file and diff viewer: a card over the terminal area, which dims; a click beside the card closes it.
         self.sidebar.take_loaded();
         if self.sidebar.viewer_active() {

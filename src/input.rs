@@ -25,6 +25,10 @@ pub enum Action {
     PrevPane,
     Focus(Dir),
     Resize(Dir),
+    /// The pane changes places with its neighbour that way, or goes along that edge of the tab.
+    MovePane(Dir),
+    /// The pane gets a tab of its own.
+    PaneToTab,
     ToggleZoom,
     FontBigger,
     FontSmaller,
@@ -317,6 +321,9 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::O => Some(BroadcastOff),
             _ => None,
         };
+    }
+    if alt && shift && !ctrl {
+        return arrow(key).map(MovePane);
     }
     if shift && !ctrl && !alt {
         return match key {
@@ -714,6 +721,8 @@ mod tests {
         assert_eq!(action_for(Key::E, cs), Some(Action::SplitSideBySide));
         let alt = Modifiers { alt: true, ..Default::default() };
         assert_eq!(action_for(Key::ArrowLeft, alt), Some(Action::Focus(Dir::Left)));
+        assert_eq!(action_for(Key::ArrowUp, Modifiers { shift: true, ..alt }), Some(Action::MovePane(Dir::Up)));
+        assert_eq!(action_for(Key::Space, Modifiers { ctrl: true, shift: true, ..Default::default() }), Some(Action::PickText));
         assert_eq!(action_for(Key::Num3, alt), Some(Action::SelectTab(2)));
     }
 
