@@ -17,7 +17,6 @@ pub(super) enum Pic {
     NewFile,
     /// Folds every folder.
     Collapse,
-    Minus,
     Refresh,
 }
 
@@ -59,7 +58,6 @@ pub(super) fn pic(p: &egui::Painter, pic: Pic, r: Rect, color: Color32) {
             line(&[(8.5, 2.0), (8.5, 5.0), (11.5, 5.0)]);
             plus(11.5, 12.0);
         }
-        Pic::Minus => line(&[(3.5, 8.0), (12.5, 8.0)]),
         Pic::Refresh => {
             let arc = |from: f32, to: f32| (0..=14).map(|i| from + (to - from) * i as f32 / 14.0).map(|a| (8.0 + 5.0 * a.cos(), 8.0 + 5.0 * a.sin())).collect::<Vec<_>>();
             line(&arc(-2.6, 0.5));

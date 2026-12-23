@@ -1065,7 +1065,8 @@ impl Sidebar {
         let mut body = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-body").max_rect(area));
         body.set_clip_rect(area.expand2(vec2(1.0, 0.0)).intersect(ui.clip_rect()));
         let mut todo = vec![];
-        let list = List { few: Some(FEW), ..list };
+        // (It may not push the reading out of sight: with several agents, a few of each.)
+        let list = List { few: Some((FEW / groups.len().max(1)).max(2)), ..list };
         let top = (!beside && list.files.len() > 1).then_some(&list);
         self.diffs(&mut body, theme, &snap, &authors, &order, &starts, &groups, top, &mut todo, &mut hits);
         self.carry_out(&snap, todo, actions);
@@ -2051,8 +2052,11 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
         // (Of a long new file only the beginning is kept: `shorten`.)
         word(&format!("{} lines, folded", d.v.lines.len().max((d.v.adds + d.v.dels) as usize)), theme.ink.secondary);
     }
-    if !dir.is_empty() {
-        word(&dir, theme.ink.secondary);
+    // (Its folder, or the last one of its path: a piece of a name says nothing.)
+    let last = dir.trim_end_matches('/').rsplit_once('/').map_or(String::new(), |(_, l)| format!("…/{l}/"));
+    let wide = |s: &str| p.layout_no_wrap(s.to_string(), small.clone(), Color32::WHITE).size().x;
+    if let Some(dir) = [&dir, &last].into_iter().find(|s| !s.is_empty() && x + wide(s) <= end) {
+        p.text(pos2(x, cy + 0.5), Align2::LEFT_CENTER, dir, small.clone(), theme.ink.secondary);
     }
     let resp = resp.on_hover_text(format!("{}{}", d.rel, by.iter().map(|a| format!("\nEdited by {}", a.name)).collect::<String>()));
     if resp.clicked() {

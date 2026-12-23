@@ -335,38 +335,6 @@ impl Sidebar {
         }
     }
 
-    /// The branch, how far it is from its remote, and how many files changed.
-    pub(super) fn branch_line(ui: &mut egui::Ui, theme: &Theme, g: &GitInfo) {
-        // Right side (change count, ahead/behind) is placed first; the branch gets the space that's
-        // left and ends in "…" when it doesn't fit, so a long branch name never runs into it.
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-        let p = ui.painter();
-        let cy = r.center().y;
-        let n = g.changes.len();
-        let (txt, col) = if n == 0 { ("clean".to_string(), c32(theme.palette[2])) } else { (format!("{n} changed"), c32(theme.palette[3])) };
-        let rg = p.layout_no_wrap(txt, FontId::proportional(11.0), col);
-        let mut x = r.max.x - rg.size().x;
-        p.galley(pos2(x, cy - rg.size().y / 2.0), rg, col);
-        let mut ab = Vec::new();
-        if g.ahead > 0 {
-            ab.push(format!("↑{}", g.ahead));
-        }
-        if g.behind > 0 {
-            ab.push(format!("↓{}", g.behind));
-        }
-        if !ab.is_empty() {
-            let ag = p.layout_no_wrap(ab.join(" "), FontId::monospace(11.5), theme.muted);
-            x -= ag.size().x + 8.0;
-            p.galley(pos2(x, cy - ag.size().y / 2.0), ag, theme.muted);
-        }
-        crate::icons::draw(p, crate::icons::Icon::Git, crate::icons::center_rect(pos2(r.min.x + 7.0, cy), 14.0), theme.accent2);
-        let mut job = egui::text::LayoutJob::simple_singleline(g.branch.clone(), FontId::monospace(12.0), theme.accent2);
-        job.wrap = egui::text::TextWrapping { max_width: (x - 12.0 - (r.min.x + 20.0)).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        let bg = p.layout_job(job);
-        p.galley(pos2(r.min.x + 20.0, cy - bg.size().y / 2.0), bg, theme.accent2);
-        resp.on_hover_text(&g.branch);
-    }
-
     /// The changes alone, in the narrow panel: how much changed, the files, the last commits closed under them, and the commit
     /// box as its foot.
     fn changes_page(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, actions: &mut Vec<UiAction>) {
@@ -511,7 +479,7 @@ impl Sidebar {
         let mut go = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
         let stroke = egui::Stroke::new(1.0_f32, if focused { theme.accent } else { theme.line.strong });
         let mut write = false;
-        egui::Frame::none().fill(theme.bar).stroke(stroke).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
+        egui::Frame::none().fill(theme.bar).stroke(stroke).rounding(8.0).inner_margin(egui::Margin::symmetric(9.0, 7.0)).outer_margin(1.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let top = ui.cursor().min;
             egui::ScrollArea::vertical().id_salt("s-term-commit-scroll").max_height(150.0).show(ui, |ui| {
@@ -989,8 +957,9 @@ mod tests {
         let y = |t: &str, k: usize| r.words.iter().filter(|w| w.0 == t).map(|w| w.1.min.y).nth(k);
         let head = y("Read", 0).unwrap();
         assert!(y("a.txt", 0) < y("b.rs", 0) && y("long.txt", 0) < Some(head), "{:?}", r.words);
-        r.click("b.rs", 0);
-        r.until("it is at the top", |r| r.sb.review.at.as_deref() == Some("src/b.rs"));
+        // (The last one that is long enough to come to the top.)
+        r.click("long.txt", 0);
+        r.until("it is at the top", |r| r.sb.review.at.as_deref() == Some("long.txt"));
     }
 
     #[test]
