@@ -15,7 +15,6 @@ pub(super) enum Pic {
     /// More: a menu.
     Dots,
     NewFile,
-    NewFolder,
     /// Folds every folder.
     Collapse,
     Minus,
@@ -59,10 +58,6 @@ pub(super) fn pic(p: &egui::Painter, pic: Pic, r: Rect, color: Color32) {
             line(&[(7.5, 14.0), (3.0, 14.0), (3.0, 2.0), (8.5, 2.0), (11.5, 5.0), (11.5, 8.0)]);
             line(&[(8.5, 2.0), (8.5, 5.0), (11.5, 5.0)]);
             plus(11.5, 12.0);
-        }
-        Pic::NewFolder => {
-            line(&[(7.5, 12.5), (2.0, 12.5), (2.0, 3.5), (6.0, 3.5), (7.5, 5.0), (14.0, 5.0), (14.0, 8.0)]);
-            plus(12.0, 12.0);
         }
         Pic::Minus => line(&[(3.5, 8.0), (12.5, 8.0)]),
         Pic::Refresh => {
