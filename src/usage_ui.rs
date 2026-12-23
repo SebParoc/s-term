@@ -6,11 +6,10 @@ use std::f32::consts::PI;
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke};
 
 use crate::theme::{c32, lerp_color, Theme};
-use s_style::tokens::{radius, space, text_size};
-use s_style::widgets::{chevron, section, text_toggle, thin_bar};
+use s_style::tokens::{role, text_size};
+use s_style::widgets::{button, chevron, section, text_toggle, thin_bar, Kind};
 use crate::config::{Config, HeatMetric};
-use crate::status::State;
-use crate::usage::{civil, weekday, DayStat, Limit, Live, ModelTotal, PaneAgent, Snapshot, ToolStats, Window};
+use crate::usage::{civil, weekday, AgyLogin, DayStat, Limit, Live, ModelTotal, PaneAgent, Snapshot, ToolStats, Window};
 
 const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
 
@@ -22,6 +21,8 @@ pub const CODEX_TEAL: Color32 = Color32::from_rgb(0x3e, 0xc6, 0xa8);
 
 pub struct UsageUi {
     window: Window,
+    /// The Activity part (the last 24 hours, the heatmap) is open.
+    pub activity: bool,
     /// Heatmap filter: None = all models.
     heat_model: Option<String>,
     /// Screenshot mode's sample agents, shown instead of what the snapshot found.
@@ -30,7 +31,7 @@ pub struct UsageUi {
 
 impl Default for UsageUi {
     fn default() -> Self {
-        Self { window: Window::Today, heat_model: None, demo: None }
+        Self { window: Window::Today, activity: false, heat_model: None, demo: None }
     }
 }
 
@@ -111,12 +112,15 @@ fn heatmap(ui: &mut egui::Ui, theme: &Theme, s: &Snapshot, state: &mut UsageUi, 
         state.heat_model = None;
     }
 
-    section(ui, theme, "ACTIVITY", |ui| {
-        for (m, label) in [(HeatMetric::Total, "all"), (HeatMetric::Output, "output")] {
-            if text_toggle(ui, theme, label, None, *metric == m, Id::new(("s-term-heat-metric", label))).clicked() {
-                *metric = m;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Tokens per day").size(10.5).color(theme.muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for (m, label) in [(HeatMetric::Total, "all"), (HeatMetric::Output, "output")] {
+                if text_toggle(ui, theme, label, None, *metric == m, Id::new(("s-term-heat-metric", label))).clicked() {
+                    *metric = m;
+                }
             }
-        }
+        });
     });
 
     let value = |day: i64| -> (u64, Option<&str>) {
@@ -296,6 +300,88 @@ pub fn usd(x: f64) -> String {
     }
 }
 
+/// What requests would cost at API prices, told as far as it is known: the sum for the models with a price, the tokens
+/// of those with none, and which prices stand in for a newer model's. A figure with one of those in it has a `≈`, and
+/// one that leaves tokens out says so.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Spend {
+    usd: Option<f64>,
+    tokens: u64,
+    unpriced: u64,
+    /// The models (by name) with no price, and those with another's (the model, the one whose price it is).
+    no_price: Vec<String>,
+    stand_ins: Vec<(String, String)>,
+}
+
+impl Spend {
+    pub fn of<'a>(totals: impl IntoIterator<Item = &'a ModelTotal>) -> Self {
+        let mut s = Self::default();
+        for t in totals {
+            s.tokens += t.total();
+            match (t.cost, &t.stand_in) {
+                (None, _) if t.total() == 0 => {}
+                (None, _) => {
+                    s.unpriced += t.total();
+                    s.no_price.push(model_name(&t.model));
+                }
+                (Some(c), by) => {
+                    *s.usd.get_or_insert(0.0) += c.total();
+                    s.stand_ins.extend(by.as_ref().map(|by| (model_name(&t.model), model_name(by))));
+                }
+            }
+        }
+        // (One model can have several ids: Antigravity's has one per effort level.)
+        s.no_price.sort();
+        s.no_price.dedup();
+        s.stand_ins.sort();
+        s.stand_ins.dedup();
+        s
+    }
+
+    /// `x` dollars of it, as an amount: `≈` when a price stood in for another. None when some of it has no price, as
+    /// an amount alone would read as all of it.
+    pub fn amount(&self, x: f64) -> Option<String> {
+        (self.unpriced == 0).then(|| self.mark(x))
+    }
+
+    fn mark(&self, x: f64) -> String {
+        format!("{}{}", if self.stand_ins.is_empty() { "" } else { "≈" }, usd(x))
+    }
+
+    /// `$0.02`, `≈$0.02`, `$0.02 + 2.7M tokens unpriced` or `5.3M tokens, no price yet`.
+    pub fn text(&self) -> String {
+        match self.usd {
+            Some(x) if self.unpriced > 0 => format!("{} + {} tokens unpriced", self.mark(x), tokens(self.unpriced)),
+            None if self.unpriced > 0 => format!("{} tokens, no price yet", tokens(self.unpriced)),
+            x => self.mark(x.unwrap_or(0.0)),
+        }
+    }
+
+    /// The same where there is little room: `$0.02 + 2.7M tokens`, `5.3M tokens`. None when nothing was used.
+    pub fn short(&self) -> Option<String> {
+        match self.usd {
+            Some(x) if self.unpriced > 0 => Some(format!("{} + {} tokens", self.mark(x), tokens(self.unpriced))),
+            Some(x) => Some(self.mark(x)),
+            None => (self.unpriced > 0).then(|| format!("{} tokens", tokens(self.unpriced))),
+        }
+    }
+
+    /// Today's, for the roster's foot: the figure, and the words after it.
+    pub fn today(&self) -> (String, &'static str) {
+        let words = if self.usd.is_none() && self.unpriced > 0 { "today, no price yet" } else { "today" };
+        (self.short().unwrap_or_else(|| usd(0.0)), words)
+    }
+
+    /// Which price stands in for which model's, and which models have none: a line each, for a tooltip.
+    pub fn notes(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.stand_ins.iter().map(|(m, by)| format!("≈ {m} has no price here yet: {by}'s stands in for it")).collect();
+        if !self.no_price.is_empty() {
+            out.push(format!("No price yet for {} ({} tokens)", self.no_price.join(", "), tokens(self.unpriced)));
+        }
+        out
+    }
+}
+
 fn duration(secs: i64) -> String {
     let s = secs.max(0);
     match s {
@@ -455,10 +541,6 @@ fn agy_logo(p: &Painter, c: Pos2, r: f32, tint: Color32, vivid: f32) {
 }
 
 /// A rounded terminal window with a `>_` prompt.
-pub fn codex_icon(p: &Painter, c: Pos2, r: f32) {
-    codex_glyph(p, c, r, CODEX_TEAL);
-}
-
 fn codex_glyph(p: &Painter, c: Pos2, r: f32, color: Color32) {
     let rect = Rect::from_center_size(c, vec2(r * 2.0, r * 1.7));
     let w = (r * 0.2).max(1.0);
@@ -514,373 +596,100 @@ fn pct_of(live: &Live) -> Option<f32> {
     live.context_pct.or_else(|| live.context_size.map(|s| live.context_tokens as f32 / s as f32 * 100.0))
 }
 
-/// The Now list's groups, in the order they're shown.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Group {
-    /// Waiting for the user: a permission, an answer, a sign-in.
-    NeedsYou,
-    Working,
-    /// Finished or failed: its result is there to look at.
-    Done,
-    Idle,
-}
-
-impl Group {
-    fn name(self) -> &'static str {
-        match self {
-            Group::NeedsYou => "Needs you",
-            Group::Working => "Working",
-            Group::Done => "Done",
-            Group::Idle => "Idle",
-        }
-    }
-}
-
 /// The snapshot's entry for an agent, unless another tool has taken its process group's place.
 fn entry<'d>(data: &'d HashMap<u32, PaneAgent>, a: &AgentPane) -> Option<&'d PaneAgent> {
     data.get(&a.pgid).filter(|d| d.tool == a.tool)
-}
-
-/// What the Now list shows an agent doing: what it reports (OSC 7501), else S-term's guess. Claude Code's
-/// title starts with a Braille spinner while it works and with `✳` while it waits; the others replied in
-/// the last two minutes.
-fn shown_state(a: &AgentPane, live: Option<&Live>, now: i64) -> State {
-    if let Some(s) = a.state {
-        return s;
-    }
-    let working = match a.title.chars().next() {
-        Some(c) if ('\u{2800}'..='\u{28FF}').contains(&c) => true,
-        Some('✳') => false,
-        _ => live.is_some_and(|l| now - l.last_ts < 120),
-    };
-    if working {
-        State::Working
-    } else {
-        State::Idle
-    }
-}
-
-/// When an idle agent was last active: its idle report, or its last reply, whichever is newer.
-fn last_active(a: &AgentPane, live: Option<&Live>) -> Option<i64> {
-    a.since.max(live.map(|l| l.last_ts))
-}
-
-/// The agents by group, empty groups left out, each group in the order it is read: those that wait, the
-/// longest waiting first (the order Ctrl+Shift+J goes in); those working, the longest first; those that
-/// finished or failed, the ones the user hasn't looked at first (failures first among them), then the
-/// newest; idle ones, the most recently active first. An agent with no time goes last in its group, and
-/// ties keep the list's order (this window first, then by tab).
-pub fn now_groups<'a>(agents: impl IntoIterator<Item = &'a AgentPane>, data: &HashMap<u32, PaneAgent>, now: i64) -> Vec<(Group, Vec<(&'a AgentPane, State)>)> {
-    use std::cmp::Reverse;
-    let mut groups: Vec<(Group, Vec<(&AgentPane, State)>)> = [Group::NeedsYou, Group::Working, Group::Done, Group::Idle].into_iter().map(|g| (g, Vec::new())).collect();
-    for a in agents {
-        let st = shown_state(a, entry(data, a).and_then(|d| d.live.as_ref()), now);
-        // A failure the user hasn't seen needs them too (it stopped, maybe half way): it goes with the
-        // waiting ones, after them. Once seen, it is one of the finished.
-        let g = match st {
-            State::Blocked => 0,
-            State::Error if a.unseen => 0,
-            State::Working => 1,
-            State::Done | State::Error => 2,
-            State::Idle => 3,
-        };
-        groups[g].1.push((a, st));
-    }
-    for (g, rows) in &mut groups {
-        match g {
-            Group::NeedsYou => rows.sort_by_key(|(a, st)| (*st != State::Blocked, a.since.unwrap_or(i64::MAX))),
-            Group::Working => rows.sort_by_key(|(a, _)| a.since.unwrap_or(i64::MAX)),
-            Group::Done => rows.sort_by_key(|(a, st)| (!a.unseen, !(a.unseen && *st == State::Error), Reverse(a.since.unwrap_or(i64::MIN)))),
-            Group::Idle => rows.sort_by_key(|(a, _)| Reverse(last_active(a, entry(data, a).and_then(|d| d.live.as_ref())).unwrap_or(i64::MIN))),
-        }
-    }
-    groups.retain(|(_, rows)| !rows.is_empty());
-    groups
-}
-
-/// What an agent's row says it is doing, and in which colour: the question it asks, in amber; what it
-/// says it does; what it finished, in green until the user has looked; what failed, in red.
-fn said(a: &AgentPane, st: State, theme: &Theme) -> (String, Color32) {
-    use crate::status::Wait;
-    let msg = a.msg.clone().filter(|m| !m.trim().is_empty());
-    let or = |s: &str| msg.clone().unwrap_or_else(|| s.to_string());
-    match st {
-        State::Blocked => {
-            let ask = match a.wait {
-                Some(Wait::Permission) => "Asks for permission",
-                Some(Wait::Question) => "Asks you a question",
-                Some(Wait::Auth) => "Asks you to sign in",
-                None => "Waits for you",
-            };
-            // (Its mark says in amber that it waits, and the card in the roster says it loudest.)
-            (or(ask), theme.ink.primary)
-        }
-        // Under "Working", "Working" says nothing: only what the program says it does.
-        State::Working => (msg.clone().unwrap_or_default(), theme.ink.secondary),
-        State::Done => (or("Finished"), if a.unseen { theme.tone.good.fg } else { theme.ink.secondary }),
-        State::Error => (or("Failed"), theme.tone.bad.fg),
-        State::Idle => (or("Idle"), theme.ink.tertiary),
-    }
-}
-
-/// How long an agent has been in its state: `4m` while it waits or works, `6m ago` once it finished,
-/// failed or went idle (an idle one that never reported: since its last reply).
-fn elapsed(a: &AgentPane, st: State, live: Option<&Live>, now: i64) -> Option<String> {
-    match st {
-        State::Blocked | State::Working => a.since.map(|t| duration(now - t)),
-        State::Done | State::Error => a.since.map(|t| ago(now, t)),
-        State::Idle => last_active(a, live).map(|t| ago(now, t)),
-    }
 }
 
 /// What an agent's conversation has cost so far ("$0.31", or its tokens when no price is known), from the snapshot.
 /// Screenshot mode's sample conversations (`UsageUi::demo`) stand in for the snapshot's.
 pub fn cost_of(snap: Option<&Snapshot>, ui: &UsageUi, a: &AgentPane) -> Option<String> {
     let data = ui.demo.as_ref().or(snap.map(|s| &s.agents))?;
-    entry(data, a).and_then(|d| d.live.as_ref()).and_then(spent).map(|(c, _)| c)
+    entry(data, a).and_then(|d| d.live.as_ref()).and_then(spent)
 }
 
-/// An agent's conversation, from the snapshot (or the samples, as in `cost_of`).
+/// What is known of an agent, from the snapshot (or the samples, as in `cost_of`): for `agent_tip`.
+pub fn data_of<'a>(snap: Option<&'a Snapshot>, ui: &'a UsageUi, a: &AgentPane) -> Option<&'a PaneAgent> {
+    entry(ui.demo.as_ref().or(snap.map(|s| &s.agents))?, a)
+}
+
+/// An agent's conversation, from the same.
 pub fn live_of<'a>(snap: Option<&'a Snapshot>, ui: &'a UsageUi, a: &AgentPane) -> Option<&'a Live> {
-    entry(ui.demo.as_ref().or(snap.map(|s| &s.agents))?, a)?.live.as_ref()
+    data_of(snap, ui, a)?.live.as_ref()
 }
 
-/// What an agent's conversation has cost so far at API list prices, or its tokens when none of its
-/// models has a known price (then false).
-fn spent(l: &Live) -> Option<(String, bool)> {
-    let cost = l.totals.iter().filter_map(|m| m.cost.map(|c| c.total())).reduce(|a, b| a + b);
-    let toks: u64 = l.totals.iter().map(|m| m.total()).sum();
-    match cost {
-        Some(c) => Some((usd(c), true)),
-        None if toks > 0 => Some((format!("{} tokens", tokens(toks)), false)),
-        None => None,
-    }
+/// What an agent's conversation has cost so far at API list prices; its tokens where no price is known.
+fn spent(l: &Live) -> Option<String> {
+    Spend::of(&l.totals).short()
 }
-
-/// One line of text, cut with `…` to `width`.
-fn line(ui: &egui::Ui, text: String, font: FontId, color: Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple(text, font, color, width.max(10.0));
-    job.wrap.max_rows = rows;
-    job.wrap.break_anywhere = false;
-    job.wrap.overflow_character = Some('…');
-    ui.fonts(|f| f.layout_job(job))
-}
-
 
 /// What an agent's conversation has cost so far ("$0.31", or its tokens when no price is known), from `data` (a
 /// snapshot's agents, or screenshot mode's samples).
 pub fn cost_in(data: &HashMap<u32, PaneAgent>, a: &AgentPane) -> Option<String> {
-    entry(data, a).and_then(|d| d.live.as_ref()).and_then(spent).map(|(c, _)| c)
+    entry(data, a).and_then(|d| d.live.as_ref()).and_then(spent)
 }
 
-/// What an agent's pane is about: its title (the agents name the pane after the conversation),
-/// else the conversation's title, its folder, or its tab.
-fn agent_label(a: &AgentPane, d: Option<&PaneAgent>) -> String {
-    let generic = |t: &str| ["claude", "claude code", "codex", "agy", "antigravity"].contains(&t.to_lowercase().as_str());
-    crate::history::clean_title(&a.title)
-        .filter(|t| !generic(t))
-        .or_else(|| d.and_then(|d| d.live.as_ref()).map(|l| l.label.clone()).filter(|l| !l.is_empty() && l != "conversation" && l != "session"))
-        .or_else(|| d.and_then(|d| d.folder.clone()))
-        .unwrap_or_else(|| format!("Tab {}", a.tab + 1))
-}
-
-/// A group of the Now list: its name and how many, folding its rows. Returns the agent clicked.
-#[allow(clippy::too_many_arguments)]
-fn agent_group<'a>(ui: &mut egui::Ui, theme: &Theme, g: Group, rows: &[(&'a AgentPane, State)], data: &HashMap<u32, PaneAgent>, now: i64, focused: Option<u64>, animate: bool) -> Option<Pick<'a>> {
-    let id = Id::new(("s-term-now", g.name()));
-    let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), CLICK);
-    if resp.clicked() {
-        fold.toggle(ui);
-    }
-    let open = fold.openness(ui.ctx());
-    let hover = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
-    let p = ui.painter();
-    if hover > 0.0 {
-        p.rect_filled(r, radius::S, theme.header.gamma_multiply(0.6 * hover));
-    }
-    let y = r.center().y;
-    // Only the group that wants the user has a colour: the others are told apart by their rows' marks.
-    let col = if g == Group::NeedsYou { theme.tone.warning.fg } else { theme.ink.secondary };
-    let nr = p.text(pos2(r.min.x + 6.0, y), Align2::LEFT_CENTER, g.name(), FontId::proportional(text_size::CAPTION), col);
-    p.text(pos2(nr.max.x + 6.0, y), Align2::LEFT_CENTER, rows.len().to_string(), FontId::proportional(text_size::CAPTION), theme.ink.tertiary);
-    chevron(p, pos2(r.max.x - 9.0, y), open, lerp_color(theme.ink.tertiary, theme.ink.primary, hover));
-    resp.on_hover_text(if fold.is_open() { "Hide these agents" } else { "Show these agents" });
-    let mut go = None;
-    fold.show_body_unindented(ui, |ui| {
-        for (a, st) in rows {
-            if agent_row(ui, theme, a, *st, entry(data, a), now, a.window.is_none() && focused == Some(a.pane), animate).clicked() {
-                go = Some(Pick::Go(a));
-            }
-        }
-    });
-    ui.add_space(space::S);
-    go
-}
-
-/// One agent, readable without a tooltip: what its pane is about and what its conversation has cost;
-/// what it asks, says or finished, and for how long; where it is, its context and its model. Its tool's
-/// icon carries the state's mark as the tab does: a turning arc while it works, a dot in amber while it
-/// waits, in red when it failed, in green when it finished and the user hasn't looked yet. Idle agents
-/// take two lines (the group says what they do).
-/// "edited panes.rs +3": the name of the file it changed last, and how many others.
+/// The files an agent edited, the latest first: the names of three, and how many more.
 fn edited(paths: &[String]) -> String {
-    let last = paths.first().map(|p| std::path::Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    let names: Vec<&str> = paths.iter().take(3).map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
     match paths.len() {
-        0 | 1 => format!("edited {last}"),
-        n => format!("edited {last} +{}", n - 1),
+        n if n > 3 => format!("{} +{}", names.join(", "), n - 3),
+        _ => names.join(", "),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn agent_row(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, st: State, d: Option<&PaneAgent>, now: i64, focused: bool, animate: bool) -> egui::Response {
-    let live = d.and_then(|d| d.live.as_ref());
-    let w = ui.available_width();
-    // The text column, and the gap before a right-aligned figure.
-    let (tx, gap) = (36.0, 10.0);
-    let label = agent_label(a, d);
-    // A price in full ink; a token count, which isn't one, in the secondary.
-    let cost = live.and_then(spent).map(|(c, priced)| line(ui, c, FontId::proportional(text_size::SMALL), if priced { theme.ink.primary } else { theme.ink.secondary }, w, 1));
-    let title = line(ui, label.clone(), FontId::proportional(text_size::BODY), theme.ink.primary, w - tx - cost.as_ref().map_or(0.0, |c| c.size().x + gap) - 4.0, 1);
-    let when = elapsed(a, st, live, now).map(|t| line(ui, t, FontId::proportional(text_size::CAPTION), theme.ink.secondary, w, 1));
-    let when_w = when.as_ref().map_or(0.0, |t| t.size().x + gap);
-    let idle = st == State::Idle;
-    let (text, text_col) = said(a, st, theme);
-    // What the user has to read (a question, a failure, news) can take two lines.
-    let rows = if matches!(st, State::Blocked | State::Error) || (st == State::Done && a.unseen) { 2 } else { 1 };
-    let said_g = (!idle && !text.is_empty()).then(|| line(ui, text.clone(), FontId::proportional(text_size::SMALL), text_col, w - tx - when_w - 4.0, rows));
-    // Where it is, its context and model: the least needed last, as that is what a narrow panel cuts.
-    let place = match a.window {
-        _ if focused => "this pane".to_string(),
-        Some(_) => format!("other window · tab {}", a.tab + 1),
-        None => format!("tab {}", a.tab + 1),
-    };
-    let mut segs = vec![(place, theme.ink.secondary)];
-    // What it changed, before its context and model (a narrow panel cuts those first); but a nearly full
-    // context comes before it.
-    let files = live.filter(|l| !l.changed.is_empty()).map(|l| (edited(&l.changed), theme.ink.secondary));
-    let context = live.and_then(|l| match pct_of(l) {
-        Some(v) => Some((format!("{v:.0}% context"), v >= 80.0)),
-        None => (l.context_tokens > 0).then(|| (format!("{} context", tokens(l.context_tokens)), false)),
+/// What S-term knows of an agent beyond what the roster shows, as (what, value) lines: its model, how full its context
+/// is, what it cost and in how many replies, the files it edited, its folder. `now` is unix seconds.
+pub fn agent_facts(data: &PaneAgent, now: i64) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(l) = &data.live {
+        if !l.model.is_empty() {
+            out.push(("Model", model_name(&l.model)));
+        }
+        match (pct_of(l), l.context_size) {
+            (Some(p), Some(size)) => out.push(("Context", format!("{p:.0}% of {}", tokens(size)))),
+            (Some(p), None) => out.push(("Context", format!("{p:.0}% ({} tokens)", tokens(l.context_tokens)))),
+            (None, _) if l.context_tokens > 0 => out.push(("Context", format!("{} tokens", tokens(l.context_tokens)))),
+            _ => {}
+        }
+        let (spend, all) = (Spend::of(&l.totals), l.totals.iter().map(|m| m.total()).sum::<u64>());
+        if all > 0 {
+            out.push(("Cost", spend.text()));
+            out.push(("Used", format!("{} tokens in {} repl{}", tokens(all), l.requests, if l.requests == 1 { "y" } else { "ies" })));
+        }
+        if !l.changed.is_empty() {
+            out.push(("Edited", edited(&l.changed)));
+        }
+        out.push(("Last reply", ago(now, l.last_ts)));
+    }
+    out.extend(data.folder.clone().map(|f| ("Folder", f)));
+    out
+}
+
+/// An agent's hover card: what its pane is about over `agent_facts`, for `Response::on_hover_ui`. `data` is what
+/// `data_of` gives (None: its files weren't read yet).
+pub fn agent_tip(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, data: Option<&PaneAgent>, now: i64) {
+    ui.set_max_width(320.0);
+    let title = crate::history::clean_title(&a.title).filter(|t| !t.is_empty()).unwrap_or_else(|| a.name.clone());
+    if !title.is_empty() {
+        ui.label(RichText::new(title).strong());
+    }
+    let facts = data.map(|d| agent_facts(d, now)).unwrap_or_default();
+    egui::Grid::new(("s-term-agent-tip", a.window, a.pane)).num_columns(2).spacing(vec2(14.0, 3.0)).show(ui, |ui| {
+        for (what, value) in &facts {
+            ui.label(RichText::new(*what).size(text_size::CAPTION).color(theme.ink.tertiary));
+            ui.label(RichText::new(value).size(text_size::CAPTION).color(theme.ink.primary));
+            ui.end_row();
+        }
     });
-    let full = context.as_ref().is_some_and(|(_, full)| *full);
-    if !full {
-        segs.extend(files.clone());
-    }
-    match (context, live, d) {
-        // Nearly full: it will compact or stop soon. Brighter, not a colour (amber means it waits).
-        (Some((c, full)), ..) => segs.push((c, if full { theme.ink.primary } else { theme.ink.secondary })),
-        (None, None, Some(_)) => segs.push(("no reply yet".into(), theme.ink.secondary)),
-        (None, None, None) => segs.push(("reading…".into(), theme.ink.secondary)),
-        _ => {}
-    }
-    if full {
-        segs.extend(files);
-    }
-    if let Some(m) = live.map(|l| model_name(&l.model)).filter(|m| !m.is_empty()) {
-        segs.push((m, theme.ink.secondary));
-    }
-    // As many whole parts as fit, the least needed going first; the place alone is cut with `…`.
-    // The time is at this line's right end when there is nothing said above it.
-    let max = (w - tx - if said_g.is_none() { when_w } else { 0.0 } - 4.0).max(10.0);
-    let job = |k: usize, wrap: f32| {
-        let mut job = egui::text::LayoutJob::default();
-        let fmt = |c: Color32| egui::TextFormat::simple(FontId::proportional(text_size::CAPTION), c);
-        for (i, (t, c)) in segs.iter().take(k).enumerate() {
-            if i > 0 {
-                job.append("  ·  ", 0.0, fmt(theme.ink.tertiary));
-            }
-            job.append(t, 0.0, fmt(*c));
-        }
-        job.wrap = egui::text::TextWrapping { max_width: wrap, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        job
+    let live = data.and_then(|d| d.live.as_ref());
+    let notes = match live {
+        Some(l) => Spend::of(&l.totals).notes(),
+        None => vec![if data.is_some() { "No reply yet".to_string() } else { "Reading its conversation…".to_string() }],
     };
-    let meta = (2..=segs.len()).rev().map(|k| ui.fonts(|f| f.layout_job(job(k, f32::INFINITY)))).find(|g| g.size().x <= max).unwrap_or_else(|| ui.fonts(|f| f.layout_job(job(1, max))));
-
-    let (pad, lead) = (7.0, 2.0);
-    let said_h = said_g.as_ref().map_or(0.0, |g| g.size().y + lead);
-    let h = pad + title.size().y + lead + said_h + meta.size().y + pad;
-    let (r, resp) = ui.allocate_exact_size(vec2(w, h), CLICK);
-    let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-now-agent", a.window, a.pane)), resp.hovered(), 0.1);
-    let p = ui.painter();
-    let bg = (if focused { 0.5_f32 } else { 0.0 }).max(0.7 * hover);
-    if bg > 0.0 {
-        p.rect_filled(r, radius::M, theme.header.gamma_multiply(bg));
+    for n in notes {
+        ui.label(RichText::new(n).size(text_size::CAPTION).color(theme.ink.tertiary));
     }
-    let x = r.min.x + tx;
-    let mut y = r.min.y + pad;
-    // The tool's icon, beside the first line, with its state's mark.
-    let c = pos2(r.min.x + 17.0, y + title.size().y / 2.0);
-    tool_glyph(a.tool, p, c, 5.0, theme.ink.tertiary, if idle { 0.3 } else { 1.0 });
-    match st {
-        State::Working => {
-            let spin = if animate { ui.input(|i| i.time) as f32 * 4.0 } else { 0.0 };
-            p.circle_stroke(c, 12.5, Stroke::new(1.5_f32, theme.ink.tertiary.gamma_multiply(0.35)));
-            let arc: Vec<Pos2> = (0..=10).map(|k| c + egui::Vec2::angled(spin + k as f32 * 0.17) * 12.5).collect();
-            p.add(Shape::line(arc, Stroke::new(1.5_f32, theme.accent)));
-            if animate {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
-            }
-        }
-        State::Blocked | State::Error | State::Done if st != State::Done || a.unseen => {
-            let col = match st {
-                State::Blocked => theme.tone.warning.fill,
-                State::Error => theme.tone.bad.fill,
-                _ => theme.tone.good.fill,
-            };
-            let at = pos2(c.x + 10.0, c.y - 7.0);
-            p.circle_filled(at, 4.2, theme.bar);
-            p.circle_filled(at, 3.2, col);
-        }
-        _ => {}
-    }
-    if let Some(cg) = cost {
-        let cw = cg.size().x;
-        p.galley(pos2(r.max.x - 4.0 - cw, y + (title.size().y - cg.size().y) / 2.0), cg, theme.ink.primary);
-    }
-    let th = title.size().y;
-    p.galley(pos2(x, y), title, theme.ink.primary);
-    y += th + lead;
-    if let Some(g) = said_g {
-        let gh = g.size().y;
-        let first = g.rows.first().map_or(gh, |r| r.rect.height());
-        if let Some(t) = when.clone() {
-            p.galley(pos2(r.max.x - 4.0 - t.size().x, y + (first - t.size().y) / 2.0), t, theme.ink.secondary);
-        }
-        p.galley(pos2(x, y), g, text_col);
-        y += gh + lead;
-    } else if let Some(t) = when.clone() {
-        p.galley(pos2(r.max.x - 4.0 - t.size().x, y + (meta.size().y - t.size().y) / 2.0), t, theme.ink.secondary);
-    }
-    p.galley(pos2(x, y), meta, theme.ink.secondary);
-
-    // The tooltip has what doesn't fit: the whole question, the folder, the tokens.
-    let mut tip = vec![label];
-    if !idle {
-        tip.push(text);
-    }
-    if let Some(f) = d.and_then(|d| d.folder.as_deref()) {
-        tip.push(format!("In {f}{}", if a.window.is_some() { ", in another S-term window" } else { "" }));
-    }
-    if let Some(l) = live {
-        tip.push(format!("{} tokens in this conversation, {} replies; last reply {}", tokens(l.totals.iter().map(|m| m.total()).sum()), l.requests, ago(now, l.last_ts)));
-    }
-    tip.push(if focused { "This is the focused pane".into() } else { "Click to go to this pane".into() });
-    resp.on_hover_text(tip.join("\n"))
-}
-
-/// A tool with no agent in S-term's panes: its icon and when it was last used.
-fn idle_row(ui: &mut egui::Ui, theme: &Theme, icon: fn(&Painter, Pos2, f32), name: &str, last: Option<i64>, now: i64) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let p = ui.painter();
-    icon(p, pos2(r.min.x + 18.0, r.center().y), 5.0);
-    // "Last active", not "idle": it may be running outside S-term.
-    let when = match last {
-        None => "no activity yet".to_string(),
-        Some(t) if now - t < 10 => "active now".to_string(),
-        Some(t) => format!("last active {}", ago(now, t)),
-    };
-    p.text(pos2(r.min.x + 44.0, r.center().y), Align2::LEFT_CENTER, format!("{name}  ·  {when}"), FontId::proportional(11.5), theme.muted);
 }
 
 fn limit_row(ui: &mut egui::Ui, theme: &Theme, label: &str, l: &Limit, now: i64) {
@@ -915,15 +724,17 @@ struct ModelLine<'a> {
     name: String,
     ids: Vec<&'a str>,
     t: ModelTotal,
+    spend: Spend,
 }
 
 /// The models of `totals` merged by display name, busiest first.
-fn model_lines<'a>(totals: impl Iterator<Item = &'a ModelTotal>) -> Vec<ModelLine<'a>> {
+fn model_lines<'a>(totals: impl Iterator<Item = &'a ModelTotal> + Clone) -> Vec<ModelLine<'a>> {
     let mut out: Vec<ModelLine> = Vec::new();
+    let all = totals.clone();
     for m in totals {
         let name = model_name(&m.model);
         let Some(l) = out.iter_mut().find(|l| l.name == name) else {
-            out.push(ModelLine { name, ids: vec![&m.model], t: m.clone() });
+            out.push(ModelLine { name, ids: vec![&m.model], t: m.clone(), spend: Spend::default() });
             continue;
         };
         l.ids.push(&m.model);
@@ -936,6 +747,9 @@ fn model_lines<'a>(totals: impl Iterator<Item = &'a ModelTotal>) -> Vec<ModelLin
             }
             (a, b) => a.or(b),
         };
+    }
+    for l in &mut out {
+        l.spend = Spend::of(all.clone().filter(|m| l.ids.contains(&&*m.model)));
     }
     out.sort_by_key(|l| std::cmp::Reverse(l.t.total()));
     out
@@ -962,7 +776,7 @@ fn share_bar(ui: &mut egui::Ui, theme: &Theme, lines: &[ModelLine]) {
 }
 
 /// A model: dot, name, tokens and API cost. Hover for the breakdown.
-fn model_row(ui: &mut egui::Ui, theme: &Theme, l: &ModelLine, priced: bool) {
+fn model_row(ui: &mut egui::Ui, theme: &Theme, l: &ModelLine) {
     let m = &l.t;
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
     let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-usage-model", &l.name)), resp.hovered(), 0.1);
@@ -972,15 +786,14 @@ fn model_row(ui: &mut egui::Ui, theme: &Theme, l: &ModelLine, priced: bool) {
     }
     let y = r.center().y;
     // Fixed columns, so the numbers line up: tokens, then the cost at the right edge.
-    let cost_w = if priced { 68.0 } else { 0.0 };
+    let cost_w = 68.0;
     p.circle_filled(pos2(r.min.x + 4.0, y), 3.0, model_color(l.ids[0], theme));
     p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.max.x - cost_w - 52.0, r.max.y))).text(pos2(r.min.x + 14.0, y), Align2::LEFT_CENTER, &l.name, FontId::proportional(12.0), theme.text);
     p.text(pos2(r.max.x - cost_w, y), Align2::RIGHT_CENTER, tokens(m.total()), FontId::proportional(11.5), theme.muted);
-    if let Some(c) = m.cost {
-        p.text(pos2(r.max.x, y), Align2::RIGHT_CENTER, usd(c.total()), FontId::proportional(11.5), theme.text);
-    } else if priced {
-        p.text(pos2(r.max.x, y), Align2::RIGHT_CENTER, "–", FontId::proportional(11.5), theme.muted.gamma_multiply(0.6));
-    }
+    match m.cost {
+        Some(c) => p.text(pos2(r.max.x, y), Align2::RIGHT_CENTER, l.spend.mark(c.total()), FontId::proportional(11.5), theme.text),
+        None => p.text(pos2(r.max.x, y), Align2::RIGHT_CENTER, "no price", FontId::proportional(11.5), theme.muted),
+    };
     resp.on_hover_ui(|ui| {
         ui.label(RichText::new(&l.name).strong());
         ui.label(RichText::new(l.ids.join(", ")).size(11.0).color(theme.muted));
@@ -989,7 +802,7 @@ fn model_row(ui: &mut egui::Ui, theme: &Theme, l: &ModelLine, priced: bool) {
             for (k, v, cost) in [("input", m.input, c.input), ("cache write", m.cache_write, c.cache_write), ("cache read", m.cache_read, c.cache_read), ("output", m.output, c.output)] {
                 ui.label(k);
                 ui.label(RichText::new(tokens(v)));
-                ui.label(RichText::new(if m.cost.is_some() { usd(cost) } else { String::new() }).color(theme.muted));
+                ui.label(RichText::new(if m.cost.is_some() { l.spend.mark(cost) } else { String::new() }).color(theme.muted));
                 ui.end_row();
             }
             ui.label("requests");
@@ -997,11 +810,10 @@ fn model_row(ui: &mut egui::Ui, theme: &Theme, l: &ModelLine, priced: bool) {
             ui.end_row();
         });
         ui.add_space(2.0);
-        let note = match m.cost {
-            Some(c) => format!("{} at API list prices", usd(c.total())),
-            None => "No API price known for this model".into(),
-        };
-        ui.label(RichText::new(note).size(11.0).color(theme.muted));
+        let sum = m.cost.map(|c| format!("{} at API prices", l.spend.mark(c.total())));
+        for note in sum.into_iter().chain(l.spend.notes()) {
+            ui.label(RichText::new(note).size(11.0).color(theme.muted));
+        }
     });
 }
 
@@ -1080,17 +892,18 @@ pub fn card(ui: &mut egui::Ui, theme: &Theme, add: impl FnOnce(&mut egui::Ui)) {
 
 // ------------------------------------------------------------------------------------------- public
 
-/// The AI tab: one flat page in four sections (now, plan limits, usage, activity). No cards.
-/// `agents` are the AI CLIs in S-term's panes, this window's first, each window's in tab order;
-/// `focused` is this window's focused pane. Returns the agent clicked, to go to its pane.
-/// What the user did with an agent in the Now list.
-pub enum Pick<'a> {
-    /// Clicked its row: show its pane. (Its question is answered on its Needs-you card in the roster, the one
-    /// place with answer buttons.)
-    Go(&'a AgentPane),
+/// What the user asked for in the AI view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pick {
+    /// Sign in to Antigravity: its CLI, in a new pane.
+    SignIn,
+    /// Ask Antigravity for its limits again.
+    AskAgain,
 }
 
-pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mut UsageUi, cfg: &mut Config, agents: &'a [AgentPane], focused: Option<u64>) -> Option<Pick<'a>> {
+/// The AI tab, one flat page: the plan limits, the usage and what it costs, and the activity, folded. (Who runs and
+/// what each one does is the roster's.) `agents` are the AI CLIs in S-term's panes.
+pub fn tab(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mut UsageUi, cfg: &mut Config, agents: &[AgentPane]) -> Option<Pick> {
     let Some(s) = snap else {
         ui.label(RichText::new("Reading usage…").color(theme.muted));
         return None;
@@ -1110,40 +923,23 @@ pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state:
         ui.label(RichText::new(msg).color(theme.muted));
         return None;
     }
-    // (stats, name, icon, process name as `AgentPane::tool` has it)
-    type Row<'a> = (&'a ToolStats, &'a str, fn(&Painter, Pos2, f32), &'a str);
-    let tools: Vec<Row> = [
-        (claude, &s.claude, "Claude Code", claude_icon as fn(&Painter, Pos2, f32), "claude"),
-        (codex, &s.codex, "Codex", codex_icon as fn(&Painter, Pos2, f32), "codex"),
-        (agy, &s.agy, "Antigravity", antigravity_icon as fn(&Painter, Pos2, f32), "agy"),
-    ]
-    .into_iter()
-    .filter(|t| t.0)
-    .map(|(_, st, n, i, k)| (st, n, i, k))
-    .collect();
-
-    // ---- now: the agents in S-term's panes (any tab, any window) by what they need, then the tools with none
+    let tools: Vec<&ToolStats> = [(claude, &s.claude), (codex, &s.codex), (agy, &s.agy)].into_iter().filter(|t| t.0).map(|t| t.1).collect();
+    let mut pick = None;
     ui.add_space(-10.0);
-    section(ui, theme, "NOW", |_| {});
-    let data = state.demo.as_ref().unwrap_or(&s.agents);
-    let mut go = None;
-    let shown = agents.iter().filter(|a| tools.iter().any(|t| t.3 == a.tool));
-    for (g, rows) in now_groups(shown, data, s.now) {
-        go = agent_group(ui, theme, g, &rows, data, s.now, focused, cfg.animations).or(go);
-    }
-    for (st, name, icon, key) in &tools {
-        if !running(key) {
-            idle_row(ui, theme, *icon, name, st.last_active, s.now);
-            ui.add_space(2.0);
-        }
-    }
 
     // ---- plan limits: Claude Code's from its status line, Antigravity's from `agy -p /usage`.
     // With both, each tool gets a heading row that says when its limits were read.
     let quota = s.agy_quota.as_deref().filter(|q| agy && !q.groups.is_empty());
     let claude_lim = s.limits.as_ref().filter(|l| l.five_hour.is_some() || l.seven_day.is_some());
-    let both = claude && quota.is_some();
-    if claude || quota.is_some() {
+    // Antigravity, when it can't say: it isn't signed in, or it failed. S-term doesn't ask it again by itself.
+    let silent = match &s.agy_login {
+        AgyLogin::Out if agy => Some("Not signed in".to_string()),
+        AgyLogin::Failed(why) if agy && quota.is_none() => Some(format!("It didn't give its limits: {why}")),
+        _ => None,
+    };
+    let quota = quota.filter(|_| silent.is_none());
+    let both = claude && (quota.is_some() || silent.is_some());
+    if claude || quota.is_some() || silent.is_some() {
         let updated = if both { None } else if claude { claude_lim.map(|l| l.updated) } else { quota.map(|q| q.updated) };
         section(ui, theme, "PLAN LIMITS", |ui| {
             if let Some(t) = updated {
@@ -1193,37 +989,56 @@ pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state:
             }
         }
     }
+    if let Some(why) = silent {
+        if both {
+            ui.add_space(8.0);
+        }
+        limits_head(ui, theme, antigravity_icon, "Antigravity", None, s.now);
+        ui.add_space(2.0);
+        ui.label(RichText::new(&why).size(11.5).color(theme.ink.secondary));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if s.agy_login == AgyLogin::Out && button(ui, theme, Kind::Secondary, None, "Sign in", true).on_hover_text("Runs `agy` in a new pane. Its limits show here within a minute or so of signing in.").clicked() {
+                pick = Some(Pick::SignIn);
+            }
+            if button(ui, theme, Kind::Ghost, None, "Try again", true).on_hover_text("Asks Antigravity for its limits once more").clicked() {
+                pick = Some(Pick::AskAgain);
+            }
+        });
+    }
 
-    // ---- usage: one total, one list of models across tools, one 24h chart
+    // ---- usage: one total and one list of models across tools
     section(ui, theme, "USAGE", |ui| window_picker(ui, theme, state));
-    let models = model_lines(tools.iter().flat_map(|(st, ..)| st.windows.get(&state.window).map(|v| v.iter()).into_iter().flatten()));
-    let total: u64 = models.iter().map(|m| m.t.total()).sum();
+    let totals = tools.iter().flat_map(|st| st.windows.get(&state.window).map(|v| v.iter()).into_iter().flatten());
+    let (spend, models) = (Spend::of(totals.clone()), model_lines(totals));
     let output: u64 = models.iter().map(|m| m.t.output).sum();
-    // What the same tokens would cost on the pay-as-you-go APIs, for the models with a known price.
-    let cost = models.iter().filter_map(|m| m.t.cost.map(|c| c.total())).reduce(|a, b| a + b);
-    let unpriced: Vec<&str> = models.iter().filter(|m| m.t.cost.is_none()).map(|m| m.name.as_str()).collect();
+    // What the same tokens would cost on the pay-as-you-go APIs: in full size only when that is all of it.
+    let whole = spend.usd.and_then(|x| spend.amount(x));
+    let tip = std::iter::once("What these tokens would cost on the providers' pay-as-you-go APIs, at Anthropic's, OpenAI's and Google's prices. Your plan bills differently.".to_string()).chain(spend.notes()).collect::<Vec<_>>().join("\n\n");
     ui.horizontal(|ui| {
-        ui.label(RichText::new(tokens(total)).size(22.0).strong().color(theme.text));
+        ui.label(RichText::new(tokens(spend.tokens)).size(22.0).strong().color(theme.text));
         ui.label(RichText::new("tokens").size(11.0).color(theme.muted));
-        if let Some(c) = cost {
+        if let Some(c) = &whole {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let tip = format!(
-                    "What these tokens would cost on the providers' pay-as-you-go APIs, at Anthropic's, OpenAI's and Google's list prices. Your plan bills differently.{}",
-                    if unpriced.is_empty() { String::new() } else { format!("\n\nNo API price known for: {}", unpriced.join(", ")) }
-                );
-                ui.label(RichText::new(usd(c)).size(22.0).strong().color(theme.text)).on_hover_text(tip);
+                ui.label(RichText::new(c).size(22.0).strong().color(theme.text)).on_hover_text(&tip);
             });
         }
     });
     ui.add_space(-4.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} output", tokens(output))).size(10.5).color(theme.muted));
-        if cost.is_some() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new("API equivalent").size(10.5).color(theme.muted));
-            });
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if whole.is_some() {
+                ui.label(RichText::new("API equivalent").size(10.5).color(theme.muted)).on_hover_text(&tip);
+            } else if spend.unpriced > 0 {
+                ui.label(RichText::new(spend.text()).size(11.5).color(theme.text)).on_hover_text(&tip);
+            }
+        });
     });
+    if let Some(p) = crate::pricing::problem() {
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("prices.json: {p}")).size(11.0).color(theme.tone.warning.fg)).on_hover_text(crate::pricing::own_path().display().to_string());
+    }
     ui.add_space(10.0);
     if models.is_empty() {
         ui.label(RichText::new("No usage in this period.").size(11.5).color(theme.muted));
@@ -1232,18 +1047,44 @@ pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state:
         ui.add_space(6.0);
     }
     for m in &models {
-        model_row(ui, theme, m, cost.is_some());
+        model_row(ui, theme, m);
     }
+
+    // ---- activity: the last 24 hours and the days, folded
+    ui.add_space(14.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), CLICK);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, state.activity, "Activity"));
+    if resp.clicked() {
+        state.activity = !state.activity;
+    }
+    let hot = ui.ctx().animate_bool_with_time(Id::new("s-term-activity-h"), resp.hovered(), 0.1);
+    let open = ui.ctx().animate_bool_with_time(Id::new("s-term-activity-o"), state.activity, if cfg.animations { 0.12 } else { 0.0 });
+    let ink = lerp_color(theme.ink.secondary, theme.ink.primary, hot);
+    let fmt = egui::TextFormat { extra_letter_spacing: role::OVERLINE.tracking, ..egui::TextFormat::simple(role::OVERLINE.font(ui.ctx()), ink) };
+    let g = ui.painter().layout_job(egui::text::LayoutJob::single_section("ACTIVITY".into(), fmt));
+    ui.painter().galley(pos2(r.min.x, r.center().y - g.size().y / 2.0), g, ink);
+    chevron(ui.painter(), pos2(r.max.x - 6.0, r.center().y), open, lerp_color(theme.ink.tertiary, theme.ink.primary, hot));
+    resp.on_hover_text(if state.activity { "Hide the last 24 hours and the days" } else { "The last 24 hours, and every day of the year" });
+    if state.activity {
+        ui.add_space(4.0);
+        hours(ui, theme, &tools);
+        ui.add_space(14.0);
+        heatmap(ui, theme, s, state, &mut cfg.heat_metric);
+    }
+    ui.add_space(12.0);
+    pick
+}
+
+/// The last 24 hours: output above the line, input below it, each half to its own scale, so each says its peak.
+fn hours(ui: &mut egui::Ui, theme: &Theme, tools: &[&ToolStats]) {
     let (mut hourly, mut hourly_in) = ([0u64; 24], [0u64; 24]);
-    for (st, ..) in &tools {
+    for st in tools {
         for i in 0..24 {
             hourly[i] += st.hourly[i];
             hourly_in[i] += st.hourly_in[i];
         }
     }
-    let sessions: usize = tools.iter().map(|(st, ..)| st.sessions_today).sum();
-    ui.add_space(16.0);
-    // Output above the line, input below it, each half to its own scale, so each says its peak.
+    let sessions: usize = tools.iter().map(|st| st.sessions_today).sum();
     let peak = |v: &[u64; 24]| tokens(v.iter().copied().max().unwrap_or(0));
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("Output · peak {}", peak(&hourly))).size(10.5).color(theme.muted));
@@ -1260,11 +1101,6 @@ pub fn tab<'a>(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state:
             ui.label(RichText::new(format!("{sessions} session{} today", if sessions == 1 { "" } else { "s" })).size(10.5).color(theme.muted));
         });
     });
-
-    // ---- activity
-    heatmap(ui, theme, s, state, &mut cfg.heat_metric);
-    ui.add_space(12.0);
-    go
 }
 
 /// What the roster's foot shows of one AI tool: the focused pane's (or, when it runs none, whichever runs). Its plan's
@@ -1334,104 +1170,51 @@ fn meter_tool(fg: Option<&str>, tools: [(bool, bool); 3]) -> Option<&'static str
 mod tests {
     use super::*;
 
-    use crate::status::State;
-
-    /// A Claude Code agent in this window's pane `pane` (tab order is pane order), reporting `state` since `since`.
-    fn agent(pane: u64, state: Option<State>, since: Option<i64>, unseen: bool) -> AgentPane {
-        AgentPane { hue: None, name: String::new(), window: None, pane, tool: "claude", pgid: pane as u32, tab: 0, title: "Task".into(), state, wait: None, msg: None, since, unseen, menu: None }
-    }
-
-    /// Its conversation, last replied to at `last_ts`.
-    fn replied(a: &AgentPane, last_ts: i64) -> (u32, PaneAgent) {
-        let live = Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts, requests: 1, totals: Vec::new(), here: false, changed: Vec::new(), changed_at: Vec::new() };
-        (a.pgid, PaneAgent { tool: a.tool, folder: None, live: Some(live) })
-    }
-
-    fn panes(groups: &[(Group, Vec<(&AgentPane, State)>)]) -> Vec<(Group, Vec<u64>)> {
-        groups.iter().map(|(g, rows)| (*g, rows.iter().map(|(a, _)| a.pane).collect())).collect()
-    }
-
-    const NOW: i64 = 1_765_000_000;
-
-    #[test]
-    fn now_list_is_grouped_by_what_each_agent_needs() {
-        use Group::*;
-        // Waiting agents come first, the one that has waited longest at the top (the order Ctrl+Shift+J
-        // goes in), then a failure the user hasn't seen; empty groups are left out.
-        let agents = [
-            agent(1, Some(State::Working), Some(NOW - 60), false),
-            agent(2, Some(State::Blocked), Some(NOW - 30), false),
-            agent(3, Some(State::Blocked), Some(NOW - 300), false),
-            agent(4, Some(State::Error), Some(NOW - 10), true),
-        ];
-        let g = now_groups(&agents, &HashMap::new(), NOW);
-        assert_eq!(panes(&g), vec![(NeedsYou, vec![3, 2, 4]), (Working, vec![1])]);
-        assert_eq!(g[0].1[2].1, State::Error);
-        // A program that reports idle, or that finished and was seen, never waits for the user.
-        let agents = [agent(1, Some(State::Idle), Some(NOW - 5), false), agent(2, Some(State::Done), Some(NOW - 5), false)];
-        assert_eq!(panes(&now_groups(&agents, &HashMap::new(), NOW)), vec![(Done, vec![2]), (Idle, vec![1])]);
-        assert!(now_groups(&[], &HashMap::new(), NOW).is_empty());
+    fn used(model: &str, tokens: u64, dollars: Option<f64>, stand_in: Option<&str>) -> ModelTotal {
+        ModelTotal { model: model.into(), input: tokens, requests: 1, cost: dollars.map(|input| crate::pricing::Cost { input, ..Default::default() }), stand_in: stand_in.map(String::from), ..Default::default() }
     }
 
     #[test]
-    fn done_shows_what_the_user_hasnt_seen_first() {
-        // An unseen failure needs the user (above); of the finished, unseen first, then the ones already
-        // seen, newest first.
-        let agents = [
-            agent(1, Some(State::Done), Some(NOW - 900), false),
-            agent(2, Some(State::Done), Some(NOW - 5), false),
-            agent(3, Some(State::Done), Some(NOW - 600), true),
-            agent(4, Some(State::Error), Some(NOW - 1200), true),
-            agent(5, Some(State::Error), Some(NOW - 1), false),
-            agent(6, Some(State::Done), Some(NOW - 30), true),
-        ];
-        assert_eq!(panes(&now_groups(&agents, &HashMap::new(), NOW)), vec![(Group::NeedsYou, vec![4]), (Group::Done, vec![6, 3, 5, 2, 1])]);
+    fn a_cost_never_leaves_tokens_out_in_silence() {
+        let opus = used("claude-opus-5-6", 3_000_000, Some(4.12), None);
+        let saga = used("claude-saga-1", 2_700_000, None, None);
+        let newer = used("claude-opus-5-7", 100_000, Some(0.40), Some("claude-opus-5.6"));
+        let told = |t: &[&ModelTotal]| {
+            let s = Spend::of(t.iter().copied());
+            (s.text(), s.short(), s.today().0, s.notes().len())
+        };
+        assert_eq!(told(&[&opus]), ("$4.12".into(), Some("$4.12".into()), "$4.12".into(), 0));
+        assert_eq!(told(&[&opus, &saga]), ("$4.12 + 2.7M tokens unpriced".into(), Some("$4.12 + 2.7M tokens".into()), "$4.12 + 2.7M tokens".into(), 1));
+        assert_eq!(told(&[&saga]), ("2.7M tokens, no price yet".into(), Some("2.7M tokens".into()), "2.7M tokens".into(), 1));
+        // One that stands in marks every sum it is in.
+        assert_eq!(told(&[&newer]), ("≈$0.40".into(), Some("≈$0.40".into()), "≈$0.40".into(), 1));
+        assert_eq!(told(&[&opus, &newer, &saga]).0, "≈$4.52 + 2.7M tokens unpriced");
+        assert_eq!(told(&[]), ("$0.00".into(), None, "$0.00".into(), 0));
+        assert_eq!(Spend::of([&saga]).today().1, "today, no price yet");
+        assert_eq!(Spend::of([&newer, &newer]).notes(), ["≈ Opus 5.7 has no price here yet: Opus 5.6's stands in for it"]);
+        assert_eq!(Spend::of([&saga]).notes(), ["No price yet for Saga 1 (2.7M tokens)"]);
+        // A part of it (what an agent cost while the user was away) is told only when all of it has a price.
+        assert_eq!((Spend::of([&opus]).amount(0.5), Spend::of([&newer]).amount(0.1), Spend::of([&opus, &saga]).amount(0.5)), (Some("$0.50".into()), Some("≈$0.10".into()), None));
+        // A model with nothing used isn't missing a price.
+        assert_eq!(told(&[&used("claude-saga-1", 0, None, None)]).0, "$0.00");
     }
 
     #[test]
-    fn agents_that_never_report_are_guessed() {
-        use Group::*;
-        let mut spinner = agent(1, None, None, false);
-        spinner.title = "⠂ Add a dark mode toggle".into();
-        let mut ready = agent(2, None, None, false);
-        ready.title = "✳ Fix the login redirect".into();
-        let mut codex = agent(3, None, None, false);
-        codex.tool = "codex";
-        let mut quiet = agent(4, None, None, false);
-        quiet.tool = "codex";
-        // A report beats every guess: idle while it replied a moment ago, working without a spinner.
-        let reported_idle = agent(5, Some(State::Idle), Some(NOW - 50), false);
-        let mut reported_working = agent(6, Some(State::Working), Some(NOW - 50), false);
-        reported_working.title = "✳ Claude Code".into();
-        let other = agent(7, None, None, false);
-        let agents = [spinner, ready, codex, quiet, reported_idle, reported_working, other];
-        // Claude Code's `✳` says it's at its prompt even if it replied a moment ago; the others count as
-        // working for two minutes after a reply.
-        let mut data: HashMap<u32, PaneAgent> = [replied(&agents[1], NOW - 5), replied(&agents[2], NOW - 30), replied(&agents[3], NOW - 600), replied(&agents[4], NOW - 3)].into_iter().collect();
-        // What the snapshot has for another tool in the same process group isn't this agent's reply.
-        let (pgid, mut e) = replied(&agents[6], NOW - 5);
-        e.tool = "codex";
-        data.insert(pgid, e);
-        let g = now_groups(&agents, &data, NOW);
-        assert_eq!(panes(&g), vec![(Working, vec![6, 1, 3]), (Idle, vec![5, 2, 4, 7])]);
+    fn models_of_one_name_are_one_line_with_one_cost() {
+        let t = [used("gemini-5-neon-high", 10, Some(1.0), Some("gemini-4-neon")), used("claude-opus-5-6", 50, Some(2.0), None), used("gemini-5-neon-low", 30, Some(0.5), Some("gemini-4-neon"))];
+        let l = model_lines(t.iter());
+        assert_eq!(l.iter().map(|l| (l.name.as_str(), l.t.total(), l.spend.text())).collect::<Vec<_>>(), [("Opus 5.6", 50, "$2.00".to_string()), ("Gemini 5 Neon", 40, "≈$1.50".to_string())]);
     }
 
     #[test]
-    fn unknown_times_go_last_and_ties_keep_tab_order() {
-        use Group::*;
-        let agents = [
-            agent(1, Some(State::Working), None, false),
-            agent(2, Some(State::Working), Some(NOW - 10), false),
-            agent(3, Some(State::Working), Some(NOW - 10), false),
-            agent(4, Some(State::Blocked), None, false),
-            agent(5, Some(State::Blocked), Some(NOW - 1), false),
-            agent(6, None, None, false),
-            agent(7, Some(State::Idle), Some(NOW - 50), false),
-            agent(8, None, None, false),
-        ];
-        // Idle ones by their last sign of life: an idle report or the last reply, whichever is newer.
-        let data: HashMap<u32, PaneAgent> = [replied(&agents[7], NOW - 400)].into_iter().collect();
-        assert_eq!(panes(&now_groups(&agents, &data, NOW)), vec![(NeedsYou, vec![5, 4]), (Working, vec![2, 3, 1]), (Idle, vec![7, 8, 6])]);
+    fn an_agent_s_card_has_what_the_roster_does_not_show() {
+        const NOW: i64 = 1_765_000_000;
+        let live = |size: Option<u64>, totals: Vec<ModelTotal>, files: &[&str]| Live { label: String::new(), model: "claude-opus-5-6".into(), context_tokens: 124_000, context_size: size, context_pct: None, last_ts: NOW - 130, requests: 12, totals, here: false, changed: files.iter().map(|f| f.to_string()).collect(), changed_at: files.iter().map(|_| 0).collect() };
+        let facts = |live: Option<Live>| agent_facts(&PaneAgent { tool: "claude", folder: Some("s-term".into()), live }, NOW).into_iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>();
+        let full = live(Some(200_000), vec![used("claude-opus-5-6", 2_900_000, Some(4.12), None)], &["/p/src/a.rs", "/p/b.rs", "/p/c.rs", "/p/d.rs"]);
+        assert_eq!(facts(Some(full)), ["Model: Opus 5.6", "Context: 62% of 200k", "Cost: $4.12", "Used: 2.9M tokens in 12 replies", "Edited: a.rs, b.rs, c.rs +1", "Last reply: 2m ago", "Folder: s-term"]);
+        assert_eq!(facts(Some(live(None, vec![], &["/p/b.rs"]))), ["Model: Opus 5.6", "Context: 124k tokens", "Edited: b.rs", "Last reply: 2m ago", "Folder: s-term"]);
+        assert_eq!(facts(None), ["Folder: s-term"]);
     }
 
     #[test]

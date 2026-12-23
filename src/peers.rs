@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(newer[0].state, None);
         assert_eq!(newer[0].msg.as_deref(), Some("m"));
 
-        // What a waiting agent says reaches the other windows' Now lists whole: what it waits for and since when.
+        // What a waiting agent says reaches the other windows' rosters whole: what it waits for and since when.
         use crate::status::{State, Wait};
         let waits = Wire { state: Some(State::Blocked), msg: Some("Allow Bash(cargo test)?".into()), wait: Some(Wait::Permission), since: Some(1_765_000_000), ..w.clone() };
         let done = Wire { state: Some(State::Done), since: Some(1_765_000_100), unseen: true, ..w.clone() };

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::pricing::{self, Cost};
+use crate::usage_ui::Spend;
 
 /// How far back transcripts are read (Claude Code itself keeps ~30 days).
 const KEEP_SECS: i64 = 400 * 86400;
@@ -35,8 +36,14 @@ pub struct Rec {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// The part of `cache_write` that went to the 1-hour cache, and what multiplies the price (fast mode, US-only).
+    pub write_1h: u64,
+    pub mult: f64,
     /// What the request would cost on the model's API (None if its price isn't known).
     pub cost: Option<Cost>,
+    /// That cost is by the price list's own price of the model, so the caches can keep it; one by the user's price or
+    /// by a price that stands in is worked out again at the next start.
+    pub listed: bool,
     /// How many requests this stands for: 1, or more for an old transcript's requests added up
     /// (`ClaudeFile::fold`).
     pub n: u32,
@@ -49,8 +56,14 @@ impl Rec {
 
     /// The record with its API cost; see `pricing::request`.
     fn priced(mut self, write_1h: u64, mult: f64) -> Self {
-        self.cost = pricing::request(&self, write_1h, mult);
+        (self.write_1h, self.mult) = (write_1h, mult);
+        self.price();
         self
+    }
+
+    fn price(&mut self) {
+        let c = pricing::request(self);
+        (self.cost, self.listed) = (c.map(|c| c.0), c.is_some_and(|c| c.1));
     }
 }
 
@@ -64,6 +77,8 @@ pub struct ModelTotal {
     pub requests: u32,
     /// The API cost of these requests, None if the model's price isn't known.
     pub cost: Option<Cost>,
+    /// The older model whose price that is, when this one has none of its own yet ("claude-opus-5.6").
+    pub stand_in: Option<String>,
 }
 
 impl ModelTotal {
@@ -225,8 +240,9 @@ pub struct Snapshot {
     pub limits: Option<Limits>,
     /// `s-term statusline` has written at least once (the hook is set up).
     pub statusline_seen: bool,
-    /// Antigravity's plan quota, once `agy -p /usage` has answered.
+    /// Antigravity's plan quota, once `agy -p /usage` has answered, and whether it does.
     pub agy_quota: Option<Arc<AgyQuota>>,
+    pub agy_login: AgyLogin,
     /// The agents running in S-term's panes (see `Usage::set_agents`), by process group.
     pub agents: HashMap<u32, PaneAgent>,
 }
@@ -484,6 +500,9 @@ fn aggregate<'a>(recs: impl Iterator<Item = &'a Rec>) -> Vec<ModelTotal> {
         }
     }
     let mut v: Vec<_> = map.into_values().collect();
+    for t in v.iter_mut().filter(|t| t.cost.is_some()) {
+        t.stand_in = pricing::stand_in(&t.model);
+    }
     v.sort_by_key(|t| std::cmp::Reverse(t.total()));
     v
 }
@@ -545,9 +564,9 @@ impl ClaudeFile {
                 keep.push(r);
                 continue;
             }
-            match folded.iter_mut().find(|f| f.model == r.model) {
+            match folded.iter_mut().find(|f| f.model == r.model && f.mult == r.mult) {
                 Some(f) => {
-                    (f.ts, f.n) = (f.ts.max(r.ts), f.n + r.n);
+                    (f.ts, f.n, f.write_1h, f.listed) = (f.ts.max(r.ts), f.n + r.n, f.write_1h + r.write_1h, f.listed && r.listed);
                     (f.input, f.output, f.cache_read, f.cache_write) = (f.input + r.input, f.output + r.output, f.cache_read + r.cache_read, f.cache_write + r.cache_write);
                     f.cost = match (f.cost, r.cost) {
                         (Some(mut a), Some(b)) => {
@@ -596,23 +615,27 @@ struct IndexEntry {
     recs: Vec<IndexRec>,
     keys: Vec<(String, usize)>,
     changed: Vec<(String, i64)>,
+    /// For the records kept with no cost (their price isn't the list's own, see `Rec::listed`), what it takes to
+    /// work it out: which record, its 1-hour cache writes and what multiplies its price. Older versions had none.
+    #[serde(default)]
+    unpriced: Vec<(usize, u64, f64)>,
 }
 
-/// A record: time, model, input, output, cache read, cache write, cost (input, cache write, cache read, output),
-/// and how many requests it stands for.
+/// A record: time, model, input, output, cache read, cache write, cost (input, cache write, cache read, output; none
+/// unless it is by the price list, see `Rec::listed`), and how many requests it stands for.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct IndexRec(i64, String, u64, u64, u64, u64, Option<[f64; 4]>, u32);
 
 impl IndexRec {
     fn of(r: &Rec) -> Self {
-        IndexRec(r.ts, r.model.to_string(), r.input, r.output, r.cache_read, r.cache_write, r.cost.map(|c| [c.input, c.cache_write, c.cache_read, c.output]), r.n)
+        IndexRec(r.ts, r.model.to_string(), r.input, r.output, r.cache_read, r.cache_write, r.cost.filter(|_| r.listed).map(|c| [c.input, c.cache_write, c.cache_read, c.output]), r.n)
     }
 
     fn rec(self, models: &mut HashMap<String, Arc<str>>) -> Rec {
         let IndexRec(ts, model, input, output, cache_read, cache_write, cost, n) = self;
         let model = models.entry(model.clone()).or_insert_with(|| Arc::from(model.as_str())).clone();
         let cost = cost.map(|[input, cache_write, cache_read, output]| Cost { input, cache_write, cache_read, output });
-        Rec { ts, model, input, output, cache_read, cache_write, cost, n }
+        Rec { ts, model, input, output, cache_read, cache_write, write_1h: 0, mult: 1.0, listed: cost.is_some(), cost, n }
     }
 }
 
@@ -644,7 +667,8 @@ impl IndexEntry {
         let recs = f.recs.iter().map(IndexRec::of).collect();
         let from = f.recs.len().saturating_sub(64);
         let keys = f.ids.iter().filter(|(_, &i)| i >= from).map(|(k, &i)| (k.clone(), i)).collect();
-        Some(IndexEntry { dev: m.dev(), ino: m.ino(), offset: f.offset, tail: tail_hash(path, f.offset)?, recs, keys, changed: f.changed.clone() })
+        let unpriced = f.recs.iter().enumerate().filter(|(_, r)| !r.listed).map(|(i, r)| (i, r.write_1h, r.mult)).collect();
+        Some(IndexEntry { dev: m.dev(), ino: m.ino(), offset: f.offset, tail: tail_hash(path, f.offset)?, recs, keys, changed: f.changed.clone(), unpriced })
     }
 
     /// The file as the cache has it, if it is still the same file, grown or not.
@@ -654,7 +678,19 @@ impl IndexEntry {
         if (m.dev(), m.ino()) != (self.dev, self.ino) || m.len() < self.offset || tail_hash(path, self.offset)? != self.tail {
             return None;
         }
-        let recs: Vec<Rec> = self.recs.into_iter().map(|r| r.rec(models)).collect();
+        let mut recs: Vec<Rec> = self.recs.into_iter().map(|r| r.rec(models)).collect();
+        // (Claude Code writes its cache for an hour, so without a note of it all of it counts as that.)
+        for r in &mut recs {
+            r.write_1h = r.cache_write;
+        }
+        for (i, write_1h, mult) in self.unpriced {
+            if let Some(r) = recs.get_mut(i) {
+                (r.write_1h, r.mult) = (write_1h, mult);
+            }
+        }
+        for r in recs.iter_mut().filter(|r| r.cost.is_none()) {
+            r.price();
+        }
         let ids = self.keys.into_iter().filter(|(_, i)| *i < recs.len()).collect();
         Some(ClaudeFile { offset: self.offset, ids, recs, changed: self.changed })
     }
@@ -807,7 +843,10 @@ impl ClaudeScanner {
             output: g("output_tokens"),
             cache_read: g("cache_read_input_tokens"),
             cache_write: g("cache_creation_input_tokens"),
+            write_1h: 0,
+            mult: 1.0,
             cost: None,
+            listed: false,
             n: 1,
         };
         // Claude Code writes its prompt cache for an hour, which costs more than 5 minutes; fast mode and
@@ -1159,7 +1198,7 @@ impl AgyScanner {
             let name = pb::int(u, 1).and_then(|id| names.get(&id).cloned()).or_else(|| fallback.clone()).unwrap_or_else(|| "gemini".into());
             raw.push((ts, name, g(2), g(3), g(5), g(4)));
         }
-        let recs = raw.into_iter().map(|(ts, name, input, output, cache_read, cache_write)| Rec { ts, model: self.intern(&name), input, output, cache_read, cache_write, cost: None, n: 1 }.priced(0, 1.0)).collect();
+        let recs = raw.into_iter().map(|(ts, name, input, output, cache_read, cache_write)| Rec { ts, model: self.intern(&name), input, output, cache_read, cache_write, write_1h: 0, mult: 1.0, cost: None, listed: false, n: 1 }.priced(0, 1.0)).collect();
         Some(AgyConv { stamp: [0; 6], recs, context })
     }
 
@@ -1168,7 +1207,10 @@ impl AgyScanner {
         let mut s = Self::default();
         let file = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<AgyCacheFile>(&b).ok()).filter(|f| f.v == AGY_CACHE_VERSION);
         for (p, (stamp, recs, context)) in file.map(|f| f.files).unwrap_or_default() {
-            let recs = recs.into_iter().map(|r| r.rec(&mut s.models)).collect();
+            let mut recs: Vec<Rec> = recs.into_iter().map(|r| r.rec(&mut s.models)).collect();
+            for r in recs.iter_mut().filter(|r| r.cost.is_none()) {
+                r.price();
+            }
             s.cached.insert(PathBuf::from(p), AgyConv { stamp, recs, context });
         }
         s.cache = Some(cache);
@@ -1294,70 +1336,214 @@ impl AgyScanner {
     }
 }
 
-/// Polls Antigravity's plan quota by running `agy -p /usage --output-format json`: the CLI's own
-/// report, so S-term never touches its login. Every minute while `agy` runs (right away when it
-/// starts), every 10 minutes otherwise. The child runs in the background and is checked on each
-/// usage refresh; `--log-file /dev/null` keeps it from leaving a log behind every time.
+/// Whether Antigravity answers when it is asked for its quota.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum AgyLogin {
+    /// Not asked yet.
+    #[default]
+    Unknown,
+    In,
+    /// It wanted a sign-in, or said nothing at all.
+    Out,
+    /// It ended without the quota, and this is what it said (its first line).
+    Failed(String),
+}
+
+/// Polls Antigravity's plan quota by running `agy -p /usage --output-format json`: the CLI's own report, so S-term
+/// never touches its login. Every minute while `agy` runs in a pane (right away when it starts), every 10 minutes
+/// otherwise. The child runs in the background, shut in (`shut_in`: without a login `agy` opens a browser to sign in),
+/// and is checked on each usage refresh; `--log-file /dev/null` keeps it from leaving a log behind every time. Once it
+/// ends with no quota it isn't asked again until the user runs `agy` in a pane or asks for it (`Usage::retry_agy`).
 #[derive(Default)]
 struct AgyQuotaPoll {
-    child: Option<(Child, Instant)>,
+    run: Option<Run>,
     last: Option<Instant>,
-    was_running: bool,
+    was_in_pane: bool,
+    login: AgyLogin,
     quota: Option<Arc<AgyQuota>>,
 }
 
 impl AgyQuotaPoll {
     const RUNNING_EVERY: Duration = Duration::from_secs(60);
     const IDLE_EVERY: Duration = Duration::from_secs(600);
-    const TIMEOUT: Duration = Duration::from_secs(30);
+    const TIMEOUT: Duration = Duration::from_secs(20);
 
-    fn tick(&mut self, enabled: bool, running: bool) {
-        if let Some((child, started)) = &mut self.child {
-            let done = match child.try_wait() {
-                Ok(Some(_)) => {
-                    let mut out = String::new();
-                    if let Some(mut o) = child.stdout.take() {
-                        let _ = o.read_to_string(&mut out);
-                    }
-                    if let Some(q) = parse_agy_quota(&out, now_secs()) {
-                        self.quota = Some(Arc::new(q));
-                    }
-                    true
-                }
-                Ok(None) if started.elapsed() > Self::TIMEOUT => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    true
-                }
-                Ok(None) => false,
-                Err(_) => true,
-            };
-            if done {
-                self.child = None;
-            }
+    fn tick(&mut self, enabled: bool, in_pane: bool, retry: bool) {
+        if let Some(said) = self.run.as_mut().and_then(|r| r.step(Self::TIMEOUT)) {
+            self.run = None;
+            self.take(&said, now_secs());
         }
-        let due = |every: Duration| self.last.is_none_or(|t| t.elapsed() >= every);
-        let started = running && !self.was_running;
-        if enabled && self.child.is_none() && (started || due(if running { Self::RUNNING_EVERY } else { Self::IDLE_EVERY })) {
+        let started = in_pane && !self.was_in_pane;
+        self.was_in_pane = in_pane;
+        if started && self.stopped() {
+            // This may be the `agy` the user signs in with: let it be for a minute.
             self.last = Some(Instant::now());
-            self.child = spawn_agy_usage().map(|c| (c, Instant::now()));
         }
-        self.was_running = running;
+        if enabled && self.run.is_none() && (retry || self.due(in_pane, started, self.last.map(|t| t.elapsed()))) {
+            self.last = Some(Instant::now());
+            self.run = agy_usage().and_then(Run::start);
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        matches!(self.login, AgyLogin::Out | AgyLogin::Failed(_))
+    }
+
+    fn due(&self, in_pane: bool, started: bool, since: Option<Duration>) -> bool {
+        let after = |every: Duration| since.is_none_or(|t| t >= every);
+        if self.stopped() {
+            return in_pane && after(Self::RUNNING_EVERY);
+        }
+        started || after(if in_pane { Self::RUNNING_EVERY } else { Self::IDLE_EVERY })
+    }
+
+    /// Takes in what a run said.
+    fn take(&mut self, said: &str, now: i64) {
+        if let Some(q) = parse_agy_quota(said, now) {
+            (self.quota, self.login) = (Some(Arc::new(q)), AgyLogin::In);
+            return;
+        }
+        let login = no_quota(said);
+        // One that has answered before is signed in: without a word about signing in, this was the network.
+        if self.login != AgyLogin::In || login == AgyLogin::Out && !said.trim().is_empty() {
+            self.login = login;
+        }
     }
 }
 
-fn spawn_agy_usage() -> Option<Child> {
+/// What a run that gave no quota says of the login.
+fn no_quota(said: &str) -> AgyLogin {
+    let l = said.to_lowercase();
+    let asks = ["accounts.google.", "oauth", "sign in", "sign-in", "signin", "log in", "logged in", "login", "unauthenticated", "not authenticated", "authentication required", "authenticate with"];
+    // An error told as JSON says it in one of these.
+    let v: Value = serde_json::from_str(said.trim()).unwrap_or_default();
+    let error = [&v["error"]["message"], &v["error"], &v["message"]].into_iter().find_map(|e| e.as_str());
+    match error.unwrap_or(said).lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some(first) if !asks.iter().any(|a| l.contains(a)) => AgyLogin::Failed(first.chars().filter(|c| !c.is_control()).take(120).collect()),
+        _ => AgyLogin::Out,
+    }
+}
+
+/// A program running in the background with nobody to talk to: in a session of its own (no terminal to ask in), its
+/// output gathered as it comes.
+struct Run {
+    child: Child,
+    since: Instant,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+impl Run {
+    fn start(mut cmd: Command) -> Option<Self> {
+        use std::os::unix::process::CommandExt;
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // SAFETY: setsid and prctl are async-signal-safe. (The thread that starts it lives as long as S-term, and with
+        // S-term gone there would be nobody to end a run that waits forever.)
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().ok()?;
+        Some(Run { child, since: Instant::now(), out: Vec::new(), err: Vec::new() })
+    }
+
+    /// What it said, once it has ended or run for `limit` (then it and all it started are killed). Its output, or its
+    /// errors when it had none. None while it runs.
+    fn step(&mut self, limit: Duration) -> Option<String> {
+        let ended = !matches!(self.child.try_wait(), Ok(None));
+        if !ended && self.since.elapsed() <= limit {
+            self.gather();
+            return None;
+        }
+        if !ended {
+            self.kill();
+        }
+        self.gather();
+        let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        Some(if self.out.trim_ascii().is_empty() { said(&self.err) } else { said(&self.out) })
+    }
+
+    /// Reads what there is to read, without waiting: something it started may keep the pipes open after it.
+    fn gather(&mut self) {
+        use std::os::fd::AsRawFd;
+        fn drain(from: &mut (impl Read + AsRawFd), into: &mut Vec<u8>) {
+            // SAFETY: fcntl on a descriptor this process owns.
+            unsafe {
+                let fd = from.as_raw_fd();
+                libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+            }
+            // (What came before it would block is kept.)
+            let _ = from.take(1 << 20).read_to_end(into);
+        }
+        if let Some(o) = &mut self.child.stdout {
+            drain(o, &mut self.out);
+        }
+        if let Some(e) = &mut self.child.stderr {
+            drain(e, &mut self.err);
+        }
+    }
+
+    fn kill(&mut self) {
+        // SAFETY: the group is the child's own (`setsid`), and the child hasn't been waited for yet.
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            self.kill();
+        }
+    }
+}
+
+/// `agy -p /usage --output-format json`, shut in. None without `agy`, or when it can't be shut in.
+fn agy_usage() -> Option<Command> {
     // A desktop launch may not have ~/.local/bin (where agy installs itself) on PATH.
     let paths = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
     let bin = paths.into_iter().chain([home().join(".local/bin")]).map(|d| d.join("agy")).find(|p| p.is_file())?;
-    Command::new(bin)
-        .args(["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"])
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()
+    let mut cmd = Command::new(bin);
+    cmd.args(["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"]).current_dir(std::env::temp_dir());
+    shut_in(&mut cmd, &index_path().with_file_name("no-browser"))?;
+    Some(cmd)
+}
+
+/// What programs open a web page with: a page's own opener, the desktop's, or a browser by name. (`gdbus` and
+/// `dbus-send` can ask the desktop to.)
+const OPENERS: [&str; 28] = [
+    "xdg-open", "gio", "gnome-open", "gvfs-open", "kde-open", "kde-open5", "kfmclient", "exo-open", "open", "wslview", "gdbus", "dbus-send", "busctl", "flatpak", "snap",
+    "sensible-browser", "x-www-browser", "www-browser", "firefox", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "epiphany", "vivaldi", "opera",
+];
+
+/// Makes `cmd` unable to open a window: it has no display, and the programs that open web pages are, for it, ones in
+/// `dir` that only fail (links to `false`, made here). D-Bus stays: its login may be in the keyring. None when `dir`
+/// can't be made so: then it must not run.
+fn shut_in(cmd: &mut Command, dir: &Path) -> Option<()> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let fails = std::env::split_paths(&path).chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).map(|d| d.join("false")).find(|p| p.is_absolute() && p.is_file())?;
+    std::fs::create_dir_all(dir).ok()?;
+    for name in OPENERS {
+        let link = dir.join(name);
+        if std::fs::read_link(&link).ok().as_ref() != Some(&fails) {
+            let _ = std::fs::remove_file(&link);
+            let _ = std::os::unix::fs::symlink(&fails, &link);
+            // (Another window may have made it in between.)
+            if std::fs::read_link(&link).ok().as_ref() != Some(&fails) {
+                return None;
+            }
+        }
+    }
+    let path = std::env::join_paths([dir.to_path_buf()].into_iter().chain(std::env::split_paths(&path))).ok()?;
+    cmd.env("PATH", path).env("BROWSER", dir.join("xdg-open"));
+    for var in ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+        cmd.env_remove(var);
+    }
+    Some(())
 }
 
 /// Reads `agy -p /usage --output-format json`: `command.data.groups[]`, each with a `description`
@@ -1542,7 +1728,10 @@ impl CodexScanner {
                     output: g("output_tokens"),
                     cache_read: cached,
                     cache_write: 0,
+                    write_1h: 0,
+                    mult: 1.0,
                     cost: None,
+                    listed: false,
                     n: 1,
                 }
                 .priced(0, 1.0));
@@ -1618,11 +1807,22 @@ fn pane_agents(procs: &[AgentProc], claude: &ClaudeScanner, codex: &CodexScanner
         .collect()
 }
 
+/// Prices again the requests whose model's price isn't what it was with `before` (the user's `prices.json` changed).
+fn reprice<'a>(recs: impl Iterator<Item = &'a mut Rec>, before: &pricing::Prices) {
+    let mut models: HashMap<Arc<str>, bool> = HashMap::new();
+    for r in recs {
+        if *models.entry(r.model.clone()).or_insert_with(|| pricing::changed(before, &r.model)) {
+            r.price();
+        }
+    }
+}
+
 pub struct Usage {
     shared: Arc<Mutex<Option<Arc<Snapshot>>>>,
     focus: Arc<Mutex<Option<PathBuf>>>,
-    /// Antigravity is turned on in Settings, so its quota is polled.
+    /// Antigravity is turned on in Settings, so its quota is polled; and the user asked to try again.
     agy_quota: Arc<AtomicBool>,
+    agy_retry: Arc<AtomicBool>,
     agents: Arc<Mutex<Vec<AgentProc>>>,
 }
 
@@ -1636,10 +1836,12 @@ impl Usage {
         let focus: Arc<Mutex<Option<PathBuf>>> = Arc::default();
         let agy_quota: Arc<AtomicBool> = Arc::default();
         let agents: Arc<Mutex<Vec<AgentProc>>> = Arc::default();
-        let (s2, f2, q2, a2) = (shared.clone(), focus.clone(), agy_quota.clone(), agents.clone());
+        let agy_retry: Arc<AtomicBool> = Arc::default();
+        let (s2, f2, q2, a2, r2) = (shared.clone(), focus.clone(), agy_quota.clone(), agents.clone(), agy_retry.clone());
         std::thread::Builder::new()
             .name("s-term-usage".into())
             .spawn(move || {
+                pricing::reload();
                 let mut ledger = Ledger::load();
                 let mut claude = ClaudeScanner::with_index(index_path(), !ledger.days.is_empty());
                 let mut agy = AgyScanner::with_cache(agy_cache_path());
@@ -1649,6 +1851,11 @@ impl Usage {
                     let now = now_secs();
                     let focus = lock(&f2).clone();
                     let in_panes = lock(&a2).clone();
+                    if let Some(before) = pricing::reload() {
+                        let all = claude.files.values_mut().flat_map(|f| f.recs.iter_mut());
+                        let all = all.chain(agy.convs.values_mut().flat_map(|c| c.recs.iter_mut()));
+                        reprice(all.chain(codex.files.values_mut().flat_map(|f| f.recs.iter_mut())), &before);
+                    }
                     let (status, limits, seen) = read_status_files(now);
                     let claude_installed = claude.scan(now);
                     let agy_installed = agy.scan(now);
@@ -1660,8 +1867,11 @@ impl Usage {
                     let mut x = codex.stats(now, focus.as_deref());
                     x.installed = codex_installed;
                     let procs = running_procs(&["claude", "agy", "codex"]);
-                    (c.running, a.running, x.running) = (procs[0], procs[1], procs[2]);
-                    quota.tick(q2.load(Ordering::Relaxed), procs[1]);
+                    // (An `agy` may be this window's own check of the quota, or another window's: a pane's is the user's.)
+                    let agy_in_pane = in_panes.iter().any(|p| p.tool == "agy");
+                    (c.running, a.running, x.running) = (procs[0], agy_in_pane || procs[1] && quota.run.is_none(), procs[2]);
+                    // With no files of its own, Antigravity was never used here: there is nothing to ask it.
+                    quota.tick(agy_installed && q2.load(Ordering::Relaxed), agy_in_pane, r2.swap(false, Ordering::Relaxed));
                     let fresh = daily_from(
                         claude
                             .files
@@ -1684,19 +1894,20 @@ impl Usage {
                         limits,
                         statusline_seen: seen,
                         agy_quota: quota.quota.clone(),
+                        agy_login: quota.login.clone(),
                         agents,
                     };
                     *lock(&s2) = Some(Arc::new(snap));
                     ctx.request_repaint();
                     // Sleep, but wake early when the focused folder changes or an agent starts or quits.
                     let until = std::time::Instant::now() + REFRESH;
-                    while std::time::Instant::now() < until && *lock(&f2) == focus && *lock(&a2) == in_panes {
+                    while std::time::Instant::now() < until && *lock(&f2) == focus && *lock(&a2) == in_panes && !r2.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(100));
                     }
                 }
             })
             .expect("spawn usage thread");
-        Self { shared, focus, agy_quota, agents }
+        Self { shared, focus, agy_quota, agy_retry, agents }
     }
 
     /// The AI CLIs running in S-term's panes (of every window), so the snapshot has each one's
@@ -1716,6 +1927,11 @@ impl Usage {
     /// Whether to poll Antigravity's quota (only while the tool is turned on in Settings).
     pub fn set_agy_quota(&self, on: bool) {
         self.agy_quota.store(on, Ordering::Relaxed);
+    }
+
+    /// Asks Antigravity for its quota once more, after it gave none.
+    pub fn retry_agy(&self) {
+        self.agy_retry.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1762,6 +1978,7 @@ pub fn report_main() {
     let now = now_secs();
     let focus = std::env::current_dir().ok();
     let (status, limits, _) = read_status_files(now);
+    pricing::reload();
     let mut ledger = Ledger::load();
     let mut claude = ClaudeScanner::with_index(index_path(), !ledger.days.is_empty());
     let mut agy = AgyScanner::with_cache(agy_cache_path());
@@ -1786,9 +2003,15 @@ pub fn report_main() {
         }
         for (w, label) in [(Window::FiveHours, "5h"), (Window::Today, "today"), (Window::Week, "7d")] {
             for m in &st.windows[&w] {
-                let cost = m.cost.map_or("-".into(), |c| format!("${:.2}", c.total()));
+                let cost = m.cost.map_or("no price".into(), |c| format!("{}${:.2}", if m.stand_in.is_some() { "≈" } else { "" }, c.total()));
                 println!("  {label:>5}  {:<28} in {:>9}  cache-w {:>9}  cache-r {:>11}  out {:>9}  req {:>5}  api {cost:>9}", m.model, m.input, m.cache_write, m.cache_read, m.output, m.requests);
             }
+            if st.windows[&w].len() > 1 {
+                println!("  {label:>5}  all: {}", Spend::of(&st.windows[&w]).text());
+            }
+        }
+        for note in Spend::of(&st.windows[&Window::Week]).notes() {
+            println!("  {note}");
         }
         println!();
     }
@@ -1796,15 +2019,31 @@ pub fn report_main() {
         let pct = |l: Option<Limit>| l.map_or("-".into(), |l| format!("{:.0}%", l.at(now).pct));
         println!("Claude Code limits: 5h {}  week {}  (updated {}s ago)", pct(l.five_hour), pct(l.seven_day), now - l.updated);
     }
-    let out = spawn_agy_usage().and_then(|c| c.wait_with_output().ok()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    match out.as_deref().and_then(|o| parse_agy_quota(o, now)) {
+    if let Some(p) = pricing::problem() {
+        println!("{}: {p}", pricing::own_path().display());
+    }
+    let mut poll = AgyQuotaPoll { run: agy_usage().filter(|_| AgyScanner::root().is_dir()).and_then(Run::start), ..Default::default() };
+    while let Some(run) = &mut poll.run {
+        match run.step(AgyQuotaPoll::TIMEOUT) {
+            Some(said) => {
+                poll.run = None;
+                poll.take(&said, now);
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    match &poll.quota {
         Some(q) => {
             for g in &q.groups {
                 let pct = |l: Option<Limit>| l.map_or("-".into(), |l| format!("{:.0}%", l.at(now).pct));
                 println!("Antigravity limits, {}: 5h {}  week {}  ({})", g.name, pct(g.five_hour), pct(g.weekly), g.models.join(" "));
             }
         }
-        None => println!("Antigravity limits: not available"),
+        None => match &poll.login {
+            AgyLogin::Out => println!("Antigravity limits: not signed in (run `agy` to sign in)"),
+            AgyLogin::Failed(why) => println!("Antigravity limits: not available ({why})"),
+            _ => println!("Antigravity limits: not available"),
+        },
     }
 }
 
@@ -2030,6 +2269,104 @@ mod tests {
         let later = parse_ts("2026-11-24T22:30:00Z").unwrap();
         assert_eq!(g.five_hour.unwrap().at(later).pct, 0.0);
         assert!(parse_agy_quota("Error: not logged in", now).is_none());
+        // An answer is a login; a later run that fails without a word about signing in is the network.
+        let mut p = AgyQuotaPoll::default();
+        p.take(out, now);
+        assert!(p.login == AgyLogin::In && p.quota.is_some());
+        p.take("Error: dial tcp: lookup cloudcode-pa.googleapis.com: no such host", now);
+        assert_eq!(p.login, AgyLogin::In);
+        p.take("", now);
+        assert_eq!(p.login, AgyLogin::In);
+        p.take("Error: not logged in", now);
+        assert_eq!(p.login, AgyLogin::Out);
+    }
+
+    #[test]
+    fn a_quota_check_that_wants_a_sign_in_is_not_made_again_by_itself() {
+        for said in [
+            "Open this URL to sign in:\n  https://accounts.google.com/o/oauth2/v2/auth?client_id=1",
+            "Error: not logged in",
+            "rpc error: code = Unauthenticated desc = no credentials",
+            r#"{"status":"ERROR","error":{"message":"Login required"}}"#,
+            "", // it said nothing: it waited for a browser until it was stopped
+        ] {
+            assert_eq!(no_quota(said), AgyLogin::Out, "{said}");
+        }
+        assert_eq!(no_quota("\n  Error: no such host \nmore"), AgyLogin::Failed("Error: no such host".into()));
+        assert_eq!(no_quota(r#"{"error":{"message":"Quota service down"}}"#), AgyLogin::Failed("Quota service down".into()));
+        let mut p = AgyQuotaPoll::default();
+        let (long, minute, soon) = (Some(Duration::from_secs(86400)), Some(Duration::from_secs(60)), Some(Duration::from_secs(5)));
+        // Until it has said, and once it answers: at the start, every ten minutes, and every minute while a pane runs it.
+        assert!(p.due(false, false, None) && !p.due(false, false, minute) && p.due(true, false, minute) && p.due(true, true, soon));
+        for login in [AgyLogin::Out, AgyLogin::Failed("x".into())] {
+            p.login = login;
+            // Then only while the user runs `agy` in a pane, and not at the moment they start it (to sign in, maybe).
+            assert!(!p.due(false, false, None) && !p.due(false, false, long) && !p.due(true, true, soon) && p.due(true, false, minute));
+        }
+    }
+
+    #[test]
+    fn what_runs_in_the_background_cannot_open_a_window() {
+        let dir = std::env::temp_dir().join(format!("s-term-shut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = |script: &str, limit: Duration| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]).env("DISPLAY", ":0").env("WAYLAND_DISPLAY", "wayland-0").env("BROWSER", "firefox");
+            shut_in(&mut cmd, &dir).expect("the folder of programs that only fail");
+            let mut run = Run::start(cmd).unwrap();
+            loop {
+                if let Some(said) = run.step(limit) {
+                    break said;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let ten = Duration::from_secs(10);
+        // No display, and each opener is the one that fails; the rest of PATH is there.
+        assert_eq!(run("echo \"[$DISPLAY$WAYLAND_DISPLAY]\"; ls / > /dev/null && echo ls", ten), "[]\nls\n");
+        for name in OPENERS {
+            // (`false` wherever it is; busybox's and the like answer 127 to another name.)
+            let said = run(&format!("command -v {name}; {name} https://example.invalid/ > /dev/null 2>&1 && echo opened; \"$BROWSER\" x 2> /dev/null && echo opened; true"), ten);
+            assert_eq!(said, format!("{}\n", dir.join(name).display()));
+        }
+        // Its errors are what it said when it said nothing else, and nobody is there to answer it.
+        assert_eq!(run("read x < /dev/tty; echo sign in >&2", ten).lines().last(), Some("sign in"));
+        // One that waits forever is stopped, with what it started and what it had said.
+        let since = Instant::now();
+        assert_eq!(run("echo Open this URL; sleep 60 & wait", Duration::from_millis(300)), "Open this URL\n");
+        assert!(since.elapsed() < ten);
+        // A folder that can't be made leaves the program unrun.
+        std::fs::write(dir.join("file"), "").unwrap();
+        assert!(shut_in(&mut Command::new("sh"), &dir.join("file/x")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cache_leaves_out_costs_that_can_change_and_reads_one_without_them() {
+        let rec = |model: &str, cache_write: u64| Rec { ts: 100, model: Arc::from(model), input: 1_000_000, output: 0, cache_read: 0, cache_write, write_1h: 0, mult: 1.0, cost: None, listed: false, n: 1 };
+        let dir = std::env::temp_dir().join(format!("s-term-urec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        // Opus 5.6 has its own price; Opus 5.7 goes by it, so its cost is worked out again: 5-minute writes, fast mode.
+        let recs = vec![rec("claude-opus-5-6", 0).priced(0, 1.0), rec("claude-opus-5-7", 1_000_000).priced(0, pricing::FAST), rec("claude-saga-1", 0).priced(0, 1.0)];
+        let f = ClaudeFile { offset: 3, ids: HashMap::new(), recs, changed: Vec::new() };
+        let entry = serde_json::to_value(IndexEntry::of(&path, &f).unwrap()).unwrap();
+        assert!(entry["recs"][0][6].is_array() && entry["recs"][1][6].is_null() && entry["recs"][2][6].is_null());
+        let costs = |e: Value| {
+            let f = serde_json::from_value::<IndexEntry>(e).unwrap().restore(&path, &mut HashMap::new()).unwrap();
+            f.recs.iter().map(|r| r.cost.map(|c| (c.total() * 1e6).round() / 1e6)).collect::<Vec<_>>()
+        };
+        assert_eq!(costs(entry.clone()), [Some(4.0), Some(2.0 * (4.0 + 5.0)), None]);
+        // An older S-term's cache has a model it had no price for with none, and no more about it: its writes count as
+        // Claude Code's usual ones, for an hour.
+        let mut old = entry;
+        old.as_object_mut().unwrap().remove("unpriced");
+        assert_eq!(costs(old), [Some(4.0), Some(4.0 + 8.0), None]);
+        let t = aggregate(f.recs.iter());
+        let of = |m: &str| t.iter().find(|t| &*t.model == m).unwrap();
+        assert_eq!((of("claude-opus-5-6").stand_in.clone(), of("claude-opus-5-7").stand_in.as_deref(), of("claude-saga-1").cost), (None, Some("claude-opus-5.6"), None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

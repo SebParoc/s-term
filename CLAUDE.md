@@ -50,7 +50,7 @@ tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches 
 `review` (Review; `changes` is the narrow list) `diff=<file>` (Review at a changed file, its path from the project's folder) `remark=<file>:<n>:<text>` (a remark on its nth added line; `remarking=` still being written) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
-action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
+action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `activity` (the AI view's Activity part, open; with `ai`) `agents` (six sample agents, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries)
 `closing` (the question before the active tab closes, as if each of its panes ran something: the sample agents after
 `agents`, else sample programs; `closing=window` for the window) `away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card) `scriptsoffer` (the
@@ -163,8 +163,8 @@ To move or replace one:
   to the PTY. All of this works while the window isn't drawn (a hidden window runs no `update()`); a new "waits",
   "done" or "error" state that no frame shows within 1.5 s gets its desktop notification from there
   (`Shared::watch`, `claim_notice` so the UI and the I/O thread never both send it). `Pane::agent_state` is what the
-  tab and `Ctrl+Shift+J` go by; the AI view's Now list gets the report itself from `track_agents` (with
-  `Pane::agent_since`, and through `peers.rs` for other windows) and groups it in `usage_ui::now_groups`. The title
+  tab and `Ctrl+Shift+J` go by; the roster gets the report itself from `track_agents` (with
+  `Pane::agent_since`, and through `peers.rs` for other windows). The title
   and output guesses are only for programs that never report.
 - Terminal events reach the UI through the `Listener`. It sends `(PaneId, Event)` on an mpsc channel and calls
   `request_repaint()`. `process_term_events` drains the channel every frame (titles, PTY replies, clipboard, child
@@ -256,10 +256,17 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   and its WAL's mtime in ns and size, SQLite's change counter and the WAL's salt: pages and a coarse clock can hide
   a change from the first two).
   Antigravity's plan quota isn't on disk: `AgyQuotaPoll` runs `agy -p /usage --output-format json` as a background
-  child (every minute while `agy` runs, every 10 minutes otherwise, only while Antigravity is on in Settings, and
-  never in screenshot mode: without a login, `agy` opens a browser to sign in). Don't read its login from the
-  keyring instead.
-  `usage_ui.rs` draws the AI view and the status-bar meter.
+  child (every minute while `agy` runs in a pane, every 10 minutes otherwise, only while Antigravity is on in Settings and
+  its folder exists, and never in screenshot mode). Without a login `agy` opens a browser to sign in, and **no background
+  check may ever open a window**: `shut_in` takes away the display and puts links to `false` named like `xdg-open` and the
+  browsers first in its PATH (D-Bus stays, for the keyring), and `Run` kills its whole session after 20 s. Whatever else
+  S-term runs by itself must go through both. After a run with no quota (`AgyLogin::Out`, `Failed`) it asks again only while
+  a pane runs `agy` or when the user clicks. Don't read its login from the keyring instead.
+  A request's cost is worked out when it is read (`Rec::price`). The caches keep it only when it is by the list's own price
+  (`Rec::listed`); one by `prices.json` or by a price that stands in (`pricing::stand_in`) is left out, with what it takes
+  to work it out (`IndexEntry::unpriced`), so correcting a price needs no new `INDEX_VERSION`, unless it is one the list
+  already had. Never show a sum of costs by itself: `usage_ui::Spend` tells it, with `≈` and the tokens it leaves out.
+  `usage_ui.rs` draws the AI view and gives the roster its figures: `meter`, `Spend`, and `agent_tip` (a hover card).
 - **Peers** (`peers.rs`, thread `s-term-peers`): each window is its own process. It writes its agent panes (from
   `track_agents`, every 500 ms) to `$XDG_RUNTIME_DIR/s-term/windows/<pid>.json`, reads the other windows' files every
   400 ms, and deletes those of windows that are gone. Each window listens on `<pid>.sock` for `focus <pane>`, `raise <token>`,

@@ -1244,6 +1244,10 @@ impl STerm {
                 UiAction::Next(next) => self.next_step(next),
                 UiAction::Tell(pane, text) => self.tell_agent(pane, text),
                 UiAction::Terminal(dir) => drop(self.split_at(Orientation::SideBySide, Some(dir))),
+                UiAction::Run(line) => {
+                    let pane = self.split_at(Orientation::SideBySide, self.focused_cwd());
+                    self.to_type.extend(pane.map(|p| (p, line, Instant::now())));
+                }
                 UiAction::Drop(paths, pos) => self.drop_paths(&paths, pos),
                 UiAction::Launcher(id, op) => self.launch_op(id, op),
                 UiAction::History(id, op) => self.history_op(id, op),
@@ -1571,7 +1575,7 @@ impl eframe::App for STerm {
             self.last_follow = Instant::now();
             let cwd = self.focused_cwd();
             self.sidebar.follow(cwd);
-            // Not in screenshot mode: `agy -p /usage` without a login (an empty HOME) opens a browser to sign in.
+            // (Not in screenshot mode, which asks nothing of anyone.)
             self.sidebar.usage.set_agy_quota(self.config.show_antigravity && self.devshot.is_none());
             // Screenshots with `agents` show sample ones instead.
             if !self.devshot.as_ref().is_some_and(|d| d.agents().is_some()) {
