@@ -207,7 +207,9 @@ To move or replace one:
 - `STerm.panes: HashMap<PaneId, Pane>` owns the sessions. Each `Tab` holds a `layout::Node` split tree whose leaves
   are `PaneId`s. `app/panes.rs` lays out the tree, animates rects toward their targets, and calls `pane.resize`
   from the resulting rect. A new pane's shell is started with the size it will have (`size_in`): told of it only later, it would draw what was typed
-  meanwhile over its prompt.
+  meanwhile over its prompt. While an edge is dragged a shell hears of the first change of size and of the last (`STerm::sizing`, `SETTLED`): bash
+  draws its prompt again each time, from as many rows up as the old width took, so `Pane::resize` first makes the place as bash
+  takes it to be (`rows_below_prompt`, `room_for_prompt`; tested with a real bash).
 - **Commands** (`commands.rs`): shells print OSC 133 (A/B/C/D, with `s=<pid>` so a nested shell's count apart). The
   scanner on the I/O thread records them in the pane's `commands::Log` and puts an OSC 8 link `s-term-prompt:<n>` round
   each prompt before alacritty parses it, so the prompt's cells carry the command's number through reflow and scrolling;

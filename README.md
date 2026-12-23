@@ -104,7 +104,7 @@ In GNOME Files (Nautilus), right-click a folder, or the background of one, and p
 there. Files only loads such entries through `nautilus-python`, so install that once (`sudo dnf install nautilus-python`
 or `sudo apt install python3-nautilus`) and restart Files with `nautilus -q`.
 
-The first time S-term starts, it turns on the AI coding tools it finds here, and *Start working* is all there is to press.
+The first time S-term starts, it turns on the AI coding tools it finds here, and *Start working* (`Enter`, or `Esc`) is all there is to press.
 *Set it up first* asks which of them you use and which provider the assistant should talk to; both can be changed later in Settings.
 
 ## The window
@@ -624,8 +624,8 @@ what you typed: the first one when it reads like a question, else the last.
 
 ## Settings
 
-Open Settings with `Ctrl+,` or the gear at the foot of the roster: it opens on the stage, beside the roster, and a
-click outside it or `Esc` closes it. Changes apply immediately and are saved to
+Open Settings with `Ctrl+,` or the gear at the foot of the roster: it opens on the stage, beside the roster. `Esc`
+closes it, and so does whatever you ask for beside it: a pane in the roster, *Files*, *Review*, or the key of a panel. Changes apply immediately and are saved to
 `~/.config/s-term/config.json`. It works from the keyboard too: `Tab` and `Shift+Tab` go round its sections and
 controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change a choice.
 
