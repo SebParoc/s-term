@@ -558,6 +558,17 @@ impl Sidebar {
         self.open && self.tab == Tab::Changes && self.review.open && !self.source.branches
     }
 
+    /// The pane, in this window, of the agent Review is filtered to.
+    pub fn review_of(&self) -> Option<PaneId> {
+        let pgid = self.source.only??;
+        self.agents.iter().find(|a| a.window.is_none() && a.pgid == pgid).map(|a| a.pane)
+    }
+
+    /// Filters Review to the agent in this pane; with none there, shows every change.
+    pub fn review_only(&mut self, pane: Option<PaneId>) {
+        self.source.only = self.agents.iter().find(|a| a.window.is_none() && Some(a.pane) == pane).map(|a| Some(a.pgid));
+    }
+
     /// Shows Review, at this file of the project (its path from the project's folder) if there is one.
     pub fn show_review(&mut self, rel: Option<String>) {
         self.show_view(Tab::Changes);
@@ -581,6 +592,8 @@ impl Sidebar {
         if self.reviewing() {
             self.open = false;
         } else {
+            // (Opened by itself it is about everything, and stays by the pane one is in.)
+            self.source.only = None;
             self.show_review(None);
         }
     }
@@ -590,7 +603,7 @@ impl Sidebar {
         if self.reviewing() {
             self.review.go = Some(Go::Change(by));
         } else {
-            self.show_review(None);
+            self.toggle_review();
         }
     }
 
@@ -1288,6 +1301,20 @@ fn counts(p: &egui::Painter, theme: &Theme, at: egui::Pos2, adds: u32, dels: u32
     x - 6.0
 }
 
+/// A word to click in a file's heading, as those of its parts.
+fn quiet(ui: &mut egui::Ui, theme: &Theme, label: &str, tip: &str) -> bool {
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), theme.ink.secondary);
+    let (r, hit) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 22.0), CLICK);
+    hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if hit.hovered() {
+        ui.painter().rect_filled(r, 6.0, lerp_color(theme.header_focused, theme.ink.primary, 0.08));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let ink = if hit.hovered() { theme.ink.primary } else { theme.ink.secondary };
+    ui.painter().galley_with_override_text_color(pos2(r.min.x + 7.0, r.center().y - g.size().y / 2.0), g, ink);
+    hit.on_hover_text(format!("{label}: {tip}")).clicked()
+}
+
 /// A file's heading: folds it, says what it is and whose, and what can be done with all of it.
 #[allow(clippy::too_many_arguments)]
 fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usize, authors: &[Author], snap: &Snapshot, more: bool, todo: &mut Vec<Do>) {
@@ -1324,31 +1351,45 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
     bar.add_space(4.0);
     let gone = change.is_some_and(|c| c.kind == ChangeKind::Deleted);
     if !gone {
-        if wide && tool(&mut bar, theme, Pic::I(Icon::Pencil), "Edit it in your editor, in a pane beside", (true, false)).clicked() {
-            todo.push(Do::Edit(d.v.abs.clone(), d.v.first_change()));
+        // What is wanted now and then, under one button.
+        let menu = id.with("menu");
+        let open = bar.memory(|m| m.is_popup_open(menu));
+        let dots = tool(&mut bar, theme, Pic::Dots, "More", (true, open));
+        if dots.clicked() {
+            bar.memory_mut(|m| m.toggle_popup(menu));
         }
         let md = ext_in(&d.v.abs, &["md", "markdown", "mdx"]);
-        if md && tool(&mut bar, theme, Pic::External, "Open it with the program your desktop uses for Markdown", (true, false)).clicked() {
-            todo.push(Do::Open(d.v.abs.clone()));
-        }
-        if tool(&mut bar, theme, Pic::I(Icon::FileText), "See the whole file", (true, false)).clicked() {
-            todo.push(Do::View(d.v.abs.clone()));
-        }
+        egui::popup::popup_below_widget(&bar, menu, &dots, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            ui.set_min_width(220.0);
+            if ui.button("See the whole file").clicked() {
+                todo.push(Do::View(d.v.abs.clone()));
+            }
+            if ui.button("Edit it, in a pane").clicked() {
+                todo.push(Do::Edit(d.v.abs.clone(), d.v.first_change()));
+            }
+            if ui.button(if md { "Open with the Markdown program" } else { "Open with its program" }).clicked() {
+                todo.push(Do::Open(d.v.abs.clone()));
+            }
+        });
+        bar.add_space(4.0);
     }
+    // The two that decide what becomes of it, in words while there is room for them beside its name.
     if let Some(c) = change {
-        if c.kind == ChangeKind::Untracked {
-            if tool(&mut bar, theme, Pic::I(Icon::Trash), "Move it to the trash", (true, false)).clicked() {
-                todo.push(Do::File(d.rel.clone(), Click::Trash));
+        let mut act = |bar: &mut egui::Ui, icon: Pic, label: &str, tip: &str, what: Click| {
+            let hit = if wide { quiet(bar, theme, label, tip) } else { tool(bar, theme, icon, &format!("{label}: {tip}"), (true, false)).clicked() };
+            if hit {
+                todo.push(Do::File(d.rel.clone(), what));
             }
-        } else if c.can_discard() && tool(&mut bar, theme, Pic::I(Icon::Undo), "Throw away its changes (Undo brings them back)", (true, false)).clicked() {
-            todo.push(Do::File(d.rel.clone(), Click::Discard));
-        }
+        };
         if c.unstaged {
-            if tool(&mut bar, theme, Pic::I(Icon::Plus), "Stage it for the next commit", (true, false)).clicked() {
-                todo.push(Do::File(d.rel.clone(), Click::Stage(true)));
-            }
-        } else if c.staged && tool(&mut bar, theme, Pic::Minus, "Take it out of the next commit", (true, false)).clicked() {
-            todo.push(Do::File(d.rel.clone(), Click::Stage(false)));
+            act(&mut bar, Pic::I(Icon::Plus), "Stage file", "it goes in the next commit", Click::Stage(true));
+        } else if c.staged {
+            act(&mut bar, Pic::Minus, "Unstage file", "it stays out of the next commit", Click::Stage(false));
+        }
+        if c.kind == ChangeKind::Untracked {
+            act(&mut bar, Pic::I(Icon::Trash), "Delete file", "it goes to the trash", Click::Trash);
+        } else if c.can_discard() {
+            act(&mut bar, Pic::I(Icon::Undo), "Discard file", "its changes are thrown away (Undo brings them back)", Click::Discard);
         }
     }
     let end = bar.min_rect().min.x - 8.0;

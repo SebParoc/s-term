@@ -772,7 +772,7 @@ mod tests {
         r.until("it is gone", |r| !r.sees("Not staged") && r.sees("Unstage"));
         assert_eq!(r.repo.sh("git diff; sed -n 33p a.txt"), "33");
         r.click("Undo", 0);
-        r.until("it is back", |r| r.sees("Discard"));
+        r.until("it is back", |r| r.words.iter().any(|w| w.0 == "Discard"));
         assert_eq!(r.repo.sh("sed -n 33p a.txt"), "last");
         r.click("Unstage", 0);
         r.until("nothing is staged", |r| r.words.iter().filter(|w| w.0 == "Stage").count() == 2);

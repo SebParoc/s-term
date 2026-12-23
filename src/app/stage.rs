@@ -1,7 +1,10 @@
-//! The stage's head: the tab's name and how many panes it has, the island (the command field that opens the palette
-//! and Ask S-term) centred on the stage, the segmented control that opens the inspector's views, and the window
-//! buttons. Its empty space moves the frameless window and a double click maximizes it. Its container is in
-//! `regions.rs`.
+//! The stage's head: what the focused pane is doing (or the name the user gave its tab) and, quieter, where; the island
+//! (the command field that opens the palette and Ask S-term) centred on the stage, Files and Review, the menu of the
+//! other views, and the window buttons. Its empty space moves the frameless window and a double click maximizes it. Its
+//! container is in `regions.rs`. And how the stage is shared (`Staging`): all of the tab's panes, or Review with the one it
+//! is about.
+
+use std::time::Instant;
 
 use egui::{pos2, vec2, Align2, Color32, Id, Rect, Stroke};
 
@@ -9,6 +12,7 @@ use super::chrome::Act;
 use super::look::{self, Look, W};
 use super::{STerm, CLICK};
 use crate::icons::{self, Icon};
+use crate::pane::PaneId;
 use crate::sidebar::Tab as View;
 
 /// The head's height, above the panes.
@@ -18,10 +22,102 @@ const ISLAND: egui::Vec2 = egui::vec2(420.0, 36.0);
 /// Each window button.
 const WB: egui::Vec2 = egui::vec2(36.0, 28.0);
 
-/// The inspector's views, as the segmented control names them.
-const VIEWS: [(View, &str, Icon); 4] = [(View::Files, "Files", Icon::Files), (View::Changes, "Review", Icon::Git), (View::History, "History", Icon::History), (View::Launch, "Launchpad", Icon::Play)];
+/// The views in daily use, as the segmented control names them. The others are under More.
+const VIEWS: [(View, &str, Icon); 2] = [(View::Files, "Files", Icon::Files), (View::Changes, "Review", Icon::Git)];
+/// The More button.
+const MORE_W: f32 = 32.0;
+
+/// The columns the pane beside Review never goes under, and those it has at most until the user drags the edge.
+const COLS_MIN: f32 = 80.0;
+const COLS_MOST: f32 = 100.0;
+/// Its part of the stage between those two, and what Review needs to be of use.
+const PANE_PART: f32 = 0.45;
+const REVIEW_MIN: f32 = 420.0;
+
+/// How the stage is shared, kept from frame to frame.
+#[derive(Default)]
+pub(super) struct Staging {
+    /// The full roster shows, not the rail: what it says of each agent needs no saying in the panes' headers.
+    pub roster: bool,
+    /// Review is on the stage, with at most one pane beside it. The tab's other panes are out of view and keep their size.
+    pub review: bool,
+    /// Review came or went this frame: the panes glide to their places.
+    pub turned: bool,
+    /// Review has the stage to itself, for want of room, since this pane had the focus.
+    pub alone: Option<PaneId>,
+    /// The pane beside Review in the last frame.
+    pub beside: Option<PaneId>,
+    /// The pane of the agent Review was last filtered to.
+    only: Option<PaneId>,
+    /// The columns of the pane beside Review while its edge is dragged.
+    pub cols: Option<f32>,
+    /// The height of the panes' headers (0: none).
+    pub header: f32,
+    /// Under the head: the room for the panes, and for the inspector or Review.
+    pub body: Option<Rect>,
+}
+
+/// The width of the pane beside Review in `room` (the stage's body), with cells `cell` wide, `gap` between the two, and `cols`
+/// columns if the user chose (else 0). None when there is no room for a pane that reads well and a Review that is of use.
+pub(super) fn review_split(room: f32, cell: f32, gap: f32, cols: f32) -> Option<f32> {
+    // (Half a pixel more, so that rounding never costs the last column.)
+    let wide = |cols: f32| (cols * cell + super::panes::SIDES + 0.5).ceil();
+    let most = room - gap - REVIEW_MIN;
+    let least = wide(COLS_MIN);
+    (most >= least).then(|| if cols > 0.0 { wide(cols) } else { (room * PANE_PART).min(wide(COLS_MOST)) }.clamp(least, most))
+}
+
+/// The columns a pane `width` wide beside Review has, for the edge under the pointer.
+pub(super) fn review_cols(width: f32, room: f32, cell: f32, gap: f32) -> f32 {
+    let most = room - gap - REVIEW_MIN;
+    ((width.min(most) - super::panes::SIDES - 0.5) / cell).floor().max(COLS_MIN)
+}
 
 impl STerm {
+    /// Decides, before anything of the stage is drawn, whether Review shares it and the width of the pane beside it (None: no
+    /// room for one). That pane is the focused one, so the keyboard is always where one looks; Review filtered to an agent
+    /// moves the focus to that agent's pane, and a focus that moves on takes the filter along.
+    pub(super) fn share_stage(&mut self, room: f32, gap: f32) -> (bool, Option<f32>) {
+        let mut review = self.sidebar.reviewing();
+        let mut only = if review { self.sidebar.review_of() } else { None };
+        let was = self.tab().map(|t| t.focus);
+        if let Some(id) = only {
+            if only != self.stage.only {
+                self.focus_pane(id);
+                self.stage.alone = None;
+            } else if was != only {
+                self.sidebar.review_only(was);
+                only = self.sidebar.review_of();
+            }
+        }
+        self.stage.only = only;
+        let here = self.tab().map(|t| t.focus);
+        let beside = if review { review_split(room, self.cell.x, gap, self.stage.cols.unwrap_or(self.config.review_cols)) } else { None };
+        let mut alone = review && beside.is_none();
+        if alone && self.stage.alone.is_some() && self.stage.alone != here {
+            // Going to another pane is asking to see it.
+            self.sidebar.open = false;
+            (review, alone) = (false, false);
+        }
+        self.stage.alone = if alone { self.stage.alone.or(here) } else { None };
+        self.stage.turned = review != self.stage.review;
+        self.stage.review = review;
+        if beside.is_none() {
+            self.stage.beside = None;
+        }
+        (review, beside)
+    }
+
+    /// No pane is in sight: Review has the whole stage.
+    pub(super) fn unseen(&self) -> bool {
+        self.stage.alone.is_some() && self.sidebar.reviewing()
+    }
+
+    /// Something was typed with no pane in sight. It goes nowhere, and that is said.
+    pub(super) fn say_unseen(&mut self) {
+        self.zoom_hud = Some(("Esc: back to the panes".into(), Instant::now()));
+    }
+
     /// The keys bound to an action (by its id in `input::BINDABLE_ACTIONS`), as the user set them; None when unbound.
     pub(super) fn keys_for(&self, id: &str) -> Option<String> {
         match self.config.keybindings.get(id) {
@@ -58,23 +154,35 @@ impl STerm {
             right -= 20.0;
         }
 
-        // ---- the segmented control: the inspector's views
+        // ---- the views: Files and Review, and the others under More
         let open = self.sidebar.open.then(|| self.sidebar.view());
         let changes = self.sidebar.snapshot().and_then(|s| s.git.as_ref().map(|g| g.changes.len())).unwrap_or(0);
-        let launching = self.any_launch_busy();
+        let more = Rect::from_min_max(pos2(right - MORE_W, cy - 16.0), pos2(right, cy + 16.0));
+        self.more_menu(ui, &look, more, open, &mut acts);
+        right = more.min.x - 6.0;
         let p = ui.painter().clone();
         let full: Vec<f32> = VIEWS.iter().map(|(v, name, _)| p.layout_no_wrap(name.to_string(), look::ui(13.0, W::Medium), look.ink2).size().x + 20.0 + if *v == View::Changes && changes > 0 { 22.0 } else { 0.0 }).collect();
         let full_w: f32 = full.iter().sum::<f32>() + 2.0 * (VIEWS.len() - 1) as f32 + 4.0;
-        // Settings is a page on the stage: the stage is titled after it while it is open.
-        let alone = self.tab().filter(|t| t.custom_title.is_none() && matches!(t.root, crate::layout::Node::Leaf(_)) && self.launched(t.focus).is_none()).and_then(|t| self.idents.by_pane.get(&t.focus)).filter(|w| w.tool.is_some() || w.run.is_some());
-        // One pane at work: the stage is titled after it, and where it works comes under that.
-        let place = self.base_tab_name(self.active);
-        let title = if self.settings_open { "Settings".to_string() } else { alone.map_or_else(|| place.clone(), |w| super::panes::short(&w.name, 60)) };
-        let n = self.tab().map(|t| {
-            let mut v = Vec::new();
-            t.root.leaves(&mut v);
-            v.len()
-        });
+        // The title is what the focused pane does (an agent's task, a shell's command), and where that is comes after it,
+        // the one time the stage says it. A tab the user named, or a launcher's, has that name. Settings is a page on the stage.
+        let tab = self.tab();
+        let who = tab.and_then(|t| self.idents.by_pane.get(&t.focus));
+        let named = tab.and_then(|t| t.custom_title.clone().or_else(|| self.launched(t.focus).map(str::to_string)));
+        let task = named.or_else(|| who.filter(|w| !w.bare && !w.name.is_empty()).map(|w| super::panes::short(&w.name, 60)));
+        let place = task.as_ref().and(who).and_then(|w| w.where_()).filter(|_| !self.settings_open).unwrap_or_default();
+        let title = if self.settings_open { "Settings".to_string() } else { task.unwrap_or_else(|| self.base_tab_name(self.active)) };
+        let mut notes = Vec::new();
+        if self.settings_open {
+            notes.push("Changes apply and save as you make them");
+        } else {
+            if tab.is_some_and(|t| t.zoomed.is_some() && !matches!(t.root, crate::layout::Node::Leaf(_))) && !self.stage.review {
+                notes.push("one maximized");
+            }
+            if tab.is_some_and(|t| t.broadcast) {
+                notes.push("broadcasting");
+            }
+        }
+        let notes = notes.join(" · ");
         let left = head.min.x + 32.0;
         let title_w = p.layout_no_wrap(title.clone(), look::display(22.0), look.ink1).size().x + 90.0;
         // Words while there is room for a useful island beside them, icons after that.
@@ -129,17 +237,9 @@ impl STerm {
                     p.circle_filled(pos2(r.max.x - 7.0, r.min.y + 7.0), 3.0, look.accent);
                 }
             }
-            if *view == View::Launch && launching {
-                p.circle_filled(pos2(r.max.x - 6.0, r.min.y + 6.0), 3.0, look.good);
-            }
-            let key = match view {
-                View::History => self.keys_for("history").map(|k| format!(" ({k})")).unwrap_or_default(),
-                _ => String::new(),
-            };
             let tip = match view {
-                View::Changes => format!("Review{}: what changed, beside the panes", self.keys_for("review").map(|k| format!(" ({k})")).unwrap_or_default()),
-                View::Launch if launching => "Launchpad: a launcher is running".into(),
-                _ => format!("{name}{key}"),
+                View::Changes => format!("Review{}: what changed, beside the pane that changed it", self.keys_for("review").map(|k| format!(" ({k})")).unwrap_or_default()),
+                _ => format!("{name}{}", self.keys_for("toggle-sidebar").map(|k| format!(" ({k})")).unwrap_or_default()),
             };
             let tip = if on { format!("{tip}  ·  Click to close") } else { tip };
             if resp.on_hover_text(tip).clicked() {
@@ -147,36 +247,39 @@ impl STerm {
             }
         }
 
-        // ---- the title: the tab's name, and how many panes, or the field that renames it
-        let caption = match n {
-            Some(1) if alone.is_some() => place,
-            Some(1) | None => "1 pane".to_string(),
-            Some(n) => format!("{n} panes"),
-        };
-        let tab = self.tab();
-        let caption = match tab {
-            Some(t) if t.zoomed.is_some() && n.unwrap_or(1) > 1 => format!("{caption} · one maximized"),
-            _ => caption,
-        };
-        let caption = if tab.is_some_and(|t| t.broadcast) { format!("{caption} · broadcasting") } else { caption };
-        let caption = if self.settings_open { "Changes apply and save as you make them".to_string() } else { caption };
+        // ---- the title, and where that is; or the field that renames the tab; or, with no pane in sight, the way back to them
         let room = (seg.min.x - 16.0 - left).max(40.0);
         // The island takes what is left between the title and the segmented control, centred on the stage if it can.
         let renaming = self.renaming_tab.as_ref().is_some_and(|(i, ..)| *i == self.active);
-        let tr = if renaming {
+        let tr = if self.stage.alone.is_some() && !self.settings_open {
+            let label = "Back to the panes";
+            let r = Rect::from_min_size(pos2(left - 8.0, cy - 16.0), vec2(look::button_w(&p, label, 32.0).min(room), 32.0));
+            if look::button(ui, &look, r, label, look::Kind::Secondary, Id::new("s-term-back")).on_hover_text("Review has the stage to itself in a window this narrow (Esc)").clicked() {
+                self.sidebar.open = false;
+            }
+            r
+        } else if renaming {
             self.rename_field(ui, &look, Rect::from_min_max(pos2(left - 4.0, cy - 16.0), pos2(left + room.min(360.0), cy + 16.0)));
             Rect::from_min_max(pos2(left, cy - 14.0), pos2(left + room.min(360.0), cy + 14.0))
         } else {
             let tmax = (room * 0.45).clamp(40.0, 420.0);
             let tr = look::text_cut(&p, pos2(left, cy), &title, look::display(22.0), look.ink1, tmax);
-            let cr = look::text_cut(&p, pos2(tr.max.x + 12.0, cy + 2.0), &caption, look::ui(12.5, W::Regular), look.ink2, (room - tr.width() - 12.0).max(0.0));
+            let (small, mut cr, mut x) = (look::ui(12.5, W::Regular), tr, tr.max.x + 12.0);
+            if !place.is_empty() && left + room - x > 40.0 {
+                cr = look::place_cut(&p, pos2(x, cy + 2.0), &place, small.clone(), look.ink2, left + room - x);
+                x = cr.max.x + 12.0;
+            }
+            if !notes.is_empty() && left + room - x > 40.0 {
+                cr = cr.union(look::text_cut(&p, pos2(x, cy + 2.0), &notes, small, look.ink2, left + room - x));
+            }
             let hit = tr.union(cr);
             let resp = ui.interact(hit, Id::new("s-term-stage-title"), CLICK);
             let grid = self.focused().map(|p| format!("  ·  {}×{}", p.size.cols, p.size.rows)).unwrap_or_default();
             if resp.double_clicked() {
                 acts.push(Act::StartRename(self.active));
             }
-            resp.on_hover_text(format!("{title}  ·  {caption}{grid}  ·  Double-click to rename"));
+            let said: String = [&place, &notes].into_iter().filter(|s| !s.is_empty()).map(|s| format!("  ·  {s}")).collect();
+            resp.on_hover_text(format!("{title}{said}{grid}  ·  Double-click to rename the tab"));
             hit
         };
 
@@ -248,6 +351,63 @@ impl STerm {
             None => tip.to_string(),
         };
         resp.on_hover_text(tip).clicked()
+    }
+
+    /// More, in `r`: the views opened now and then, and Settings. Lit while one of those views is open, with a green dot while
+    /// a launcher runs.
+    fn more_menu(&self, ui: &mut egui::Ui, look: &Look, r: Rect, open: Option<View>, acts: &mut Vec<Act>) {
+        let id = Id::new("s-term-more");
+        let menu = id.with("menu");
+        let resp = ui.interact(r, id, CLICK);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More"));
+        let shown = ui.memory(|m| m.is_popup_open(menu));
+        let on = shown || self.settings_open || matches!(open, Some(View::History | View::Launch | View::Ai));
+        let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
+        let p = ui.painter();
+        if on || hot > 0.0 {
+            p.rect_filled(r, 10.0, if on { look.raised2 } else { look.raised.gamma_multiply(hot) });
+        }
+        let ink = if on { look.ink1 } else { crate::theme::lerp_color(look.ink2, look.ink1, hot) };
+        for dx in [-5.0, 0.0, 5.0] {
+            p.circle_filled(r.center() + vec2(dx, 0.0), 1.6, ink);
+        }
+        let launching = self.any_launch_busy();
+        if launching {
+            p.circle_filled(pos2(r.max.x - 6.0, r.min.y + 6.0), 3.0, look.good);
+        }
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(menu));
+        }
+        let key = |id: &str| self.keys_for(id).unwrap_or_default();
+        let mut rows = vec![(Icon::History, "History", key("history"), open == Some(View::History), Act::View(View::History)), (Icon::Play, "Launchpad", String::new(), open == Some(View::Launch), Act::View(View::Launch))];
+        if self.config.any_ai_tool() {
+            rows.push((Icon::Pulse, "AI usage", String::new(), open == Some(View::Ai), Act::View(View::Ai)));
+        }
+        rows.push((Icon::Gear, "Settings", key("settings"), self.settings_open, Act::Settings));
+        egui::popup::popup_below_widget(ui, menu, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            ui.set_min_width(228.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (icon, name, keys, on, act) in rows {
+                let (r, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), CLICK);
+                hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name));
+                let p = ui.painter();
+                if on || hit.hovered() {
+                    p.rect_filled(r, 7.0, look.ink1.gamma_multiply(if hit.hovered() { 0.10 } else { 0.05 }));
+                }
+                icons::draw(p, icon, icons::center_rect(pos2(r.min.x + 17.0, r.center().y), 15.0), if on { look.accent } else { look.ink2 });
+                let end = if keys.is_empty() { r.max.x - 8.0 } else { look::key_hint(p, look, pos2(r.max.x - 6.0, r.center().y), &keys, 20.0).min.x - 8.0 };
+                let tr = look::text_cut(p, pos2(r.min.x + 34.0, r.center().y), name, look::ui(13.0, W::Medium), look.ink1, end - r.min.x - 34.0);
+                if launching && name == "Launchpad" {
+                    p.circle_filled(pos2(tr.max.x + 10.0, r.center().y), 3.0, look.good);
+                }
+                if hit.clicked() {
+                    acts.push(act);
+                }
+            }
+        });
+        if !shown {
+            resp.on_hover_text(if launching { "More: a launcher is running" } else { "More: History, Launchpad, AI usage and Settings" });
+        }
     }
 
     /// Minimize, maximize and close, 36 by 28 each, ending at `right`. Returns where they begin.
@@ -322,5 +482,42 @@ impl STerm {
                 t.custom_title = (!name.is_empty()).then_some(name);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Beside Review a pane has eighty columns or more, whatever the window and the cell, or it isn't there at all.
+    #[test]
+    fn the_pane_beside_review_reads_well() {
+        for cell in [6.0, 7.0, 7.2, 8.4, 9.6, 14.0] {
+            for room in 600..2600 {
+                let room = room as f32;
+                for asked in [0.0, 60.0, 90.0, 400.0] {
+                    match review_split(room, cell, 8.0, asked) {
+                        Some(w) => {
+                            let cols = ((w - super::super::panes::SIDES) / cell).floor();
+                            assert!(cols >= COLS_MIN && (asked > 0.0 || cols <= COLS_MOST + 1.0), "{cols} columns of {cell} in {room}");
+                            assert!(room - w - 8.0 >= REVIEW_MIN - 0.01);
+                        }
+                        None => assert!(room < COLS_MIN * cell + super::super::panes::SIDES + 8.0 + REVIEW_MIN + 2.0, "there was room: {room} at {cell}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The edge goes where it is dragged, as far as both sides allow, and what it is remembered as gives the same edge.
+    #[test]
+    fn the_edge_is_kept_in_columns() {
+        let (room, cell) = (1624.0, 7.0);
+        let cols = review_cols(745.0, room, cell, 8.0);
+        assert_eq!(cols, 102.0);
+        let w = review_split(room, cell, 8.0, cols).unwrap();
+        assert!((w - 745.0).abs() <= cell + 1.0);
+        assert_eq!(review_cols(100.0, room, cell, 8.0), COLS_MIN);
+        assert!(review_split(room, cell, 8.0, review_cols(9000.0, room, cell, 8.0)).unwrap() <= room - 8.0 - REVIEW_MIN);
     }
 }

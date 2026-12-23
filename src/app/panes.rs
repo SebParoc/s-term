@@ -23,6 +23,13 @@ const HEADER_H: f32 = 34.0;
 const GAP: f32 = 1.0;
 /// The text's distance from a pane's sides, and from its header and bottom.
 const PAD: Vec2 = vec2(12.0, 8.0);
+/// What a pane needs beside its columns.
+pub(super) const SIDES: f32 = 2.0 * PAD.x;
+/// The name's part of a header that nothing at its right may take.
+const NAME_MIN: f32 = 120.0;
+/// How dark a pane out of focus gets (`dim_inactive`), of 255: told apart, and still easy to read, since watching the
+/// other pane is what a split is for.
+const DIM: f32 = 26.0;
 /// The corners of the panes' area (the panes are flush inside it).
 const ROUND: f32 = 10.0;
 /// Exponential smoothing rates (1/s): higher = snappier.
@@ -66,6 +73,23 @@ fn pane_parts(r: Rect, header_h: f32) -> (Rect, Rect, Rect) {
 }
 
 impl STerm {
+    /// Where the tab's panes are, for the keys that go from one to the next. Beside Review only one shows: the others keep
+    /// their places in the layout.
+    pub(super) fn spread(&self) -> Vec<(crate::pane::PaneId, Rect)> {
+        let Some(tab) = self.tab().filter(|_| self.stage.review) else { return self.rects.clone() };
+        let mut out = Vec::new();
+        tab.root.layout(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)), GAP, &mut out, &mut Vec::new(), &mut Vec::new());
+        out
+    }
+
+    /// No pane shows: something else has the stage's `body`. They keep their size, and nothing finds them under the pointer.
+    pub(super) fn no_panes(&mut self, body: Rect) {
+        self.central = body;
+        self.rects.clear();
+        self.dragging_divider = false;
+        self.hover_link = None;
+    }
+
     pub(super) fn panes_ui(&mut self, ui: &mut egui::Ui) {
         let full = ui.max_rect();
         self.central = full;
@@ -86,22 +110,39 @@ impl STerm {
 
         let mut targets = Vec::new();
         let mut dividers: Vec<Divider> = Vec::new();
+        let review = self.stage.review;
         match tab.zoomed {
+            // Beside Review, the pane it is about: the split tree stays as it is, and only what shows is resized.
+            _ if review => targets.push((tab.focus, area)),
             Some(z) if self.panes.contains_key(&z) => targets.push((z, area)),
             _ => tab.root.layout(area, GAP, &mut targets, &mut dividers, &mut Vec::new()),
         }
         let focus = tab.focus;
         let broadcast = tab.broadcast;
         let multi = targets.len() > 1;
+        // The panes Review hides, which its neighbour's header counts.
+        let hidden = if review && tab.zoomed.is_none() {
+            let mut all = Vec::new();
+            tab.root.leaves(&mut all);
+            all.len().saturating_sub(1)
+        } else {
+            0
+        };
         let header_h = match self.config.pane_headers {
             PaneHeaders::Always => HEADER_H,
-            PaneHeaders::Splits if multi => HEADER_H,
+            PaneHeaders::Splits if multi || hidden > 0 => HEADER_H,
             _ => 0.0,
         };
+        self.stage.header = header_h;
+        // Where the stage says the panes work: a header says it only of a pane that works somewhere else.
+        let place = self.idents.by_pane.get(&focus).and_then(|w| w.where_());
 
-        // Window resizes, divider drags and tab switches follow exactly; split/close/zoom glide.
+        // Window resizes, divider drags and tab switches follow exactly; split/close/zoom glide, and so does the pane that
+        // stays when Review comes or goes. Another pane beside Review is simply there.
         let switched = self.active != self.last_active;
-        let snap = area != self.last_area || self.dragging_divider || switched;
+        let other = review && !self.stage.turned && self.stage.beside != Some(focus);
+        let snap = (area != self.last_area && !self.stage.turned) || self.dragging_divider || switched || other;
+        self.stage.beside = review.then_some(focus);
         if switched && anim {
             self.tab_fade = 1.0;
         }
@@ -163,6 +204,7 @@ impl STerm {
         let mut block: Option<(crate::pane::PaneId, BlockAct)> = None;
         let mut started: Option<(crate::pane::PaneId, super::start::StartAct)> = None;
         let mut fresh = false;
+        let mut unhide = false;
         let (box_keys, dialog) = (self.keys_for("palette"), self.hist.offer.is_some());
         let modal = self.modal_open();
         let ctrl_held = ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt);
@@ -174,6 +216,7 @@ impl STerm {
         painter.rect_filled(area, ROUND, self.look.hair);
         let usage = self.sidebar.usage.snapshot();
         let now = crate::history::now();
+        let roster = self.stage.roster;
         for &(id, target, r) in &shown {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
             let focused = id == focus;
@@ -498,10 +541,17 @@ impl STerm {
             if header_h > 0.0 {
                 let att = (!focused).then_some(pane.attention.as_ref()).flatten().map(|a| crate::app::chrome::attention_color(a, theme));
                 let who = self.idents.by_pane.get(&id);
-                let cost = who.filter(|w| w.tool.is_some()).and_then(|_| self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id)).and_then(|a| crate::usage_ui::cost_of(usage.as_deref(), &self.sidebar.usage_ui, a));
-                let head = Head { who, focused: t, broadcast, attention: att, cost, now, anim };
+                let cost = who.filter(|w| w.tool.is_some() && !roster).and_then(|_| self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id)).and_then(|a| crate::usage_ui::cost_of(usage.as_deref(), &self.sidebar.usage_ui, a));
+                let elsewhere = who.is_some_and(|w| w.where_() != place);
+                // What Review keeps out of view, and the way back to it.
+                let more = (hidden > 0).then(|| format!("+{hidden} pane{}", if hidden == 1 { "" } else { "s" }));
+                let end = header.max.x - 12.0 - more.as_ref().map_or(0.0, |m| painter.layout_no_wrap(m.clone(), super::look::ui(11.5, super::look::W::Medium), self.look.ink2).size().x + 24.0);
+                let head = Head { who, focused: t, broadcast, attention: att, cost, elsewhere, state: !roster, end, now, anim };
                 if head.paint(&painter.with_clip_rect(header), header, corners, theme, &self.look) {
                     next_frame = next_frame.min(0.05);
+                }
+                if let Some(m) = more {
+                    unhide |= super::blocks::word(ui, &self.look, pos2(header.max.x - 12.0, header.center().y), &m, "Review shows one pane. Click to close it and see them all", Id::new("s-term-hidden-panes")).1;
                 }
             }
 
@@ -547,7 +597,7 @@ impl STerm {
 
             if multi && self.config.dim_inactive {
                 let bottom = if header_h > 0.0 { Rounding { nw: 0.0, ne: 0.0, ..corners } } else { corners };
-                painter.rect_filled(body, bottom, Color32::from_black_alpha(((1.0 - t) * 70.0) as u8));
+                painter.rect_filled(body, bottom, Color32::from_black_alpha(((1.0 - t) * DIM) as u8));
             }
 
             // ---- scrollbar: a thin floating handle over the right padding, like the side panel's.
@@ -690,6 +740,9 @@ impl STerm {
             self.paste_primary();
         }
         self.rects = targets;
+        if unhide {
+            self.sidebar.open = false;
+        }
         self.run_sidebar_actions(&ctx, link_acts);
         if let Some((pid, act)) = started {
             self.start_act(pid, act);
@@ -746,11 +799,11 @@ fn link_menu(ui: &mut egui::Ui, link: &crate::links::LinkTarget, acts: &mut Vec<
             item(ui, "Edit", UiAction::Edit(path.clone(), *line));
             item(ui, "Open with its program", UiAction::OpenExternal(path.clone()));
             item(ui, "Open its folder in the file manager", UiAction::ShowInFolder(path.clone()));
-            item(ui, "Show in the Explorer", UiAction::Reveal(path.clone()));
+            item(ui, "Show in Files", UiAction::Reveal(path.clone()));
             item(ui, "Copy full path", UiAction::Copy(link.address()));
         }
         LinkTarget::Dir(path) => {
-            item(ui, "Show folder in the Explorer", UiAction::Reveal(path.clone()));
+            item(ui, "Show folder in Files", UiAction::Reveal(path.clone()));
             item(ui, "Open in the file manager", UiAction::OpenExternal(path.clone()));
             item(ui, "Open a terminal there", UiAction::Terminal(path.clone()));
             item(ui, "Copy full path", UiAction::Copy(link.address()));
@@ -772,20 +825,33 @@ struct Head<'a> {
     /// 1 when the pane has the focus, animated.
     focused: f32,
     broadcast: bool,
-    /// Lines scrolled back.
     /// The mark of something that happened in a pane out of focus.
     attention: Option<Color32>,
     /// What an agent's conversation has cost.
     cost: Option<String>,
+    /// It works somewhere else than the stage's caption says.
+    elsewhere: bool,
+    /// Says what an agent is doing: nothing else does while the roster is a rail.
+    state: bool,
+    /// Where it ends at the right.
+    end: f32,
     now: i64,
     anim: bool,
 }
 
+/// What fits at the right of a header `room` wide beside a name `name` wide: the state as a pill `pill` wide (else as its mark
+/// alone) and the cost. The name is cut before either goes, down to `NAME_MIN`.
+fn beside_name(room: f32, name: f32, pill: f32, cost: f32) -> (bool, bool) {
+    let left = room - name.min(NAME_MIN);
+    let whole = pill <= left;
+    (whole, cost > 0.0 && cost + if whole { pill } else { 20.0 } <= left)
+}
+
 impl Head<'_> {
-    /// Paints the header: its tool's icon for an agent (a terminal icon for a shell), its name, and "project ⎇ branch";
-    /// on the right what it does (a pill) and what it cost. An agent that waits says what it asks in place of where it
-    /// works, over a warning line (its card in the roster is the loud one); the focused pane's header is raised, with
-    /// an accent line under it. Returns true while something on it turns (a working agent's arc).
+    /// Paints the header: an agent's tile in its colour, as in its roster row (a terminal icon for a shell), its name, and
+    /// "project ⎇ branch" when that isn't the stage's. While the roster is a rail, what it does (a pill) and what it cost at
+    /// the right, never over the name. The focused pane's header is raised, with a line in its agent's colour under it; one
+    /// whose agent waits has the warning's. Returns true while something on it turns (a working agent's arc).
     fn paint(&self, p: &egui::Painter, h: Rect, corners: Rounding, theme: &crate::theme::Theme, look: &super::look::Look) -> bool {
         use crate::status::State;
         use crate::theme::c32;
@@ -793,105 +859,86 @@ impl Head<'_> {
         let semibold = |size: f32| FontId::new(size, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
         let state = self.who.and_then(|w| w.state);
         let waits = state == Some(State::Blocked);
+        let agent = self.who.and_then(|w| w.tool.zip(w.hue));
         let top = Rounding { sw: 0.0, se: 0.0, ..corners };
         let (ink1, ink2, ink3) = (lerp_color(look.ink2, look.ink1, t), lerp_color(look.ink3, look.ink2, t), look.ink3);
         p.rect_filled(h, top, lerp_color(c32(theme.bg), look.raised, t));
         p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 1.0), h.max), 0.0, look.hair);
-        let under = if waits { look.warn } else { theme.accent.gamma_multiply(t) };
+        let under = if waits { look.warn } else { agent.map_or(theme.accent, |a| a.1).gamma_multiply(t) };
         if waits || t > 0.01 {
             p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 2.0), h.max), 0.0, under);
         }
         let y = h.center().y;
         let mut x = h.min.x + 12.0;
-        // Who: an agent's tool, else the shell's icon.
-        match self.who.and_then(|w| w.tool) {
-            Some(tool) if !self.broadcast => {
-                crate::usage_ui::tool_glyph(tool, p, pos2(x + 10.0, y), 6.0, ink2, 0.35 + 0.65 * t);
-            }
+        // Who: an agent's tile, else the shell's icon.
+        match agent {
+            Some((tool, hue)) if !self.broadcast => super::look::tile(p, look, tool, hue, matches!(state, None | Some(State::Idle)), pos2(x + 10.0, y), 20.0),
             _ => icons::draw(p, if self.broadcast { Icon::Broadcast } else { Icon::Terminal }, icons::center_rect(pos2(x + 10.0, y), 16.0), if self.broadcast { theme.accent } else { ink2 }),
         }
         x += 28.0;
-        // The right side first, so the name and place give way to it.
-        let mut right = h.max.x - 12.0;
-        let mut turning = false;
-        let at_right = |g: std::sync::Arc<egui::Galley>, color: Color32, right: &mut f32| {
-            p.galley(pos2(*right - g.size().x, y - g.size().y / 2.0), g.clone(), color);
-            *right -= g.size().x + 10.0;
-        };
-        if let Some(cost) = &self.cost {
-            at_right(p.layout_no_wrap(cost.clone(), FontId::monospace(12.0), ink3), ink3, &mut right);
-        }
-        if let Some(dot) = self.attention {
-            p.circle_filled(pos2(right - 4.0, y), 4.0, dot);
-            right -= 18.0;
-        }
-        let since = self.who.and_then(|w| w.since).map(|s| clock(self.now - s));
-        // The state as a pill: working (with its turning arc), waiting, done, failed.
-        let pill = match state {
-            Some(State::Blocked) => Some((format!("Waiting {}", since.clone().unwrap_or_default()).trim_end().to_string(), theme.tone.warning.soft, theme.tone.warning.fg, false)),
-            Some(State::Working) => Some((format!("Working {}", since.clone().unwrap_or_default()).trim_end().to_string(), look.raised2, look.ink1, true)),
-            Some(State::Done) => Some(("Done".to_string(), theme.tone.good.soft, theme.tone.good.fg, false)),
-            Some(State::Error) => Some(("Failed".to_string(), theme.tone.bad.soft, theme.tone.bad.fg, false)),
-            _ => None,
-        };
-        // A shell's command: how long it runs, or how it ended, quietly.
-        if let Some((text, ink)) = self.who.and_then(|w| w.run.as_ref()).and_then(|c| super::blocks::verdict(look, c, false)) {
-            at_right(p.layout_no_wrap(text, FontId::monospace(12.0), ink), ink, &mut right);
-        }
-        if let Some((label, fill, ink, arc)) = pill {
-            let g = p.layout_no_wrap(label, FontId::proportional(12.0), ink);
-            let w = g.size().x + 18.0 + 18.0;
-            let pr = Rect::from_min_size(pos2(right - w, y - 11.0), vec2(w, 22.0));
-            p.rect_filled(pr, 11.0, fill);
-            let c = pos2(pr.min.x + 15.0, y);
-            if arc {
-                let hue = self.who.and_then(|w| w.hue).unwrap_or(theme.accent);
-                let spin = if self.anim { p.ctx().input(|i| i.time) as f32 * 4.0 } else { 0.0 };
-                p.circle_stroke(c, 5.5, Stroke::new(1.5_f32, ink.gamma_multiply(0.15)));
-                let pts: Vec<Pos2> = (0..=12).map(|k| c + Vec2::angled(spin + k as f32 * 0.2) * 5.5).collect();
-                p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, hue)));
-                turning = self.anim;
-            } else if state == Some(State::Done) {
-                p.add(egui::Shape::line(vec![c + vec2(-3.5, 0.0), c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], Stroke::new(1.5_f32, ink)));
-            } else {
-                p.circle_filled(c, 3.0, ink);
-            }
-            p.galley(pos2(pr.min.x + 26.0, y - g.size().y / 2.0), g, ink);
-            right = pr.min.x - 10.0;
-        }
-        // Who, then where it works ("s-term ⎇ fix-meter", a shell's folder outside a repository). What an agent asks is on
-        // its screen and in the roster.
         let text = |s: &str, font: FontId, color: Color32, room: f32| {
             let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), font, color);
             job.wrap = egui::text::TextWrapping { max_width: room.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
             p.layout_job(job)
         };
-        let put = |g: std::sync::Arc<egui::Galley>, x: &mut f32, gap: f32| {
-            let w = g.size().x;
-            p.galley(pos2(*x, y - g.size().y / 2.0), g, ink1);
-            *x += w + gap;
-        };
         let name = self.who.map_or_else(|| "shell".to_string(), |w| w.name.clone());
         // What an idle shell did last, in the quieter ink.
         let name_ink = if self.who.is_some_and(|w| w.was) { ink2 } else { ink1 };
-        put(text(&name, semibold(13.0), name_ink, right - x), &mut x, 8.0);
-        let small = || FontId::proportional(12.5);
-        if let Some(w) = self.who {
-            match (&w.project, &w.branch) {
-                (Some(project), Some(branch)) => {
-                    put(text(project, small(), ink3, right - x), &mut x, 5.0);
-                    if right - x > 28.0 {
-                        icons::draw(p, Icon::Git, icons::center_rect(pos2(x + 6.0, y), 12.0), ink3);
-                        x += 16.0;
-                        put(text(branch, small(), ink3, right - x), &mut x, 0.0);
-                    }
+        // The right side, as far as the name leaves it room.
+        let mut right = self.end;
+        let mut turning = false;
+        if let Some(dot) = self.attention {
+            p.circle_filled(pos2(right - 4.0, y), 4.0, dot);
+            right -= 18.0;
+        }
+        let since = self.who.and_then(|w| w.since).map(|s| clock(self.now - s)).unwrap_or_default();
+        // The state as a pill: working (with its turning arc), waiting, done, failed.
+        let pill = match state.filter(|_| self.state) {
+            Some(State::Blocked) => Some((format!("Waiting {since}").trim_end().to_string(), theme.tone.warning.soft, theme.tone.warning.fg, false)),
+            Some(State::Working) => Some((format!("Working {since}").trim_end().to_string(), look.raised2, look.ink1, true)),
+            Some(State::Done) => Some(("Done".to_string(), theme.tone.good.soft, theme.tone.good.fg, false)),
+            Some(State::Error) => Some(("Failed".to_string(), theme.tone.bad.soft, theme.tone.bad.fg, false)),
+            _ => None,
+        };
+        let pill = pill.map(|(label, fill, ink, arc)| (p.layout_no_wrap(label, FontId::proportional(12.0), ink), fill, ink, arc));
+        let cost = self.cost.as_ref().map(|c| p.layout_no_wrap(c.clone(), FontId::monospace(12.0), ink3));
+        let name_w = p.layout_no_wrap(name.clone(), semibold(13.0), name_ink).size().x;
+        let (whole, costs) = beside_name(right - x, name_w, pill.as_ref().map_or(0.0, |g| g.0.size().x + 46.0), cost.as_ref().map_or(0.0, |g| g.size().x + 10.0));
+        if let Some(g) = cost.filter(|_| costs) {
+            right -= g.size().x;
+            p.galley(pos2(right, y - g.size().y / 2.0), g, ink3);
+            right -= 10.0;
+        }
+        let hue = agent.map_or(theme.accent, |a| a.1);
+        let turn = self.anim.then(|| p.ctx().input(|i| i.time));
+        if let Some((g, fill, ink, arc)) = pill {
+            turning = arc && self.anim;
+            if whole {
+                let w = g.size().x + 36.0;
+                let pr = Rect::from_min_size(pos2(right - w, y - 11.0), vec2(w, 22.0));
+                p.rect_filled(pr, 11.0, fill);
+                let c = pos2(pr.min.x + 15.0, y);
+                if arc {
+                    super::look::arc(p, c, 12.5, hue, turn);
+                } else if state == Some(State::Done) {
+                    p.add(egui::Shape::line(vec![c + vec2(-3.5, 0.0), c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], Stroke::new(1.5_f32, ink)));
+                } else {
+                    p.circle_filled(c, 3.0, ink);
                 }
-                _ => {
-                    if let Some(place) = w.place.as_ref().or(w.project.as_ref()) {
-                        put(text(&super::look::path_fit(p, place, &small(), right - x), small(), ink3, right - x), &mut x, 0.0);
-                    }
-                }
+                p.galley(pos2(pr.min.x + 26.0, y - g.size().y / 2.0), g, ink);
+                right = pr.min.x - 10.0;
+            } else {
+                super::look::state_mark(p, look, pos2(right - 8.0, y), state, hue, turn);
+                right -= 24.0;
             }
+        }
+        // Who, then where it works if that is somewhere else ("s-term ⎇ fix-meter", a shell's folder outside a repository). What
+        // an agent asks is on its screen and in the roster.
+        let g = text(&name, semibold(13.0), name_ink, right - x);
+        p.galley(pos2(x, y - g.size().y / 2.0), g.clone(), ink1);
+        x += g.size().x + 8.0;
+        if let Some(place) = self.who.filter(|_| self.elsewhere).and_then(|w| if w.branch.is_some() { w.where_() } else { w.place.clone().or_else(|| w.project.clone()) }).filter(|_| right - x > 28.0) {
+            super::look::place_cut(p, pos2(x, y), &place, FontId::proportional(12.5), ink3, right - x);
         }
         turning
     }
@@ -904,5 +951,21 @@ fn clock(secs: i64) -> String {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
         format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header's name is cut before what an agent does goes, and neither is ever over the other.
+    #[test]
+    fn a_header_never_covers_its_name() {
+        // Room for all; a long name gives way; the cost goes first, then the pill's words.
+        assert_eq!(beside_name(600.0, 180.0, 90.0, 50.0), (true, true));
+        assert_eq!(beside_name(270.0, 400.0, 90.0, 50.0), (true, true));
+        assert_eq!(beside_name(230.0, 400.0, 90.0, 50.0), (true, false));
+        assert_eq!(beside_name(170.0, 400.0, 90.0, 60.0), (false, false));
+        assert_eq!(beside_name(400.0, 60.0, 0.0, 0.0), (true, false));
     }
 }
