@@ -13,7 +13,7 @@ use crate::icons::{self, Icon};
 /// to read at 4.5:1 on the stage and on raised cards. A light theme (`crate::theme::LIGHT`) names its own steps, the other way
 /// round: the panes are the lightest, raised nearly so, and raised 2 (a chip, a hover, a quiet button) is a step darker.
 #[derive(Clone, Debug)]
-pub(super) struct Look {
+pub(crate) struct Look {
     /// The theme it was made from.
     pub id: &'static str,
     pub frame: Color32,
@@ -300,7 +300,7 @@ pub(super) fn state_mark(p: &Painter, look: &Look, c: Pos2, state: Option<crate:
 
 /// An agent's tile in a pane's header, the roster's made small: its colour with its tool's glyph in dark ink; dimmed, the
 /// glyph in the colour, while it is `quiet`. The glyphs are pixel art: at this size they are drawn pixel for pixel.
-pub(super) fn tile(p: &Painter, look: &Look, tool: &str, hue: Color32, quiet: bool, c: Pos2, d: f32) {
+pub(crate) fn tile(p: &Painter, look: &Look, tool: &str, hue: Color32, quiet: bool, c: Pos2, d: f32) {
     let (fill, ink) = if quiet { (crate::theme::lerp_color(look.frame, hue, 0.28), hue) } else { (hue, Color32::from_rgb(0x10, 0x12, 0x18)) };
     p.rect_filled(Rect::from_center_size(c, vec2(d, d)), 6.0, fill);
     crate::usage_ui::tool_glyph(tool, p, c, if tool == "codex" { 5.5 } else { 4.0 }, ink, 0.0);

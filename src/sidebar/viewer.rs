@@ -66,6 +66,8 @@ pub struct FileView {
     opens_in: Option<String>,
     /// It is for more than plain text: it can be expected to draw a diagram.
     opens_drawn: bool,
+    /// That is S-docs, which isn't the desktop's program for it.
+    by_docs: bool,
     /// Nothing in it can be shown: a card says what it is.
     binary: bool,
     size: u64,
@@ -288,6 +290,11 @@ pub(super) fn load_preview(abs: &Path) -> FileView {
                     v.opens_in = crate::files::default_app(&["text/markdown"]);
                     v.opens_drawn = v.opens_in.is_some() && v.opens_in != plain;
                     v.opens_in = v.opens_in.take().or(plain);
+                    // (S-docs draws them: it is the one when it is there, though the desktop has another for Markdown.)
+                    let docs = Some(crate::files::DOCS.1.to_string());
+                    if v.opens_in != docs && crate::files::on_path(crate::files::DOCS.0) {
+                        (v.opens_in, v.opens_drawn, v.by_docs) = (docs, true, true);
+                    }
                     v.blocks = formatted::blocks(md, abs.parent().unwrap_or(Path::new("/")));
                 }
                 v
@@ -302,6 +309,11 @@ pub(super) fn load_preview(abs: &Path) -> FileView {
 }
 
 impl FileView {
+    /// Hands the file over to the program for it.
+    fn open(&self) -> UiAction {
+        if self.by_docs { UiAction::OpenInDocs(self.abs.clone()) } else { UiAction::OpenExternal(self.abs.clone()) }
+    }
+
     /// Keeps the first `n` lines.
     pub(super) fn cut(&mut self, n: usize) {
         self.lines.truncate(n);
@@ -573,6 +585,7 @@ pub(super) struct Viewer {
 /// An agent a comment can go to.
 pub(super) struct Reader {
     pub(super) pane: crate::pane::PaneId,
+    pub(super) tool: &'static str,
     pub(super) name: String,
     pub(super) color: Color32,
     pub(super) dir: PathBuf,
@@ -895,7 +908,7 @@ impl Sidebar {
         let edited = |a: &crate::usage_ui::AgentPane| data.and_then(|d| d.get(&a.pgid)).and_then(|d| d.live.as_ref()).is_some_and(|l| l.changed.iter().any(|c| Path::new(c) == abs));
         let mut all: Vec<_> = self.agents.iter().filter(|a| a.window.is_none()).filter_map(|a| Some((a, self.agent_dirs.0.get(&a.pgid).filter(|d| root(d).as_ref() == Some(&here))?))).collect();
         all.sort_by_key(|(a, _)| !edited(a));
-        all.into_iter().map(|(a, d)| Reader { pane: a.pane, name: if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() }, color: crate::theme::agent_ink(theme, a.hue.unwrap_or(0)), dir: d.clone() }).collect()
+        all.into_iter().map(|(a, d)| Reader { pane: a.pane, tool: a.tool, name: if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() }, color: crate::theme::agent_hue(theme, a.hue.unwrap_or(0)), dir: d.clone() }).collect()
     }
 
     pub fn viewer_active(&self) -> bool {
@@ -1059,9 +1072,9 @@ impl Viewer {
         let font = FontId::proportional(12.5);
         let name = s_style::chrome::elide_title(row.painter(), &who.name, &font, (left.width() * 0.3).min(180.0));
         let g = row.painter().layout_no_wrap(name, font, theme.ink.primary);
-        let (wr, resp) = row.allocate_exact_size(vec2(g.size().x + 14.0, 24.0), if readers.len() > 1 { CLICK } else { Sense::hover() });
-        row.painter().circle_filled(pos2(wr.min.x + 4.0, wr.center().y), 3.5, who.color);
-        row.painter().galley(pos2(wr.min.x + 13.0, wr.center().y - g.size().y / 2.0), g, theme.ink.primary);
+        let (wr, resp) = row.allocate_exact_size(vec2(g.size().x + 24.0, 24.0), if readers.len() > 1 { CLICK } else { Sense::hover() });
+        super::parts::tile(row.painter(), theme, who.tool, who.color, pos2(wr.min.x + 8.0, wr.center().y), 16.0);
+        row.painter().galley(pos2(wr.min.x + 23.0, wr.center().y - g.size().y / 2.0), g, theme.ink.primary);
         let resp = resp.on_hover_text(if readers.len() > 1 { "Click to write to another agent in this project" } else { "The agent in this project" });
         let to = if resp.clicked() { readers.iter().cycle().skip_while(|r| r.pane != who.pane).nth(1).map(|r| r.pane) } else { Some(who.pane) };
         // ---- the comment
@@ -1195,8 +1208,10 @@ impl Viewer {
         let main = |ui: &mut egui::Ui, todo: &mut Vec<Do>| {
             if md {
                 let there = v.opens_in.as_ref().map_or_else(|| "Open".to_string(), |n| format!("Open in {n}"));
-                if button(ui, theme, &there, "To work on it, with the program your desktop uses for Markdown", Tone::Main, true) {
-                    todo.push(Do::Act(UiAction::OpenExternal(v.abs.clone())));
+                // (A plain text editor shows no more than there is here.)
+                let tone = if v.opens_drawn { Tone::Main } else { Tone::Plain };
+                if button(ui, theme, &there, if v.by_docs { "To work on it, with its diagrams drawn" } else { "To work on it, with the program your desktop uses for Markdown" }, tone, true) {
+                    todo.push(Do::Act(v.open()));
                 }
             } else if text {
                 if button(ui, theme, "Edit", "In your editor, in a pane beside the one you are in (Settings → Files)", Tone::Main, true) {
@@ -1336,11 +1351,10 @@ impl Viewer {
                 facts.push(format!("{} line{}", v.lines.len(), if v.lines.len() == 1 { "" } else { "s" }));
             }
             facts.push(crate::files::size(v.size));
-            let (when, _) = ago(v.mtime);
-            if !when.is_empty() {
-                facts.push(if when == "now" { "changed just now".into() } else { format!("changed {when} ago") });
+            if let Some(t) = v.mtime.and_then(|t| t.elapsed().ok()) {
+                facts.push(format!("changed {}", crate::words::ago(t.as_secs() as i64)));
             }
-            let lay = |s: &[String]| ui.painter().layout_no_wrap(s.join("  ·  "), FontId::proportional(12.0), theme.ink.tertiary);
+            let lay = |s: &[String]| ui.painter().layout_no_wrap(s.join("  ·  "), FontId::proportional(12.5), theme.ink.secondary);
             let mut facts_g = lay(&facts);
             // (The last ones go first when there is no room.)
             while !facts.is_empty() && facts_g.size().x > room * 0.5 {
@@ -1453,7 +1467,7 @@ impl Viewer {
                 (self.offset, self.page) = (offset, page);
                 todo.extend(click.map(|c| match c {
                     formatted::Click::Link(l) => Do::Link(l),
-                    formatted::Click::Open => Do::Act(UiAction::OpenExternal(v.abs.clone())),
+                    formatted::Click::Open => Do::Act(v.open()),
                 }));
             }
             _ if v.lines.is_empty() => {

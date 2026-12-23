@@ -161,6 +161,7 @@ impl ChangeKind {
     }
 }
 
+#[derive(Clone)]
 pub struct Change {
     /// Repo-relative path.
     pub rel: String,
@@ -410,37 +411,21 @@ fn parse_commit(c: &str) -> Option<Commit> {
     })
 }
 
-/// `46 minutes ago` -> `46m`, `3 days ago` -> `3d`.
+/// Git's `46 minutes ago` as S-term writes it: `46 min`, `3 d`.
 fn short_age(rel: &str) -> String {
     let mut it = rel.split_whitespace();
     let (Some(n), Some(unit)) = (it.next(), it.next()) else { return rel.to_string() };
     let u = match unit.trim_end_matches(',') {
-        u if u.starts_with("second") => "s",
-        u if u.starts_with("minute") => "m",
+        u if u.starts_with("second") => return "now".into(),
+        u if u.starts_with("minute") => "min",
         u if u.starts_with("hour") => "h",
         u if u.starts_with("day") => "d",
-        u if u.starts_with("week") => "w",
+        u if u.starts_with("week") => "wk",
         u if u.starts_with("month") => "mo",
         u if u.starts_with("year") => "y",
         _ => return rel.to_string(),
     };
-    format!("{n}{u}")
-}
-
-/// Stable color per author.
-fn author_color(name: &str) -> Color32 {
-    let h = name.bytes().fold(2166136261u32, |a, b| (a ^ b as u32).wrapping_mul(16777619));
-    let hue = (h % 360) as f32 / 360.0;
-    egui::ecolor::Hsva::new(hue, 0.45, 0.85, 1.0).into()
-}
-
-fn initials(name: &str) -> String {
-    let mut it = name.split_whitespace().filter_map(|w| w.chars().next());
-    let a = it.next().unwrap_or('?');
-    match it.next_back() {
-        Some(b) => format!("{}{}", a.to_uppercase(), b.to_uppercase()),
-        None => a.to_uppercase().collect(),
-    }
+    format!("{n} {u}")
 }
 
 fn list_dir(dir: &Path, show_hidden: bool) -> Vec<Entry> {
@@ -553,6 +538,8 @@ pub enum UiAction {
     Copy(String),
     /// Open a file or folder in the desktop's program for it.
     OpenExternal(PathBuf),
+    /// Open a Markdown file in S-docs, though the desktop has another program for it.
+    OpenInDocs(PathBuf),
     /// Open a web address.
     OpenUrl(String),
     /// Open the file manager where this file is, with it selected.
@@ -1081,9 +1068,16 @@ impl Sidebar {
             self.open &= !closed;
             return;
         }
+        if self.tab == Tab::Changes {
+            actions.append(&mut self.later);
+            let mut full = ui.new_child(egui::UiBuilder::new().max_rect(ui.clip_rect().intersect(ui.max_rect().expand2(egui::vec2(14.0, 12.0)))));
+            ui.allocate_rect(ui.max_rect(), egui::Sense::hover());
+            self.source(&mut full, theme, actions);
+            return;
+        }
         let snap = self.shown.clone();
         let (title, count) = match self.tab {
-            Tab::Changes => (if self.source.branches { "BRANCHES" } else { "REVIEW" }, snap.as_ref().and_then(|s| s.git.as_ref()).map(|g| g.changes.len())),
+            Tab::Changes => ("CHANGES", None),
             Tab::Files => ("FILES", None),
             Tab::Launch => ("LAUNCHPAD", Some(runs.values().filter(|s| s.busy()).count())),
             Tab::History => ("HISTORY", None),
@@ -1143,14 +1137,7 @@ impl Sidebar {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 crate::history::panel(ui, theme, &mut self.history_ui, hist, actions);
             });
-            return;
         }
-        let Some(snap) = snap else {
-            ui.add_space(20.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
-            return;
-        };
-        self.source(ui, theme, &snap, actions);
     }
 
     /// Every frame, after the panel's contents: a drag that was let go goes where it was let go, whether or not the row
@@ -1307,9 +1294,7 @@ mod tests {
         assert_eq!(c.author, "Seb Paroc");
         assert_eq!(c.coauthors, vec!["Claude Opus 5.5 <noreply@anthropic.com>".to_string()]);
         assert!(c.agent() == Some(Agent::Claude));
-        assert_eq!(initials("Seb Paroc"), "SP");
-        assert_eq!(short_age("46 minutes ago"), "46m");
-        assert_eq!(short_age("2 years, 3 months ago"), "2y");
+        assert_eq!(["46 minutes ago", "2 years, 3 months ago", "8 seconds ago"].map(short_age), ["46 min", "2 y", "now"]);
         let plain = parse_commit("a\x1fs\x1fw\x1fd\x1fAna\x1fa@b\x1f").unwrap();
         assert!(plain.agent().is_none() && plain.coauthors.is_empty());
     }

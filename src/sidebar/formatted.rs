@@ -620,38 +620,37 @@ fn code(ui: &mut egui::Ui, theme: &Theme, lang: &str, text: &str) {
     }
 }
 
-/// What kind of diagram a mermaid source draws.
+/// What a mermaid source draws, in words.
 fn diagram_kind(text: &str) -> &'static str {
     match text.split_whitespace().next().unwrap_or("").split('-').next().unwrap_or("") {
-        "graph" | "flowchart" => "flowchart",
-        "sequenceDiagram" => "sequence",
-        "classDiagram" => "classes",
-        "stateDiagram" => "states",
-        "erDiagram" => "entities",
+        "graph" | "flowchart" => "Flowchart",
+        "sequenceDiagram" => "Sequence diagram",
+        "classDiagram" => "Class diagram",
+        "stateDiagram" => "State diagram",
+        "erDiagram" => "Entity diagram",
         "gantt" => "Gantt chart",
-        "pie" => "pie chart",
-        "mindmap" => "mind map",
-        "timeline" => "timeline",
-        _ => "mermaid",
+        "pie" => "Pie chart",
+        "mindmap" => "Mind map",
+        "timeline" => "Timeline",
+        _ => "Diagram",
     }
 }
 
-/// A diagram, which S-term doesn't draw: a card that says so, with the way to the program that does (`opens_in`) and its
-/// source, folded. True when that program was asked for.
+/// A diagram, which S-term doesn't draw: a card that says what it is, with the way to the program that does (`opens_in`; with
+/// none, that S-docs would) and its source, folded. True when that program was asked for.
 fn diagram(ui: &mut egui::Ui, theme: &Theme, text: &str, opens_in: Option<&str>) -> bool {
     let id = ui.id().with("source");
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let r = card(ui, theme, 52.0);
     let mut side = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 12.0))).id_salt("side").layout(egui::Layout::right_to_left(egui::Align::Center)));
     side.spacing_mut().item_spacing.x = 8.0;
-    let there = opens_in.is_some_and(|n| button(&mut side, theme, &format!("Open in {n}"), "Opens this file there", Tone::Plain, true));
+    let there = opens_in.is_some_and(|n| button(&mut side, theme, &format!("See it in {n}"), "Opens this file there, where it is drawn", Tone::Plain, true));
     if button(&mut side, theme, if open { "Hide source" } else { "Source" }, "What the diagram is written in", Tone::Plain, true) {
         open ^= true;
         ui.data_mut(|d| d.insert_temp(id, open));
     }
-    let title = if opens_in.is_some() { "Diagram" } else { "Diagram (mermaid)" };
-    let lines = text.lines().count();
-    label(ui, theme, r.with_max_x(side.min_rect().min.x - 8.0), Icon::Puzzle, title, &format!("{} · {lines} {}", diagram_kind(text), if lines == 1 { "line" } else { "lines" }));
+    let title = format!("{}, {}", diagram_kind(text), crate::words::count(text.lines().count(), "line"));
+    label(ui, theme, r.with_max_x(side.min_rect().min.x - 8.0), Icon::Puzzle, &title, if opens_in.is_some() { "" } else { "S-docs would draw it" });
     if open {
         ui.add_space(6.0);
         code(ui, theme, "", text);
@@ -675,13 +674,18 @@ fn card(ui: &mut egui::Ui, theme: &Theme, h: f32) -> Rect {
 fn label(ui: &egui::Ui, theme: &Theme, r: Rect, icon: Icon, title: &str, detail: &str) {
     let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
     icons::draw(&p, icon, icons::center_rect(pos2(r.min.x + 22.0, r.center().y), 15.0), theme.ink.secondary);
-    let t = p.text(pos2(r.min.x + 40.0, r.center().y), Align2::LEFT_CENTER, title, semibold(13.5), theme.ink.primary);
-    p.text(pos2(t.max.x + 10.0, r.center().y), Align2::LEFT_CENTER, detail, regular(12.5), theme.ink.tertiary);
+    let t = p.text(pos2(r.min.x + 40.0, r.center().y), Align2::LEFT_CENTER, title, semibold(13.0), theme.ink.primary);
+    p.text(pos2(t.max.x + 10.0, r.center().y), Align2::LEFT_CENTER, detail, regular(12.5), theme.ink.secondary);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_diagram_is_named_as_one_would_say_it() {
+        assert_eq!(["flowchart LR\n A-->B", "graph TD", "sequenceDiagram", "stateDiagram-v2", "whatever"].map(diagram_kind), ["Flowchart", "Flowchart", "Sequence diagram", "State diagram", "Diagram"]);
+    }
 
     fn said(spans: &[Span]) -> String {
         spans.iter().map(|s| s.text.as_str()).collect()

@@ -6,8 +6,8 @@
 //! thrown away or committed. A thread of its own finds the files of the range and reads the diffs (`viewer::load_diff`,
 //! `load_between`), only those that changed.
 
-use super::parts::{button, tool, Pic, Tone};
-use super::source::{Author, Click};
+use super::parts::{button, tile, tool, Pic, Tone};
+use super::source::{Author, Click, Hit, List};
 use super::viewer::{load_between, load_diff, load_image_at, FileView, LineKind};
 use super::*;
 use crate::changes::{How, Side};
@@ -25,9 +25,13 @@ const GAP: f32 = 12.0;
 /// A diff longer than this starts folded; and one of a log, a lock file or data already when it is longer than `LONG_DATA`.
 const LONG: usize = 600;
 const LONG_DATA: usize = 80;
-/// From this width on, the list of files and the commit box stand beside the diffs.
+/// From this width on, the list of files and the commit box stand beside the diffs; under it the list is at their top.
 const INDEX_FROM: f32 = 860.0;
-const INDEX_W: f32 = 268.0;
+const INDEX_W: f32 = 284.0;
+/// The files the list at the top shows at first.
+const FEW: usize = 8;
+/// What `Review::heights` has that list's height under.
+const LIST: u64 = u64::MAX;
 const MAX_PICTURE_H: f32 = 340.0;
 
 /// What Review shows the changes of.
@@ -181,7 +185,7 @@ impl Picked {
 pub(super) struct Review {
     /// Source control shows as Review, not as a list alone.
     pub(super) open: bool,
-    /// It has the stage to itself: it says the project and the branch, which the stage's head says otherwise.
+    /// It has the stage to itself: it says the project and the branch, which nothing beside it does then.
     alone: bool,
     tx: Sender<Want>,
     ready: Arc<Mutex<Option<Ready>>>,
@@ -221,6 +225,9 @@ pub(super) struct Review {
     /// How far that file's heading is above the view's top.
     past: f32,
     go: Option<Go>,
+    /// The change the keys went to last (the line of the diff it begins at, or none for a file without), until the pointer
+    /// moves: it shows what can be done with it.
+    reached: Option<(String, Option<usize>)>,
     offset: f32,
     page: f32,
     /// How high remarks and the draft were drawn (the draft is 0).
@@ -241,6 +248,8 @@ enum Go {
 /// A strip of the scroll.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Part {
+    /// The list of the files, where it doesn't stand beside them.
+    List,
     Group(usize),
     File(usize),
     /// Why there is nothing to read of it.
@@ -261,10 +270,9 @@ struct Strip {
     part: Part,
 }
 
-/// Files that belong together: an agent's, or nobody's.
+/// Files that belong together: an agent's (its place among the authors), or nobody's.
 struct Group {
-    name: String,
-    color: Option<Color32>,
+    who: Option<usize>,
     files: usize,
     adds: u32,
     dels: u32,
@@ -593,7 +601,7 @@ impl Review {
         std::thread::Builder::new().name("s-term-review".into()).spawn(move || worker(rx, out, ctx)).expect("spawn review thread");
         Self {
             open: true, alone: false, tx, ready, root: PathBuf::new(), range: Range::Open, next: None, own: None, name: String::new(), cut: false, files: vec![], loaded: false, kept: HashMap::new(), sent: Range::Open, asked: None, read: HashMap::new(), folds: HashMap::new(), notes: vec![], next_note: 1, draft: None,
-            sending: vec![], clearing: false, picked: None, copied: None, hash_copied: None, at: None, past: 0.0, go: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
+            sending: vec![], clearing: false, picked: None, copied: None, hash_copied: None, at: None, past: 0.0, go: None, reached: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
         }
     }
 
@@ -641,7 +649,7 @@ impl Review {
         }
         self.files.clear();
         self.name.clear();
-        (self.loaded, self.cut, self.picked, self.clearing) = (false, false, None, false);
+        (self.loaded, self.cut, self.picked, self.clearing, self.reached) = (false, false, None, false, None);
     }
 
     /// Takes the diffs that were read.
@@ -661,7 +669,7 @@ impl Review {
             self.picked = None;
         }
         // (What agents change above it doesn't move what is being read.)
-        if let (None, Some(at), true) = (&self.go, &self.at, self.loaded) {
+        if let (None, Some(at), true, true) = (&self.go, &self.at, self.loaded, self.offset > 1.0) {
             self.go = Some(Go::Near(at.clone(), self.past));
         }
         (self.files, self.loaded) = (r.files, true);
@@ -697,6 +705,18 @@ impl Review {
         self.read.get(&d.rel) == Some(&d.hash)
     }
 
+    /// Tests: the change the keys are at, and where those of a file begin.
+    #[cfg(test)]
+    pub(super) fn reached(&self) -> Option<(String, Option<usize>)> {
+        self.reached.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn hunks_of(&self, rel: &str) -> Vec<usize> {
+        let d = self.files.iter().find(|d| d.rel == rel);
+        d.map_or(vec![], |d| (0..d.v.lines.len()).filter(|&i| d.v.lines[i].0 == LineKind::Hunk).collect())
+    }
+
     pub(super) fn has_read(&self, rel: &str) -> bool {
         self.files.iter().any(|d| d.rel == rel && self.is_read(d))
     }
@@ -718,13 +738,16 @@ impl Review {
         (!text.is_empty()).then_some(text)
     }
 
-    /// The strips of the scroll, from the top, for text `cols` characters wide.
-    fn strips(&self, order: &[usize], starts: &[(usize, usize)], cols: usize) -> (Vec<Strip>, f32) {
+    /// The strips of the scroll, from the top, for text `cols` characters wide. `list`: how high the list over them is.
+    fn strips(&self, order: &[usize], starts: &[(usize, usize)], cols: usize, list: Option<f32>) -> (Vec<Strip>, f32) {
         let (mut out, mut y) = (vec![], 0.0f32);
         let mut push = |y: &mut f32, h: f32, part: Part| {
             out.push(Strip { y: *y, h, part });
             *y += h;
         };
+        if let Some(h) = list {
+            push(&mut y, h + GAP, Part::List);
+        }
         for (k, &f) in order.iter().enumerate() {
             if let Some(&(_, g)) = starts.iter().find(|s| s.0 == k) {
                 push(&mut y, GROUP_H, Part::Group(g));
@@ -874,6 +897,15 @@ impl Sidebar {
         }
     }
 
+    /// Goes to a file of the range on show, opened though it was read; shows Review first when it isn't there.
+    pub(super) fn show_file(&mut self, rel: String) {
+        if !self.reviewing() || self.covered {
+            return self.show_review(Some(rel));
+        }
+        self.review.folds.insert(rel.clone(), false);
+        self.review.go = Some(Go::File(rel));
+    }
+
     /// Shows the list of changes alone, in the narrow panel.
     pub fn show_changes_list(&mut self) {
         self.show_view(Tab::Changes);
@@ -951,7 +983,8 @@ impl Sidebar {
         };
         self.review.follow(&snap);
         let Some(g) = &snap.git else {
-            self.review_head(ui, theme, &snap, &[], actions);
+            self.no_commit();
+            self.review_head(ui, theme, &snap, &[], &[], actions);
             ui.add_space(24.0);
             let mut to = None;
             ui.vertical_centered(|ui| {
@@ -967,9 +1000,13 @@ impl Sidebar {
         let sync = self.review.commit().is_none();
         // (Whose a change is, is known of what isn't committed.)
         let authors = if ranged { vec![] } else { self.authors(theme, &snap) };
+        if !ranged {
+            self.keep_only(g, &authors);
+        }
         // The files shown, those of each agent together, in the order of the list.
         let (order, starts, groups) = if ranged { ((0..self.review.files.len()).collect(), vec![], vec![]) } else { self.in_groups(g, &authors) };
-        self.review_head(ui, theme, &snap, &order, actions);
+        let list = if ranged { self.range_list(&snap, &order) } else { self.open_list(&snap, g, &authors) };
+        self.review_head(ui, theme, &snap, &order, &authors, actions);
         ui.add_space(8.0);
         let all = ui.available_rect_before_wrap();
         ui.allocate_rect(all, Sense::hover());
@@ -979,24 +1016,22 @@ impl Sidebar {
         }
         let mut area = Rect::from_min_max(all.min, pos2(all.max.x, all.max.y - notice_h));
         let beside = all.width() >= INDEX_FROM;
+        let mut hits = vec![];
+        // (With remarks to send, that is the main thing to do.)
+        let tone = if self.review.notes.is_empty() { Tone::Main } else { Tone::Plain };
         if beside {
             let index = Rect::from_min_max(area.min, pos2(area.min.x + INDEX_W, area.max.y));
-            area.min.x = index.max.x + 14.0;
+            area.min.x = index.max.x + 16.0;
             let mut col = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-index").max_rect(index));
-            self.review_index(&mut col, theme, &snap, g, &authors, &order, actions);
+            self.review_index(&mut col, theme, &snap, g, &authors, &list, tone, &mut hits, actions);
         } else {
-            if !authors.is_empty() && !g.changes.is_empty() {
-                let mut top = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-chips").max_rect(area));
-                self.author_chips(&mut top, theme, g, &authors);
-                area.min.y = top.min_rect().max.y;
-            }
             // The commit box, under the diffs.
             let foot = egui::TopBottomPanel::bottom("s-term-review-foot").frame(egui::Frame::none().inner_margin(egui::Margin { top: 8.0, ..Default::default() })).show_separator_line(false).resizable(false);
             let mut low = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-low").max_rect(area));
             foot.show_inside(&mut low, |ui| {
                 if !g.changes.is_empty() && !ranged {
                     let shown = self.shown_changes(g, &authors);
-                    self.commit_box(ui, theme, &snap, g, &shown, self.source.only.filter(|_| !authors.is_empty()).map(|w| who_name(w, &authors)).as_deref(), 1);
+                    self.commit_box(ui, theme, &snap, g, &shown, self.only_name(&authors).as_deref(), 1, tone);
                 }
                 // (With nothing to send or to take, its line isn't worth the room here.)
                 if sync && g.remote && (g.ahead > 0 || g.behind > 0 || g.upstream.is_none()) {
@@ -1013,6 +1048,7 @@ impl Sidebar {
             self.remarks_bar(ui, theme, bar, &about, actions);
         }
         if g.changes.is_empty() && !ranged {
+            self.no_commit();
             return self.nothing_open(ui, theme, &snap.root, g, area);
         }
         if !self.review.loaded {
@@ -1029,8 +1065,11 @@ impl Sidebar {
         let mut body = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-body").max_rect(area));
         body.set_clip_rect(area.expand2(vec2(1.0, 0.0)).intersect(ui.clip_rect()));
         let mut todo = vec![];
-        self.diffs(&mut body, theme, &snap, &authors, &order, &starts, &groups, &mut todo);
+        let list = List { few: Some(FEW), ..list };
+        let top = (!beside && list.files.len() > 1).then_some(&list);
+        self.diffs(&mut body, theme, &snap, &authors, &order, &starts, &groups, top, &mut todo, &mut hits);
         self.carry_out(&snap, todo, actions);
+        self.list_hits(&snap, hits, actions);
     }
 
     /// Everything is committed: what the branch has of its own is there to read, or else the last commit.
@@ -1048,7 +1087,7 @@ impl Sidebar {
         mid.add_space(area.height() * 0.3);
         let (mut go, mut other) = (false, None);
         mid.vertical_centered(|ui| {
-            ui.label(RichText::new(title).size(16.0).color(theme.ink.primary));
+            ui.label(s_style::tokens::role::HEADING.rich(ui.ctx(), title).color(theme.ink.primary));
             ui.add_space(4.0);
             ui.label(RichText::new(words).size(12.5).color(theme.ink.secondary));
             // (Whether the branch has something of its own is known in a moment.)
@@ -1085,55 +1124,6 @@ impl Sidebar {
         to
     }
 
-    /// Whose changes these are, as a pill at Review's title: a click lists the open projects, to look at another one while the
-    /// pane stays. Its name is in the accent while it isn't the pane's. Returns where it ends.
-    fn project_pill(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, at: egui::Pos2, end: f32) -> f32 {
-        let here = self.projects.iter().find(|p| p.root == snap.root).map(|p| p.name.clone());
-        let label = here.unwrap_or_else(|| snap.root.file_name().map_or_else(|| snap.root.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()));
-        let several = self.projects.iter().any(|p| p.root != snap.root);
-        let ink = if self.pin.is_some() { theme.accent } else { theme.ink.primary };
-        let font = FontId::proportional(12.5);
-        let text = s_style::chrome::elide_title(ui.painter(), &label, &font, ((end - at.x) * 0.36).clamp(24.0, 200.0));
-        let text = ui.painter().layout_no_wrap(text, font.clone(), ink);
-        let r = Rect::from_min_size(pos2(at.x, at.y - 12.0), vec2(text.size().x + if several { 32.0 } else { 20.0 }, 24.0));
-        let menu = Id::new("s-term-review-project");
-        let open = ui.memory(|m| m.is_popup_open(menu));
-        let resp = ui.interact(r, menu.with("pill"), if several { CLICK } else { Sense::hover() });
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, several, &label));
-        let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), several && (resp.hovered() || open), 0.1);
-        ui.painter().rect_filled(r, 7.0, lerp_color(theme.header, theme.header_focused, hover));
-        ui.painter().galley(pos2(r.min.x + 10.0, at.y - text.size().y / 2.0), text, ink);
-        if several {
-            icons::draw(ui.painter(), Icon::ChevronDown, icons::center_rect(pos2(r.max.x - 13.0, at.y), 9.0), theme.ink.secondary);
-        }
-        let mut tip = snap.root.to_string_lossy().into_owned();
-        if self.pin.is_some() {
-            tip.push_str("\nThe pane you are in works in another project: closing Review goes back to that one");
-        } else if several {
-            tip.push_str("\nClick to review another project from here");
-        }
-        let resp = resp.on_hover_text(tip);
-        if several && resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(menu));
-        }
-        let mut to = None;
-        egui::popup::popup_below_widget(ui, menu, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-            ui.set_min_width(300.0);
-            for p in self.projects.iter() {
-                let count = if p.changed == 0 { "nothing".to_string() } else { plural(p.changed as u32, "file") };
-                let text = s_style::chrome::elide_title(ui.painter(), &format!("{} · {count}", project_words(p)), &font, 280.0);
-                let ink = if p.changed == 0 { theme.ink.secondary } else { theme.ink.primary };
-                if ui.selectable_label(p.root == snap.root, RichText::new(text).size(12.5).color(ink)).clicked() {
-                    to = Some(p.root.clone());
-                }
-            }
-        });
-        if let Some(root) = to.filter(|t| *t != snap.root) {
-            self.pin_review(root);
-        }
-        r.max.x
-    }
-
     /// The changes as Review has them: each agent's together, by name. (By time, they would trade places while an agent works
     /// and the user reads.)
     fn in_order<'a>(&self, g: &'a GitInfo, authors: &[Author]) -> Vec<&'a Change> {
@@ -1151,7 +1141,7 @@ impl Sidebar {
             for (k, &(a, f)) in order.iter().enumerate() {
                 if k == 0 || order[k - 1].0 != a {
                     starts.push((k, groups.len()));
-                    groups.push(Group { name: authors.get(a).map_or("No agent in a pane".into(), |a| a.name.clone()), color: authors.get(a).map(|a| a.color), files: 0, adds: 0, dels: 0 });
+                    groups.push(Group { who: (a < authors.len()).then_some(a), files: 0, adds: 0, dels: 0 });
                 }
                 let (g, d) = (groups.last_mut().unwrap(), &self.review.files[f]);
                 (g.files, g.adds, g.dels) = (g.files + 1, g.adds + d.v.adds, g.dels + d.v.dels);
@@ -1160,9 +1150,9 @@ impl Sidebar {
         (order.into_iter().map(|o| o.1).collect(), starts, groups)
     }
 
-    /// What Review shows the changes of, and the way to the others: a pill from `at` (its left, middle) on, before `end`.
-    /// Where it ends.
-    fn range_pill(&mut self, ui: &mut egui::Ui, theme: &Theme, g: &GitInfo, at: egui::Pos2, end: f32) -> f32 {
+    /// What Review shows the changes of, and the way to the others, those of the open projects too: a pill from `at` (its left,
+    /// middle) on, before `end`. It names the project when that isn't the pane's. Where it ends.
+    fn range_pill(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, at: egui::Pos2, end: f32) -> f32 {
         fn of_branch(o: &Own) -> String {
             format!("This branch · {}", plural(o.commits, "commit"))
         }
@@ -1173,16 +1163,16 @@ impl Sidebar {
             Range::Commit(h) if self.review.name.is_empty() => (format!("Commit {h}"), h.clone()),
             Range::Commit(h) => (format!("{h} · {}", self.review.name), format!("{}\n{h}", self.review.name)),
         };
+        let pinned = self.pin.is_some();
+        let (said, tip) = if pinned { (format!("{} · {label}", self.project_name(snap)), format!("{tip}\nThe pane you are in works in another project: closing Review goes back to that one")) } else { (label.clone(), tip) };
         let font = FontId::proportional(12.5);
-        // (A long subject leaves room for how much it changed.)
-        let room = (end - at.x - 34.0).min(((end - at.x) * 0.62).max(150.0)).max(20.0);
-        let text = s_style::chrome::elide_title(ui.painter(), &label, &font, room);
-        let text = ui.painter().layout_no_wrap(text, font.clone(), theme.ink.primary);
+        let text = s_style::chrome::elide_title(ui.painter(), &said, &font, (end - at.x - 34.0).max(20.0));
+        let text = ui.painter().layout_no_wrap(text, font.clone(), if pinned { theme.accent } else { theme.ink.primary });
         let r = Rect::from_min_size(pos2(at.x, at.y - 12.0), vec2(text.size().x + 32.0, 24.0));
         let menu = Id::new("s-term-review-range");
         let open = ui.memory(|m| m.is_popup_open(menu));
         let resp = ui.interact(r, menu.with("pill"), CLICK);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &said));
         let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() || open, 0.1);
         ui.painter().rect_filled(r, 7.0, lerp_color(theme.header, theme.header_focused, hover));
         ui.painter().galley(pos2(r.min.x + 10.0, at.y - text.size().y / 2.0), text, theme.ink.primary);
@@ -1191,7 +1181,7 @@ impl Sidebar {
         if resp.clicked() {
             ui.memory_mut(|m| m.toggle_popup(menu));
         }
-        let mut to = None;
+        let (mut to, mut project) = (None, None);
         egui::popup::popup_below_widget(ui, menu, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(300.0);
             let mut item = |ui: &mut egui::Ui, text: String, range: Range| {
@@ -1213,14 +1203,36 @@ impl Sidebar {
                 ui.separator();
                 g.commits.iter().take(8).for_each(|c| item(ui, format!("{} · {}", c.hash, c.subject), Range::Commit(c.hash.clone())));
             }
+            let others: Vec<_> = self.projects.iter().filter(|p| p.root != snap.root).collect();
+            if !others.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("Another project, from here").size(11.0).color(theme.ink.secondary));
+            }
+            for p in others {
+                let count = if p.changed == 0 { "nothing".to_string() } else { plural(p.changed as u32, "file") };
+                let text = s_style::chrome::elide_title(ui.painter(), &format!("{} · {count}", project_words(p)), &font, 280.0);
+                if ui.selectable_label(false, RichText::new(text).size(12.5).color(if p.changed == 0 { theme.ink.secondary } else { theme.ink.primary })).on_hover_text("The pane beside it stays").clicked() {
+                    project = Some(p.root.clone());
+                }
+            }
         });
         if let Some(to) = to {
             self.show_range(to);
         }
+        if let Some(root) = project {
+            self.pin_review(root);
+        }
         r.max.x
     }
 
-    fn review_head(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, order: &[usize], actions: &mut Vec<UiAction>) {
+    fn project_name(&self, snap: &Snapshot) -> String {
+        let here = self.projects.iter().find(|p| p.root == snap.root).map(|p| p.name.clone());
+        here.unwrap_or_else(|| snap.root.file_name().map_or_else(|| snap.root.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()))
+    }
+
+    /// Review's head: its answer first (how many files, whose, how many were read, their lines), under it what that is of, and
+    /// the way from one change to the next.
+    fn review_head(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, order: &[usize], authors: &[Author], actions: &mut Vec<UiAction>) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
         bar.spacing_mut().item_spacing.x = 4.0;
@@ -1234,19 +1246,42 @@ impl Sidebar {
             self.source.branches = true;
             self.source.b = Default::default();
         }
-        bar.add_space(6.0);
-        let any = !order.is_empty();
-        if tool(&mut bar, theme, Pic::I(Icon::ArrowDown), "Next change (Ctrl+Shift+PageDown)", (any, false)).clicked() {
-            self.review.go = Some(Go::Change(1));
+        let end = bar.min_rect().min.x - 10.0;
+        let git = snap.git.as_ref();
+        let n = if self.review.loaded || self.review.ranged() { order.len() } else { git.map_or(0, |g| self.shown_changes(g, authors).len()) };
+        let read = order.iter().filter(|&&f| self.review.is_read(&self.review.files[f])).count();
+        let who = self.only_name(authors).map(|w| if self.source.only == Some(None) { "no agent".into() } else { w });
+        let words = match n {
+            0 => "Review".to_string(),
+            _ => answer(n, read, who.as_deref().filter(|_| !self.review.ranged()), self.review.cut || git.is_some_and(|g| g.truncated && !self.review.ranged())),
+        };
+        let role = s_style::tokens::role::ANSWER;
+        let p = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(end, r.max.y)));
+        let words = s_style::chrome::elide_title(&p, &words, &role.font(ui.ctx()), end - r.min.x);
+        let x = p.text(r.left_center(), Align2::LEFT_CENTER, words, role.font(ui.ctx()), theme.ink.primary).max.x + 14.0;
+        let (adds, dels) = order.iter().map(|&f| &self.review.files[f].v).fold((0, 0), |s, v| (s.0 + v.adds, s.1 + v.dels));
+        // (Half a number says something else.)
+        if x + 7.4 * (format!("{adds}{dels}").len() + 2) as f32 + 6.0 < end {
+            counts(&p, theme, pos2(x, r.center().y + 1.0), adds, dels);
         }
-        if tool(&mut bar, theme, Pic::I(Icon::ArrowUp), "Previous change (Ctrl+Shift+PageUp)", (any, false)).clicked() {
-            self.review.go = Some(Go::Change(-1));
-        }
-        let open = order.iter().any(|&f| !self.review.folded(&self.review.files[f]));
-        if tool(&mut bar, theme, Pic::Collapse, if open { "Fold every file" } else { "Open every file" }, (any, false)).clicked() {
-            for &f in order {
-                let rel = self.review.files[f].rel.clone();
-                self.review.folds.insert(rel, open);
+        // ---- what of, and from one change to the next
+        ui.add_space(4.0);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let mut bar = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-steps").max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        bar.spacing_mut().item_spacing.x = 4.0;
+        if !order.is_empty() {
+            if tool(&mut bar, theme, Pic::I(Icon::ArrowDown), "Next change (Ctrl+Shift+PageDown)", (true, false)).clicked() {
+                self.review.go = Some(Go::Change(1));
+            }
+            if tool(&mut bar, theme, Pic::I(Icon::ArrowUp), "Previous change (Ctrl+Shift+PageUp)", (true, false)).clicked() {
+                self.review.go = Some(Go::Change(-1));
+            }
+            let open = order.iter().any(|&f| !self.review.folded(&self.review.files[f]));
+            if tool(&mut bar, theme, Pic::Collapse, if open { "Fold every file" } else { "Open every file" }, (true, false)).clicked() {
+                for &f in order {
+                    let rel = self.review.files[f].rel.clone();
+                    self.review.folds.insert(rel, open);
+                }
             }
         }
         if let Some(hash) = self.review.commit().map(String::from) {
@@ -1258,84 +1293,61 @@ impl Sidebar {
             }
         }
         let end = bar.min_rect().min.x - 10.0;
-        let p = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(end, r.max.y)));
-        let semi = FontId::new(15.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
-        // (In a narrow one, what is reviewed is title enough.)
-        let titled = end - r.min.x > 440.0;
-        let mut x = if titled { p.text(r.left_center(), Align2::LEFT_CENTER, "Review", semi, theme.ink.primary).max.x + 12.0 } else { r.min.x };
-        x = self.project_pill(ui, theme, snap, pos2(x, r.center().y), end) + 6.0;
-        if let Some(g) = &snap.git {
-            x = self.range_pill(ui, theme, g, pos2(x, r.center().y), end) + 12.0;
-        }
-        let small = FontId::proportional(12.5);
-        let (adds, dels) = order.iter().map(|&f| &self.review.files[f].v).fold((0, 0), |s, v| (s.0 + v.adds, s.1 + v.dels));
-        let read = order.iter().filter(|&&f| self.review.is_read(&self.review.files[f])).count();
-        let what = snap.git.as_ref().map(|g| g.branch.clone()).unwrap_or_default();
-        if any && end - x > 50.0 {
-            let words = if read > 0 { format!("{read} of {} read", order.len()) } else if self.review.cut { format!("the first {} files", order.len()) } else { plural(order.len() as u32, "file") };
-            x = p.text(pos2(x, r.center().y + 0.5), Align2::LEFT_CENTER, words, small.clone(), theme.ink.secondary).max.x + 10.0;
-            // (Half a number says something else.)
-            if x + 7.4 * (format!("{adds}{dels}").len() + 2) as f32 + 6.0 < end {
-                x = counts(&p, theme, pos2(x, r.center().y + 0.5), adds, dels) + 14.0;
-            }
-        }
+        let Some(g) = git else { return };
+        let x = self.range_pill(ui, theme, snap, g, pos2(r.min.x, r.center().y), end) + 12.0;
         if self.review.alone && end - x > 60.0 {
-            p.text(pos2(x, r.center().y + 0.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, &what, &small, end - x), small, theme.ink.tertiary);
+            let font = FontId::proportional(12.5);
+            let what = if self.pin.is_some() { g.branch.clone() } else { format!("{} · {}", self.project_name(snap), g.branch) };
+            ui.painter().text(pos2(x, r.center().y), Align2::LEFT_CENTER, s_style::chrome::elide_title(ui.painter(), &what, &font, end - x), font, theme.ink.secondary);
         }
     }
 
-    /// A row for each file of a range of commits, which goes to it.
-    fn range_list(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, order: &[usize], actions: &mut Vec<UiAction>) {
-        let base = self.cwd.clone().unwrap_or_else(|| snap.dir.clone());
-        for &f in order {
+    /// What isn't committed as the list has it: in the order the diffs are in.
+    fn open_list<'a>(&self, snap: &'a Snapshot, g: &'a GitInfo, authors: &'a [Author]) -> List<'a> {
+        let mut files: Vec<&Change> = g.changes.iter().collect();
+        files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        List { halves: false, ..self.list(snap, g, authors, &files) }
+    }
+
+    /// The files of a range of commits as the list has them.
+    fn range_list<'a>(&self, snap: &'a Snapshot, order: &[usize]) -> List<'a> {
+        let one = |&f: &usize| {
             let d = &self.review.files[f];
             let c = Change { rel: d.rel.clone(), from: d.old.clone(), kind: d.kind.unwrap_or(ChangeKind::Modified), staged: false, unstaged: false, adds: Some(d.v.adds), dels: Some(d.v.dels), mtime: None };
-            let abs = d.v.abs.clone();
-            let resp = self.change_row(ui, theme, &c, &[]);
-            if resp.clicked() {
-                self.review.folds.insert(c.rel.clone(), false);
-                self.review.go = Some(Go::File(c.rel.clone()));
-            }
-            self.drag_source(&resp, &abs);
-            resp.context_menu(|ui| Self::path_menu(ui, &base, None, &abs, false, actions));
-        }
-        if self.review.cut {
-            ui.label(RichText::new(format!("… showing first {MAX_CHANGES}")).color(theme.muted));
-        }
+            (std::borrow::Cow::Owned(c), self.review.is_read(d))
+        };
+        List { root: &snap.root, base: self.cwd.clone().unwrap_or_else(|| snap.dir.clone()), files: order.iter().map(one).collect(), authors: &[], only: None, halves: false, few: None, cut: self.review.cut }
     }
 
     /// The list of files with whose they are, and the commit box under it.
     #[allow(clippy::too_many_arguments)]
-    fn review_index(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, authors: &[Author], order: &[usize], actions: &mut Vec<UiAction>) {
-        let ranged = self.review.ranged();
+    fn review_index(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, authors: &[Author], list: &List, tone: Tone, hits: &mut Vec<Hit>, actions: &mut Vec<UiAction>) {
         egui::TopBottomPanel::bottom("s-term-review-commit").frame(egui::Frame::none()).show_separator_line(false).resizable(false).show_inside(ui, |ui| {
             ui.add_space(10.0);
-            if !g.changes.is_empty() && !ranged {
+            if !g.changes.is_empty() && !self.review.ranged() {
                 let shown = self.shown_changes(g, authors);
-                self.commit_box(ui, theme, snap, g, &shown, self.source.only.filter(|_| !authors.is_empty()).map(|w| who_name(w, authors)).as_deref(), 3);
+                self.commit_box(ui, theme, snap, g, &shown, self.only_name(authors).as_deref(), 3, tone);
             }
             if g.remote && self.review.commit().is_none() {
                 self.sync_row(ui, theme, snap, g);
             }
         });
-        egui::ScrollArea::vertical().id_salt("s-term-review-list").auto_shrink(false).show(ui, |ui| {
-            if ranged {
-                self.range_list(ui, theme, snap, order, actions);
-            } else {
-                self.author_chips(ui, theme, g, authors);
-                let shown = self.in_order(g, authors);
-                self.change_list(ui, theme, snap, g, &shown, authors, actions);
-            }
-            if !g.commits.is_empty() {
-                Self::section(ui, theme, "RECENT COMMITS");
-                self.commit_list(ui, theme, g, actions);
-            }
+        // (Its names stand under the first line's: the rows reach a little past them on both sides.)
+        let r = ui.available_rect_before_wrap();
+        let mut col = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-files").max_rect(Rect::from_min_max(r.min - vec2(14.0, 0.0), r.max + vec2(8.0, 0.0))));
+        egui::ScrollArea::vertical().id_salt("s-term-review-list").auto_shrink(false).show(&mut col, |ui| {
+            let at = self.review.at.clone();
+            s_style::panel::body(ui, theme, "review", |p| {
+                hits.extend(list.show(p, theme, at.as_deref()));
+                self.commit_list(p, theme, g, actions);
+                p.space(12.0);
+            });
         });
     }
 
     /// The remarks that wait, and whom they go to. `about`: what they are on, for the message (see `letter`).
     fn remarks_bar(&mut self, ui: &mut egui::Ui, theme: &Theme, r: Rect, about: &str, actions: &mut Vec<UiAction>) {
-        let mut to: Vec<(PaneId, String, Color32, Vec<u64>, PathBuf)> = vec![];
+        let mut to: Vec<(PaneId, String, (&str, Color32), Vec<u64>, PathBuf)> = vec![];
         let mut nobody = 0;
         for n in &self.review.notes {
             let readers = self.readers(theme, &self.review.root.join(&n.rel));
@@ -1345,7 +1357,7 @@ impl Sidebar {
             };
             match to.iter_mut().find(|t| t.0 == who.pane) {
                 Some(t) => t.3.push(n.id),
-                None => to.push((who.pane, who.name.clone(), who.color, vec![n.id], who.dir.clone())),
+                None => to.push((who.pane, who.name.clone(), (who.tool, who.color), vec![n.id], who.dir.clone())),
             }
         }
         ui.painter().rect_filled(r, 10.0, theme.header);
@@ -1353,14 +1365,14 @@ impl Sidebar {
         bar.spacing_mut().item_spacing.x = 8.0;
         let free = self.review.sending.is_empty();
         let mut send = None;
-        for (i, (pane, name, color, ids, dir)) in to.iter().enumerate() {
+        for (i, (pane, name, (tool, color), ids, dir)) in to.iter().enumerate() {
             let short = s_style::chrome::elide_title(bar.painter(), name, &FontId::proportional(12.5), 180.0);
             let label = if !free { "Sending…".into() } else if to.len() > 1 { format!("Send {} to {short}", ids.len()) } else { format!("Send to {short}") };
             if button(&mut bar, theme, &label, "Types them into the agent's input box as one message, each with its file and lines", if i == 0 { Tone::Main } else { Tone::Plain }, free) {
                 send = Some((*pane, ids.clone(), dir.clone()));
             }
-            let (dot, _) = bar.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-            bar.painter().circle_filled(dot.center(), 4.0, *color);
+            let (at, _) = bar.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            tile(bar.painter(), theme, tool, *color, at.center(), 18.0);
         }
         let copied = self.review.copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
         if button(&mut bar, theme, if copied { "Copied" } else { "Copy" }, "Copies them as one message, each with its file and lines", if to.is_empty() { Tone::Main } else { Tone::Plain }, true) {
@@ -1394,7 +1406,7 @@ impl Sidebar {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn diffs(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, authors: &[Author], order: &[usize], starts: &[(usize, usize)], groups: &[Group], todo: &mut Vec<Do>) {
+    fn diffs(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, authors: &[Author], order: &[usize], starts: &[(usize, usize)], groups: &[Group], list: Option<&List>, todo: &mut Vec<Do>, hits: &mut Vec<Hit>) {
         let font = FontId::monospace(13.0);
         let ppp = ui.ctx().pixels_per_point();
         let cw = (ui.fonts(|f| f.glyph_width(&font, 'M')) * ppp).round() / ppp;
@@ -1403,7 +1415,8 @@ impl Sidebar {
         // The numbers, the sign, then the code.
         let gutter = cw * (most.ilog10() as f32 + 1.0) + 40.0;
         let cols = (((width - gutter - 10.0) / cw) as usize).max(20);
-        let (strips, total) = self.review.strips(order, starts, cols);
+        let list_h = list.map(|l| self.review.heights.get(&LIST).copied().unwrap_or(l.files.len().min(FEW) as f32 * s_style::panel::ROW_H));
+        let (strips, total) = self.review.strips(order, starts, cols, list_h);
         let view_h = ui.available_height();
         // ---- where to go
         let head = |rel: &str| strips.iter().find(|s| matches!(s.part, Part::File(f) if self.review.files[f].rel == rel)).map(|s| s.y);
@@ -1414,9 +1427,24 @@ impl Sidebar {
             Some(Go::Change(by)) => {
                 // (The line the heading of the file leaves free.)
                 let line = self.review.offset + FILE_H;
-                let ys: Vec<f32> = strips.iter().enumerate().filter(|(i, s)| matches!(s.part, Part::Hunk(..)) || matches!((s.part, strips.get(i + 1).map(|n| n.part)), (Part::File(_), n) if !matches!(n, Some(Part::Hunk(..) | Part::Half(..))))).map(|(_, s)| if matches!(s.part, Part::File(_)) { s.y + FILE_H } else { s.y }).collect();
-                let y = if *by > 0 { ys.iter().copied().find(|y| *y > line + 2.0) } else { ys.iter().copied().rev().find(|y| *y < line - 2.0) };
-                y.map(|y| y - FILE_H)
+                let place = |(i, s): (usize, &Strip)| match (s.part, strips.get(i + 1).map(|n| n.part)) {
+                    (Part::Hunk(f, i), _) => Some((s.y, f, Some(i))),
+                    (Part::File(_), Some(Part::Hunk(..) | Part::Half(..))) => None,
+                    (Part::File(f), _) => Some((s.y + FILE_H, f, None)),
+                    _ => None,
+                };
+                let all: Vec<_> = strips.iter().enumerate().filter_map(place).collect();
+                // (From the one the keys are at, when it is still about where they left it: the last ones can't come to the top.)
+                let now = self.review.reached.as_ref().and_then(|(rel, h)| all.iter().position(|&(_, f, i)| self.review.files[f].rel == *rel && i == *h));
+                let next = match now {
+                    Some(k) => if *by > 0 { all.get(k + 1) } else { k.checked_sub(1).and_then(|k| all.get(k)) },
+                    None if *by > 0 => all.iter().find(|p| p.0 > line - 2.0),
+                    None => all.iter().rev().find(|p| p.0 < line - 2.0),
+                }.copied();
+                if let Some((_, f, i)) = next {
+                    self.review.reached = Some((self.review.files[f].rel.clone(), i));
+                }
+                next.map(|p| p.0 - FILE_H)
             }
             None => None,
         };
@@ -1496,6 +1524,19 @@ impl Sidebar {
             // (The text isn't "hovered" while the pointer is on the + over it.)
             let pointer = ui.ctx().pointer_latest_pos().filter(|_| resp.contains_pointer());
             let over = pointer.and_then(|p| strip_at(p.y - origin.y)).and_then(|s| if let Part::Line(f, i) = s.part { Some((f, i)) } else { None });
+            // ---- the change under the pointer, or the one the keys went to: only that one says what can be done with it
+            if pointer.is_some() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                review.reached = None;
+            }
+            let reached = review.reached.as_ref().and_then(|(rel, i)| Some((review.files.iter().position(|d| d.rel == *rel)?, *i)));
+            let hot = match reached {
+                Some((f, i)) => i.map(|i| (f, i)),
+                // (Not through the heading held at the top.)
+                None => pointer.filter(|p| p.y > ui.clip_rect().min.y + if vp.min.y > 0.5 { FILE_H } else { 0.0 }).and_then(|p| {
+                    let k = strips.partition_point(|s| s.y <= p.y - origin.y).checked_sub(1).filter(|&k| p.y - origin.y < strips[k].y + strips[k].h)?;
+                    strips[..=k].iter().rev().take_while(|s| !matches!(s.part, Part::File(_) | Part::Group(_) | Part::List)).find_map(|s| if let Part::Hunk(f, i) = s.part { Some((f, i)) } else { None })
+                }),
+            };
             if over.is_some() && resp.hover_pos().is_some_and(|p| p.x > origin.x + gutter - 8.0) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             }
@@ -1555,7 +1596,7 @@ impl Sidebar {
                         }
                         let num = d.v.number(i);
                         if num > 0 {
-                            p.text(pos2(x0 + gutter - 26.0, r.min.y + ROW / 2.0), Align2::RIGHT_CENTER, num.to_string(), FontId::monospace(11.5), theme.muted.gamma_multiply(0.75));
+                            p.text(pos2(x0 + gutter - 26.0, r.min.y + ROW / 2.0), Align2::RIGHT_CENTER, num.to_string(), FontId::monospace(11.0), theme.ink.tertiary);
                         }
                         let lang = crate::syntax::Lang::from_path(&d.v.abs);
                         let mut job = if lang == crate::syntax::Lang::Plain || text.len() > 2000 { egui::text::LayoutJob::simple_singleline(text.to_string(), font.clone(), theme.text) } else { crate::syntax::layout_line(text, lang, font.clone(), theme) };
@@ -1582,31 +1623,30 @@ impl Sidebar {
                         let (what, line) = hunk_words(&d.v.lines[i].1);
                         let cy = r.center().y;
                         p.hline(egui::Rangef::new(x0, x0 + width), r.min.y + 1.0, egui::Stroke::new(1.0_f32, theme.border.gamma_multiply(0.6)));
-                        let mut x = r.max.x - 6.0;
+                        // At rest only where it is; what can be done comes with the pointer or the keys, in room that is kept.
                         let acts: &[(&str, How, &str)] = match d.v.side(i) {
-                            Some(Side::Unstaged) => &[("Stage", How::Stage, "Puts this part in the next commit"), ("Discard", How::Discard, "Throws away this part of the changes (Undo brings it back)")],
-                            Some(Side::Staged) => &[("Unstage", How::Unstage, "Takes this part out of the next commit")],
+                            Some(Side::Unstaged) => &[("Discard", How::Discard, "Throws away this change (Undo brings it back)"), ("Stage", How::Stage, "Puts this change in the next commit")],
+                            Some(Side::Staged) => &[("Unstage", How::Unstage, "Takes this change out of the next commit")],
                             None => &[],
                         };
+                        let id = ui.id().with(("s-term-review-part", &d.rel, i));
+                        let on = hot == Some((f, i));
+                        let k = ui.ctx().animate_bool_with_time(id, on, 0.1);
+                        let mut x = r.max.x - 6.0;
                         for (label, how, tip) in acts {
-                            let g = p.layout_no_wrap(label.to_string(), FontId::proportional(12.0), theme.ink.secondary);
-                            let b = Rect::from_min_max(pos2(x - g.size().x - 14.0, cy - 10.0), pos2(x, cy + 10.0));
-                            x = b.min.x - 4.0;
-                            let hit = ui.interact(b, ui.id().with(("s-term-review-part", &d.rel, i, *label)), CLICK);
-                            hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *label));
                             let danger = *how == How::Discard;
-                            if hit.hovered() {
-                                p.rect_filled(b, 6.0, if danger { red.gamma_multiply(0.22) } else { theme.header_focused });
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            let ink = if hit.hovered() { theme.ink.primary } else { theme.ink.secondary };
-                            p.galley_with_override_text_color(pos2(b.min.x + 7.0, cy - g.size().y / 2.0), g, ink);
-                            if hit.on_hover_text(*tip).clicked() {
+                            let (left, clicked) = act(ui, theme, id.with(*label), pos2(x, cy), label, tip, k, false, danger);
+                            // (Throwing away stands apart.)
+                            x = left - if danger { 14.0 } else { 2.0 };
+                            if clicked {
                                 todo.push(Do::Part(f, i, *how));
                             }
                         }
-                        let small = FontId::monospace(11.5);
-                        let a = p.text(pos2(x0 + gutter, cy), Align2::LEFT_CENTER, &line, small.clone(), theme.ink.tertiary);
+                        if reached == Some((f, Some(i))) {
+                            p.rect_filled(Rect::from_min_size(r.min + vec2(0.0, 7.0), vec2(3.0, r.height() - 12.0)), 1.5, theme.accent);
+                        }
+                        let small = FontId::monospace(11.0);
+                        let a = p.text(pos2(x0 + gutter, cy), Align2::LEFT_CENTER, &line, small.clone(), theme.ink.secondary);
                         if !what.is_empty() {
                             let room = x - a.max.x - 20.0;
                             p.text(pos2(a.max.x + 10.0, cy), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, &what, &small, room.max(20.0)), small, theme.ink.secondary);
@@ -1616,7 +1656,7 @@ impl Sidebar {
                         let on = review.files[f].v.lines[i].1.starts_with("Staged");
                         let c = if on { green } else { theme.ink.tertiary };
                         p.circle_filled(pos2(x0 + gutter + 4.0, r.center().y), 3.0, c);
-                        p.text(pos2(x0 + gutter + 14.0, r.center().y), Align2::LEFT_CENTER, &review.files[f].v.lines[i].1, FontId::proportional(12.0), theme.ink.secondary);
+                        p.text(pos2(x0 + gutter + 14.0, r.center().y), Align2::LEFT_CENTER, &review.files[f].v.lines[i].1, FontId::proportional(12.5), theme.ink.secondary);
                     }
                     Part::Msg(f) => {
                         let d = &review.files[f];
@@ -1636,15 +1676,24 @@ impl Sidebar {
                         let g = &groups[g];
                         let cy = r.max.y - 14.0;
                         let mut x = x0 + 4.0;
-                        if let Some(c) = g.color {
-                            p.circle_filled(pos2(x + 5.0, cy), 5.0, c);
-                            x += 18.0;
+                        let who = g.who.map(|i| &authors[i]);
+                        if let Some(a) = who {
+                            a.tile(&p, theme, pos2(x + 9.0, cy), 18.0);
+                            x += 26.0;
                         }
-                        let semi = FontId::new(13.5, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
-                        let name = s_style::chrome::elide_title(&p, &g.name, &semi, width * 0.6);
+                        let semi = FontId::new(13.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
+                        let name = s_style::chrome::elide_title(&p, who.map_or("No agent", |a| &a.name), &semi, width * 0.6);
                         let a = p.text(pos2(x, cy), Align2::LEFT_CENTER, name, semi, theme.ink.primary);
-                        let b = p.text(pos2(a.max.x + 10.0, cy), Align2::LEFT_CENTER, crate::worktrees::plural(g.files as u32, "file"), FontId::proportional(12.0), theme.ink.tertiary);
+                        let b = p.text(pos2(a.max.x + 10.0, cy), Align2::LEFT_CENTER, plural(g.files as u32, "file"), FontId::proportional(12.5), theme.ink.secondary);
                         counts(&p, theme, pos2(b.max.x + 10.0, cy), g.adds, g.dels);
+                    }
+                    Part::List => {
+                        let Some(l) = list else { continue };
+                        // (Its names stand under the first line's: the rows reach a little past them.)
+                        let at = Rect::from_min_max(r.min - vec2(14.0, 0.0), r.max + vec2(10.0, 0.0));
+                        let mut col = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-top").max_rect(at));
+                        s_style::panel::body(&mut col, theme, "review", |p| hits.extend(l.show(p, theme, None)));
+                        heights.push((LIST, col.min_rect().height()));
                     }
                     Part::Note(k) => {
                         let n = &review.notes[k];
@@ -1666,7 +1715,7 @@ impl Sidebar {
                 if let Part::File(f) = s.part {
                     if top != Some(f) {
                         let more = !review.folded(&review.files[f]) && strips.get(k + 1).is_some();
-                        file_head(ui, theme, Rect::from_min_size(pos2(x0, origin.y + s.y), vec2(width, FILE_H)), review, f, authors, snap, more, todo);
+                        file_head(ui, theme, Rect::from_min_size(pos2(x0, origin.y + s.y), vec2(width, FILE_H)), review, f, authors, snap, more, (reached.is_some(), reached == Some((f, None))), todo);
                     }
                 }
             }
@@ -1679,7 +1728,7 @@ impl Sidebar {
                 if y > own {
                     p.rect_filled(r.expand2(vec2(1.0, 0.0)), 0.0, c32(theme.bg));
                 }
-                file_head(ui, theme, r, review, f, authors, snap, true, todo);
+                file_head(ui, theme, r, review, f, authors, snap, true, (reached.is_some(), reached == Some((f, None))), todo);
             }
 
             // ---- what can be done with the selection, by its end
@@ -1819,13 +1868,24 @@ fn author_of(authors: &[Author], rel: &str) -> usize {
     authors.iter().position(|a| a.files.contains(rel)).unwrap_or(authors.len())
 }
 
-fn who_name(who: Option<u32>, authors: &[Author]) -> String {
-    who.and_then(|pgid| authors.iter().find(|a| a.pgid == pgid)).map_or("The others".into(), |a| a.name.clone())
+/// Review's first line: how many files, whose, and how many of them were read.
+fn answer(n: usize, read: usize, who: Option<&str>, cut: bool) -> String {
+    let files = match who {
+        Some(w) => format!("{} by {w}", crate::words::count(n, "file")),
+        None if cut => format!("The first {n} files"),
+        None => format!("{} changed", crate::words::count(n, "file")),
+    };
+    match read {
+        0 => files,
+        r if r < n => format!("{files}, {r} read"),
+        _ if n == 1 => format!("{files}, read"),
+        _ => format!("{files}, all read"),
+    }
 }
 
 /// "+12 −3" from `at` (its left, middle) on; where it ends.
 fn counts(p: &egui::Painter, theme: &Theme, at: egui::Pos2, adds: u32, dels: u32) -> f32 {
-    let font = FontId::monospace(12.0);
+    let font = FontId::proportional(12.5);
     let mut x = at.x;
     for (n, sign, c) in [(adds, "+", theme.palette[2]), (dels, "−", theme.palette[1])] {
         if n > 0 {
@@ -1835,23 +1895,37 @@ fn counts(p: &egui::Painter, theme: &Theme, at: egui::Pos2, adds: u32, dels: u32
     x - 6.0
 }
 
-/// A word to click in a file's heading, as those of its parts.
-fn quiet(ui: &mut egui::Ui, theme: &Theme, label: &str, tip: &str) -> bool {
-    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), theme.ink.secondary);
-    let (r, hit) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 22.0), CLICK);
+/// A word to click on a file's heading (`solid`: with a ground of its own) or on a change, which is quieter; `k`: how far it
+/// shows. It ends at `end` (its right, middle). Where it begins, whether it shows or not, and whether it was clicked.
+#[allow(clippy::too_many_arguments)]
+fn act(ui: &egui::Ui, theme: &Theme, id: Id, end: egui::Pos2, label: &str, tip: &str, k: f32, solid: bool, danger: bool) -> (f32, bool) {
+    let family = if solid { egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()) } else { egui::FontFamily::Proportional };
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::new(12.5, family), theme.ink.secondary);
+    let pad = if solid { 9.0 } else { 7.0 };
+    let r = Rect::from_min_max(pos2(end.x - g.size().x - 2.0 * pad, end.y - 11.0), pos2(end.x, end.y + 11.0));
+    if k <= 0.0 {
+        return (r.min.x, false);
+    }
+    let hit = ui.interact(r, id, CLICK);
     hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let bad = theme.tone.bad;
+    let (fill, ink) = match (hit.hovered(), danger) {
+        (true, true) => (bad.soft, bad.fg),
+        (true, false) => (lerp_color(theme.header_focused, theme.ink.primary, 0.12), theme.ink.primary),
+        (false, _) => (if solid { theme.header_focused } else { Color32::TRANSPARENT }, if solid { theme.ink.primary } else { theme.ink.secondary }),
+    };
     if hit.hovered() {
-        ui.painter().rect_filled(r, 6.0, lerp_color(theme.header_focused, theme.ink.primary, 0.08));
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let ink = if hit.hovered() { theme.ink.primary } else { theme.ink.secondary };
-    ui.painter().galley_with_override_text_color(pos2(r.min.x + 7.0, r.center().y - g.size().y / 2.0), g, ink);
-    hit.on_hover_text(format!("{label}: {tip}")).clicked()
+    ui.painter().rect_filled(r, 6.0, fill.gamma_multiply(k));
+    ui.painter().galley_with_override_text_color(pos2(r.min.x + pad, end.y - g.size().y / 2.0), g, ink.gamma_multiply(k));
+    (r.min.x, hit.on_hover_text(tip).clicked())
 }
 
-/// A file's heading: folds it, says what it is and whose, and what can be done with all of it.
+/// A file's heading: folds it, says what it is and whose, and whether it was read. What can be done with all of it comes with
+/// the pointer, or when the `keys` are at a change (at one of this file's own, that is no part of it), in room that is kept.
 #[allow(clippy::too_many_arguments)]
-fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usize, authors: &[Author], snap: &Snapshot, more: bool, todo: &mut Vec<Do>) {
+fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usize, authors: &[Author], snap: &Snapshot, more: bool, keys: (bool, bool), todo: &mut Vec<Do>) {
     let d = &review.files[f];
     let folded = review.folded(d);
     let read = review.is_read(d);
@@ -1863,97 +1937,109 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
     let hover = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
     let round = if folded || !more { egui::Rounding::same(8.0) } else { egui::Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 } };
     ui.painter().rect_filled(r, round, lerp_color(theme.header, theme.header_focused, hover * 0.5));
-    // ---- from the right: read, and what can be done
-    let mut bar = ui.new_child(egui::UiBuilder::new().id_salt(id.with("bar")).max_rect(r.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    bar.spacing_mut().item_spacing.x = 2.0;
-    let wide = r.width() > 520.0;
+    let cy = r.center().y;
+    // ---- at its end, always: read
+    let g = ui.painter().layout_no_wrap("Read".into(), FontId::proportional(12.5), theme.ink.secondary);
+    let cr = Rect::from_min_max(pos2(r.max.x - 8.0 - g.size().x - 28.0, cy - 12.0), pos2(r.max.x - 8.0, cy + 12.0));
     {
-        let g = bar.painter().layout_no_wrap("Read".into(), FontId::proportional(12.5), theme.ink.secondary);
-        let (cr, hit) = bar.allocate_exact_size(vec2(g.size().x + 28.0, 24.0), CLICK);
+        let hit = ui.interact(cr, id.with("read"), CLICK);
         hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, read, "Read"));
         let ink = if hit.hovered() || read { theme.ink.primary } else { theme.ink.secondary };
-        let b = Rect::from_center_size(pos2(cr.min.x + 11.0, cr.center().y), vec2(15.0, 15.0));
+        let b = Rect::from_center_size(pos2(cr.min.x + 11.0, cy), vec2(15.0, 15.0));
         if read {
-            bar.painter().rect_filled(b, 4.0, theme.accent);
-            icons::draw(bar.painter(), Icon::Check, b.shrink(1.5), theme.bar);
+            ui.painter().rect_filled(b, 4.0, theme.accent);
+            icons::draw(ui.painter(), Icon::Check, b.shrink(1.5), theme.bar);
         } else {
-            bar.painter().rect_stroke(b, 4.0, egui::Stroke::new(1.2_f32, ink));
+            ui.painter().rect_stroke(b, 4.0, egui::Stroke::new(1.2_f32, ink));
         }
-        bar.painter().galley_with_override_text_color(pos2(cr.min.x + 23.0, cr.center().y - g.size().y / 2.0), g, ink);
+        ui.painter().galley_with_override_text_color(pos2(cr.min.x + 23.0, cy - g.size().y / 2.0), g, ink);
         if hit.on_hover_text("Folds it away. It comes back if it changes again").clicked() {
             todo.push(Do::Read(d.rel.clone(), !read));
         }
     }
-    bar.add_space(4.0);
-    let gone = kind == Some(ChangeKind::Deleted);
-    if !gone {
-        // What is wanted now and then, under one button.
-        let menu = id.with("menu");
-        let open = bar.memory(|m| m.is_popup_open(menu));
-        let dots = tool(&mut bar, theme, Pic::Dots, "More", (true, open));
-        if dots.clicked() {
-            bar.memory_mut(|m| m.toggle_popup(menu));
-        }
-        let md = ext_in(&d.v.abs, &["md", "markdown", "mdx"]);
-        egui::popup::popup_below_widget(&bar, menu, &dots, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-            ui.set_min_width(220.0);
-            if ui.button(if review.commit().is_some() { "See the whole file, as it is today" } else { "See the whole file" }).clicked() {
-                todo.push(Do::View(d.v.abs.clone()));
-            }
-            if ui.button("Edit it, in a pane").clicked() {
-                todo.push(Do::Edit(d.v.abs.clone(), d.v.first_change()));
-            }
-            if ui.button(if md { "Open with the Markdown program" } else { "Open with its program" }).clicked() {
-                todo.push(Do::Open(d.v.abs.clone()));
-            }
-        });
-        bar.add_space(4.0);
-    }
-    // The two that decide what becomes of it, in words while there is room for them beside its name.
+    // ---- before it, when it is asked for: throwing it away, set apart; staging it; the menu
+    let menu = id.with("menu");
+    let open = ui.memory(|m| m.is_popup_open(menu));
+    let hot = open || keys.1 || !keys.0 && ui.rect_contains_pointer(r);
+    let k = ui.ctx().animate_bool_with_time(id.with("acts"), hot, 0.1);
+    let wide = r.width() > 560.0;
+    let mut end = cr.min.x - 12.0;
     if let Some(c) = change {
-        let mut act = |bar: &mut egui::Ui, icon: Pic, label: &str, tip: &str, what: Click| {
-            let hit = if wide { quiet(bar, theme, label, tip) } else { tool(bar, theme, icon, &format!("{label}: {tip}"), (true, false)).clicked() };
-            if hit {
+        let mut acts = vec![];
+        if c.kind == ChangeKind::Untracked {
+            acts.push(("Delete file", "Delete", "It goes to the trash", Click::Trash));
+        } else if c.can_discard() {
+            acts.push(("Discard file", "Discard", "Its changes are thrown away (Undo brings them back)", Click::Discard));
+        }
+        if c.unstaged {
+            acts.push(("Stage file", "Stage", "All of it goes in the next commit", Click::Stage(true)));
+        } else if c.staged {
+            acts.push(("Unstage file", "Unstage", "It stays out of the next commit", Click::Stage(false)));
+        }
+        for (label, short, tip, what) in acts {
+            let danger = matches!(what, Click::Trash | Click::Discard);
+            let (left, clicked) = act(ui, theme, id.with(label), pos2(end, cy), if wide { label } else { short }, tip, k, true, danger);
+            end = left - if danger { 14.0 } else { 4.0 };
+            if clicked {
                 todo.push(Do::File(d.rel.clone(), what));
             }
-        };
-        if c.unstaged {
-            act(&mut bar, Pic::I(Icon::Plus), "Stage file", "it goes in the next commit", Click::Stage(true));
-        } else if c.staged {
-            act(&mut bar, Pic::Minus, "Unstage file", "it stays out of the next commit", Click::Stage(false));
-        }
-        if c.kind == ChangeKind::Untracked {
-            act(&mut bar, Pic::I(Icon::Trash), "Delete file", "it goes to the trash", Click::Trash);
-        } else if c.can_discard() {
-            act(&mut bar, Pic::I(Icon::Undo), "Discard file", "its changes are thrown away (Undo brings them back)", Click::Discard);
         }
     }
-    let end = bar.min_rect().min.x - 8.0;
+    if kind != Some(ChangeKind::Deleted) {
+        // What is wanted now and then, under one button.
+        let at = Rect::from_min_max(pos2(end - 24.0, cy - 12.0), pos2(end, cy + 12.0));
+        end = at.min.x - 4.0;
+        if k > 0.0 {
+            let mut bar = ui.new_child(egui::UiBuilder::new().id_salt(id.with("bar")).max_rect(at));
+            bar.multiply_opacity(k);
+            let dots = tool(&mut bar, theme, Pic::Dots, "More", (true, open));
+            if dots.clicked() {
+                bar.memory_mut(|m| m.toggle_popup(menu));
+            }
+            let md = ext_in(&d.v.abs, &["md", "markdown", "mdx"]);
+            egui::popup::popup_below_widget(&bar, menu, &dots, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                ui.set_min_width(220.0);
+                if ui.button(if review.commit().is_some() { "See the whole file, as it is today" } else { "See the whole file" }).clicked() {
+                    todo.push(Do::View(d.v.abs.clone()));
+                }
+                if ui.button("Edit it, in a pane").clicked() {
+                    todo.push(Do::Edit(d.v.abs.clone(), d.v.first_change()));
+                }
+                if ui.button(if md { "Open with the Markdown program" } else { "Open with its program" }).clicked() {
+                    todo.push(Do::Open(d.v.abs.clone()));
+                }
+            });
+        }
+    }
+    end -= 6.0;
     // ---- what it is
     let p = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(end, r.max.y)).intersect(ui.clip_rect()));
-    let cy = r.center().y;
     icons::draw(&p, if folded { Icon::ChevronRight } else { Icon::ChevronDown }, icons::center_rect(pos2(r.min.x + 14.0, cy), 10.0), theme.ink.secondary);
     let (icon, ic) = file_icon(&d.v.abs, false, false, theme);
     icons::draw(&p, icon, icons::center_rect(pos2(r.min.x + 33.0, cy), 15.0), ic);
     let (dir, name) = d.rel.rsplit_once('/').map_or((String::new(), d.rel.as_str()), |(a, b)| (format!("{a}/"), b));
-    let semi = FontId::new(13.5, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
-    let small = FontId::proportional(12.0);
+    let semi = FontId::new(13.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
+    let small = FontId::proportional(12.5);
     let mut x = r.min.x + 46.0;
-    let ink = if read { theme.ink.tertiary } else { theme.ink.primary };
+    let ink = if read { theme.ink.secondary } else { theme.ink.primary };
     let nr = p.text(pos2(x, cy), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, name, &semi, (end - x).max(30.0)), semi, ink);
     x = counts(&p, theme, pos2(nr.max.x + 10.0, cy + 0.5), d.v.adds, d.v.dels) + 10.0;
+    let by: Vec<&Author> = authors.iter().filter(|a| a.files.contains(&d.rel)).collect();
+    for a in &by {
+        a.tile(&p, theme, pos2(x + 8.0, cy), 16.0);
+        x += 20.0;
+    }
+    x += if by.is_empty() { 0.0 } else { 6.0 };
     let mut word = |s: &str, c: Color32| {
         if end - x > 30.0 {
             x = p.text(pos2(x, cy + 0.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, s, &small, end - x), small.clone(), c).max.x + 10.0;
         }
     };
-    match kind {
-        Some(k @ (ChangeKind::Untracked | ChangeKind::Added)) => word("new", k.color(theme)),
-        Some(k @ (ChangeKind::Deleted | ChangeKind::Conflict | ChangeKind::Renamed)) => word(&k.word().to_lowercase(), k.color(theme)),
-        _ => {}
+    if let Some(k) = kind.filter(|k| k.news().is_some()) {
+        word(k.news().unwrap_or_default(), k.color(theme));
     }
     if let Some(old) = &d.old {
-        word(&format!("was {old}"), theme.ink.tertiary);
+        word(&format!("was {old}"), theme.ink.secondary);
     }
     if let Some(c) = change.filter(|c| c.staged) {
         word(if c.unstaged { "partly staged" } else { "staged" }, c32(theme.palette[2]));
@@ -1963,14 +2049,10 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
     }
     if folded && !read && d.long() && !review.folds.contains_key(&d.rel) {
         // (Of a long new file only the beginning is kept: `shorten`.)
-        word(&format!("{} lines, folded", d.v.lines.len().max((d.v.adds + d.v.dels) as usize)), theme.ink.tertiary);
-    }
-    let by: Vec<&Author> = authors.iter().filter(|a| a.files.contains(&d.rel)).collect();
-    if by.len() > 1 {
-        word(&format!("edited by {} agents", by.len()), theme.ink.secondary);
+        word(&format!("{} lines, folded", d.v.lines.len().max((d.v.adds + d.v.dels) as usize)), theme.ink.secondary);
     }
     if !dir.is_empty() {
-        word(&dir, theme.ink.tertiary);
+        word(&dir, theme.ink.secondary);
     }
     let resp = resp.on_hover_text(format!("{}{}", d.rel, by.iter().map(|a| format!("\nEdited by {}", a.name)).collect::<String>()));
     if resp.clicked() {
@@ -1986,7 +2068,7 @@ fn note_card(ui: &mut egui::Ui, theme: &Theme, r: Rect, gutter: f32, n: &Note, r
         ui.set_width(ui.available_width());
         if n.lost {
             let was: String = n.lines.iter().find(|l| l.len() > 1).map(|l| l[1..].trim().chars().take(60).collect()).unwrap_or_default();
-            ui.label(RichText::new(format!("On lines that changed since:  {was}")).size(11.5).color(theme.ink.tertiary));
+            ui.label(RichText::new(format!("On lines that changed since:  {was}")).size(12.5).color(theme.ink.secondary));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -1998,16 +2080,16 @@ fn note_card(ui: &mut egui::Ui, theme: &Theme, r: Rect, gutter: f32, n: &Note, r
             }
             // Whom it goes to, when there is a choice; a click goes to the next one.
             if let Some(who) = readers.iter().find(|r| Some(r.pane) == n.to).or(readers.first()).filter(|_| readers.len() > 1) {
-                let font = FontId::proportional(12.0);
+                let font = FontId::proportional(12.5);
                 let name = s_style::chrome::elide_title(ui.painter(), &format!("to {}", who.name), &font, 170.0);
                 let g = ui.painter().layout_no_wrap(name, font, theme.ink.secondary);
-                let (r, hit) = ui.allocate_exact_size(vec2(g.size().x + 24.0, 24.0), CLICK);
+                let (r, hit) = ui.allocate_exact_size(vec2(g.size().x + 32.0, 24.0), CLICK);
                 hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &who.name));
                 if hit.hovered() {
                     ui.painter().rect_filled(r, 6.0, theme.header_focused);
                 }
-                ui.painter().circle_filled(pos2(r.min.x + 9.0, r.center().y), 3.5, who.color);
-                ui.painter().galley(pos2(r.min.x + 17.0, r.center().y - g.size().y / 2.0), g, theme.ink.secondary);
+                tile(ui.painter(), theme, who.tool, who.color, pos2(r.min.x + 12.0, r.center().y), 16.0);
+                ui.painter().galley(pos2(r.min.x + 25.0, r.center().y - g.size().y / 2.0), g, theme.ink.secondary);
                 if hit.on_hover_text("The agent it goes to. Click for another one in this project").clicked() {
                     todo.extend(readers.iter().cycle().skip_while(|r| r.pane != who.pane).nth(1).map(|r| Do::To(n.id, r.pane)));
                 }
@@ -2186,6 +2268,13 @@ mod tests {
         assert_eq!((said(&diffs), p.name.as_str()), (vec!["A b.bin +0 -0".to_string(), "A s.txt +1 -0".into()], "Merge side"));
         assert!(diffs[0].v.is_binary() && !diffs[1].v.is_binary());
         assert!(range(&r, Range::Commit("0123456789".into()), &[]).is_none(), "there is no such commit");
+    }
+
+    #[test]
+    fn the_first_line_says_how_much_there_is_and_how_much_was_read() {
+        let say = |n, read, who, cut| answer(n, read, who, cut);
+        assert_eq!([say(5, 2, None, false), say(5, 0, None, false), say(5, 5, None, false), say(1, 1, None, false)], ["5 files changed, 2 read", "5 files changed", "5 files changed, all read", "1 file changed, read"]);
+        assert_eq!([say(2, 0, Some("Fix the login"), false), say(400, 3, None, true)], ["2 files by Fix the login", "The first 400 files, 3 read"]);
     }
 
     #[test]

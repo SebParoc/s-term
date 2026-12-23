@@ -217,6 +217,7 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e(&format!("Files: toggle hidden files ({})", on_off(c.show_hidden)), "View", "", Icon::Files, Cmd::ToggleHidden),
         Entry { label: "Close the file on show, or show the last one again".into(), group: "View", keys: "Ctrl+Shift+K", icon: Icon::Files, cmd: Cmd::Act(Action::ToggleFile), search: "viewer reader reopen document" },
         e("Review changes", "View", "Ctrl+Shift+D", Icon::Git, Cmd::Act(Action::Review)),
+        e("Write the commit message", "View", "Ctrl+Shift+Enter", Icon::Pencil, Cmd::Act(Action::CommitMessage)),
         e("Show Source Control", "View", "", Icon::Git, Cmd::View(View::Changes)),
         e("New task for an agent…", "Branches", "Ctrl+Shift+Y", Icon::Sparkle, Cmd::Act(Action::NewBranch)),
         e("Show branches and worktrees", "Branches", "", Icon::Git, Cmd::Branches(false)),
