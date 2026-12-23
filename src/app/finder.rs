@@ -58,7 +58,7 @@ impl Go {
             Go::Tree(_, true) => "go to its pane",
             Go::Tree(_, false) => "open its folder in a new tab",
             Go::Switch(..) => "switch to it",
-            Go::Commit(_) => "copy its hash",
+            Go::Commit(_) => "read it",
         }
     }
 }
@@ -774,10 +774,7 @@ impl STerm {
                 self.sidebar.show_branches(false, None);
                 self.sidebar.branch_job(crate::worktrees::Job::Switch { root, branch });
             }
-            Go::Commit(hash) => {
-                self.zoom_hud = Some((format!("Copied {hash}"), Instant::now()));
-                ctx.output_mut(|o| o.copied_text = hash);
-            }
+            Go::Commit(hash) => self.sidebar.show_commit(&hash),
         }
     }
 }

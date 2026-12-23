@@ -178,9 +178,7 @@ impl Sidebar {
         self.change_list(ui, theme, snap, g, &shown, &authors, actions);
         if !g.commits.is_empty() {
             Self::section(ui, theme, "RECENT COMMITS");
-            for c in &g.commits {
-                Self::commit_row(ui, theme, c, actions);
-            }
+            self.commit_list(ui, theme, g, actions);
         }
     }
 
@@ -387,8 +385,10 @@ impl Sidebar {
     }
 
     /// A changed file: its kind, name and folder, its lines and its age, and a dot for each agent that edited it.
-    fn change_row(&self, ui: &mut egui::Ui, theme: &Theme, c: &Change, authors: &[Author]) -> egui::Response {
-        let read = self.review.has_read(&c.rel);
+    pub(super) fn change_row(&self, ui: &mut egui::Ui, theme: &Theme, c: &Change, authors: &[Author]) -> egui::Response {
+        // (Neither staged nor not: a file of commits, listed beside them.)
+        let open = c.staged || c.unstaged;
+        let read = self.review.ranged() != open && self.review.has_read(&c.rel);
         // Names in the interface's face; the badges, counts and ages stay monospace, as figures.
         let font = FontId::proportional(13.0);
         let small = FontId::monospace(11.0);
@@ -441,8 +441,12 @@ impl Sidebar {
         let mut tip = format!("{}  ·  {}", c.rel, match (c.staged, c.unstaged) {
             (true, true) => "partly staged",
             (true, false) => "staged",
-            _ => "not staged",
+            (false, true) => "not staged",
+            _ => c.kind.word(),
         });
+        if let Some(old) = c.from.as_ref().filter(|_| !open) {
+            tip += &format!("\nIt was {old}");
+        }
         for a in authors.iter().filter(|a| a.files.contains(&c.rel)) {
             tip += &format!("\nEdited by {}", a.name);
         }
@@ -479,10 +483,25 @@ impl Sidebar {
         out
     }
 
-    /// Two-line commit row: avatar, subject, then author · hash · age, with an AI badge.
-    pub(super) fn commit_row(ui: &mut egui::Ui, theme: &Theme, c: &Commit, actions: &mut Vec<UiAction>) {
+    /// The last commits; a click on one reads it in Review.
+    pub(super) fn commit_list(&mut self, ui: &mut egui::Ui, theme: &Theme, g: &GitInfo, actions: &mut Vec<UiAction>) {
+        let mut open = None;
+        for c in &g.commits {
+            let lit = self.reviewing() && self.review.commit() == Some(c.hash.as_str());
+            if Self::commit_row(ui, theme, c, lit, actions) {
+                open = Some(&c.hash);
+            }
+        }
+        if let Some(hash) = open {
+            self.show_commit(hash);
+        }
+    }
+
+    /// Two-line commit row: avatar, subject, then author · hash · age, with an AI badge. `lit`: it is the one on show.
+    /// Returns whether it was clicked.
+    fn commit_row(ui: &mut egui::Ui, theme: &Theme, c: &Commit, lit: bool, actions: &mut Vec<UiAction>) -> bool {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), CLICK);
-        let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-commit", &c.hash)), resp.hovered(), 0.1);
+        let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-commit", &c.hash)), resp.hovered() || lit, 0.1);
         if hover > 0.0 {
             ui.painter().rect_filled(r, 5.0, lerp_color(Color32::TRANSPARENT, theme.header, hover));
         }
@@ -533,7 +552,7 @@ impl Sidebar {
                 ui.label(RichText::new(format!("Co-authored-by: {a}")).color(theme.muted));
             }
             ui.label(RichText::new(format!("{} · {} ({})", c.hash, c.date, c.when)).monospace().color(theme.muted));
-            ui.label(RichText::new("Middle-click: insert hash · right-click: copy").size(10.5).color(theme.muted));
+            ui.label(RichText::new("Click: read it in Review · middle-click: insert hash · right-click: copy").size(10.5).color(theme.muted));
         });
         if resp.middle_clicked() {
             actions.push(UiAction::Insert(format!("{} ", c.hash)));
@@ -552,6 +571,7 @@ impl Sidebar {
                 ui.close_menu();
             }
         });
+        resp.clicked()
     }
 }
 
@@ -883,6 +903,34 @@ mod tests {
         r.repo.sh("echo more >> cart.rs");
         r.until("it is back", |r| r.sees("changed since you read it") && r.words.iter().any(|w| w.0 == "more"));
         assert!(!r.sees("of 3 read"));
+    }
+
+    /// What an agent committed is read as what it didn't: all of the branch, or one commit, with nothing to stage there.
+    #[test]
+    fn what_was_committed_is_read_too() {
+        let mut r = Rig::new("ui-range", "git switch -q -c wip; sed -i 's/^3$/three/' a.txt; git commit -qam 'Three in words'; echo b > b.txt; git add b.txt; git commit -qm 'A second file'");
+        r.agent("Fix the login", &["a.txt"]);
+        r.sb.toggle_review();
+        r.until("the way to the commits", |r| r.sees("wip has 2 commits that main hasn't."));
+        r.click("Read the branch's 2 commits", 0);
+        let has = |r: &Rig, t: &str| r.words.iter().any(|w| w.0 == t);
+        r.until("all of the branch", |r| r.sees("This branch · 2 commits") && has(r, "three") && has(r, "b.txt"));
+        r.repo.sh("echo unsaid >> b.txt");
+        r.until("what isn't committed too", |r| has(r, "unsaid"));
+        assert!(!r.sees("Stage") && !r.sees("Discard") && !r.sees("What changed, and why") && !has(&r, "Commit"));
+        // A remark says which branch it is about.
+        assert!(r.sb.remark_demo("a.txt", 0, "why three?", false));
+        r.click("Send to Fix the login", 0);
+        let told = r.acts.iter().find_map(|a| if let UiAction::Tell(_, t) = a { Some(t.clone()) } else { None }).expect("nothing was sent");
+        assert!(told.starts_with("A remark on the branch wip:\n\nAbout a.txt, line 3:"), "{told}");
+        // One of its commits, from the list; and back to what isn't committed.
+        r.click("Three in words", 0);
+        r.until("the commit", |r| r.sees(" · Three in words") && has(r, "three") && !has(r, "b.txt"));
+        assert!(!r.sees("why three?") && !r.sees("Stage"));
+        let pill = r.words.iter().find(|w| w.0.contains(" · Three in words")).unwrap().1.center();
+        r.click_at(pill);
+        r.click("Not committed · 1 file", 0);
+        r.until("what isn't committed", |r| has(r, "unsaid") && has(r, "Stage") && !has(r, "three"));
     }
 
     #[test]

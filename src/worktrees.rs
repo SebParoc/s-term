@@ -392,6 +392,51 @@ fn count(dir: &Path, args: &[&str]) -> Option<(u32, u32)> {
     Some((n.next()??, n.next().flatten().unwrap_or(0)))
 }
 
+/// What the branch out in a folder has that the main one hasn't: where they part, and how many commits came since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Own {
+    /// What it is measured against: the main branch here or the remote's, whichever has more of it; on the main branch itself
+    /// the remote's.
+    pub base: String,
+    /// The commit they part at.
+    pub from: String,
+    pub commits: u32,
+}
+
+/// `Own`, asked again only when a branch moved or another one is out.
+#[derive(Default)]
+pub struct OwnWork {
+    seen: Option<(PathBuf, Vec<u8>, Vec<u8>)>,
+    own: Option<Own>,
+}
+
+impl OwnWork {
+    /// None when there is nothing of its own, or nothing to measure it against.
+    pub fn look(&mut self, root: &Path) -> Option<Own> {
+        let head = git(root, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])?;
+        let refs = git(root, &["for-each-ref", "--format=%(refname)%00%(objectname)%00%(upstream)", "refs/heads", "refs/remotes"])?;
+        if self.seen.as_ref().is_none_or(|s| s.0 != root || s.1 != head || s.2 != refs) {
+            self.own = own_work(root, String::from_utf8_lossy(&head).lines().nth(1).unwrap_or(""), &String::from_utf8_lossy(&refs));
+            self.seen = Some((root.to_path_buf(), head, refs));
+        }
+        self.own.clone()
+    }
+}
+
+/// `here`: the branch that is out, by its whole name; `refs`: a line for each, with its commit and the one it follows.
+fn own_work(root: &Path, here: &str, refs: &str) -> Option<Own> {
+    let rows: Vec<Vec<&str>> = refs.lines().map(|l| l.split('\0').collect()).collect();
+    let base = find_base(root, |b| rows.iter().any(|r| r[0].strip_prefix("refs/heads/") == Some(b)))?;
+    let local = format!("refs/heads/{base}");
+    let up = rows.iter().find(|r| r[0] == local).and_then(|r| r.get(2)).filter(|u| !u.is_empty()).map(|u| u.to_string());
+    // (The main branch here may be behind the remote's, which the work began from.)
+    let against = Some(local).filter(|l| l != here).into_iter().chain(up);
+    let (commits, base) = against.filter_map(|r| Some((count(root, &["rev-list", "--count", &format!("{r}..HEAD")])?.0, r))).min_by_key(|x| x.0).filter(|x| x.0 > 0)?;
+    let from = line(root, &["merge-base", &base, "HEAD"])?;
+    let base = base.strip_prefix("refs/heads/").or(base.strip_prefix("refs/remotes/")).unwrap_or(&base).to_string();
+    Some(Own { base, from, commits })
+}
+
 /// Looks at the repository `root` is in. Counting stops at `until` (the snapshot then says it is partial); what was
 /// counted is in `known`, so the next look goes on from there.
 pub fn scan(root: &Path, known: &mut Known, until: Instant) -> Option<Repo> {

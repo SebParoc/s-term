@@ -805,8 +805,9 @@ impl Sidebar {
         if self.open && self.tab == tab {
             self.open = false;
         } else {
-            // (Review opened by itself is about everything.)
+            // (Review opened by itself is about everything that isn't committed.)
             self.source.only = None;
+            self.review.next = Some(Default::default());
             self.open = true;
             self.tab = tab;
         }
