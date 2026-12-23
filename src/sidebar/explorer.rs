@@ -117,8 +117,8 @@ enum Want {
     Toggle(bool, PathBuf),
     Open(PathBuf),
     Act(UiAction),
-    /// Review, at this file of the project.
-    Change(String),
+    /// Review of the project at this root, at this file of it.
+    Change(PathBuf, String),
     Run(Op),
     Type(EditKind),
     Pin(PathBuf),
@@ -528,7 +528,13 @@ impl Sidebar {
                 Want::Open(p) => self.open_preview(p),
                 Want::Act(UiAction::Reveal(p)) => self.reveal(&p),
                 Want::Act(a) => actions.push(a),
-                Want::Change(rel) => self.show_review(Some(rel)),
+                Want::Change(root, rel) => {
+                    // (A file of an added folder: that one's project, not the pane's, which can have a file of the same name.)
+                    if self.shown.as_ref().is_none_or(|s| s.root != root) {
+                        self.pin_review(root);
+                    }
+                    self.show_review(Some(rel));
+                }
                 Want::Run(op) => self.run(op),
                 Want::Type(k) => self.start_edit(k),
                 Want::Pin(p) => Self::add_folder(cfg, p),
@@ -748,8 +754,9 @@ impl Sidebar {
 
     /// What a file's `i`th action (`file_actions`) does.
     fn file_act(&self, i: usize, snap: &Snapshot, base: &Path, path: &Path, changed: bool) -> Want {
-        match (i, path.strip_prefix(&snap.root)) {
-            (0, Ok(rel)) if changed => Want::Change(rel.to_string_lossy().into_owned()),
+        let news = snap.git.as_ref().filter(|_| changed).and_then(|g| Some((g.root.clone(), path.strip_prefix(&g.root).ok()?)));
+        match (i, news) {
+            (0, Some((root, rel))) => Want::Change(root, rel.to_string_lossy().into_owned()),
             (0, _) => Want::Act(UiAction::Edit(path.to_path_buf(), None)),
             _ => Want::Act(UiAction::Insert(Self::insert_text(base, path))),
         }
@@ -1400,7 +1407,7 @@ fn ways_to_news(snap: &Snapshot, shut: &HashSet<PathBuf>, hidden: bool) -> Resul
 fn file_news<'a>(snap: &'a Snapshot, path: &Path) -> Option<&'a Change> {
     let g = snap.git.as_ref()?;
     g.by_path.get(path)?;
-    let rel = path.strip_prefix(&snap.root).ok()?;
+    let rel = path.strip_prefix(&g.root).ok()?;
     g.changes.iter().find(|c| Path::new(&c.rel) == rel)
 }
 
@@ -1494,7 +1501,7 @@ fn paint_entry(p: &egui::Painter, theme: &Theme, snap: &Snapshot, e: &Entry, new
     if let Some(c) = news {
         right = paint_news(p, theme, c, r, dim) - 8.0;
     } else if let Some(g) = git.filter(|g| e.is_dir && !is_open && g.dirty.contains(&e.path)) {
-        let n = g.changes.iter().filter(|c| snap.root.join(&c.rel).starts_with(&e.path)).count();
+        let n = g.changes.iter().filter(|c| g.root.join(&c.rel).starts_with(&e.path)).count();
         right = p.text(pos2(right, y), Align2::RIGHT_CENTER, format!("{n} changed"), small.clone(), theme.ink.secondary.gamma_multiply(dim)).min.x - 8.0;
     }
     let (_, age) = ago(e.mtime);
@@ -2135,7 +2142,7 @@ mod tests {
             let mut s = snap("/srv/web", &[]);
             s.dir = Path::new("/srv/web").join(rel);
             let one = |i: usize| Change { rel: format!("{i}"), from: None, kind: ChangeKind::Modified, staged: false, unstaged: true, adds: None, dels: None, mtime: None };
-            s.git = git.then(|| GitInfo { branch: "main".into(), upstream: None, ahead: 0, behind: 0, remote: false, worktrees: 0, changes: (0..changes).map(one).collect(), truncated: false, commits: vec![], ignored: Default::default(), by_path: Default::default(), dirty: Default::default() });
+            s.git = git.then(|| GitInfo { root: s.root.clone(), branch: "main".into(), upstream: None, ahead: 0, behind: 0, remote: false, worktrees: 0, changes: (0..changes).map(one).collect(), truncated: false, commits: vec![], ignored: Default::default(), by_path: Default::default(), dirty: Default::default() });
             s
         };
         let says = |s: &Snapshot, away| { let (a, b) = headline(s, away); format!("{a}|{b}") };

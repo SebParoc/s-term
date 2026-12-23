@@ -37,7 +37,8 @@ impl Sidebar {
 
     /// The key for it: the cursor goes to the commit message, in the list of changes when that is what shows, else in Review.
     pub fn write_commit(&mut self) {
-        if !(self.open && self.tab == Tab::Changes && !self.source.branches && !self.review.open) {
+        // (A file over the list hides its field too.)
+        if !(self.open && self.tab == Tab::Changes && !self.source.branches && !self.review.open && !self.covered) {
             if !self.reviewing() {
                 self.back_to(None);
                 self.source.only = None;
@@ -155,17 +156,20 @@ impl List<'_> {
                 }
                 p.space(6.0);
             }
-        } else if self.halves && self.files.iter().any(|f| f.0.staged) {
+        } else if self.halves && self.files.iter().any(|f| f.0.staged && f.0.kind != ChangeKind::Conflict) {
+            // (A conflict is in no half, whatever git calls it: staging it, or taking it out, would tell git that it is settled.)
+            let settled = |i: usize| self.files[i].0.kind != ChangeKind::Conflict;
             for (title, staged) in [("Staged", true), ("Not staged", false)] {
-                let files: Vec<usize> = (0..self.files.len()).filter(|&i| self.files[i].0.staged == staged).collect();
+                let files: Vec<usize> = (0..self.files.len()).filter(|&i| (self.files[i].0.staged && settled(i)) == staged).collect();
                 if files.is_empty() {
                     continue;
                 }
                 let note = if staged { "in the next commit".to_string() } else { files.len().to_string() };
                 let acts = [if staged { Action::new(Icon::Close, "Take them all out of the next commit") } else { Action::new(Icon::Plus, "Stage them all") }];
-                let s = p.section(Section::new(title).note(&note).actions(&acts), |p| self.rows(p, theme, title, &files, None, at, &mut out));
+                let acts = if files.iter().any(|&i| settled(i)) { &acts[..] } else { &[] };
+                let s = p.section(Section::new(title).note(&note).actions(acts), |p| self.rows(p, theme, title, &files, None, at, &mut out));
                 if s.action.is_some() {
-                    out.push(Hit::Stage(files.iter().flat_map(|&i| self.files[i].0.paths()).collect(), !staged));
+                    out.push(Hit::Stage(files.iter().filter(|&&i| settled(i)).flat_map(|&i| self.files[i].0.paths()).collect(), !staged));
                 }
             }
         } else {

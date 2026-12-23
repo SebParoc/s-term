@@ -123,8 +123,18 @@ impl Command {
     /// It ended with an exit status other than 0. Ctrl+C (130), a closed pipe (141) and being suspended (Ctrl+Z, 146 to 150)
     /// aren't failures.
     pub fn failed(&self) -> bool {
-        self.code.is_some_and(|c| !matches!(c, 0 | 130 | 141 | 146..=150))
+        self.code.is_some_and(failure)
     }
+}
+
+/// Whether an exit status says that something failed (`Command::failed`).
+pub fn failure(code: i32) -> bool {
+    !matches!(code, 0 | 130 | 141) && !suspended(code)
+}
+
+/// A program that Ctrl+Z put aside: it hasn't ended.
+pub fn suspended(code: i32) -> bool {
+    (146..=150).contains(&code)
 }
 
 /// What the reader slips into a pane's output.

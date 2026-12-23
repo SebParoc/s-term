@@ -211,6 +211,8 @@ impl Commit {
 }
 
 pub struct GitInfo {
+    /// The folder its changes are told from. A folder added in Files can be one under it.
+    pub root: PathBuf,
     pub branch: String,
     /// The remote branch it follows.
     pub upstream: Option<String>,
@@ -394,7 +396,7 @@ fn git_info(root: &Path) -> Option<GitInfo> {
     let remote = upstream.is_some() || git(root, &["remote"]).is_some_and(|o| !o.is_empty());
     let common = crate::git::git_dir(root).map(|g| if g.join("commondir").is_file() { g.join("../..") } else { g });
     let worktrees = common.and_then(|c| std::fs::read_dir(c.join("worktrees")).ok()).map_or(0, |d| d.count());
-    Some(GitInfo { branch, upstream, ahead, behind, remote, worktrees, changes, truncated, commits, ignored, by_path, dirty })
+    Some(GitInfo { root: root.to_path_buf(), branch, upstream, ahead, behind, remote, worktrees, changes, truncated, commits, ignored, by_path, dirty })
 }
 
 fn parse_commit(c: &str) -> Option<Commit> {

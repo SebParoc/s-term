@@ -142,6 +142,8 @@ pub struct NewBranch {
     named: bool,
     /// None: the main branch.
     from: Option<String>,
+    /// The project `from` was picked in.
+    root: Option<PathBuf>,
     /// What was picked here; None: as the last time (the settings).
     starts: Option<Starts>,
     here: Option<bool>,
@@ -178,7 +180,11 @@ impl STerm {
         self.palette.open = false;
         let here = name.is_some().then_some(false);
         // (What was written the last time and not started is still there; a branch to go on with is something else.)
-        let was = if name.is_none() { self.unsent.take() } else { None };
+        let mut was = if name.is_none() { self.unsent.take() } else { None };
+        // (Its project was closed meanwhile: the task is for the one the title names.)
+        if let Some(b) = was.as_mut().filter(|b| b.project.as_ref().is_some_and(|p| !self.projects.list().iter().any(|o| o.root == *p))) {
+            b.project = None;
+        }
         self.branching = Some(match was {
             Some(was) => NewBranch { found: self.could_turn_on(), focused: false, error: None, ..was },
             None => NewBranch { named: name.is_some(), name: name.unwrap_or_default(), here, found: self.could_turn_on(), ..Default::default() },
@@ -197,7 +203,9 @@ impl STerm {
     pub(super) fn close_new_branch(&mut self) {
         // (What is being made goes on, and shows when it is done.)
         if self.branching.as_ref().is_none_or(|b| b.going.is_none()) {
-            self.unsent = self.branching.take().filter(|b| !b.task.trim().is_empty());
+            if let Some(b) = self.branching.take().filter(|b| !b.task.trim().is_empty()) {
+                self.unsent = Some(b);
+            }
             self.leave_trees();
         }
     }
@@ -261,6 +269,11 @@ impl STerm {
             Some(p) => self.projects.place(p),
             None => usual,
         };
+        // (A branch to start from is one of the project it was picked in.)
+        if st.root.as_ref().is_some_and(|r| *r != at.root) {
+            st.from = None;
+        }
+        st.root = Some(at.root.clone());
         let repo = if st.project.is_some() {
             let trees = self.task_trees.get_or_insert_with(|| worktrees::Trees::new(ctx.clone()));
             trees.watch(Some(&at.root));

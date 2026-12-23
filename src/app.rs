@@ -1764,6 +1764,8 @@ impl STerm {
                     (_, Some(a)) if a.is_error() => 1,
                     (Some(State::Done), _) if s.as_ref().is_some_and(|s| s.unseen) => 2,
                     (_, Some(_)) => 2,
+                    // (An agent whose program ended with an error has its card also once its pane was seen.)
+                    _ if self.telling.needs((None, id)) => 1,
                     _ => continue,
                 };
                 found.push((rank, s.map_or_else(Instant::now, |s| s.at), id));
@@ -1775,7 +1777,8 @@ impl STerm {
             self.focus_pane(id);
             return;
         }
-        let other = self.sidebar.agents.iter().find(|a| a.window.is_some() && a.state == Some(State::Blocked));
+        let mut others = self.sidebar.agents.iter().filter(|a| a.window.is_some());
+        let other = others.clone().find(|a| a.state == Some(State::Blocked)).or_else(|| others.find(|a| self.telling.needs((a.window, a.pane))));
         if let Some((pid, pane)) = other.and_then(|a| Some((a.window?, a.pane))) {
             self.peers.focus(pid, pane);
             return;

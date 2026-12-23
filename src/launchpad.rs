@@ -182,7 +182,7 @@ impl LaunchpadUi {
 enum Change {
     Edit(u64),
     Duplicate(u64),
-    Move(u64, isize),
+    Swap(u64, u64),
     Delete(u64),
 }
 
@@ -288,13 +288,14 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut C
         let group = |l: &Launcher, up: &[u64]| if up.contains(&l.id) { Group::Running } else if is_here(l, here) { Group::Here } else { Group::Elsewhere };
         let groups: Vec<(Group, Vec<usize>)> = [Group::Running, Group::Here, Group::Elsewhere].into_iter().map(|g| (g, (0..n).filter(|&i| group(&cfg.launchers[i], &st.up) == g).collect::<Vec<_>>())).filter(|g| !g.1.is_empty()).collect();
         let mut rows = |p: &mut Body, g: Group, these: &[usize]| {
-            for &i in these {
+            let id = |k: Option<usize>| k.and_then(|k| these.get(k)).map(|&i| cfg.launchers[i].id);
+            for (k, &i) in these.iter().enumerate() {
                 let l = &cfg.launchers[i];
                 if st.draft.as_ref().is_some_and(|d| d.id == Some(l.id)) {
                     p.space(space::M);
                     edit_out = p.ui(|ui| editor(ui, theme, st));
                     p.space(space::XL);
-                } else if let Some(c) = row(p, theme, l, runs.get(&l.id), g, (i, n), actions) {
+                } else if let Some(c) = row(p, theme, l, runs.get(&l.id), g, (id(k.checked_sub(1)), id(Some(k + 1))), actions) {
                     change = Some(c);
                 }
             }
@@ -340,12 +341,9 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut C
                 cfg.launchers.insert(i + 1, l);
             }
         }
-        Some(Change::Move(id, by)) => {
-            if let Some(i) = pos(cfg, id) {
-                let j = i as isize + by;
-                if (0..n as isize).contains(&j) {
-                    cfg.launchers.swap(i, j as usize);
-                }
+        Some(Change::Swap(a, b)) => {
+            if let (Some(i), Some(j)) = (pos(cfg, a), pos(cfg, b)) {
+                cfg.launchers.swap(i, j);
             }
         }
         Some(Change::Delete(id)) => delete(st, cfg, id),
@@ -371,7 +369,7 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut C
 }
 
 /// One launcher: a click runs it, or goes to it while it runs.
-fn row(p: &mut Body, theme: &Theme, l: &Launcher, status: Option<&Status>, group: Group, (i, n): (usize, usize), actions: &mut Vec<UiAction>) -> Option<Change> {
+fn row(p: &mut Body, theme: &Theme, l: &Launcher, status: Option<&Status>, group: Group, (above, below): (Option<u64>, Option<u64>), actions: &mut Vec<UiAction>) -> Option<Change> {
     let mut change = None;
     let busy = status.is_some_and(Status::busy);
     let missing = !busy && folder_gone(l);
@@ -454,11 +452,11 @@ fn row(p: &mut Body, theme: &Theme, l: &Launcher, status: Option<&Status>, group
         if item(ui, true, "Copy command line") {
             actions.push(UiAction::Copy(command_line(l, true)));
         }
-        if item(ui, i > 0, "Move up") {
-            change = Some(Change::Move(l.id, -1));
-        }
-        if item(ui, i + 1 < n, "Move down") {
-            change = Some(Change::Move(l.id, 1));
+        // (With the one it stands beside in its section, which needn't be the one beside it in the settings.)
+        for (label, other) in [("Move up", above), ("Move down", below)] {
+            if item(ui, other.is_some(), label) {
+                change = other.map(|o| Change::Swap(l.id, o));
+            }
         }
         ui.separator();
         if item(ui, true, "Delete") {

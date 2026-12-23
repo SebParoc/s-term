@@ -162,6 +162,10 @@ pub(super) struct Telling {
     /// On its way, and what came of it: None when it was sent, else why it wasn't.
     going: HashSet<Key>,
     said: HashMap<Key, (Option<String>, Instant)>,
+    /// What is on its way to these is a button's words: what is written to them stays.
+    aside: HashSet<Key>,
+    /// The one that was started again last: its row stays for a moment, and the key repeats.
+    again: Option<(Key, Instant)>,
     back: Arc<Mutex<Vec<(Key, Result<String, String>)>>>,
     /// The field that had the keyboard when it was last drawn: its keys aren't the shell's.
     typing: Option<Key>,
@@ -223,6 +227,11 @@ impl Telling {
     /// Whether the one at `key` does.
     pub(super) fn needs(&self, key: Key) -> bool {
         self.needing.contains(&key)
+    }
+
+    /// `Ctrl+Shift+1` to `3` answer this one.
+    fn answers(&self, key: Key) -> bool {
+        self.top.as_ref().is_some_and(|t| t.0 == key)
     }
 
     /// How many of this window's do.
@@ -778,7 +787,7 @@ impl STerm {
     /// An agent whose program ended, in the pane it ran in: its row stays as it was called and coloured. One that quit with an
     /// error needs the user, as one that failed does.
     fn ended_row(&self, look: &Look, pane: PaneId, e: &super::ident::Ended, now: i64) -> Live {
-        let bad = e.code.filter(|c| *c != 0 && *c != 130 && !self.telling.put_away((None, pane), Some(e.at)));
+        let bad = e.code.filter(|c| crate::commands::failure(*c) && !self.telling.put_away((None, pane), Some(e.at)));
         let ask = bad.map(|c| Ask { said: format!("Its program ended with exit {c}"), failed: true, menu: None, free: false, since: Some(e.at) });
         let state = if ask.is_some() { Some(State::Error) } else { Some(State::Idle) };
         Live { tool: e.tool, pgid: 0, hue: e.hue, state, say: format!("Ended {}", words::ago(now - e.at)).replace("Ended now", "Ended"), ink: look.ink3, edits: None, ask, ended: Some(e.again.clone()) }
@@ -941,7 +950,9 @@ impl STerm {
         let handle = self.panes.get(&key.1).filter(|_| key.0.is_none()).map(|p| p.handle());
         self.telling.said.remove(&key);
         self.telling.going.insert(key);
-        self.telling.drafts.insert(key, text.clone());
+        if !self.telling.aside.contains(&key) {
+            self.telling.drafts.insert(key, text.clone());
+        }
         let (back, ctx) = (self.telling.back.clone(), self.ctx.clone());
         let work = move || {
             let r = match (key.0, handle) {
@@ -963,9 +974,12 @@ impl STerm {
         let t = &mut self.telling;
         for (key, r) in back {
             t.going.remove(&key);
+            let aside = t.aside.remove(&key);
             match r {
                 Ok(_) => {
-                    t.drafts.remove(&key);
+                    if !aside {
+                        t.drafts.remove(&key);
+                    }
                     t.said.insert(key, (None, Instant::now()));
                     if t.open == Some(key) {
                         t.open = None;
@@ -1188,11 +1202,13 @@ impl STerm {
         self.roster_rows = found.rows.iter().map(|(_, ti, r)| (*ti, r.intersect(list))).filter(|(_, r)| r.is_positive()).collect();
         if let Some((pane, pgid)) = found.changes {
             // (The panel shows the project of the pane with the focus.)
+            self.settings_open = false;
             self.focus_pane(pane);
             self.sidebar.back_to(self.focused_cwd());
             self.sidebar.show_changes_of(pgid);
         }
         if next {
+            self.settings_open = false;
             self.next_waiting();
         }
         self.forget_take(&groups);
@@ -1205,9 +1221,11 @@ impl STerm {
         let rows = || groups.iter().flat_map(|g| &g.rows);
         let asking: Vec<_> = rows().filter_map(|r| Some((r.key(), r.agent.as_ref()?.ask.as_ref()?))).map(|(k, c)| (k, c.failed, c.since)).collect();
         let was: Vec<Key> = self.telling.needing.iter().copied().filter(|k| rows().any(|r| r.key() == *k)).collect();
-        let first = who_first(asking, &was, held);
-        // What the keys answer: the top one, once it has been there for a moment with the question it has now.
-        let top = first.first().and_then(|k| rows().find(|r| r.key() == *k)).and_then(|r| Some((r.key(), r.agent.as_ref()?.ask.as_ref()?.said.clone())));
+        let first = who_first(asking.clone(), &was, held);
+        let now = who_first(asking, &[], false);
+        // What the keys answer: the top one, once it has been there for a moment with the question it has now. (In a list that is
+        // held, one that was answered still stands, and one that has begun to ask isn't up there yet.)
+        let top = first.iter().find(|k| now.contains(k)).or(now.first()).and_then(|k| rows().find(|r| r.key() == *k)).and_then(|r| Some((r.key(), r.agent.as_ref()?.ask.as_ref()?.said.clone())));
         if top.as_ref() != self.telling.top.as_ref().map(|(k, said, _)| (*k, said.clone())).as_ref() {
             self.telling.top = top.map(|(k, said)| (k, said, Instant::now()));
         }
@@ -1234,7 +1252,7 @@ impl STerm {
                 say(self, format!("{}: {}", row.name, crate::ctl::answer_label(o)));
                 self.apply_acts(vec![Act::Answer(row.pane, m.clone(), n)]);
             }
-            None if c.failed && n == 0 => {
+            None if c.failed && n == 0 && (matches!(a.ended, Some(Some(_))) || row.hint(self.config.agent_messages).is_some()) => {
                 say(self, format!("{}: {}", row.name, if a.ended.is_some() { AGAIN } else { "Try again" }));
                 self.try_again(&row);
             }
@@ -1247,8 +1265,17 @@ impl STerm {
     /// A failed agent is told to go on; one whose program ended is started again, in the same conversation.
     fn try_again(&mut self, row: &Row) {
         match row.agent.as_ref().and_then(|a| a.ended.as_ref()) {
-            Some(again) => self.to_type.extend(again.clone().map(|line| (row.pane, line, Instant::now()))),
-            None => self.tell(row.key(), "Try again".into(), false),
+            Some(_) if self.telling.again.is_some_and(|(k, at)| k == row.key() && at.elapsed() < SENT) => {}
+            Some(again) => {
+                self.telling.again = Some((row.key(), Instant::now()));
+                self.to_type.extend(again.clone().map(|line| (row.pane, line, Instant::now())));
+            }
+            // (Once: the card stays until the agent works again, and the key repeats.)
+            None if self.telling.going.contains(&row.key()) || self.telling.sent(row.key()) => {}
+            None => {
+                self.telling.aside.insert(row.key());
+                self.tell(row.key(), "Try again".into(), false);
+            }
         }
     }
 
@@ -1685,7 +1712,7 @@ impl STerm {
                         ui.painter().galley(pos2(nx, q_top), q.clone(), look.ink1);
                         let mut by = q_top + q.size().y + 8.0;
                         // The number that `Ctrl+Shift` takes to each answer of the first card, shown while they are held.
-                        let numbered = self.telling.needing.first() == Some(&key) && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt);
+                        let numbered = self.telling.answers(key) && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt);
                         if c.failed {
                             // ---- put away: at the end of the last line of buttons
                             let xr = Rect::from_min_size(pos2(r.max.x - 10.0 - 24.0, by + 30.0 * lay.lines.len().saturating_sub(1) as f32), vec2(24.0, 24.0));
@@ -1721,7 +1748,7 @@ impl STerm {
                                     "Reply" => "Write to it from here".into(),
                                     _ => "Tells it: Try again".into(),
                                 });
-                                let keys = key_of.filter(|_| self.telling.needing.first() == Some(&key)).and_then(|n| self.keys_for(["answer-1", "answer-2", "answer-3"][n - 1]));
+                                let keys = key_of.filter(|_| self.telling.answers(key)).and_then(|n| self.keys_for(["answer-1", "answer-2", "answer-3"][n - 1]));
                                 let whole = keys.map_or(whole.clone(), |k| format!("{whole}\n{k} from any pane"));
                                 // Only once the card has stood still: a click meant for what was under the pointer is dropped.
                                 // The second click of a double one isn't an answer either: it could be one to the agent's next question.
@@ -2248,6 +2275,7 @@ impl STerm {
         self.rail_card(ui.ctx(), &look, &groups, &tiles, turn, was, &mut acts);
         self.forget_take(&groups);
         if next {
+            self.settings_open = false;
             self.next_waiting();
         }
         acts

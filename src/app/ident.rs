@@ -271,6 +271,8 @@ impl STerm {
                 },
                 _ => None,
             };
+            // (One that was put aside with Ctrl+Z hasn't ended: `fg` brings it back, and starting it again would make two.)
+            let ended = ended.filter(|e| !e.code.is_some_and(crate::commands::suspended));
             // A pane the History hasn't read yet (it reads every 2 s) is asked once a frame until it has.
             let cwd = live.map_or_else(|| p.cwd(), |l| l.cwd.clone());
             let dir = cwd.clone().or_else(|| home.clone()).unwrap_or_else(|| "/".into());
