@@ -168,6 +168,8 @@ pub struct STerm {
     holding: hold::Holding,
     /// Who is in each pane (name, project, branch, colour, state), made once a frame for the roster and pane headers.
     idents: ident::Idents,
+    /// The projects the panes work in, and what isn't committed in each.
+    projects: crate::projects::Projects,
     /// The other S-term windows: their agents, and requests to show one of this window's panes.
     peers: crate::peers::Peers,
     /// A V press or a Paste event arrived since the last V release, and a Ctrl+V that sent neither came (`feed_keys`).
@@ -255,7 +257,7 @@ impl STerm {
             applied: config.clone(),
             config_file,
             config_checked: Instant::now(),
-            glyphs: GlyphCache::new(config.font_size),
+            glyphs: GlyphCache::new(&ctx, config.font_size, font.faces),
             config,
             tabs: Vec::new(),
             active: 0,
@@ -309,6 +311,7 @@ impl STerm {
             closing: Default::default(),
             holding: Default::default(),
             idents: Default::default(),
+            projects: crate::projects::Projects::new(cc.egui_ctx.clone()),
             v_seen: false,
             image_v: false,
             held: Vec::new(),
@@ -410,7 +413,9 @@ impl STerm {
             crate::theme::apply(&self.theme, ctx);
         }
         if new.font_family != old.font_family {
-            self.faux_bold = fonts::install(ctx, &new.font_family, &self.fallbacks).faux_bold;
+            let font = fonts::install(ctx, &new.font_family, &self.fallbacks);
+            self.faux_bold = font.faux_bold;
+            self.glyphs.sprites.set_faces(font.faces);
             self.fonts_changed = true;
         }
         if new.animations != old.animations {
@@ -804,8 +809,14 @@ impl STerm {
         }
     }
 
-    /// Opens the Ask S-term popup prefilled with the focused pane's currently selected text.
+    /// Opens the Ask S-term popup prefilled with the focused pane's currently selected text; without a key to ask with, where
+    /// Settings takes one.
     fn ask_about_selection(&mut self) {
+        if !self.can_ask() {
+            self.settings_section_by_name("assistant");
+            self.settings_open = true;
+            return;
+        }
         let sel = self.focused().and_then(|p| p.term.lock().selection_to_string()).unwrap_or_default();
         let sel = sel.trim();
         self.palette.open_ask();
@@ -829,11 +840,14 @@ impl STerm {
             Action::NewWindow => self.new_window(),
             Action::NextTab | Action::PrevTab if !self.tabs.is_empty() => {
                 let n = self.tabs.len();
-                self.active = if action == Action::NextTab { (self.active + 1) % n } else { (self.active + n - 1) % n };
+                // (As the roster lists them, from top to bottom.)
+                let order = self.tab_order();
+                let at = order.iter().position(|&i| i == self.active).unwrap_or(0);
+                self.active = order[if action == Action::NextTab { (at + 1) % n } else { (at + n - 1) % n }];
             }
             Action::SelectTab(i) => {
-                if i < self.tabs.len() {
-                    self.active = i;
+                if let Some(&t) = self.tab_order().get(i) {
+                    self.active = t;
                 }
             }
             Action::NextPane => self.cycle_pane(true),
@@ -1580,7 +1594,9 @@ impl STerm {
             self.fallbacks.want(c);
         }
         if self.fallbacks.poll() {
-            self.faux_bold = fonts::install(ctx, &self.config.font_family, &self.fallbacks).faux_bold;
+            let font = fonts::install(ctx, &self.config.font_family, &self.fallbacks);
+            self.faux_bold = font.faux_bold;
+            self.glyphs.sprites.set_faces(font.faces);
             self.fonts_changed = true;
             ctx.request_repaint();
         }

@@ -113,6 +113,7 @@ pub(super) enum Cmd {
     CycleHeaders,
     ToggleDim,
     ToggleCommandMarks,
+    ToggleLigatures,
     FoldAll(bool),
     ClearScrollback,
     AddFolder,
@@ -202,7 +203,6 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e("Broadcast input to all panes", "Terminal", "Alt+A", Icon::Broadcast, Cmd::Act(Action::BroadcastAll)),
         e("Stop broadcasting", "Terminal", "Alt+O", Icon::Broadcast, Cmd::Act(Action::BroadcastOff)),
         e("Find in scrollback", "Terminal", "Ctrl+Shift+F", Icon::Search, Cmd::Act(Action::Find)),
-        e("Ask S-term about selection", "Assistant", "Ctrl+Shift+A", Icon::Sparkle, Cmd::Act(Action::AskSelection)),
         e("Copy last command output", "Terminal", "Ctrl+Shift+L", Icon::Text, Cmd::Act(Action::CopyLastOutput)),
         e("Pick a path, link or hash on the screen", "Terminal", "Ctrl+Shift+Space", Icon::Text, Cmd::Act(Action::PickText)),
         e("Paste the primary selection", "Terminal", "Shift+Insert", Icon::Text, Cmd::Act(Action::PastePrimary)),
@@ -237,6 +237,7 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e(&format!("Toggle system title bar ({})", on_off(c.system_titlebar)), "Preferences", "", Icon::Maximize, Cmd::ToggleTitlebar),
         e(&format!("Toggle dim inactive panes ({})", on_off(c.dim_inactive)), "Preferences", "", Icon::SplitRight, Cmd::ToggleDim),
         e(&format!("Toggle marks on commands ({})", on_off(c.command_marks)), "Preferences", "", Icon::Terminal, Cmd::ToggleCommandMarks),
+        Entry { label: format!("Toggle ligatures ({})", on_off(c.ligatures)), group: "Preferences", keys: "", icon: Icon::Text, cmd: Cmd::ToggleLigatures, search: "font join arrows => != ===" },
         e("Fold every command's output in this pane", "Terminal", "", Icon::ChevronRight, Cmd::FoldAll(true)),
         e("Show every folded output in this pane", "Terminal", "", Icon::ChevronDown, Cmd::FoldAll(false)),
         e(&format!("Toggle desktop notifications ({})", on_off(c.desktop_notifications)), "Preferences", "", Icon::Info, Cmd::ToggleNotifications),
@@ -245,6 +246,10 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e("Cycle pane title bars (always / splits / never)", "Preferences", "", Icon::Terminal, Cmd::CycleHeaders),
         e("Quit S-term", "Application", "Ctrl+Shift+Q", Icon::Close, Cmd::Act(Action::Quit)),
     ];
+    // (Without a key there is nobody to ask: Settings has where to put one.)
+    if app.can_ask() {
+        v.push(e("Ask S-term about selection", "Assistant", "Ctrl+Shift+A", Icon::Sparkle, Cmd::Act(Action::AskSelection)));
+    }
     if c.any_ai_tool() {
         v.push(e("Show AI Usage", "View", "", Icon::Sparkle, Cmd::View(View::Ai)));
     }
@@ -310,6 +315,7 @@ impl STerm {
             Cmd::ToggleCursorBlink => self.config.cursor_blink ^= true,
             Cmd::ToggleDim => self.config.dim_inactive ^= true,
             Cmd::ToggleCommandMarks => self.config.command_marks ^= true,
+            Cmd::ToggleLigatures => self.config.ligatures ^= true,
             Cmd::FoldAll(on) => {
                 if let Some(p) = self.tabs.get(self.active).and_then(|t| self.panes.get_mut(&t.focus)) {
                     p.fold_all(on);

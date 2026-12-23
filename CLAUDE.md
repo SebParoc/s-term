@@ -52,6 +52,7 @@ tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches 
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `activity` (the AI view's Activity part, open; with `ai`) `agents` (six sample agents, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `reply=<text>` (after `agents`: written in a row's field) `reviewof=<n>` (after `agents`: Review of the nth one) `more` (the head's ⋯ menu) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries)
+`startdemo` (a new pane's page with sample projects; `startdemo=new`: as somebody new sees it)
 `closing` (the question before the active tab closes, as if each of its panes ran something: the sample agents after
 `agents`, else sample programs; `closing=window` for the window) `away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card) `moving=<left|right|top|bottom|middle>` (after `split`: the focused pane dragged there on the next one)
 `fold=<n>` (fold the output of command n) `scroll=<n>` (scroll back n lines) `find=<query>` (the
@@ -95,8 +96,10 @@ Colours are `look::Look`, derived from the theme once per theme (frame 12 % dark
 colours are `theme::agent_hue` (ten, the same in every theme, none near the amber, red and green that say waiting, failed and done; its test holds them apart) of the slot `Idents::slot` picks (free of other windows' too); `look::display` is the one place the display face (Red Hat Display, later) is chosen.
 In the roster each agent is there once: one that needs the user is asked about in its own row (`Live::ask`), which has the
 same height closed, so nothing moves when it begins to wait, and grows into a card when `opened` finds room (never closing
-one while the pointer is over the list). `headings` gives tabs in one place one heading, `shell_labels` keeps two shells
-from reading the same, and `Idents::edits` (`read_edits`, every 500 ms) has what each agent changed: its log's files among the
+one while the pointer is over the list). The list is a `Group` per
+project (`Projects::list`, whose order never changes by itself) with a `Row` per pane that works there; a row's name is `Ident::name`, which
+no command may change (`Idents::shell_name`), and the last command is its second line (`did`). `tab_order` is the order Alt+1 to Alt+9
+go by. `Idents::edits` (`read_edits`, every 500 ms) has what each agent changed: its log's files among the
 uncommitted changes of the one project the sidebar's snapshot covers.
 The chrome's glass is s-style's, never S-term's own: `glass::backdrop` under everything, `s_style::stage::paint` for
 the stage (handed a theme whose `surface.stage` is `Look::stage`), `glass::float` for the island and toasts,
@@ -245,6 +248,21 @@ instead, struck through and linked `s-term-image:<placement>:<row>`. That cell s
 `s-term-pictures` thread. `ScanReader::read` may give 0 bytes without being at the end, and nothing may ever wait in it for a next
 read. By hand: `scripts/dev/picture.py`.
 
+### Emoji and ligatures (`src/sprites.rs`, `src/emoji.rs`, `vendor/alacritty_terminal`)
+
+- egui draws one-colour outlines, a character at a time. What needs more is a `Sprite`: `render.rs` asks `GlyphCache::sprites` for it
+  (`emoji`, `run`), the `s-term-glyphs` thread makes each once, and `sprites::paint` draws them after the text, a mesh per
+  texture. `Entry::Waiting` leaves an emoji's cells empty and a run as plain text for a frame or two; `Entry::Nothing`
+  means it stays text for good. A new size or font (`begin`, `set_faces`) makes all of them again.
+- `emoji::is_emoji` decides by Unicode's own table: text by default stays text without U+FE0F (✳ ⏺ ✔ are Claude Code's).
+  `emoji_at` in `render.rs` groups what is in the cells: a cell with its zero-width characters, or a flag's two cells.
+- That a sequence is in one cell at all is `Term::continues_emoji` in the vendored `alacritty_terminal`: its README says what
+  differs. How wide a character is, is decided only there.
+- `emoji::Canvas` paints COLR fonts (Fedora's Noto) with tiny-skia, four times larger and brought down; fonts with PNGs are scaled.
+- `sprites::draw_run` shapes a run of punctuation with rustybuzz and draws the font's glyphs with egui's scale and its coverage
+  curve, so they weigh the same as the letters beside them. A run ends where the colour, the style, the selection or a match
+  changes, and isn't joined under the cursor.
+
 ### Input
 
 `input::action_for` maps keys to an `Action`, and `STerm::do_action` carries it out. Keys with no action go through
@@ -358,9 +376,17 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   font has (`GlyphCache::missing`); the thread finds a system font for it with `fc-match` and `STerm::font_fallbacks`
   installs it. egui panics on a font file it can't parse, so every system font is checked with `ab_glyph` first.
   `set_fonts` takes effect a frame later: set `fonts_changed` rather than resetting the glyph cache at once.
+- **A new pane's page** (`start.rs`): `read_start` reads what it shows once a second while an untouched pane is on show: the
+  projects from `Projects::list` and the History (`by_project`), whose changes are counted by asking `Projects::also`, which
+  `leave_start` takes back. `paint` draws the page (`page`) from 600 by 300 points on, else the short lists. A click types a line
+  (`StartAct::Run`); no key may do anything there but go to the shell.
 - **The box** (`finder.rs`): `s-term-find` searches the panes' text, `s-term-shell-history` reads the shells' history files
   (never in screenshot mode), `s-term-box-git` reads branches and commits when it opens; the search bar uses `s-term-find` for the
   other panes. `STerm::find` makes the other groups on the UI thread from what is in memory.
+  `s-term-box-files` lists the files of every open project when the box opens (`box_folders`, `sidebar::project_files`), kept by
+  folder from one time to the next. What Enter opens is settled by one table: `fit` (how the words name a row), `rank` and
+  `worth` (what that is worth for its `Kind`); an exact file name beats everything and settings stay under files. Change it with
+  the queries in its test (`the_first_row_is_what_was_meant`).
 - **Source control's actions** (`Sidebar::work`): one at a time, a thread each; see Git below.
 - **Assistant**: see below.
 

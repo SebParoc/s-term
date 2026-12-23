@@ -62,18 +62,18 @@ pub struct Ask {
     /// API key being typed, per provider.
     pub key_input: HashMap<AiProvider, String>,
     /// Last answer of `has_key`, so the title bar doesn't read the key file every frame.
-    key_check: Option<(AiProvider, Instant, bool)>,
+    key_check: std::cell::Cell<Option<(AiProvider, Instant, bool)>>,
 }
 
 impl Ask {
     /// Whether provider `p` has an API key (saved or from the environment). Re-checked every
     /// couple of seconds.
-    pub fn has_key(&mut self, p: AiProvider) -> bool {
-        match self.key_check {
+    pub fn has_key(&self, p: AiProvider) -> bool {
+        match self.key_check.get() {
             Some((cp, at, has)) if cp == p && at.elapsed().as_secs_f32() < 2.0 => has,
             _ => {
                 let has = keys::get(p).is_some();
-                self.key_check = Some((p, Instant::now(), has));
+                self.key_check.set(Some((p, Instant::now(), has)));
                 has
             }
         }

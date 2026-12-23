@@ -1,5 +1,5 @@
-//! The stage's head: what the focused pane is doing (or the name the user gave its tab) and, quieter, where; the island
-//! (the command field that opens the palette and Ask S-term) centred on the stage, Files and Review, the menu of the
+//! The stage's head: where the focused pane works (what it does, the roster says); the island (the command field that opens
+//! the palette and Ask S-term) in the middle of the stage whatever runs, Files and Review, the menu of the
 //! other views, and the window buttons. Its empty space moves the frameless window and a double click maximizes it. Its
 //! container is in `regions.rs`. And how the stage is shared (`Staging`): all of the tab's panes, or Review with the one it
 //! is about.
@@ -19,6 +19,8 @@ use crate::sidebar::Tab as View;
 pub(super) const HEAD_H: f32 = 56.0;
 /// The island at rest.
 const ISLAND: egui::Vec2 = egui::vec2(420.0, 36.0);
+/// The room the place always has at the island's left.
+const TITLE_MIN: f32 = 190.0;
 /// Each window button.
 const WB: egui::Vec2 = egui::vec2(36.0, 28.0);
 
@@ -168,16 +170,19 @@ impl STerm {
         self.more_menu(ui, &look, more, open, &mut acts);
         right = more.min.x - 6.0;
         let p = ui.painter().clone();
-        let full: Vec<f32> = VIEWS.iter().map(|(v, name, _)| p.layout_no_wrap(name.to_string(), look::ui(13.0, W::Medium), look.ink2).size().x + 20.0 + if *v == View::Changes && changes > 0 { 22.0 } else { 0.0 }).collect();
-        let full_w: f32 = full.iter().sum::<f32>() + 2.0 * (VIEWS.len() - 1) as f32 + 4.0;
-        // The title is what the focused pane does (an agent's task, a shell's command), and where that is comes after it,
-        // the one time the stage says it. A tab the user named, or a launcher's, has that name. Settings is a page on the stage.
+        let full: Vec<f32> = VIEWS.iter().map(|(v, name, _)| p.layout_no_wrap(name.to_string(), look::ui(13.0, W::Medium), look.ink2).size().x + 20.0 + if *v == View::Changes { 24.0 } else { 0.0 }).collect();
+        // The title is the place: the focused pane's project, its branch, the folder in it. What each pane does the roster says,
+        // so no command changes it. Beside the rail, which has no names, it is who is there. Settings is a page on the stage.
         let tab = self.tab();
         let who = tab.and_then(|t| self.idents.by_pane.get(&t.focus));
-        let named = tab.and_then(|t| t.custom_title.clone().or_else(|| self.launched(t.focus).map(str::to_string)));
-        let task = named.or_else(|| who.filter(|w| !w.bare && !w.name.is_empty()).map(|w| super::panes::short(&w.name, 60)));
-        let place = task.as_ref().and(who).and_then(|w| w.where_()).filter(|_| !self.settings_open).unwrap_or_default();
-        let title = if self.settings_open { "Settings".to_string() } else { task.unwrap_or_else(|| self.base_tab_name(self.active)) };
+        let project = who.and_then(|w| w.project.clone().or_else(|| w.place.clone())).unwrap_or_default();
+        let (title, place) = match who {
+            _ if self.settings_open => ("Settings".to_string(), String::new()),
+            Some(w) if !self.stage.roster => (super::panes::short(&w.name, 60), w.where_().unwrap_or_default()),
+            Some(w) => (project, w.branch.as_ref().map(|b| format!(" ⎇ {b}")).unwrap_or_default()),
+            None => (String::new(), String::new()),
+        };
+        let within = who.filter(|w| self.stage.roster && !self.settings_open && w.project.is_some() && !w.within.is_empty()).map(|w| w.within.clone()).unwrap_or_default();
         let mut notes = Vec::new();
         if self.settings_open {
             notes.push("Changes apply and save as you make them");
@@ -190,10 +195,10 @@ impl STerm {
             }
         }
         let notes = notes.join(" · ");
+        let who_tip = who.and_then(|w| w.place.clone()).filter(|_| !self.settings_open);
         let left = head.min.x + 32.0;
-        let title_w = p.layout_no_wrap(title.clone(), look::display(22.0), look.ink1).size().x + 90.0;
         // Words while there is room for a useful island beside them, icons after that.
-        let words = right - full_w - 16.0 - (left + title_w.min(260.0) + 16.0) >= 280.0;
+        let words = head.width() >= 820.0;
         let widths: Vec<f32> = if words { full } else { vec![32.0; VIEWS.len()] };
         let seg_w: f32 = widths.iter().sum::<f32>() + 2.0 * (VIEWS.len() - 1) as f32 + 4.0;
         let seg = Rect::from_min_max(pos2(right - seg_w, cy - 16.0), pos2(right, cy + 16.0));
@@ -237,6 +242,9 @@ impl STerm {
                 let tr = p.text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, *name, look::ui(13.0, W::Medium), ink);
                 if *view == View::Changes && changes > 0 {
                     p.text(pos2(tr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, changes.min(999).to_string(), look::mono(11.0), look.ink3);
+                } else if *view == View::Changes {
+                    // (Its place is kept, so that nothing beside it moves with the count.)
+                    p.circle_filled(pos2(tr.max.x + 13.0, r.center().y), 1.5, look.ink3.gamma_multiply(0.7));
                 }
             } else {
                 icons::draw(&p, *icon, icons::center_rect(r.center(), 16.0), ink);
@@ -254,59 +262,54 @@ impl STerm {
             }
         }
 
-        // ---- the title, and where that is; or the field that renames the tab; or, with no pane in sight, the way back to them
-        let room = (seg.min.x - 16.0 - left).max(40.0);
-        // The island takes what is left between the title and the segmented control, centred on the stage if it can.
-        let renaming = self.renaming_tab.as_ref().is_some_and(|(i, ..)| *i == self.active);
-        let tr = if self.stage.alone.is_some() && !self.settings_open {
+        // ---- the island: in the middle of the stage, always as wide and in the same place whatever runs; in a narrow window
+        // its icon alone, beside the views
+        let (c, hi) = (head.center().x, seg.min.x - 16.0);
+        let w = ISLAND.x.min(2.0 * (hi - c)).min(2.0 * (c - left - TITLE_MIN));
+        let island = if w >= 200.0 { Rect::from_center_size(pos2(c, cy), vec2(w.floor(), ISLAND.y)) } else { Rect::from_min_size(pos2(hi - ISLAND.y, cy - ISLAND.y / 2.0), vec2(ISLAND.y, ISLAND.y)) };
+        if island.min.x > left + 40.0 && self.island(ui, &look, island) {
+            acts.push(Act::Ask);
+        }
+
+        // ---- the place; or, with the rail, the field that renames the tab; or, with no pane in sight, the way back to them
+        let room = (island.min.x - 16.0 - left).max(40.0);
+        let renaming = !self.stage.roster && self.renaming_tab.as_ref().is_some_and(|(i, ..)| *i == self.active);
+        if self.stage.alone.is_some() && !self.settings_open {
             let label = "Back to the panes";
             let r = Rect::from_min_size(pos2(left - 8.0, cy - 16.0), vec2(look::button_w(&p, label, 32.0).min(room), 32.0));
             if look::button(ui, &look, r, label, look::Kind::Secondary, Id::new("s-term-back")).on_hover_text("Review has the stage to itself in a window this narrow (Esc)").clicked() {
                 self.sidebar.open = false;
             }
-            r
         } else if renaming {
             self.rename_field(ui, &look, Rect::from_min_max(pos2(left - 4.0, cy - 16.0), pos2(left + room.min(360.0), cy + 16.0)));
-            Rect::from_min_max(pos2(left, cy - 14.0), pos2(left + room.min(360.0), cy + 14.0))
         } else {
-            // Whole if it can be, before anything else has room: where it is, the roster says too.
-            let full = p.layout_no_wrap(title.clone(), look::display(22.0), look.ink1).size().x;
-            let tmax = if full > room * 0.45 { room - 76.0 } else { room * 0.45 }.clamp(40.0, 420.0);
-            let place_w = p.layout_no_wrap(place.clone(), look::ui(12.5, W::Regular), look.ink2).size().x;
-            let tr = look::text_cut(&p, pos2(left, cy), &title, look::display(22.0), look.ink1, tmax);
-            let (small, mut cr, mut x) = (look::ui(12.5, W::Regular), tr, tr.max.x + 12.0);
-            if !place.is_empty() && left + room - x > place_w + 76.0 {
-                cr = look::place_cut(&p, pos2(x, cy + 2.0), &place, small.clone(), look.ink2, left + room - x);
-                x = cr.max.x + 12.0;
+            let (big, small) = (look::display(17.0), look::ui(13.0, W::Regular));
+            let place_w = p.layout_no_wrap(place.clone(), small.clone(), look.ink2).size().x;
+            // The project's name whole if it can be, then as much of its branch as there is room for.
+            let mut hit = look::text_cut(&p, pos2(left, cy), &title, big, look.ink1, if place.is_empty() { room } else { (room - place_w.min(90.0)).max(room * 0.5) });
+            let mut x = hit.max.x + 10.0;
+            let end = left + room;
+            for (said, ink) in [(&place, look.ink2), (&within, look.ink3), (&notes, look.ink3)] {
+                if said.is_empty() || end - x < 36.0 {
+                    continue;
+                }
+                let r = match said.strip_prefix(" ⎇ ") {
+                    Some(branch) => {
+                        icons::draw(&p, Icon::Git, icons::center_rect(pos2(x + 6.0, cy + 1.0), 12.0), look.ink3);
+                        look::text_cut(&p, pos2(x + 15.0, cy + 1.0), branch, small.clone(), ink, end - x - 15.0)
+                    }
+                    None => look::place_cut(&p, pos2(x, cy + 1.0), said, small.clone(), ink, end - x),
+                };
+                hit = hit.union(r);
+                x = r.max.x + 14.0;
             }
-            if !notes.is_empty() && left + room - x > 40.0 {
-                cr = cr.union(look::text_cut(&p, pos2(x, cy + 2.0), &notes, small, look.ink2, left + room - x));
-            }
-            let hit = tr.union(cr);
             let resp = ui.interact(hit, Id::new("s-term-stage-title"), CLICK);
-            let grid = self.focused().map(|p| format!("  ·  {}×{}", p.size.cols, p.size.rows)).unwrap_or_default();
             if resp.double_clicked() {
                 acts.push(Act::StartRename(self.active));
             }
-            let said: String = [&place, &notes].into_iter().filter(|s| !s.is_empty()).map(|s| format!("  ·  {s}")).collect();
-            resp.on_hover_text(format!("{title}{said}{grid}  ·  Double-click to rename the tab"));
-            hit
-        };
-
-        // ---- the island: centred on the stage, a little narrower rather than off centre; moved aside, then shrunk,
-        // when the title and the views leave less room
-        let lo = tr.max.x + 24.0;
-        let hi = seg.min.x - 16.0;
-        let c = head.center().x;
-        let centred = 2.0 * (c - lo).min(hi - c);
-        let w = if centred >= 340.0 { ISLAND.x.min(centred) } else { ISLAND.x.min(hi - lo) };
-        if w >= 36.0 {
-            let w = if w < 160.0 { 36.0 } else { w };
-            let x0 = (c - w / 2.0).clamp(lo, (hi - w).max(lo));
-            let r = Rect::from_min_size(pos2(x0, cy - ISLAND.y / 2.0), vec2(w, ISLAND.y));
-            if self.island(ui, &look, r) {
-                acts.push(Act::Ask);
-            }
+            let grid = self.focused().map(|p| format!("  ·  {}×{}", p.size.cols, p.size.rows)).unwrap_or_default();
+            let whole = who_tip.unwrap_or_else(|| title.clone());
+            resp.on_hover_text(format!("{whole}{grid}  ·  Double-click to rename this tab"));
         }
         acts
     }
@@ -461,7 +464,7 @@ impl STerm {
     /// The field that renames the active tab, over its title: the whole name selected at first, Enter or a click
     /// elsewhere keeps what is typed (empty goes back to the automatic name), Esc keeps the old one. Sets
     /// `tab_typing`, which keeps its keys from the shell.
-    fn rename_field(&mut self, ui: &mut egui::Ui, look: &Look, r: Rect) {
+    pub(super) fn rename_field(&mut self, ui: &mut egui::Ui, look: &Look, r: Rect) {
         let mut done: Option<Option<String>> = None;
         let Some((ri, draft, focus_once)) = self.renaming_tab.as_mut() else { return };
         let ri = *ri;
@@ -469,7 +472,7 @@ impl STerm {
         ui.painter().rect_stroke(r.shrink(0.5), 8.0, Stroke::new(1.0_f32, look.accent));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 0.0))), |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let edit = egui::TextEdit::singleline(draft).id(Id::new(("s-term-tab-rename", ri))).frame(false).font(look::display(20.0)).text_color(look.ink1).desired_width(r.width() - 12.0);
+                let edit = egui::TextEdit::singleline(draft).id(Id::new(("s-term-tab-rename", ri))).frame(false).font(look::ui(14.0, W::Medium)).text_color(look.ink1).desired_width(r.width() - 12.0);
                 let resp = ui.add(edit);
                 if std::mem::take(focus_once) {
                     resp.request_focus();

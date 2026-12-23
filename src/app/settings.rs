@@ -494,6 +494,9 @@ impl STerm {
                 row(ui, theme, "Line height", "Space between lines, as a multiple of the font's height.", |ui| {
                     ui.add(egui::Slider::new(&mut cfg.line_height, 0.9..=1.6).step_by(0.02).fixed_decimals(2));
                 });
+                row(ui, theme, "Ligatures", "Join what coding fonts draw as one sign: => != === ->. Copying gives the characters.", |ui| {
+                    form::switch(ui, theme, "Ligatures", &mut cfg.ligatures);
+                });
                 group(ui, theme, "Motion");
                 row(ui, theme, "Animations", "Panes glide when splitting and closing; tabs and focus fade.", |ui| {
                     form::switch(ui, theme, "Animations", &mut cfg.animations);

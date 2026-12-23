@@ -287,7 +287,7 @@ mod tests {
 
     fn live(requests: u32, dollars: f64, files: &[(&str, i64)]) -> Live {
         let totals = vec![crate::usage::ModelTotal { model: "claude-opus-5-5".into(), input: 1, requests: requests as _, cost: Some(crate::pricing::Cost { input: dollars, ..Default::default() }), ..Default::default() }];
-        Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts: 0, requests, totals, here: false, changed: files.iter().map(|f| f.0.to_string()).collect(), changed_at: files.iter().map(|f| f.1).collect() }
+        Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts: 0, requests, totals, here: false, changed: files.iter().map(|f| f.0.to_string()).collect(), changed_at: files.iter().map(|f| f.1).collect(), step: None }
     }
 
     #[test]

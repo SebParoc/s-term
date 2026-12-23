@@ -216,9 +216,10 @@ impl STerm {
         // A header that was dragged, and a pane sent to a tab: another one, or (None) one of its own.
         let mut grabbed = None;
         let mut to_tab: Option<(crate::pane::PaneId, Option<crate::pane::PaneId>)> = None;
-        let mut fresh = false;
+        // The panes nothing was typed in yet, which show what one could do there.
+        let mut fresh: Vec<crate::pane::PaneId> = vec![];
         let mut unhide = false;
-        let (box_keys, dialog) = (self.keys_for("palette"), self.hist.offer.is_some());
+        let (box_keys, dialog, asks) = (self.keys_for("palette"), self.hist.offer.is_some(), self.can_ask());
         let modal = self.modal_open();
         let ctrl_held = ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt);
         if !ctrl_held || modal {
@@ -353,7 +354,7 @@ impl STerm {
                         if item(ui, true, "Pick text by its letter  (Ctrl+Shift+Space)") {
                             ctx_action = Some((id, "pick"));
                         }
-                        if has_sel && item(ui, true, "Ask S-term about selection  (Ctrl+Shift+A)") {
+                        if has_sel && asks && item(ui, true, "Ask S-term about selection  (Ctrl+Shift+A)") {
                             ctx_action = Some((id, "ask-sel"));
                         }
                         ui.separator();
@@ -607,6 +608,7 @@ impl STerm {
                 cell,
                 focused,
                 faux_bold: self.faux_bold,
+                ligatures: self.config.ligatures,
                 cursor_k,
                 cursor_tail_k,
                 cursor_shape,
@@ -629,7 +631,7 @@ impl STerm {
             }
             if self.config.start_page && !alt && offset == 0 && !dialog && pane.untouched() {
                 let under = { let t = pane.term.lock(); origin.y + (t.grid().cursor.point.line.0 as f32 + 2.6) * cell.y };
-                fresh = true;
+                fresh.push(id);
                 if let Some(a) = super::start::paint(ui, &self.look, &place, under, box_keys.as_deref(), &self.start, focused) {
                     started = Some((id, a));
                 }
@@ -791,8 +793,10 @@ impl STerm {
             self.start_act(pid, act);
         }
         // (Read for the next frame, once there is a new pane to show it.)
-        if fresh {
-            self.read_start();
+        if fresh.is_empty() {
+            self.leave_start();
+        } else {
+            self.read_start(&fresh);
         }
         if let Some((pid, act)) = block {
             self.block_act(&ctx, pid, act);
@@ -934,8 +938,8 @@ impl Head<'_> {
             p.layout_job(job)
         };
         let name = self.who.map_or_else(|| "shell".to_string(), |w| w.name.clone());
-        // What an idle shell did last, in the quieter ink.
-        let name_ink = if self.who.is_some_and(|w| w.was) { ink2 } else { ink1 };
+        // (A shell's is only its place: quieter than an agent's task.)
+        let name_ink = if agent.is_some() { ink1 } else { ink2 };
         // The right side, as far as the name leaves it room.
         let mut right = self.end;
         let mut turning = false;

@@ -260,7 +260,7 @@ impl STerm {
             // (In a repository with changes, they share those out: the first two of them.)
             let changed: Vec<String> = if real.is_empty() { changed.iter().map(|f| format!("/home/user/s-term/{f}")).collect() } else { real.iter().enumerate().filter(|(k, _)| i < 2 && k % 5 % 2 == i).map(|(_, f)| f.clone()).collect() };
             let changed_at = changed.iter().map(|_| now - 200).collect();
-            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed, changed_at });
+            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed, changed_at, step: Some(("Editing the settings page".into(), now - 5)) });
             data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live });
         }
         // This window's samples take their colours as `track_agents` gives them: free of the other windows' ones.
@@ -335,6 +335,9 @@ impl STerm {
                         self.sidebar.show_view(View::History);
                     }
                     "restoreoffer" => self.history_demo(true),
+                    // A new pane's page with sample projects, or as somebody new to S-term sees it.
+                    "startdemo" => self.start_demo(false),
+                    "startdemo=new" => self.start_demo(true),
                     // The note of what the first sample agent did meanwhile (after `agents`).
                     "away" => self.away_demo(),
                     // The question before the active tab closes (`closing=window`: the window), as if each of its panes ran something.
