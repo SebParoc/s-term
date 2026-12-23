@@ -1074,7 +1074,7 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut HistoryUi, hist: &Histor
         } else {
             st.find.clear();
         }
-        let words: Vec<String> = st.find.split_whitespace().map(str::to_lowercase).collect();
+        let words: Vec<String> = st.find.split_whitespace().map(folded).collect();
         if !words.is_empty() {
             let hits: Vec<&Entry> = hist.entries.iter().filter(|e| matches(e, &words)).collect();
             p.space(space::M);
@@ -1203,6 +1203,11 @@ fn row(p: &mut Body, theme: &Theme, e: &Entry, here: Option<&Path>, when: &str, 
     menu(&out.response, e, actions);
 }
 
+/// Screenshot mode: what was in an entry shows, as after a click on its row.
+pub fn open_row(ctx: &egui::Context, id: u64) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(("s-style-panel", "history")).with(("fold-row", id.to_string().as_str())), true));
+}
+
 /// What can be done with an entry, by the right button.
 fn menu(resp: &egui::Response, e: &Entry, actions: &mut Vec<UiAction>) {
     resp.context_menu(|ui| {
@@ -1283,7 +1288,12 @@ fn about(e: &Entry, here: Option<&Path>) -> String {
     }
 }
 
-/// Whether every word (in small letters) is somewhere in what an entry was: its name, commands, folders.
+/// A text as the search compares it: small letters, without their accents.
+fn folded(s: &str) -> String {
+    s.chars().map(crate::sidebar::fold).collect()
+}
+
+/// Whether every word (`folded`) is somewhere in what an entry was: its name, commands, folders.
 fn matches(e: &Entry, words: &[String]) -> bool {
     let mut all = named(e, None).0;
     for t in &e.tabs {
@@ -1292,7 +1302,7 @@ fn matches(e: &Entry, words: &[String]) -> bool {
             all += &format!(" {} {} {} {} {}", p.name.as_deref().unwrap_or_default(), clean_title(&p.title).unwrap_or_default(), command_line(&p.command), p.cwd.as_deref().map(crate::launchpad::tilde).unwrap_or_default(), p.agent.as_ref().map_or("", |a| a.kind.name()));
         }
     }
-    let all = all.to_lowercase();
+    let all = folded(&all);
     words.iter().all(|w| all.contains(w))
 }
 
@@ -1777,6 +1787,7 @@ mod tests {
         e.tabs[0].title = Some("Site".into());
         assert_eq!(named(&e, here).0, "Site", "what the user called it");
         assert!(matches(&e, &["dev".into(), "site".into()]) && !matches(&e, &["cargo".into()]));
+        assert!(matches(&one("/srv/paginación", &["make"]), &[folded("Paginacion")]));
         assert_eq!([0, 1, 2, 6, 7].map(day_name), ["Today", "Yesterday", "This week", "This week", "Older"]);
     }
 }

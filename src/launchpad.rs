@@ -217,14 +217,23 @@ fn is_here(l: &Launcher, here: Option<&Path>) -> bool {
     expand(&l.dir).is_none_or(|d| here.is_some_and(|h| d.starts_with(h)))
 }
 
-/// The panel's first line: what runs and for how long, else how many there are to start.
-fn answer(launchers: &[Launcher], runs: &Statuses, here: Option<&Path>) -> (String, String) {
+/// Whether its folder isn't there (any more).
+fn folder_gone(l: &Launcher) -> bool {
+    expand(&l.dir).is_some_and(|d| !d.is_dir())
+}
+
+/// The panel's first line: what runs and for how long, else how many can be started (not those that are `gone`).
+fn answer(launchers: &[Launcher], runs: &Statuses, here: Option<&Path>, gone: impl Fn(&Launcher) -> bool) -> (String, String) {
     let busy: Vec<(&Launcher, &Status)> = launchers.iter().filter_map(|l| Some((l, runs.get(&l.id).filter(|s| s.busy())?))).collect();
     match &busy[..] {
-        [] => match launchers.iter().filter(|l| is_here(l, here)).count() {
-            0 => (format!("{} to start", launchers.len()), "None of them is for this project".into()),
-            n => (format!("{n} to start here"), String::new()),
-        },
+        [] => {
+            let ready: Vec<&Launcher> = launchers.iter().filter(|l| !gone(l)).collect();
+            match (ready.iter().filter(|l| is_here(l, here)).count(), ready.len()) {
+                (0, 0) => ("Nothing to start".into(), if launchers.len() == 1 { "Its folder is gone".into() } else { "Their folders are gone".into() }),
+                (0, n) => (format!("{n} to start elsewhere"), "None is for this project".into()),
+                (n, _) => (format!("{n} to start here"), String::new()),
+            }
+        }
         [(l, s)] if s.state == State::Starting => (format!("{} starts", l.name), String::new()),
         [(l, s)] => (format!("{} runs{}", l.name, ran(s).map(|t| format!(", {t}")).unwrap_or_default()), String::new()),
         all => (format!("{} run", all.len()), all.iter().map(|(l, _)| l.name.as_str()).collect::<Vec<_>>().join(", ")),
@@ -256,7 +265,7 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut C
     st.gone.take_if(|g| !panels::undo_stands(ui.ctx(), g.2));
     let gone = st.gone.as_ref().map(|g| format!("Deleted “{}”", g.1.name)).unwrap_or_default();
     let n = cfg.launchers.len();
-    let (line, note) = if n > 0 { answer(&cfg.launchers, runs, here) } else { Default::default() };
+    let (line, note) = if n > 0 { answer(&cfg.launchers, runs, here, folder_gone) } else { Default::default() };
     let (mut edit_out, mut change, mut put_back) = (None, None, false);
     let add = [Action::new(Icon::Plus, "New launcher")];
     let shell = Panel::new("launchpad", "Launchpad").answer(&line).note(&note).closes(panels::HIDE);
@@ -365,7 +374,7 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut C
 fn row(p: &mut Body, theme: &Theme, l: &Launcher, status: Option<&Status>, group: Group, (i, n): (usize, usize), actions: &mut Vec<UiAction>) -> Option<Change> {
     let mut change = None;
     let busy = status.is_some_and(Status::busy);
-    let missing = !busy && expand(&l.dir).is_some_and(|d| !d.is_dir());
+    let missing = !busy && folder_gone(l);
     let detail = match status {
         Some(Status { state: State::Starting, tab, .. }) => format!("Starts in tab {tab}"),
         Some(Status { state: State::Running(fg), tab, .. }) => format!("{fg} in tab {tab}"),
@@ -693,15 +702,18 @@ mod tests {
         let l = |id, name: &str, dir: &str| Launcher { id, name: name.into(), ..launcher(dir, &["make"]) };
         let all = [l(1, "Site", "/srv/web/app"), l(2, "Ping", ""), l(3, "API", "/srv/api")];
         let here = Some(Path::new("/srv/web"));
-        let says = |runs: &[(u64, Status)]| answer(&all, &runs.iter().cloned().collect(), here).0;
+        let says = |runs: &[(u64, Status)]| answer(&all, &runs.iter().cloned().collect(), here, |_| false).0;
         assert_eq!(says(&[]), "2 to start here");
-        assert_eq!(answer(&all[2..], &Statuses::new(), here).0, "1 to start");
+        assert_eq!(answer(&all[2..], &Statuses::new(), here, |_| false).0, "1 to start elsewhere");
+        // What can't start isn't counted.
+        assert_eq!(answer(&all, &Statuses::new(), here, |l| l.id == 1).0, "1 to start here");
+        assert_eq!(answer(&all, &Statuses::new(), here, |_| true), ("Nothing to start".into(), "Their folders are gone".into()));
         assert_eq!(says(&[(3, running(1))]), "API runs");
         assert_eq!(says(&[(3, Status { state: State::Starting, ..running(1) })]), "API starts");
         if let Some(t) = Instant::now().checked_sub(std::time::Duration::from_secs(12 * 60)) {
             assert_eq!(says(&[(1, Status { since: Some(t), ..running(1) })]), "Site runs, 12 min");
         }
-        assert_eq!(answer(&all, &[(1, running(1)), (3, running(2))].into(), here), ("2 run".into(), "Site, API".into()));
+        assert_eq!(answer(&all, &[(1, running(1)), (3, running(2))].into(), here, |_| false), ("2 run".into(), "Site, API".into()));
         // One that has finished doesn't run.
         assert_eq!(says(&[(1, Status { state: State::Finished, ..running(1) })]), "2 to start here");
     }

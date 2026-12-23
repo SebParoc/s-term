@@ -329,22 +329,30 @@ impl STerm {
         }
     }
 
-    /// Screenshot mode: sample entries (kept in memory), and the popup with `offer`.
-    pub(super) fn history_demo(&mut self, offer: bool) {
+    /// Screenshot mode: sample entries (kept in memory), with `more` commands closed before them, and the popup with `offer`.
+    pub(super) fn history_demo(&mut self, offer: bool, more: i64) {
         let here = std::env::current_dir().ok();
         let dir = |sub: &str| here.as_ref().map(|h| h.join(sub)).or_else(|| here.clone());
         let pane = |cwd: Option<std::path::PathBuf>, title: &str, command: &[&str]| PaneRec { cwd, title: title.into(), command: command.iter().map(|s| s.to_string()).collect(), agent: None, scrollback: String::new(), name: None };
         let mut claude = pane(here.clone(), "✳ Add a History panel", &["claude"]);
         claude.agent = Some(hist::Agent { kind: hist::AgentKind::Claude, session: "08dbf0dd-5f37-4bb8-b4ed-dc8ec1731037".into() });
+        let mut codex = pane(here.as_ref().and_then(|h| h.parent()).map(|p| p.join("api")), "Paginate the list of orders and test its last page", &["codex"]);
+        codex.agent = Some(hist::Agent { kind: hist::AgentKind::Codex, session: "0199a213-81c0-7800-8aa1-bbab2a035a53".into() });
         let tab = |layout| TabRec { layout, focus: 0, title: None };
         let split = |a, b| Layout::Split { side_by_side: true, ratio: 0.5, a: Box::new(Layout::Pane(a)), b: Box::new(Layout::Pane(b)) };
         let now = hist::now();
         let entries = [
+            (Kind::Tab, now - 9 * 86400, vec![tab(Layout::Pane(pane(dir("docs"), "", &["make", "html"])))]),
             (Kind::Session, now - 26 * 3600, vec![tab(split(pane(here.clone(), "", &[]), pane(dir("src"), "", &["cargo", "watch"]))), tab(Layout::Pane(pane(dir("scripts"), "", &[])))]),
             (Kind::Tab, now - 3 * 3600, vec![tab(split(pane(here.clone(), "", &["npm", "run", "dev"]), pane(dir("assets"), "", &[])))]),
+            (Kind::Tab, now - 2 * 3600, vec![tab(Layout::Pane(codex))]),
             (Kind::Pane, now - 40 * 60, vec![tab(Layout::Pane(pane(dir("src"), "", &["cargo", "test"])))]),
             (Kind::Tab, now - 5 * 60, vec![tab(Layout::Pane(claude))]),
         ];
+        for i in (0..more).rev() {
+            let tabs = vec![tab(Layout::Pane(pane(dir("src"), "", &["python", "-m", "pytest", &format!("tests/test_{i}.py")])))];
+            self.hist.store.push(Entry { closed: now - 3600 * (4 + 7 * i), tabs, ..Default::default() });
+        }
         for (kind, closed, tabs) in entries {
             self.hist.store.push(Entry { kind, closed, tabs, active: 0, ..Default::default() });
         }
