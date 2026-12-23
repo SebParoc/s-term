@@ -203,7 +203,8 @@ impl STerm {
         let mut link_acts: Vec<crate::sidebar::UiAction> = vec![];
         let mut block: Option<(crate::pane::PaneId, BlockAct)> = None;
         let mut started: Option<(crate::pane::PaneId, super::start::StartAct)> = None;
-        let mut fresh = false;
+        // The panes nothing was typed in yet, which show what one could do there.
+        let mut fresh: Vec<crate::pane::PaneId> = vec![];
         let mut unhide = false;
         let (box_keys, dialog, asks) = (self.keys_for("palette"), self.hist.offer.is_some(), self.can_ask());
         let modal = self.modal_open();
@@ -587,7 +588,7 @@ impl STerm {
             }
             if self.config.start_page && !alt && offset == 0 && !dialog && pane.untouched() {
                 let under = { let t = pane.term.lock(); origin.y + (t.grid().cursor.point.line.0 as f32 + 2.6) * cell.y };
-                fresh = true;
+                fresh.push(id);
                 if let Some(a) = super::start::paint(ui, &self.look, &place, under, box_keys.as_deref(), &self.start, focused) {
                     started = Some((id, a));
                 }
@@ -749,8 +750,10 @@ impl STerm {
             self.start_act(pid, act);
         }
         // (Read for the next frame, once there is a new pane to show it.)
-        if fresh {
-            self.read_start();
+        if fresh.is_empty() {
+            self.leave_start();
+        } else {
+            self.read_start(&fresh);
         }
         if let Some((pid, act)) = block {
             self.block_act(&ctx, pid, act);

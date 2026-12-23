@@ -1,6 +1,6 @@
 //! The box (Ctrl+Shift+P, or a click on the island): one place to go anywhere. Empty, it offers what is likely next: the
 //! agents that wait, the other panes (the last used first), recent files and commands. With something typed it searches the
-//! panes, the files of every open project, the repository's branches and last commits, folders, commands, settings, recent
+//! panes, the projects, the files of every open one, the repository's branches and last commits, folders, commands, settings, recent
 //! command lines, closed tabs and what the panes have printed, all at once, and the best group comes first. How well a row
 //! answers is one table for all of them (`rank`: how the words name it, `Fit`, and what that is `worth` for its kind). With
 //! an assistant to ask, "Ask S-term" is one of the rows too; with nothing found for a single word it is there to be chosen,
@@ -33,6 +33,8 @@ pub(super) enum Go {
     File(PathBuf),
     /// A tab in this folder.
     Folder(PathBuf),
+    /// A project: the pane goes there if nothing was typed in it yet, else a tab opens in it.
+    Project(PathBuf),
     /// A command line, typed for the user to look at and run.
     Line(String),
     /// A History entry, opened again.
@@ -56,6 +58,7 @@ impl Go {
             Go::Pane(..) => "go there",
             Go::File(_) => "open",
             Go::Folder(_) => "open a tab there",
+            Go::Project(_) => "go to the project",
             Go::Line(_) => "type it at the prompt",
             Go::Closed(_) => "reopen",
             Go::Text(..) => "show it",
@@ -71,6 +74,7 @@ impl Go {
 pub(super) enum Kind {
     Waiting,
     Panes,
+    Projects,
     Branches,
     Commands,
     Files,
@@ -90,6 +94,7 @@ impl Kind {
             Kind::Commands => "Commands",
             Kind::Settings => "Settings and themes",
             Kind::Files => if empty { "Recent files" } else { "Files" },
+            Kind::Projects => "Projects",
             Kind::Folders => "Folders",
             Kind::Branches => "Branches",
             Kind::Commits => "Commits",
@@ -106,6 +111,7 @@ impl Kind {
             Kind::Panes => if empty { 6 } else { 5 },
             Kind::Commands | Kind::Files => if empty { 4 } else { 6 },
             Kind::Settings => 4,
+            Kind::Projects => 4,
             Kind::Folders | Kind::Closed => 3,
             Kind::Lines => if empty { 4 } else { 5 },
             Kind::Text | Kind::Branches | Kind::Commits => 5,
@@ -224,6 +230,8 @@ pub(super) struct Finder {
     listed: Arc<Mutex<HashMap<PathBuf, Files>>>,
     /// The files found: for which words, in which lists.
     files: (String, Vec<Files>, Vec<Hit>),
+    /// The projects to go to, read when the box opens: their folder, name and branch.
+    projects: Vec<(PathBuf, String, Option<String>)>,
     /// The user went to a row (with an arrow or the pointer) since the words last changed.
     picked: bool,
 }
@@ -456,6 +464,7 @@ impl STerm {
             ctx.request_repaint();
         });
         self.finder.folders = self.box_folders();
+        self.finder.projects = self.known_projects();
         let (out, folders, hidden, ctx) = (self.finder.listed.clone(), self.finder.folders.clone(), self.config.show_hidden, self.ctx.clone());
         let _ = std::thread::Builder::new().name("s-term-box-files".into()).spawn(move || {
             out.lock().unwrap_or_else(|e| e.into_inner()).retain(|root, _| folders.iter().any(|f| f.0 == *root));
@@ -717,7 +726,15 @@ impl STerm {
             let (branches, commits) = self.repo_hits(query);
             out.extend(section(Kind::Branches, branches, room(Kind::Branches)));
             out.extend(section(Kind::Commits, commits, room(Kind::Commits)));
-            let folders = self.recent_folders().into_iter().filter_map(|d| {
+            let projects = self.finder.projects.iter().filter_map(|(root, name, branch)| {
+                let place = crate::launchpad::tilde(root) + &branch.as_ref().map(|b| format!(" ⎇ {b}")).unwrap_or_default();
+                let (s, at) = rank(Kind::Projects, query, name, &format!("go to project {place}"))?;
+                let mut h = Hit::new(name.clone(), place, Mark::Icon(Icon::FolderOpen), Go::Project(root.clone()));
+                (h.score, h.at) = (s, at);
+                Some(h)
+            }).collect();
+            out.extend(section(Kind::Projects, projects, room(Kind::Projects)));
+            let folders = self.recent_folders().into_iter().filter(|d| !self.finder.projects.iter().any(|p| p.0 == *d)).filter_map(|d| {
                 let name = d.file_name()?.to_string_lossy().into_owned();
                 let (s, at) = rank(Kind::Folders, query, &name, &super::branches::tilde(&d))?;
                 let mut h = Hit::new(name, super::branches::tilde(&d), Mark::Icon(Icon::Folder), Go::Folder(d));
@@ -956,6 +973,10 @@ impl STerm {
             Go::Pane(w, id) => self.run_sidebar_actions(ctx, vec![UiAction::FocusPane(w, id)]),
             Go::File(p) => self.run_sidebar_actions(ctx, vec![UiAction::ViewAt(p, None)]),
             Go::Folder(d) => drop(self.open_tab_at(Some(d))),
+            Go::Project(d) => match self.tab().map(|t| t.focus).filter(|id| self.panes.get(id).is_some_and(|p| p.untouched())) {
+                Some(id) => self.start_act(id, super::start::StartAct::Run(super::start::cd(&d))),
+                None => drop(self.open_tab_at(Some(d))),
+            },
             Go::Line(l) => self.type_command(&l),
             Go::Closed(id) => self.history_op(id, crate::history::Op::Restore),
             Go::Text(id, line) => {
@@ -1100,6 +1121,7 @@ mod tests {
         });
         let mut out: Vec<Section> = vec![];
         out.extend(all(Kind::Panes, &[("cargo test", "tuner ⎇ main shell pane"), ("Fix the login redirect", "tesi ⎇ main Claude Code pane")]));
+        out.extend(all(Kind::Projects, &[("tuner", "go to project ~/code/tuner ⎇ main"), ("apuntes", "go to project ~/uni/apuntes ⎇ main")]));
         out.extend(all(Kind::Branches, &[("main", "branch"), ("feat/reranker", "branch")]));
         out.extend(all(Kind::Commands, &[("New tab", "Terminal"), ("Split right", "Terminal"), ("Split down", "Terminal"), ("Open settings", "Preferences"), ("Show History", "View"), ("Show Files", "View explorer tree folder")]));
         out.extend(section(Kind::Files, files.collect(), 50));
@@ -1133,6 +1155,8 @@ mod tests {
             ("login", "Fix the login redirect"),
             ("claude", "Fix the login redirect"),
             ("reranker", "feat/reranker"),
+            ("apuntes", "apuntes"),
+            ("go to project tun", "tuner"),
         ] {
             assert_eq!(first(query), want, "for {query}");
         }

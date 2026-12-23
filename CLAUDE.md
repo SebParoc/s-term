@@ -52,6 +52,7 @@ tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches 
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `activity` (the AI view's Activity part, open; with `ai`) `agents` (six sample agents, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `reply=<text>` (after `agents`: written in a row's field) `reviewof=<n>` (after `agents`: Review of the nth one) `more` (the head's ⋯ menu) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries)
+`startdemo` (a new pane's page with sample projects; `startdemo=new`: as somebody new sees it)
 `closing` (the question before the active tab closes, as if each of its panes ran something: the sample agents after
 `agents`, else sample programs; `closing=window` for the window) `away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card)
 `fold=<n>` (fold the output of command n) `scroll=<n>` (scroll back n lines) `find=<query>` (the
@@ -346,6 +347,10 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   font has (`GlyphCache::missing`); the thread finds a system font for it with `fc-match` and `STerm::font_fallbacks`
   installs it. egui panics on a font file it can't parse, so every system font is checked with `ab_glyph` first.
   `set_fonts` takes effect a frame later: set `fonts_changed` rather than resetting the glyph cache at once.
+- **A new pane's page** (`start.rs`): `read_start` reads what it shows once a second while an untouched pane is on show: the
+  projects from `Projects::list` and the History (`by_project`), whose changes are counted by asking `Projects::also`, which
+  `leave_start` takes back. `paint` draws the page (`page`) from 600 by 300 points on, else the short lists. A click types a line
+  (`StartAct::Run`); no key may do anything there but go to the shell.
 - **The box** (`finder.rs`): `s-term-find` searches the panes' text, `s-term-shell-history` reads the shells' history files
   (never in screenshot mode), `s-term-box-git` reads branches and commits when it opens; the search bar uses `s-term-find` for the
   other panes. `STerm::find` makes the other groups on the UI thread from what is in memory.
