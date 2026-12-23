@@ -546,6 +546,8 @@ pub enum Tab {
 
 /// Things the panel wants the app to do.
 pub enum UiAction {
+    /// A section of the settings, by its name.
+    Settings(&'static str),
     /// Type text into the focused terminal.
     Insert(String),
     Copy(String),
@@ -1063,6 +1065,22 @@ impl Sidebar {
     /// The panel's contents in `ui`: the view's heading and its buttons, then the view (`Tab`). `runs` is what each
     /// Launchpad launcher's pane is doing; `hist` is the History. Clicks that the app carries out go to `actions`.
     pub fn panel_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut crate::config::Config, runs: &crate::launchpad::Statuses, hist: &crate::history::History, actions: &mut Vec<UiAction>) {
+        if self.tab == Tab::Ai {
+            actions.append(&mut self.later);
+            let usage = self.usage.snapshot();
+            // The panel stands on its own axes: it takes the frame's margins too.
+            let mut full = ui.new_child(egui::UiBuilder::new().max_rect(ui.clip_rect().intersect(ui.max_rect().expand2(egui::vec2(14.0, 12.0)))));
+            ui.allocate_rect(ui.max_rect(), egui::Sense::hover());
+            let (pick, closed) = crate::usage_ui::tab(&mut full, theme, usage.as_deref(), &mut self.usage_ui, cfg, &self.agents);
+            match pick {
+                Some(crate::usage_ui::Pick::SignIn) => actions.push(UiAction::Run("agy".into())),
+                Some(crate::usage_ui::Pick::AskAgain) => self.usage.retry_agy(),
+                Some(crate::usage_ui::Pick::SetUp) => actions.push(UiAction::Settings("ai")),
+                None => {}
+            }
+            self.open &= !closed;
+            return;
+        }
         let snap = self.shown.clone();
         let (title, count) = match self.tab {
             Tab::Changes => (if self.source.branches { "BRANCHES" } else { "REVIEW" }, snap.as_ref().and_then(|s| s.git.as_ref()).map(|g| g.changes.len())),
@@ -1110,17 +1128,6 @@ impl Sidebar {
         ui.add_space(8.0);
         actions.append(&mut self.later);
 
-        if self.tab == Tab::Ai {
-            let usage = self.usage.snapshot();
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                match crate::usage_ui::tab(ui, theme, usage.as_deref(), &mut self.usage_ui, cfg, &self.agents) {
-                    Some(crate::usage_ui::Pick::SignIn) => actions.push(UiAction::Run("agy".into())),
-                    Some(crate::usage_ui::Pick::AskAgain) => self.usage.retry_agy(),
-                    None => {}
-                }
-            });
-            return;
-        }
         if self.tab == Tab::Files {
             self.files(ui, theme, snap.as_deref(), cfg, actions);
             return;

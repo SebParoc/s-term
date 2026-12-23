@@ -829,6 +829,7 @@ glibc as new as yours.
 | `src/changes.rs` | What Source control does: stage, commit, push, pull, discard, one part of a diff, and their undo |
 | `src/worktrees.rs` | Worktrees and branches: reading them, what may go, making, merging, removing and cleaning them up |
 | `src/primary.rs` | The primary selection (middle-click, `Shift+Insert`): a `zwp_primary_selection_v1` client on Wayland, xclip or xsel on X11 |
+| `src/words.rs` | How a duration, a time to come and a part of a whole are written, everywhere the same |
 | `src/syntax.rs` | Lightweight per-line syntax highlighter for the built-in file viewer |
 | `src/render.rs` | Grid painting (italics, bold, undercurls, colored underlines, search & link highlights) |
 | `src/sprites.rs` | What egui can't draw in a pane, made once each on a thread and kept in shared textures: colour emoji, and the font's ligatures |

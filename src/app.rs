@@ -260,6 +260,10 @@ impl STerm {
         crate::glass::set_framing(&ctx, Some(theme.surface.content));
         crate::theme::apply(&theme, &ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        // What is opened and closed in the side panels outlives the window. (Screenshots keep nothing.)
+        if let Some(dir) = crate::history::default_dir().filter(|_| std::env::var_os("S_TERM_SCREENSHOT").is_none()) {
+            s_style::panel::remember(&ctx, dir.join("folds"));
+        }
         ctx.style_mut(|s| {
             s.animation_time = if config.animations { 1.0 / 10.0 } else { 0.0 };
             s.spacing.button_padding = vec2(10.0, 5.0);
@@ -1514,6 +1518,10 @@ impl STerm {
                 UiAction::Next(next) => self.next_step(next),
                 UiAction::Tell(pane, text, comment) => self.tell_agent(pane, text, comment),
                 UiAction::Terminal(dir) => drop(self.split_at(Orientation::SideBySide, Some(dir))),
+                UiAction::Settings(section) => {
+                    self.settings_section_by_name(section);
+                    self.settings_open = true;
+                }
                 UiAction::Run(line) => {
                     let pane = self.split_at(Orientation::SideBySide, self.focused_cwd());
                     self.to_type.extend(pane.map(|p| (p, line, Instant::now())));

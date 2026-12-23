@@ -56,6 +56,7 @@ mod syntax;
 mod theme;
 mod usage;
 mod usage_ui;
+mod words;
 mod worktrees;
 
 fn main() -> eframe::Result<()> {
