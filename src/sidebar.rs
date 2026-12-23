@@ -27,7 +27,7 @@ use crate::git::{git, nul_split};
 use crate::git::{git_cmd, run_for};
 use crate::theme::{c32, lerp_color, Theme};
 
-pub use explorer::{chip_label, find_files};
+pub use explorer::{chip_label, find_files, fold};
 #[cfg(test)]
 use viewer::{classify, load_diff, load_preview, sel_text, word_at, LineKind};
 

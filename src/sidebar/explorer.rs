@@ -360,6 +360,7 @@ impl Sidebar {
         self.pin = None;
         self.show_view(Tab::Files);
         self.filter.clear();
+        self.ex.changed_only = false;
         let known = self.snapshot().is_some_and(|s| path.starts_with(&s.root)) || lock(&self.extra_snaps).iter().any(|s| path.starts_with(&s.root));
         if !known {
             self.watching = Some(if path.is_dir() { path.to_path_buf() } else { path.parent().unwrap_or(path).to_path_buf() });
@@ -433,6 +434,8 @@ impl Sidebar {
     /// Opens the Explorer with the keyboard in its search.
     pub fn go_to_file(&mut self) {
         self.ex.only_search = !self.open;
+        // (Any file, not only the changed ones.)
+        self.ex.changed_only = false;
         self.show_view(Tab::Files);
         self.ex.filter_focus = true;
     }
@@ -491,8 +494,8 @@ impl Sidebar {
         self.head_tools(ui, theme, whole, snap, cfg);
         // The trees scroll each on its own, so they stand under the panel's head and not in its scroll.
         if let Some(snap) = snap {
-            let notice_h = self.notice_height(ui, whole.width() - 16.0);
-            let below = Rect::from_min_max(pos2(whole.min.x, out.body.min(whole.max.y)), pos2(whole.max.x, whole.max.y - if notice_h > 0.0 { notice_h + 8.0 } else { 6.0 }));
+            let notice_h = self.notice_height(ui, whole.width() - 20.0);
+            let below = Rect::from_min_max(pos2(whole.min.x, out.body.min(whole.max.y)), pos2(whole.max.x, whole.max.y - if notice_h > 0.0 { notice_h + 10.0 } else { 6.0 }));
             let mut area = ui.new_child(egui::UiBuilder::new().max_rect(below).id_salt("s-term-files-trees"));
             area.set_clip_rect(below.intersect(ui.clip_rect()));
             area.spacing_mut().scroll = egui::style::ScrollStyle { floating_width: 3.0, bar_width: 6.0, floating_allocated_width: 0.0, bar_inner_margin: 2.0, bar_outer_margin: 1.0, ..egui::style::ScrollStyle::floating() };
@@ -503,7 +506,7 @@ impl Sidebar {
                 self.matches(&mut area, theme, snap, &extras, &base, &mut want);
             }
             if notice_h > 0.0 {
-                self.notice(ui, theme, Rect::from_min_max(pos2(whole.min.x + 8.0, whole.max.y - notice_h - 2.0), whole.max - vec2(8.0, 8.0)));
+                self.notice(ui, theme, Rect::from_min_max(pos2(whole.min.x + 10.0, whole.max.y - notice_h - 4.0), whole.max - vec2(10.0, 10.0)));
             }
         }
         for w in want {
@@ -682,16 +685,14 @@ impl Sidebar {
         let query = self.filter.trim().to_string();
         let mut loading = false;
         if self.ex.changed_only {
-            let key = (query.clone(), vec![snap as *const Snapshot as usize]);
-            if self.ex.hits_for.as_ref() != Some(&key) {
-                let files: Vec<PathBuf> = snap.git.iter().flat_map(|g| &g.changes).map(|c| snap.root.join(&c.rel)).collect();
-                self.ex.hits = if query.is_empty() {
-                    files.into_iter().map(|p| Hit { rel: p.strip_prefix(&snap.root).unwrap_or(&p).to_string_lossy().into_owned(), path: p, at: vec![] }).collect()
-                } else {
-                    search_in(&query, &[(&snap.root, &files)])
-                };
-                self.ex.hits_for = Some(key);
-            }
+            // (Few, and another list with each snapshot: made each frame.)
+            let files: Vec<PathBuf> = snap.git.iter().flat_map(|g| &g.changes).map(|c| snap.root.join(&c.rel)).collect();
+            self.ex.hits = if query.is_empty() {
+                files.into_iter().map(|p| Hit { rel: p.strip_prefix(&snap.root).unwrap_or(&p).to_string_lossy().into_owned(), path: p, at: vec![] }).collect()
+            } else {
+                search_in(&query, &[(&snap.root, &files)])
+            };
+            self.ex.hits_for = None;
         } else {
             let lists: Vec<&Snapshot> = std::iter::once(snap).chain(extras.iter().map(|s| &**s)).filter(|s| !s.all_files.is_empty()).collect();
             let key = (query.clone(), lists.iter().map(|s| Arc::as_ptr(&s.all_files) as *const u8 as usize).collect::<Vec<_>>());
@@ -1431,7 +1432,7 @@ fn tree_row(ui: &mut egui::Ui, theme: &Theme, r: Rect, id: Id, lit: Lit, actions
     let hover = ui.ctx().animate_bool_with_time(id, over, 0.1);
     let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
     if lit.on || lit.shown {
-        p.rect_filled(ground, radius::M, theme.surface.overlay);
+        p.rect_filled(ground, radius::M, theme.surface.hover);
     }
     if lit.shown {
         p.rect_filled(Rect::from_center_size(pos2(ground.min.x + 1.0, r.center().y), vec2(2.0, 14.0)), 1.0, theme.tone.accent.fill);
@@ -1487,7 +1488,7 @@ fn paint_entry(p: &egui::Painter, theme: &Theme, snap: &Snapshot, e: &Entry, new
     icons::draw(p, icon, icons::center_rect(pos2(x + 7.0, y), 14.0), if ignored { color } else { ic.gamma_multiply(0.9) });
     let small = role::SMALL.font(p.ctx());
     let mut right = r.max.x - AXIS;
-    if let Some(c) = news.filter(|_| !e.is_dir) {
+    if let Some(c) = news {
         right = paint_news(p, theme, c, r, dim) - 8.0;
     } else if let Some(g) = git.filter(|g| e.is_dir && !is_open && g.dirty.contains(&e.path)) {
         let n = g.changes.iter().filter(|c| snap.root.join(&c.rel).starts_with(&e.path)).count();
@@ -1648,8 +1649,18 @@ fn search_in(query: &str, lists: &[(&Path, &[PathBuf])]) -> Vec<Hit> {
     found.into_iter().map(|(_, rel, p, at)| Hit { path: p.clone(), rel, at }).collect()
 }
 
-fn fold(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+/// A letter as the search compares it: small and without its accent, so that "modulos" finds `módulos`.
+pub fn fold(c: char) -> char {
+    match c.to_lowercase().next().unwrap_or(c) {
+        'à'..='å' => 'a',
+        'ç' => 'c',
+        'è'..='ë' => 'e',
+        'ì'..='ï' => 'i',
+        'ñ' => 'n',
+        'ò'..='ö' => 'o',
+        'ù'..='ü' => 'u',
+        c => c,
+    }
 }
 
 /// How well `words` match `rel`, and the characters that do: best the name's start, then in the name, then in the folders,
@@ -1716,6 +1727,9 @@ mod tests {
         assert_eq!(names("panes src", &[&s]), ["src/app/panes.rs"]);
         assert_eq!(names("PNS", &[&s])[0], "src/app/panes.rs");
         assert_eq!(names("apprs", &[&s])[0], "src/app.rs");
+        // With or without its accents.
+        let accents = snap("/p", &["src/módulos/Año.py"]);
+        assert_eq!([names("modulos", &[&accents]), names("ano", &[&accents]), names("año", &[&accents])], [["src/módulos/Año.py"]; 3]);
         assert!(names("qqq", &[&s]).is_empty() && names("  ", &[&s]).is_empty());
         assert_eq!(search("panes", &[&s])[0].at, (8..13).collect::<Vec<_>>());
     }

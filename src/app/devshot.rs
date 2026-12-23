@@ -332,10 +332,28 @@ impl STerm {
                     "history" => self.sidebar.show_view(View::History),
                     // Sample History entries (in memory), and the startup popup with `restoreoffer`.
                     "historydemo" => {
-                        self.history_demo(false);
+                        self.history_demo(false, 0);
                         self.sidebar.show_view(View::History);
                     }
-                    "restoreoffer" => self.history_demo(true),
+                    s if s.starts_with("historydemo=") => {
+                        self.history_demo(false, s[12..].parse().unwrap_or(0));
+                        self.sidebar.show_view(View::History);
+                    }
+                    // Another folder under the project's in Files, and the field that adds one.
+                    s if s.starts_with("beside=") => self.config.explorer_folders.push(s[7..].into()),
+                    "addfolder" => self.sidebar.start_adding(),
+                    // The side panel this wide.
+                    s if s.starts_with("inspector=") => {
+                        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(s[10..].parse().unwrap_or(super::regions::INSPECTOR_W), 100.0));
+                        ctx.data_mut(|d| d.insert_persisted(super::regions::inspector_id(), egui::containers::panel::PanelState { rect }));
+                    }
+                    // What was in the third entry, open under its row.
+                    "historyopen" => {
+                        if let Some(e) = self.hist.store.entries.get(2) {
+                            crate::history::open_row(ctx, e.id);
+                        }
+                    }
+                    "restoreoffer" => self.history_demo(true, 0),
                     // A new pane's page with sample projects, or as somebody new to S-term sees it.
                     "startdemo" => self.start_demo(false),
                     "startdemo=new" => self.start_demo(true),
