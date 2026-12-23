@@ -44,6 +44,7 @@ mod pricing;
 mod primary;
 mod render;
 mod search;
+mod shell;
 mod sidebar;
 mod syntax;
 mod theme;

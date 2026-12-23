@@ -236,9 +236,10 @@ impl Pane {
         desk: Arc<crate::status::Desk>,
     ) -> anyhow::Result<Self> {
         let mut opts = tty::Options { working_directory: cwd, ..Default::default() };
-        let mut words = shell.split_whitespace().map(String::from);
-        if let Some(program) = words.next() {
-            opts.shell = Some(tty::Shell::new(program, words.collect()));
+        // Started so that it reads S-term's prompt and marks after the user's own files (OSC 133).
+        if let Some(start) = crate::shell::start(shell) {
+            opts.shell = Some(tty::Shell::new(start.program, start.args));
+            opts.env.extend(start.env);
         }
         opts.env.insert("TERM".into(), "xterm-256color".into());
         opts.env.insert("COLORTERM".into(), "truecolor".into());

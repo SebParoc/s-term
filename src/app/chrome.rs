@@ -242,7 +242,7 @@ impl STerm {
         if same > 0 { format!("{name} {}", same + 1) } else { name }
     }
 
-    fn base_tab_name(&self, i: usize) -> String {
+    pub(super) fn base_tab_name(&self, i: usize) -> String {
         let Some(t) = self.tabs.get(i) else { return String::new() };
         if let Some(n) = &t.custom_title {
             return n.clone();

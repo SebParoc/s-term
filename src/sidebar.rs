@@ -633,8 +633,6 @@ pub struct Sidebar {
     pub usage_ui: crate::usage_ui::UsageUi,
     /// The AI CLIs in S-term's panes, this window's first, for the AI view (kept up to date by the app).
     pub agents: Vec<crate::usage_ui::AgentPane>,
-    /// The focused pane.
-    pub focused_pane: Option<crate::pane::PaneId>,
     launchpad: crate::launchpad::LaunchpadUi,
     history_ui: crate::history::HistoryUi,
 }
@@ -784,7 +782,6 @@ impl Sidebar {
             usage,
             usage_ui: Default::default(),
             agents: Vec::new(),
-            focused_pane: None,
             launchpad: Default::default(),
             history_ui: Default::default(),
         }

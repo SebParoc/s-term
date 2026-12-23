@@ -608,7 +608,7 @@ pub fn cost_of(snap: Option<&Snapshot>, ui: &UsageUi, a: &AgentPane) -> Option<S
     entry(data, a).and_then(|d| d.live.as_ref()).and_then(spent)
 }
 
-/// What is known of an agent, from the snapshot (or the samples, as in `cost_of`): for `agent_tip`.
+/// What is known of an agent, from the snapshot (or the samples, as in `cost_of`): for `agent_card`.
 pub fn data_of<'a>(snap: Option<&'a Snapshot>, ui: &'a UsageUi, a: &AgentPane) -> Option<&'a PaneAgent> {
     entry(ui.demo.as_ref().or(snap.map(|s| &s.agents))?, a)
 }
@@ -666,14 +666,9 @@ pub fn agent_facts(data: &PaneAgent, now: i64) -> Vec<(&'static str, String)> {
     out
 }
 
-/// An agent's hover card: what its pane is about over `agent_facts`, for `Response::on_hover_ui`. `data` is what
-/// `data_of` gives (None: its files weren't read yet).
-pub fn agent_tip(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, data: Option<&PaneAgent>, now: i64) {
-    ui.set_max_width(320.0);
-    let title = crate::history::clean_title(&a.title).filter(|t| !t.is_empty()).unwrap_or_else(|| a.name.clone());
-    if !title.is_empty() {
-        ui.label(RichText::new(title).strong());
-    }
+/// `agent_facts` as the lower part of an agent's hover card in the roster. `data` is what `data_of` gives (None: its
+/// files weren't read yet).
+pub fn agent_card(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, data: Option<&PaneAgent>, now: i64) {
     let facts = data.map(|d| agent_facts(d, now)).unwrap_or_default();
     egui::Grid::new(("s-term-agent-tip", a.window, a.pane)).num_columns(2).spacing(vec2(14.0, 3.0)).show(ui, |ui| {
         for (what, value) in &facts {

@@ -69,7 +69,7 @@ tar xzf s-term-*-linux.tar.gz
 ```
 
 Or download the `.tar.gz` from the releases page, extract it, and run the `install.sh` inside. The script copies
-`s-term` to `~/.local/bin` and adds the icon, the app menu entry and the [prompt script](#shell-prompt), so you can
+`s-term` to `~/.local/bin` and adds the icon and the app menu entry, so you can
 delete the downloaded files afterwards. To update, do the same with the newest release.
 
 ### Build from source
@@ -84,8 +84,8 @@ cd s-term
 ./scripts/install.sh
 ```
 
-The script builds the release binary, links `~/.local/bin/s-term` to it, and adds the icon, the app menu entry and
-the prompt script. The app runs straight from `target/release` in your clone, so keep the folder where it is. Every
+The script builds the release binary, links `~/.local/bin/s-term` to it, and adds the icon and the app menu entry.
+The app runs straight from `target/release` in your clone, so keep the folder where it is. Every
 `cargo build --release` updates the installed app (reopen S-term to see the changes), and
 `git pull` (in both clones) `&& ./scripts/install.sh` updates everything. To try S-term without installing it, run
 `cargo run --release`.
@@ -115,7 +115,7 @@ the panes. There is no title bar, tab strip or status bar.
     colour with its tool's glyph (dimmed while it is idle), its name, since when, and a mark for its state (a turning
     arc while it works, a tick when it's done); under them what it does and **what it changed**: the lines added and
     removed in the files it edited that aren't committed yet, or how many files, when its project isn't the one in
-    view. Click that figure to see them in Source control. What its conversation has cost is in the tooltip. A shell
+    view. Click that figure to see them in Review. What its conversation has cost is in the tooltip. A shell
     has the command it runs or ran last (also without the prompt script, for what ran half a second or more), else its
     folder; two that would read the same get a number. The focused pane is raised; a dot marks a pane with something
     you haven't seen (a bell, a command that ended). Click a row to go to that pane, middle-click a tab's only pane to
@@ -142,7 +142,7 @@ the panes. There is no title bar, tab strip or status bar.
     initial, an icon per shell, and the names in tooltips.
 - **The stage's head:** the tab's name and how many panes it has (double-click to rename), the **island** in the
   middle (click it, or `Ctrl+Shift+P`, for [the box](#the-box) that goes anywhere; it says when S-term is working
-  or waiting for your OK), **Files · Changes · History · Launchpad**, which open the inspector (Changes shows how many
+  or waiting for your OK), **Files · Review · History · Launchpad**, which open the inspector (Review shows how many
   files changed, Launchpad a green dot while a launcher runs), and the window buttons (close; minimize and maximize
   are optional). Drag the head's empty space to move the window, and double-click it to maximize. Settings →
   Appearance → *System title bar* uses your desktop's title bar instead.
@@ -193,16 +193,16 @@ the panes. There is no title bar, tab strip or status bar.
   programs' queries. Programs that don't report their state get S-term's guesses, as before.
 - **While you were away:** back at an agent after a minute and a half or more, in another tab or another program, its
   pane has a note of what happened meanwhile: what it asks or what it finished, its replies and their cost, and the files
-  it edited. Click a file to see it, or *All … changes* for them in Source control. The note goes when you type there.
+  it edited. Click a file to see it, or *All … changes* for them in Review. The note goes when you type there.
   (Replies and files come from the agents' own logs; Antigravity's don't name files.) Settings → Terminal → *What an agent
   did meanwhile* turns it off.
 - **Background attention & notifications:** when a bell rings, an AI agent (Claude Code, Antigravity or Codex) finishes
   a turn, or a long-running command finishes in an inactive tab or split, a glowing badge appears on that tab/header
-  (green on success, red on failure, with duration and exit code when using the prompt script). Inside S-term a
+  (green on success, red on failure, with duration and exit code). Inside S-term a
   5-second frosted glass toast fades in at the bottom-right; when S-term is unfocused it sends a clickable desktop
   notification (using Wayland `xdg_activation_v1` to raise the window) with a selectable sound preset (Deep bubble,
   Steam, Blip, Micro triad, Flourish, or Rhodes) in Settings → Terminal → *Notifications*.
-- **Commands and their output:** with the [prompt script](#shell-prompt), a line parts each command from the one before,
+- **Commands and their output:** in bash, zsh and fish, with [nothing to install](#shell-prompt), a line parts each command from the one before,
   with a mark beside it and, at its right, how long it took (and its exit code when it failed). Point at a command for
   buttons that copy its output or fold it to one line. Scroll back through a long output and its command stays at the
   top: click it to go there. *↓ … more lines* at the bottom right goes back to the end. The right-click menu has the same
@@ -250,7 +250,7 @@ it uses is listed in the conversation.
 ## Side panel
 
 `Ctrl+Shift+B` shows or hides the side panel (the inspector at the stage's right), and the stage head's Files ·
-Changes · History · Launchpad switch between its views (the roster's foot opens AI usage). The panel follows the
+Review · History · Launchpad switch between its views (the roster's foot opens AI usage). The panel follows the
 focused pane's folder and refreshes about once a second on a background thread. It never takes git's index lock, so
 it won't get in the way of git commands an agent is running.
 
@@ -299,7 +299,7 @@ A card over the panes for files, Markdown and images. It reads the file again wh
 
 ### Review
 
-`Ctrl+Shift+D`, or **Changes** in the stage's head: every change since the last commit in one scroll, at the right of the
+`Ctrl+Shift+D`, or **Review** in the stage's head: every change since the last commit in one scroll, at the right of the
 stage. The panes beside it stay live and keep the keyboard, so you can answer an agent while you read what it did. Drag the
 edge between them to share the room out.
 
@@ -546,18 +546,24 @@ controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change 
 
 ## Shell prompt
 
-`install.sh` copies the prompt script (`scripts/s-term-prompt.sh`) to `~/.bashrc.d/`. If you don't have that
-folder, it saves the script in `~/.local/share/s-term/` and shows the line to add to `~/.bashrc`. Inside S-term the
-script turns the bash prompt into a plain `❯` that goes red after a failed command, since the pane's title bar
-already shows the folder. Other terminals keep your usual prompt.
+S-term gives bash, zsh and fish its prompt script (`scripts/s-term-prompt.*`) as it starts them, after your own startup
+files. There is nothing to install, and none of your files change. Inside S-term the script turns the shell's default
+prompt into a plain `❯` that goes red after a failed command, since the pane's title bar already shows the folder. A
+prompt you made yourself (starship, your own `PS1`) stays as it is, and other terminals keep your usual prompt. What a
+Python or conda environment puts before the prompt, like `(venv)`, stays there too.
 
 Settings → Terminal → *Before the ❯* adds the folder (`~/s-term ❯`), or user@host and the folder
 (`user@host:~/s-term ❯`). Every open pane picks up the change at its next prompt.
 
 The script also tells S-term where each command begins and how it ended (OSC 133), which is what the marks between
-commands, copying and folding an output and the names of panes go by. When S-term finds an older copy of its own script
-installed, it offers to update it, and keeps the old one as `~/.local/share/s-term/<name>.old`. Panes opened after
-that use the new one.
+commands, copying and folding an output and the names of panes go by.
+
+A copy of the script that an earlier version installed in `~/.bashrc.d/` does no harm, whatever its version: S-term's own
+takes over from it. It still serves a `bash` you start inside another one, which reads only your files, so `install.sh`
+keeps such a copy up to date.
+
+Other shells (nushell, for example) and a shell command with options of its own about what to read or run (`bash --norc`,
+`zsh -f`) start as written, without the prompt and marks; Settings says so beside *Mark each command*.
 
 ## Keyboard and mouse
 
@@ -626,7 +632,7 @@ and middle-click a tab to close it.
 | `~/.local/share/s-term/history.json` | [History](#history), readable only by you |
 | `~/.local/share/s-term/sessions/<pid>.json` | Each open window's tabs and the end of their panes' text, so a crashed window's session isn't lost. Readable only by you |
 | `~/.local/share/s-term/usage-daily.json` | Daily token totals |
-| `~/.local/share/s-term/s-term-prompt.sh` | The prompt script, when you don't have `~/.bashrc.d` |
+| `$XDG_RUNTIME_DIR/s-term/shell/` | The files bash, zsh and fish are started with (`~/.cache/s-term/shell/` without a runtime folder; safe to delete) |
 | `~/.cache/s-term/claude-status/` | What Claude Code's status line last reported |
 | `~/.cache/s-term/usage-claude.json` | How far each Claude Code transcript was read, and its token counts (safe to delete) |
 | `~/.cache/s-term/no-browser/` | Links to `false` named like the programs that open web pages, for [Antigravity's quota check](#antigravity-plan-limits) |
@@ -699,7 +705,7 @@ glibc as new as yours.
 | `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`) |
 | `src/app/finder.rs` | The box (`Ctrl+Shift+P`): one search over panes, files, folders, commands, history and what panes printed |
 | `src/app/palette.rs` | The list of commands the box searches, and the Ask S-term popup |
-| `src/app/blocks.rs` | What a pane shows of each command (its line, mark, time, buttons, the command kept at the top), and the offer to update the prompt script |
+| `src/app/blocks.rs` | What a pane shows of each command (its line, mark, time, buttons, the command kept at the top) |
 | `src/app/start.rs` | What a new pane offers until something is typed |
 | `src/app/away.rs` | The note of what an agent did while its pane was out of sight |
 | `src/app/hints.rs` | The shortcuts shown while `Ctrl+Shift` is held |
@@ -713,6 +719,7 @@ glibc as new as yours.
 | `src/app/devshot.rs` | Screenshot mode |
 | `src/assistant/` | Ask S-term: the tool-calling loop, Anthropic / OpenAI / Gemini requests, API keys |
 | `src/pane.rs` | One shell session (PTY and emulator state), and reading its folder and program from `/proc` |
+| `src/shell.rs` | How bash, zsh and fish are started so that they read S-term's prompt script after your own files |
 | `src/commands.rs` | The commands run in a pane (OSC 133): their text, output, result and time, folding, and the shells' history files |
 | `src/status.rs` | The Program Status Protocol (OSC 7501): reads each pane's output on its I/O thread, answers the probe, keeps what each program says it is doing, and notifies while the window isn't drawn |
 | `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows. Its socket also answers `s-term read` and `send` |
@@ -748,7 +755,8 @@ glibc as new as yours.
 | `src/fonts.rs` | Bundled fonts, the installed-font picker, and system fonts loaded on demand for missing characters |
 | `scripts/install.sh` | Installs from a clone (builds it) or from a release tarball, and `--uninstall` |
 | `scripts/package.sh` | Builds the release tarball |
-| `scripts/s-term-prompt.sh` | The bash prompt & OSC 133 integration for S-term (plus `.zsh` and `.fish` snippets) |
+| `scripts/s-term-prompt.sh` | The bash prompt & OSC 133 integration for S-term (plus `.zsh` and `.fish`), built in |
+| `scripts/shell/` | What bash and zsh are started with, which reads your files and then that; built in |
 | `scripts/s_term_nautilus.py` | *Open in S-term* in the right-click menu of GNOME Files |
 
 ## Roadmap

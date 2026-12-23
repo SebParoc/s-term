@@ -19,7 +19,7 @@ const ISLAND: egui::Vec2 = egui::vec2(420.0, 36.0);
 const WB: egui::Vec2 = egui::vec2(36.0, 28.0);
 
 /// The inspector's views, as the segmented control names them.
-const VIEWS: [(View, &str, Icon); 4] = [(View::Files, "Files", Icon::Files), (View::Changes, "Changes", Icon::Git), (View::History, "History", Icon::History), (View::Launch, "Launchpad", Icon::Play)];
+const VIEWS: [(View, &str, Icon); 4] = [(View::Files, "Files", Icon::Files), (View::Changes, "Review", Icon::Git), (View::History, "History", Icon::History), (View::Launch, "Launchpad", Icon::Play)];
 
 impl STerm {
     /// The keys bound to an action (by its id in `input::BINDABLE_ACTIONS`), as the user set them; None when unbound.
@@ -66,7 +66,10 @@ impl STerm {
         let full: Vec<f32> = VIEWS.iter().map(|(v, name, _)| p.layout_no_wrap(name.to_string(), look::ui(13.0, W::Medium), look.ink2).size().x + 20.0 + if *v == View::Changes && changes > 0 { 22.0 } else { 0.0 }).collect();
         let full_w: f32 = full.iter().sum::<f32>() + 2.0 * (VIEWS.len() - 1) as f32 + 4.0;
         // Settings is a page on the stage: the stage is titled after it while it is open.
-        let title = if self.settings_open { "Settings".to_string() } else { self.tab_name(self.active) };
+        let alone = self.tab().filter(|t| t.custom_title.is_none() && matches!(t.root, crate::layout::Node::Leaf(_)) && self.launched(t.focus).is_none()).and_then(|t| self.idents.by_pane.get(&t.focus)).filter(|w| w.tool.is_some() || w.run.is_some());
+        // One pane at work: the stage is titled after it, and where it works comes under that.
+        let place = self.base_tab_name(self.active);
+        let title = if self.settings_open { "Settings".to_string() } else { alone.map_or_else(|| place.clone(), |w| super::panes::short(&w.name, 60)) };
         let n = self.tab().map(|t| {
             let mut v = Vec::new();
             t.root.leaves(&mut v);
@@ -134,7 +137,7 @@ impl STerm {
                 _ => String::new(),
             };
             let tip = match view {
-                View::Changes if changes > 0 => format!("Changes: {changes} changed file{}", if changes == 1 { "" } else { "s" }),
+                View::Changes => format!("Review{}: what changed, beside the panes", self.keys_for("review").map(|k| format!(" ({k})")).unwrap_or_default()),
                 View::Launch if launching => "Launchpad: a launcher is running".into(),
                 _ => format!("{name}{key}"),
             };
@@ -146,8 +149,7 @@ impl STerm {
 
         // ---- the title: the tab's name, and how many panes, or the field that renames it
         let caption = match n {
-            // One pane has no header of its own: the shell's command says which tab this is.
-            Some(1) if self.tab().and_then(|t| self.idents.by_pane.get(&t.focus)).is_some_and(|w| w.tool.is_some() || w.run.is_some()) => self.tab().and_then(|t| self.idents.by_pane.get(&t.focus)).map(|w| super::panes::short(&w.name, 40)).unwrap_or_default(),
+            Some(1) if alone.is_some() => place,
             Some(1) | None => "1 pane".to_string(),
             Some(n) => format!("{n} panes"),
         };

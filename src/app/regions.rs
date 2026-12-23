@@ -52,7 +52,6 @@ impl STerm {
         }
 
         // ---- the stage: the rest of the window, inset; its head, then the inspector and the panes inside it
-        self.sidebar.focused_pane = self.tab().map(|t| t.focus);
         self.sidebar.begin(ctx, &self.theme, &self.config);
         let mut actions = Vec::new();
         let acts = egui::CentralPanel::default()
@@ -154,7 +153,6 @@ impl STerm {
         self.history_tick(ctx);
         self.restore_offer(ctx, terminal);
         self.leftover_offer(ctx, terminal);
-        self.scripts_offer(ctx, terminal);
         self.away_ui(ctx);
         if self.settings_open {
             self.settings_page(ctx);

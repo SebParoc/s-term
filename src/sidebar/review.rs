@@ -864,7 +864,7 @@ impl Sidebar {
                     });
                 } else if resp.drag_started() {
                     let from = ui.input(|i| i.pointer.press_origin()).and_then(|p| char_at(p, 0.5));
-                    picked = from.map(|(f, i, c)| Picked { rel: review.files[f].rel.clone(), a: (i, c), b: (i, c) });
+                    picked = from.map(|(f, i, c)| Picked { rel: review.files[f].rel.clone(), a: (i, c), b: here.filter(|h| h.0 == f).map_or((i, c), |h| (h.1, h.2)) });
                 } else if resp.dragged() {
                     if let (Some(p), Some((f, i, c))) = (&mut picked, here) {
                         if review.files[f].rel == p.rel {

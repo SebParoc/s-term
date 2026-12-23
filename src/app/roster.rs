@@ -450,9 +450,8 @@ impl Row {
         if let Some(a) = &self.agent {
             let time = a.time.as_ref().map(|t| format!("  ·  {t}")).unwrap_or_default();
             tip.push_str(&format!("\n{}{time}", a.ask.as_ref().map_or(&a.say, |c| &c.said)));
-            let facts: Vec<String> = a.edits.as_ref().and_then(changed_words).into_iter().chain(a.cost.as_ref().map(|c| format!("{c} so far"))).collect();
-            if !facts.is_empty() {
-                tip.push_str(&format!("\n{}", facts.join("  ·  ")));
+            if let Some(c) = a.edits.as_ref().and_then(changed_words) {
+                tip.push_str(&format!("\n{c}"));
             }
         }
         tip.push_str(if self.window.is_some() { "\nClick to go to it in its window" } else { "\nClick to go to this pane" });
@@ -1012,7 +1011,7 @@ impl STerm {
                 }
                 let what = row.agent.as_ref().and_then(|a| Some((a.pgid, changed_words(a.edits.as_ref()?)?)));
                 if let Some((pgid, what)) = what {
-                    if resp.clone().on_hover_text(format!("{what}\nClick to see them in Source control")).clicked() {
+                    if resp.clone().on_hover_text(format!("{what}\nClick to review them")).clicked() {
                         found.changes = Some((row.pane, pgid));
                     }
                 }
@@ -1035,7 +1034,17 @@ impl STerm {
             p.rect_filled(r, 8.0, look.frame.gamma_multiply(0.45));
         }
 
-        let resp = resp.on_hover_text(row.tip());
+        let known = row.agent.as_ref().and_then(|_| self.sidebar.agents.iter().find(|a| (a.window, a.pane) == (row.window, row.pane)));
+        let resp = match known {
+            Some(a) => resp.on_hover_ui(|ui| {
+                ui.set_max_width(340.0);
+                ui.label(row.tip());
+                ui.add_space(4.0);
+                let snap = self.sidebar.usage.snapshot();
+                crate::usage_ui::agent_card(ui, &self.theme, a, crate::usage_ui::data_of(snap.as_deref(), &self.sidebar.usage_ui, a), crate::history::now());
+            }),
+            None => resp.on_hover_text(row.tip()),
+        };
         match (picked, ask.and_then(|c| c.menu.as_ref())) {
             (Some(i), Some(m)) => acts.push(Act::Answer(row.pane, m.clone(), i)),
             _ if resp.clicked() => acts.push(Act::Go(row.window, row.pane)),

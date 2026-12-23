@@ -53,8 +53,8 @@ tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches 
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `activity` (the AI view's Activity part, open; with `ai`) `agents` (six sample agents, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries)
 `closing` (the question before the active tab closes, as if each of its panes ran something: the sample agents after
-`agents`, else sample programs; `closing=window` for the window) `away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card) `scriptsoffer` (the
-offer to update the prompt script) `fold=<n>` (fold the output of command n) `scroll=<n>` (scroll back n lines) `find=<query>` (the
+`agents`, else sample programs; `closing=window` for the window) `away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card)
+`fold=<n>` (fold the output of command n) `scroll=<n>` (scroll back n lines) `find=<query>` (the
 box with this typed), those three after the `S_TERM_RUN` lines; `point=<x>x<y>` (the pointer rests there) `until=<file>` (prints
 `s-term: ready`, then shoots once that file exists, for a script that drives real input) `restoreoffer` (the startup
 "reopen your last session?" popup) `search=<text>` (open scrollback search bar with query) `attention` (mark an
@@ -119,8 +119,7 @@ before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the
 | Settings, setup, new branch | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)`, `new_branch_ui(ctx)` (`branches.rs`) | `config`; `Sidebar::repo` | |
 | Closing question | centred on the window, over a dimmed backdrop | `closing_ui(ctx)` (`closing.rs`) | what runs in the panes to be closed, read from /proc twice a second | closes them (`close_now`), or keeps them |
 | Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`), which shows the box (`finder_ui`, `finder.rs`) or the Ask (`ask.rs`) | everything the box searches | a `Go`, carried out by `STerm::go` |
-| Script offer | bottom centre of the terminal area, when no other offer is there | `scripts_offer(ctx, area)` (`blocks.rs`) | the installed prompt scripts, read once at the start | |
-| Away notes | top right of each pane on screen | `away_ui(ctx)` (`away.rs`) | `sidebar.agents`, the usage snapshot | `ViewAt`, or Source control filtered to the agent |
+| Away notes | top right of each pane on screen | `away_ui(ctx)` (`away.rs`) | `sidebar.agents`, the usage snapshot | `ViewAt`, or Review filtered to the agent |
 | Key hints | bottom centre of the terminal area, not interactive | `hints_ui(ctx, area)` (`hints.rs`) | the held modifiers, the bindings | |
 | Toasts, zoom HUD | bottom right and centre of the terminal area | `toasts_ui(ctx, area)`, `zoom_hud(ctx, area)` (`app.rs`) | `toasts`, `zoom_hud` | |
 | Window edge | the whole window, `Order::Foreground` | `window_border(ctx)`: a hairline, no rim light | | |
@@ -185,6 +184,13 @@ To move or replace one:
   through the pane's view: never compute a line from `display_offset` yourself. `blocks.rs` draws it.
 - `Pane::write` is for what the user (or S-term for them) types: it counts (`typed`, `untouched`), and the new pane's
   offers and the away note go by that. What a program asked for (focus reports, `PtyWrite`) goes through `Pane::answer`.
+- **Shell integration** (`shell.rs`): `Pane::spawn` starts bash, zsh and fish through `shell::start`, which has them read
+  `scripts/s-term-prompt.*` (built in, written to `$XDG_RUNTIME_DIR/s-term/shell/<hash>/`) after the user's own files:
+  `--rcfile` for bash, `--posix` with `ENV` for a login bash, `ZDOTDIR` for zsh, `--init-command` for fish. The files in
+  `scripts/shell/` put back the variables that takes, so that a nested shell inherits none of it. Users have old
+  copies of these scripts in `~/.bashrc.d`, sourced first and again by `source ~/.bashrc`: keep one prompt and each mark
+  once with every version in git's history, and leave a prompt the user made alone (`__s_term_plain`). Shells it doesn't
+  know, and ones with options of their own, start as written, and `shell::without_marks` says why in Settings.
 - The working folder and the foreground program come from `/proc/<pid>/cwd` and `/proc/<pid>/stat` (tpgid).
   `Pane::at_empty_prompt` is a heuristic that looks for a prompt character before the cursor. Several features
   depend on these, so the app is Linux-only.
@@ -224,9 +230,8 @@ on its own, so one bad value costs only itself, and a file that isn't JSON, or i
 `config.json.bad-<time>-<pid>`. All of this is tested in `config.rs` through the same calls `app.rs` makes. `Config` is `#[serde(default)]`, so a new field needs a sensible `Default` value, and old
 config files still load. The prompt setting reaches bash through flag
 files (`~/.config/s-term/prompt-dir`, `prompt-user`), which `scripts/s-term-prompt.sh` checks at every prompt. That script
-is built in too (`blocks::SCRIPTS`): an installed copy that starts like ours and differs is offered an update, so raise
-`SCRIPTS_VERSION` when you change one, or who said no won't be asked again. It prints a line's width of spaces before the
-prompt: bash draws a coloured prompt twice with `\r`, which wiped output without a final newline.
+prints a line's width of spaces before the prompt: bash draws a coloured prompt twice with `\r`, which wiped output
+without a final newline.
 
 ### Background threads
 
@@ -271,7 +276,7 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   (`Rec::listed`); one by `prices.json` or by a price that stands in (`pricing::stand_in`) is left out, with what it takes
   to work it out (`IndexEntry::unpriced`), so correcting a price needs no new `INDEX_VERSION`, unless it is one the list
   already had. Never show a sum of costs by itself: `usage_ui::Spend` tells it, with `≈` and the tokens it leaves out.
-  `usage_ui.rs` draws the AI view and gives the roster its figures: `meter`, `Spend`, and `agent_tip` (a hover card).
+  `usage_ui.rs` draws the AI view and gives the roster its figures: `meter`, `Spend`, and `agent_card` (their hover card).
 - **Peers** (`peers.rs`, thread `s-term-peers`): each window is its own process. It writes its agent panes (from
   `track_agents`, every 500 ms) to `$XDG_RUNTIME_DIR/s-term/windows/<pid>.json`, reads the other windows' files every
   400 ms, and deletes those of windows that are gone. Each window listens on `<pid>.sock` for `focus <pane>`, `raise <token>`,

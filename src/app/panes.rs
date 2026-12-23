@@ -859,7 +859,8 @@ impl Head<'_> {
             p.galley(pos2(pr.min.x + 26.0, y - g.size().y / 2.0), g, ink);
             right = pr.min.x - 10.0;
         }
-        // Who, then where it works ("s-term ⎇ fix-meter", a shell's folder outside a repository), or what it asks.
+        // Who, then where it works ("s-term ⎇ fix-meter", a shell's folder outside a repository). What an agent asks is on
+        // its screen and in the roster.
         let text = |s: &str, font: FontId, color: Color32, room: f32| {
             let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), font, color);
             job.wrap = egui::text::TextWrapping { max_width: room.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -875,10 +876,7 @@ impl Head<'_> {
         let name_ink = if self.who.is_some_and(|w| w.was) { ink2 } else { ink1 };
         put(text(&name, semibold(13.0), name_ink, right - x), &mut x, 8.0);
         let small = || FontId::proportional(12.5);
-        let asks = self.who.filter(|_| waits).and_then(|w| w.msg.as_deref()).unwrap_or_default();
-        if !asks.is_empty() {
-            put(text(asks, small(), ink2, right - x), &mut x, 0.0);
-        } else if let Some(w) = self.who {
+        if let Some(w) = self.who {
             match (&w.project, &w.branch) {
                 (Some(project), Some(branch)) => {
                     put(text(project, small(), ink3, right - x), &mut x, 5.0);

@@ -1,0 +1,4 @@
+# S-term starts bash with this file (bash --rcfile), which it writes itself: your ~/.bashrc, as bash would read it, and
+# then S-term's prompt and marks. bash reads the system's own file, where it has one, before this.
+[ -f ~/.bashrc ] && . ~/.bashrc
+

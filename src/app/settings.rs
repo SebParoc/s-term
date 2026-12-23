@@ -263,12 +263,12 @@ fn theme_card(ui: &mut egui::Ui, current: &Theme, id: &'static str, name: &str, 
     resp.clicked()
 }
 
-/// The shell snippet that reads the "folder in prompt" flags is installed: in ~/.bashrc.d, or
-/// sourced from ~/.bashrc (install.sh gives that line when there is no ~/.bashrc.d).
-fn prompt_snippet_installed() -> bool {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return false };
-    let has = |p: std::path::PathBuf, needle: &str| std::fs::read_to_string(p).is_ok_and(|s| s.contains(needle));
-    has(home.join(".bashrc.d/s-term-prompt.sh"), "prompt-user") || has(home.join(".bashrc"), "s-term-prompt.sh")
+/// Under a setting that needs S-term's prompt script: why the shell in use doesn't get it, when it doesn't.
+fn shell_note(ui: &mut egui::Ui, theme: &Theme, shell: &str) {
+    if let Some(why) = crate::shell::without_marks(shell) {
+        ui.add_space(6.0);
+        ui.label(RichText::new(why).size(11.5).color(c32(theme.palette[3])));
+    }
 }
 
 fn statusline_configured() -> bool {
@@ -459,6 +459,7 @@ impl STerm {
                 row(ui, theme, "Mark each command", "A line above it, how it ended and how long it took, and its output to copy or fold.", |ui| {
                     form::switch(ui, theme, "Mark each command", &mut cfg.command_marks);
                 });
+                shell_note(ui, theme, &cfg.shell);
                 row(ui, theme, "Usage in the roster", "The plan's use and today's cost at the foot of the roster.", |ui| {
                     form::switch(ui, theme, "Usage in the roster", &mut cfg.status_bar);
                 });
@@ -484,7 +485,6 @@ impl STerm {
                     form::segmented(ui, theme, "New tabs open in", &mut cfg.new_tab_home, &[(false, "Current folder"), (true, "Home")]);
                 });
                 group(ui, theme, "Prompt");
-                let snippet = prompt_snippet_installed();
                 let user = format!(
                     "{}@{}",
                     std::env::var("USER").unwrap_or_else(|_| "user".into()),
@@ -495,7 +495,7 @@ impl STerm {
                     PromptPrefix::Folder => "~/s-term ❯".to_string(),
                     PromptPrefix::HostFolder => format!("{user}:~/s-term ❯"),
                 };
-                row(ui, theme, "Before the ❯", &format!("What every pane's prompt shows: {example}. Applies at the next prompt."), |ui| {
+                row(ui, theme, "Before the ❯", &format!("What every pane's prompt shows: {example}. Applies at the next prompt; a prompt of your own (starship, your PS1) stays as it is."), |ui| {
                     segmented(
                         ui,
                         theme,
@@ -504,10 +504,7 @@ impl STerm {
                         "seg-prompt",
                     );
                 });
-                if !snippet {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Needs the S-term prompt script: run install.sh, which adds it to ~/.bashrc.d or gives you the line for ~/.bashrc.").size(11.5).color(c32(theme.palette[3])));
-                }
+                shell_note(ui, theme, &cfg.shell);
                 group(ui, theme, "Cursor & scrolling");
                 row(ui, theme, "Cursor style", "\"Auto\" is a thin bar unless the running app asks for a shape (vim, for example).", |ui| {
                     segmented(

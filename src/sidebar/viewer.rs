@@ -1633,7 +1633,7 @@ mod tests {
         assert_eq!(v.nums, [0, 0, 0, 0, 10, 11, 11, 12, 13, 0]);
         // A line of a file that starts with signs is no header once the hunk began.
         assert_eq!((v.adds, v.dels, v.lines[1].0, v.lines[7].0), (2, 1, LineKind::Meta, LineKind::Add));
-        assert_eq!((v.index_of(12), v.index_of(13), v.index_of(99), v.index_of(1)), (7, 8, 8, 0));
+        assert_eq!((v.first_change(), v.numbers(5, 7), v.numbers(5, 5)), (Some(11), (11, 12), (0, 0)));
     }
 
     #[test]

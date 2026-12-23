@@ -163,12 +163,13 @@ impl STerm {
             }
             let live = crate::usage_ui::live_of(snap.as_deref(), &self.sidebar.usage_ui, a);
             let what = live.map(|l| since(&back.left, l)).filter(|w| w.replies > 0 || !w.files.is_empty());
-            let changed_state = matches!(a.state, Some(State::Blocked | State::Done | State::Error)) && a.since.is_some_and(|s| s >= back.left.time);
+            let changed_state = matches!(a.state, Some(State::Done | State::Error)) && a.since.is_some_and(|s| s >= back.left.time);
             // Nothing happened: nothing to tell.
             if what.is_none() && !changed_state {
                 continue;
             }
-            let says = stands(a.state, a.msg.as_deref(), a.since.map(|s| now - s));
+            // (What it asks is on its screen and in the roster, with the answers.)
+            let says = stands(a.state, a.msg.as_deref().filter(|_| a.state != Some(State::Blocked)), a.since.map(|s| now - s));
             let mut facts = Vec::new();
             if let Some(w) = &what {
                 if w.replies > 0 {
@@ -270,7 +271,7 @@ fn card(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, id: PaneI
                     }
                     x += cw + 6.0;
                 }
-                if chip(ui, Rect::from_min_size(pos2(x, r.min.y), vec2(all_w, 26.0)), &all, "Shows them in Source control", aid.with("all")) {
+                if chip(ui, Rect::from_min_size(pos2(x, r.min.y), vec2(all_w, 26.0)), &all, "Shows them in Review", aid.with("all")) {
                     pick = Some(Pick::All);
                 }
             }

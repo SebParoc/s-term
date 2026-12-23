@@ -170,7 +170,7 @@ pub fn tokenize(line: &str, lang: Lang) -> Vec<(usize, usize, Tok)> {
         // Rust attribute `#[...]` / `#![...]` or C preprocessor `#include` or Python `@decorator`
         if (lang == Lang::Rust && b == b'#' && (bytes.get(i + 1) == Some(&b'[') || bytes.get(i + 1) == Some(&b'!')))
             || (lang == Lang::C && b == b'#')
-            || (lang == Lang::Python && b == b'@')
+            || (lang == Lang::Python && b == b'@' && line[..i].trim().is_empty())
         {
             out.push((i, n, Tok::Attr));
             break;
@@ -257,6 +257,12 @@ pub fn layout_line(line: &str, lang: Lang, font: FontId, theme: &Theme) -> egui:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_matrix_product_is_no_decorator() {
+        let at = |l: &str| tokenize(l, Lang::Python).into_iter().any(|t| t.2 == Tok::Attr);
+        assert!(at("    @property") && !at("y = q @ k.T"));
+    }
 
     #[test]
     fn highlights_rust_and_json() {

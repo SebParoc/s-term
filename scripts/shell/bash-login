@@ -1,0 +1,13 @@
+# S-term starts a login bash with this file, which it writes itself. A login shell takes no --rcfile, so it starts in
+# POSIX mode, where it reads only $ENV: this leaves that mode, reads what a login bash reads, and then S-term's prompt.
+set +o posix
+shopt -u inherit_errexit 2>/dev/null
+[ "${HISTFILE-}" = ~/.sh_history ] && HISTFILE=~/.bash_history
+if [ -n "${S_TERM_ENV+set}" ]; then ENV=$S_TERM_ENV; else unset ENV; fi
+unset S_TERM_ENV
+[ -f /etc/profile ] && . /etc/profile
+if [ -f ~/.bash_profile ]; then . ~/.bash_profile
+elif [ -f ~/.bash_login ]; then . ~/.bash_login
+elif [ -f ~/.profile ]; then . ~/.profile
+fi
+
