@@ -7,6 +7,7 @@
 
 mod branches;
 mod explorer;
+mod formatted;
 mod parts;
 mod review;
 mod source;
@@ -1099,9 +1100,13 @@ mod tests {
     #[test]
     fn wide_markdown_stays_in_its_card() {
         let ctx = egui::Context::default();
+        let mut fonts = s_style::fonts::definitions();
+        s_style::fonts::add_weights(&mut fonts);
+        ctx.set_fonts(fonts);
         let mut cache = egui_commonmark::CommonMarkCache::default();
         let wide = "x".repeat(400);
         let md = format!("# Title\n\nSome text.\n\n```\n{wide}\n```\n\n| a | b |\n|---|---|\n| {wide} | {wide} |\n");
+        let blocks = formatted::blocks(&md, Path::new("/"));
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
         let mut used = Rect::NOTHING;
         for _ in 0..3 {
@@ -1110,7 +1115,7 @@ mod tests {
                 egui::Area::new(Id::new("card")).fixed_pos(pos2(100.0, 50.0)).show(ctx, |ui| {
                     ui.set_min_size(vec2(500.0, 400.0));
                     ui.set_max_size(vec2(500.0, 400.0));
-                    viewer::markdown(ui, &Theme::preset("graphite"), &mut cache, &md, Path::new("a.md"), None);
+                    viewer::markdown(ui, &Theme::preset("graphite"), &mut cache, &blocks, Path::new("a.md"), None, None);
                     used = ui.min_rect();
                 });
             });

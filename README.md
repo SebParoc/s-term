@@ -321,6 +321,9 @@ A card over the panes for files, Markdown and images. It reads the file again wh
   **Edit** your editor: the one in Settings → Files, or else `$VISUAL` or `$EDITOR`. One that runs in a terminal gets a
   pane beside the focused one. For Markdown the first button hands the file to the program you use for it, by name (*Open in
   S-docs*).
+- **Formatted Markdown** is for a quick look. A mermaid diagram is a card with the way to the program that draws it (when yours
+  for Markdown is more than a text editor) and its source, folded. A picture that isn't there says its name and *not found*, and
+  one on the web is a link: S-term fetches nothing. Tasks show what is done.
 - Click a folder of the path under the name to see it in Files.
 - The switch changes between the file (Markdown: formatted or source) and *Changes*, which shows what changed in it in [Review](#review).
 - `Ctrl+F` finds in the file, `Alt+Z` wraps long lines, `Alt+↑` and `Alt+↓` go to the folder's previous and next file, and `Alt+←` and `Alt+→` go back and forward. `Esc` closes it.
@@ -794,6 +797,7 @@ glibc as new as yours.
 | `src/sidebar/branches.rs` | The Branches page and the clean-up list |
 | `src/sidebar/explorer.rs` | Files: the trees, picking and dragging, names typed in place, the search |
 | `src/sidebar/review.rs` | Review: every change in one scroll beside the panes, and the remarks for the agents |
+| `src/sidebar/formatted.rs` | Markdown, formatted: cut into blocks, and drawn |
 | `src/sidebar/viewer.rs` | The viewer for files, Markdown and images; it reads Review's diffs too |
 | `src/sidebar/parts.rs` | The buttons, switches and clickable paths the two share |
 | `vendor/smithay-clipboard/` | The clipboard crate egui uses on Wayland, with drag and drop added (its README says why) |

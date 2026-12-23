@@ -301,6 +301,9 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   `viewer::load_between` reads a diff between two commits, or a commit and the disk (`load_diff` stays for what isn't committed).
   `worktrees::OwnWork` says what a branch has of its own. Marks and remarks are kept by project and range (`Kept`). Only
   `Range::Open` may show anything that stages, discards or commits.
+- **Formatted Markdown** (`sidebar/formatted.rs`): `blocks` cuts a file into blocks on the viewer's thread (it looks there whether
+  its pictures exist) and `show` draws them. Headings, words, lists, tables, code and the cards for diagrams are S-term's own;
+  `What::Rest` (pictures, quotes, footnotes) goes through `egui_commonmark`. Nothing on the web is fetched.
 - **Viewer** (`sidebar/viewer.rs`, thread `s-term-viewer`): loads what is shown and, every 600 ms, loads it again if it
   changed. It opens only regular files (a pipe would never end) and reads at most 4 MB.
 - **File operations** (`files.rs`, a thread `s-term-files` each, through `Sidebar::run`): they never overwrite

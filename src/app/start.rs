@@ -228,7 +228,7 @@ impl STerm {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let fresh: Vec<(PaneId, PathBuf)> = fresh.iter().filter_map(|id| Some((*id, self.panes.get(id)?.cwd()?))).collect();
         // The conversations that go on in a pane are gone to, not opened twice.
-        let mut live: Vec<(PaneId, &PaneRec, &hist::Agent)> = self.hist.live.iter().filter(|(id, _)| self.panes.contains_key(id)).filter_map(|(id, p)| Some((*id, p, p.agent.as_ref()?))).collect();
+        let mut live: Vec<(PaneId, &PaneRec, &hist::Agent)> = self.hist.live.iter().filter(|(id, _)| self.panes.contains_key(*id)).filter_map(|(id, p)| Some((*id, p, p.agent.as_ref()?))).collect();
         live.sort_by_key(|l| l.0);
         let open: HashSet<String> = live.iter().map(|l| l.2.session.clone()).collect();
         let projects = &mut self.projects;
