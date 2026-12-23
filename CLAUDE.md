@@ -98,7 +98,7 @@ In the roster each agent is there once: one that needs the user is asked about i
 same height closed, so nothing moves when it begins to wait, and grows into a card when `opened` finds room (never closing
 one while the pointer is over the list). The list is a `Group` per
 project (`Projects::list`, whose order never changes by itself) with a `Row` per pane that works there; a row's name is `Ident::name`, which
-no command may change (`Idents::shell_name`), and the last command is its second line (`did`). `tab_order` is the order Alt+1 to Alt+9
+no command may change (`Idents::shell_name`; the user's own is `Tab::custom_title`, or `Idents::given` for a pane of a split tab), and the last command is its second line (`did`). `tab_order` is the order Alt+1 to Alt+9
 go by. `Idents::edits` (`read_edits`, every 500 ms) has what each agent changed: its log's files among the
 uncommitted changes of the one project the sidebar's snapshot covers.
 The chrome's glass is s-style's, never S-term's own: `glass::backdrop` under everything, `s_style::stage::paint` for

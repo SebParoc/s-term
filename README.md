@@ -126,9 +126,9 @@ the panes. There is no title bar, tab strip or status bar.
     how long, or the last one it ran, how long ago, and `exit 2` when that failed.
   - The focused pane is raised, and the panes of a split tab are tied by a line at their left, in the accent for the tab on
     the stage. A dot marks a pane with something you haven't seen (a bell, a command that ended). Click a row to go to that
-    pane, double-click it to give it a name of yours, drag it to another place in its project, middle-click a tab's only pane
+    pane, double-click it to give it a name of yours (in a split tab, that pane's own), drag it to another place in its project, middle-click a tab's only pane
     to close it, and right-click for the rest. `Alt+1`…`Alt+9` and `Ctrl+PgUp`/`Ctrl+PgDn` go through the tabs as the roster
-    lists them. Agents in other S-term windows follow under their own heading: click one and its window comes to the
+    lists them; hold `Alt` for a moment and the rows show their numbers. Agents in other S-term windows follow under their own heading: click one and its window comes to the
     front, at that pane, even from minimised.
   - **Who needs you:** the row of an agent that waits on a question (or failed while you weren't looking) turns amber
     (or red) where it stands, with its question and how long it has waited, and opens into a card. When the question
@@ -179,7 +179,7 @@ the panes. There is no title bar, tab strip or status bar.
 - `Ctrl+Shift+E` splits side by side and `Ctrl+Shift+O` splits top and bottom. The new pane opens in the focused
   pane's folder. Drag a divider or press `Ctrl+Shift+Arrows` to resize, and press `Alt+Arrows` to move focus.
 - **Move a pane** by dragging its title bar onto another pane: near a side it takes that half of the other's place, in the middle
-  the two change places, and what letting go would do shows as you go. `Esc` leaves it where it was. `Alt+Shift+Arrows` do it from
+  the two change places, and what letting go would do shows as you go; on a row of the roster, it goes to that tab. `Esc` leaves it where it was. `Alt+Shift+Arrows` do it from
   the keyboard: the pane changes places with its neighbour that way, or goes along that whole edge when there is none. The
   right-click menu and [the box](#the-box) also send a pane to a new tab or to another one. What runs in it goes on.
 - `Ctrl+Shift+X` maximizes the focused pane, and pressing it again restores the layout.
@@ -313,7 +313,8 @@ see Settings → Files).
   right-click them together.
 - **Go to file:** `Ctrl+Shift+G`, or the field above the tree, searches every file of the project and of the folders beside
   it. Part of a name, some of its letters in order (`apprs`) or words of the path (`side view`) will do. `↑` and `↓` choose,
-  `Enter` opens, `Shift+Enter` types the path into the terminal, and `Esc` clears it.
+  `Enter` opens, `Shift+Enter` types the path into the terminal, and `Esc` clears it. If the panel was closed, it closes again once
+  you have chosen.
 - **Drag files:**
   - onto a folder in the tree, to move them there. With `Ctrl`, to copy them.
   - out of the window, into your file manager, a browser or any program that takes files (on Wayland; not on X11).
@@ -586,7 +587,7 @@ minute or so of signing in there. **Try again** asks once more.
 `Ctrl+Shift+P`, or a click on the island, opens one search over everything:
 
 - **panes**, in any tab or window, by name, command, project or branch
-- **projects**, open or worked in lately: the pane goes there if you haven't typed in it yet, else a new tab opens in it
+- **projects**, open or worked in lately: the pane of yours that was used there last, else a new tab in it (or this pane goes there, if you haven't typed in it yet)
 - **files** of every project a pane of the window works in, with its project's name at the right when it isn't the focused pane's
   (they open in the viewer), and **folders** you worked in lately (a new tab there)
 - **commands you ran**, here or from your shell's history: picking one types it at the prompt, and you press Enter
@@ -665,7 +666,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+T` | New tab |
 | `Ctrl+Tab` or `Ctrl+PageDown` | Next tab |
 | `Ctrl+Shift+Tab` or `Ctrl+PageUp` | Previous tab |
-| `Alt+1..9` | Jump to tab 1–9 |
+| `Alt+1..9` | Jump to tab 1–9 (held, `Alt` shows the numbers in the roster) |
 | `Ctrl+Shift+N` | New window, in the focused pane's folder |
 | `Ctrl+Shift+M` | Write to the agent that most needs a word, from the roster |
 

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
 use egui::{pos2, vec2, FontFamily, FontId, Id, Key, Pos2, Rect, Stroke};
 
 use super::look::{self, W};
@@ -220,7 +221,16 @@ impl STerm {
 
         // Where each stands: its parts of rows, and its label where it begins.
         let mut parts: Vec<Vec<(f32, f32)>> = vec![Vec::new(); rows];
-        let mut chips: Vec<(Pos2, usize, &str)> = Vec::new();
+        let mut chips: Vec<(Pos2, f32, &str)> = Vec::new();
+        let term = self.panes.get(&on.pane).map(|p| p.term.lock());
+        // How many cells before a text are blank.
+        let blanks = |line: i32, from: usize| {
+            let Some(grid) = term.as_ref().map(|t| t.grid()) else { return 0 };
+            if line < -(grid.history_size() as i32) || line >= grid.screen_lines() as i32 || from > grid.columns() {
+                return 0;
+            }
+            (0..from).rev().take(3).take_while(|c| grid[Line(line)][Column(*c)].c == ' ').count()
+        };
         for pick in &on.picks {
             let Some(rest) = on.label(pick).and_then(|l| l.strip_prefix(on.typed.as_str())) else { continue };
             for place in &pick.places {
@@ -230,11 +240,14 @@ impl STerm {
                     let (x0, x1) = (origin.x + from as f32 * cell.x, origin.x + to as f32 * cell.x);
                     parts[row].push((x0, x1));
                     if std::mem::take(&mut first) {
-                        chips.push((pos2(x0, origin.y + row as f32 * cell.y), row, rest));
+                        // (At the pane's edge there is its margin.)
+                        let free = blanks(line, from);
+                        chips.push((pos2(x0, origin.y + row as f32 * cell.y), if free == from { x0 - body.min.x } else { free as f32 * cell.x }, rest));
                     }
                 }
             }
         }
+        drop(term);
         // The rest goes dark, in one piece (a mesh has no soft edges to show between its parts).
         let shade = look.shade((DIM * t) as u8);
         let mut dark = egui::Mesh::default();
@@ -264,13 +277,12 @@ impl STerm {
                 p.rect_filled(Rect::from_min_max(pos2(x0, y1 - 1.5), pos2(x1, y1)), 0.0, look.accent.gamma_multiply(0.8 * t));
             }
         }
-        // Each label hangs before its text, over what is dark anyway, as narrow as it must be next to another text; with no room
-        // there at all it lies on its own text's beginning, never on another's end.
+        // Each label hangs in the blank before its text, as narrow as that makes it; with no room there it lies on the beginning of
+        // its own text, never on something else.
         let font = FontId::new((self.config.font_size * 0.88).clamp(10.0, 18.0), FontFamily::Name(crate::fonts::MONO_BOLD.into()));
-        for (at, row, label) in chips {
+        for (at, room, label) in chips {
             let g = p.layout_no_wrap(label.to_string(), font.clone(), look.on_accent);
-            let from = parts[row].iter().filter(|q| q.0 < at.x - 0.5).fold(body.min.x, |e, q| e.max(q.1));
-            let (room, least) = (at.x - from - 1.0, g.size().x);
+            let least = g.size().x;
             let size = vec2(if room >= least { (least + 6.0).min(room) } else { least + 4.0 }, cell.y.min(g.size().y + 2.0));
             let r = Rect::from_min_size(pos2(if room >= least { at.x - 0.5 - size.x } else { at.x }, at.y + (cell.y - size.y) / 2.0), size);
             p.rect(r.expand(0.5), 4.0, look.accent, Stroke::new(1.0_f32, crate::theme::c32(self.theme.bg)));

@@ -1059,4 +1059,70 @@ mod tests {
         let t = |s: f32| time(Duration::from_secs_f32(s));
         assert_eq!([t(0.04), t(2.34), t(9.99), t(59.0), t(200.0), t(3900.0)], ["40 ms", "2.3 s", "10 s", "59 s", "3m 20s", "1h 5m"].map(String::from));
     }
+
+    /// A narrower pane wraps its lines into the blank rows below the prompt first: what was at the top of the screen stays
+    /// there, and only what finds no room scrolls. Wide again, everything is where it was, the cursors too.
+    #[test]
+    fn a_narrower_pane_fills_its_blank_rows_before_it_scrolls() {
+        let screen = |r: &Reader| (0..12).map(|l| r.term.grid()[Line(l)].into_iter().map(|c| c.c).collect::<String>()).collect::<Vec<_>>();
+        let at = |r: &Reader| (r.term.grid().cursor.point.line.0, r.term.grid().cursor.point.column.0);
+        // A history of long lines: what wraps up there takes no blank row from the screen.
+        let old = format!("{}\x1b[H\x1b[2J", format!("{}\r\n", "o".repeat(35)).repeat(20));
+        // Room for all, just enough, for some of it, and none.
+        for (before, n) in [("", 3usize), (old.as_str(), 3), ("", 5), ("", 9), ("", 11)] {
+            let lines: Vec<String> = (0..n).map(|i| char::from(b'a' + i as u8).to_string().repeat(35)).collect();
+            let mut r = Reader::new(40, 12, SHELL);
+            r.print(&format!("{before}{}\r\n{}\x1b7git log --oneline -20", lines.join("\r\n"), prompt()));
+            let (first, history) = (screen(&r), r.term.grid().history_size());
+            assert_eq!(at(&r), (n as i32, 23));
+            for _ in 0..3 {
+                r.resize(20, 12);
+                let scrolled = (2 * n + 2).saturating_sub(12);
+                assert_eq!((r.term.grid().history_size(), at(&r)), (2 * history + scrolled, ((2 * n + 1).min(11) as i32, 3)), "{n} lines");
+                let got = crate::pane::lines_between(&r.term, -(scrolled as i32), 12);
+                assert_eq!((&got[..n], got[n].as_str(), got.len()), (&lines[..], "❯ git log --oneline -20", n + 1));
+                r.resize(40, 12);
+                assert_eq!((screen(&r), at(&r), r.term.grid().history_size()), (first.clone(), (n as i32, 23), history), "{n} lines");
+            }
+            r.print("\x1b8");
+            assert_eq!(at(&r), (n as i32, 2), "where the cursor was saved");
+        }
+    }
+
+    /// Whatever is on the screen and above it, no width loses a letter of it, and the cursor stays by the letter it was at.
+    #[test]
+    fn no_width_loses_text_or_the_cursor() {
+        let mut seed = 7u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let letters = |r: &Reader| {
+            let grid = r.term.grid();
+            let all = -(grid.history_size() as i32)..grid.screen_lines() as i32;
+            all.flat_map(|l| grid[Line(l)].into_iter().map(|c| c.c).collect::<Vec<_>>()).filter(|c| *c != ' ').collect::<String>()
+        };
+        for round in 0..150 {
+            let mut r = Reader::new(20 + next(60), 4 + next(20), SHELL);
+            for i in 0..next(40) {
+                let c = char::from(b'a' + (i % 26) as u8).to_string();
+                r.print(&format!("{}{}\r\n", c.repeat(next(90)), if next(9) == 0 { "漢字" } else { "" }));
+                if next(12) == 0 {
+                    r.print("\x1b7");
+                }
+            }
+            r.print(&format!("{}@", "-".repeat(next(30))));
+            let text = letters(&r);
+            for step in 0..12 {
+                let (cols, rows) = (12 + next(90), if next(3) == 0 { 4 + next(24) } else { r.term.grid().screen_lines() });
+                r.resize(cols, rows);
+                let (grid, what) = (r.term.grid(), format!("round {round}, step {step}: {cols} by {rows}"));
+                assert_eq!(letters(&r), text, "{what}");
+                let at = grid.cursor.point;
+                let before = if grid.cursor.input_needs_wrap { grid[at.line][at.column].c } else if at.column.0 > 0 { grid[at.line][at.column - 1].c } else { grid[at.line - 1i32][Column(cols - 1)].c };
+                assert_eq!(before, '@', "{what}: the cursor at {at:?}");
+                assert!(grid.display_offset() <= grid.history_size() && grid.saved_cursor.point.line < rows as i32, "{what}");
+            }
+        }
+    }
 }

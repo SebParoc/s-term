@@ -1003,8 +1003,9 @@ impl STerm {
         // ---- the foot: plan, today's cost, the gear (the gear alone when the usage is off); over it, always in view, what
         // starts something new
         let figures = if self.config.status_bar { self.foot() } else { Foot::default() };
-        // (Nothing known to show there, once the logs were read: then it is as low as the gear.)
-        let bare = !self.config.status_bar || self.sidebar.usage.snapshot().is_some() && figures.plan.is_none() && figures.tokens.is_none() && figures.today.is_none();
+        // (Nothing known to show there, once the logs had time to be read: then it is as low as the gear.)
+        let read = self.sidebar.usage.snapshot().is_some() || ui.input(|i| i.time) > 8.0;
+        let bare = !self.config.status_bar || read && figures.plan.is_none() && figures.tokens.is_none() && figures.today.is_none();
         let foot = Rect::from_min_max(pos2(full.min.x, full.max.y - if bare { 56.0 } else { FOOT_H }), full.max);
         self.roster_foot(ui, &look, foot, figures, &mut acts);
         let new = Rect::from_min_max(pos2(full.min.x + EDGE, foot.min.y - 10.0 - NEW_H), pos2(full.max.x - EDGE, foot.min.y - 10.0));

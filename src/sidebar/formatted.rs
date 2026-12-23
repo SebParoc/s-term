@@ -358,14 +358,32 @@ fn gap(a: &Block, b: &Block) -> f32 {
     }
 }
 
+/// What the blocks' heights hold for: the width, the scale, and which blocks.
+type Shape = (u32, u32, usize, usize);
+
 /// Draws `blocks` one under the other, as wide as there is room. `opens_in`: the program for Markdown, when it is one that
 /// can be expected to draw a diagram.
 pub(super) fn show(ui: &mut egui::Ui, theme: &Theme, cache: &mut egui_commonmark::CommonMarkCache, blocks: &[Block], opens_in: Option<&str>) -> Option<Click> {
     let mut out = None;
     let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+    // How tall each block was when it was drawn: far from the view only that room is kept, so a long file costs no more than a
+    // short one. While something is selected all of it is drawn, since what is copied is gathered from what is drawn.
+    let id = ui.id().with("s-term-block-heights");
+    let shape = (ui.available_width().to_bits(), ui.ctx().pixels_per_point().to_bits(), blocks.as_ptr() as usize, blocks.len());
+    let (was, mut heights) = ui.data_mut(|d| d.remove_temp::<(Shape, Vec<f32>)>(id)).unwrap_or_default();
+    if was != shape {
+        heights = vec![f32::NAN; blocks.len()];
+    }
+    let near = ui.clip_rect().expand2(vec2(0.0, 600.0));
+    let whole = egui::text_selection::LabelSelectionState::load(ui.ctx()).has_selection() || ui.input(|i| i.pointer.any_down());
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 {
             ui.add_space(gap(&blocks[i - 1], b));
+        }
+        let top = ui.cursor().min.y;
+        if !whole && (top > near.max.y || top + heights[i] < near.min.y) && heights[i].is_finite() {
+            ui.allocate_space(vec2(ui.available_width(), heights[i]));
+            continue;
         }
         let mut room = ui.available_rect_before_wrap();
         room.min.x += INDENT * b.depth as f32;
@@ -400,8 +418,10 @@ pub(super) fn show(ui: &mut egui::Ui, theme: &Theme, cache: &mut egui_commonmark
                 None
             }
         }).inner;
+        heights[i] = ui.cursor().min.y - top;
         out = click.or(out);
     }
+    ui.data_mut(|d| d.insert_temp(id, (shape, heights)));
     ui.spacing_mut().item_spacing.y = spacing;
     out
 }

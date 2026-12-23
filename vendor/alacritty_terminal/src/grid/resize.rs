@@ -9,6 +9,12 @@ use crate::term::cell::{Flags, ResetDiscriminant};
 use crate::grid::row::Row;
 use crate::grid::{Dimensions, Grid, GridCell};
 
+/// Whether nothing was ever written in the row, not even a colour.
+fn is_blank<T: Default + PartialEq>(row: &Row<T>) -> bool {
+    let empty = T::default();
+    row.into_iter().all(|cell| *cell == empty)
+}
+
 impl<T: GridCell + Default + PartialEq> Grid<T> {
     /// Resize the grid's width and/or height.
     pub fn resize<D>(&mut self, reflow: bool, lines: usize, columns: usize)
@@ -107,6 +113,25 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         self.columns = columns;
 
+        // With a blank row left below both cursors, the screen keeps its top: the rows joined on it give blank ones at the
+        // bottom, and none come from the history (the reverse of what `shrink_columns` does with them).
+        let saved_buffer_line = self.lines - self.saved_cursor.point.line.0 as usize - 1;
+        let blank_below = reflow
+            && (self.cursor.point.line.0 as usize) + 1 < self.lines
+            && saved_buffer_line > 0
+            && is_blank(&self.raw[Line(self.lines as i32 - 1)]);
+        let display_offset = self.display_offset;
+
+        // Rows of the screen that went into the one above, and how many of them were not below the saved cursor. The screen's
+        // first row doesn't count: it goes into a row of the history, which is then the first in its place.
+        let (mut joined, mut joined_above_saved) = (0, 0);
+        let mut join = |i: usize, lines: usize| {
+            if i + 1 < lines {
+                joined += 1;
+                joined_above_saved += (i >= saved_buffer_line) as usize;
+            }
+        };
+
         let mut reversed: Vec<Row<T>> = Vec::with_capacity(self.raw.len());
         let mut cursor_line_delta = 0;
 
@@ -182,6 +207,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 let line_delta = self.cursor.point.line - target.line;
 
                 if line_delta != 0 && row.is_clear() {
+                    join(i, self.lines);
                     continue;
                 }
 
@@ -198,6 +224,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 }
 
                 // Don't push line into the new buffer.
+                join(i, self.lines);
                 continue;
             }
 
@@ -210,10 +237,24 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         }
 
         // Make sure we have at least the viewport filled.
-        if reversed.len() < self.lines {
-            let delta = (self.lines - reversed.len()) as i32;
-            self.cursor.point.line = max(self.cursor.point.line - delta, Line(0));
-            reversed.resize_with(self.lines, || Row::new(columns));
+        let filled = if blank_below { joined } else { self.lines.saturating_sub(reversed.len()) };
+        if filled > 0 {
+            self.cursor.point.line = max(self.cursor.point.line - filled, Line(0));
+            reversed.resize_with(reversed.len() + filled, || Row::new(columns));
+
+            // The saved cursor goes up with its text, by the rows joined above it.
+            let up = filled.saturating_sub(joined - joined_above_saved);
+            self.saved_cursor.point.line = max(self.saved_cursor.point.line - up, Line(0));
+        }
+        if blank_below {
+            // A cursor whose cell went to the row above follows it there, if that row is on the screen.
+            if self.cursor.point.line >= cursor_line_delta {
+                self.cursor.point.line -= cursor_line_delta;
+                cursor_line_delta = 0;
+            }
+
+            // A view scrolled into the history stays where it is above the screen.
+            self.display_offset = min(self.display_offset + joined, display_offset);
         }
 
         // Pull content down to put cursor in correct position, or move cursor up if there's no
@@ -250,6 +291,12 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             self.cursor.input_needs_wrap = false;
             self.cursor.point.column += 1;
         }
+
+        // Rows added on the screen, how many of them below where the saved cursor is, and how far the cursor's row went above
+        // the screen's top, where its line number can't follow.
+        let (mut added, mut added_below_saved, mut cursor_above) = (0, 0, 0);
+        let saved_buffer_line = self.lines - self.saved_cursor.point.line.0 as usize - 1;
+        let display_offset = self.display_offset;
 
         let mut new_raw = Vec::with_capacity(self.raw.len());
         let mut buffered: Option<Vec<T>> = None;
@@ -338,7 +385,17 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                     if (i == cursor_buffer_line && self.cursor.point.column < columns)
                         || i < cursor_buffer_line
                     {
-                        self.cursor.point.line = max(self.cursor.point.line - 1, Line(0));
+                        if self.cursor.point.line > 0usize {
+                            self.cursor.point.line -= 1usize;
+                        } else {
+                            cursor_above += 1;
+                        }
+                    }
+
+                    // What is added in the history moves nothing on the screen.
+                    if i < self.lines {
+                        added += 1;
+                        added_below_saved += (i <= saved_buffer_line) as usize;
                     }
 
                     // Reflow the cursor if it is on this line beyond the width.
@@ -362,6 +419,18 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 }
             }
         }
+
+        // The rows added take the place of the blank ones at the bottom first, so that the screen's top stays where it is
+        // instead of going into the history. Only what finds no such row scrolls. Lines are counted from the bottom up to here,
+        // so without those rows the cursors are as many lines further down, with their text.
+        let below_cursor = self.lines - self.cursor.point.line.0 as usize - 1 + cursor_above;
+        let most = min(added, min(below_cursor, saved_buffer_line + added_below_saved));
+        let spare = new_raw.iter().rev().take(most).take_while(|row| is_blank(row)).count();
+        new_raw.truncate(new_raw.len() - spare);
+        self.cursor.point.line += spare.saturating_sub(cursor_above);
+        self.saved_cursor.point.line += spare.saturating_sub(added_below_saved);
+        // A view scrolled into the history keeps its place, and comes no nearer to the bottom than it was.
+        self.display_offset = max(self.display_offset.saturating_sub(spare), display_offset);
 
         // Reverse iterator and use it as the new grid storage.
         let mut reversed: Vec<Row<T>> = new_raw.drain(..).rev().collect();
