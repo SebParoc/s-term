@@ -1,4 +1,4 @@
-//! What an agent did while its pane was out of sight: a small card in the pane when the user comes back to it, with how
+//! What an agent did while its pane was out of sight: a line along the top of the pane when the user comes back to it, with how
 //! long that was, how it stands (what it asks, what it finished), its replies, their cost and the files it edited. Out of
 //! sight is another tab, or a window without the keyboard. It goes with the first key typed there. Off with
 //! `Config::away_notes`.
@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use egui::{pos2, vec2, Align2, Id, Rect, Stroke};
+use egui::{pos2, vec2, Id, Rect, Stroke};
 
 use super::look::{self, Look, W};
 use super::{STerm, CLICK};
@@ -20,7 +20,7 @@ use crate::usage::Live;
 const AWAY: Duration = Duration::from_secs(90);
 /// Passing through a tab for less than this isn't coming back.
 const GLANCE: Duration = Duration::from_secs(4);
-/// How long the card stays, for one who only reads.
+/// How long the line stays, for one who only reads.
 const SHOWN: Duration = Duration::from_secs(90);
 
 /// How an agent's conversation stood.
@@ -147,7 +147,7 @@ impl STerm {
         }
     }
 
-    /// The cards, in the panes on screen.
+    /// The lines, in the panes on screen.
     pub(super) fn away_ui(&mut self, ctx: &egui::Context) {
         self.away_tick(ctx);
         if !self.config.away_notes || self.modal_open() || self.away.back.is_empty() {
@@ -180,7 +180,7 @@ impl STerm {
             }
             let files = what.map(|w| w.files).unwrap_or_default();
             let away = back.since.duration_since(back.left.at).as_secs();
-            let (act, x) = card(ctx, &look, &theme, id, rect, a.tool, away, says.as_deref(), a.state, &facts, &files);
+            let (act, x) = line(ctx, &look, &theme, id, rect, self.stage.header, a.tool, away, says.as_deref(), a.state, &facts, &files);
             if x || act.is_some() {
                 close.push(id);
             }
@@ -207,76 +207,74 @@ enum Pick {
     All,
 }
 
+/// One line along the top of the pane, under its header (`top`): the least of what the agent printed is covered. A narrow pane
+/// takes a second line for the figures and the files.
 #[allow(clippy::too_many_arguments)]
-fn card(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, id: PaneId, pane: Rect, tool: &str, away: u64, says: Option<&str>, state: Option<State>, facts: &[String], files: &[String]) -> (Option<Pick>, bool) {
+fn line(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, id: PaneId, pane: Rect, top: f32, tool: &str, away: u64, says: Option<&str>, state: Option<State>, facts: &[String], files: &[String]) -> (Option<Pick>, bool) {
     let (mut pick, mut close) = (None, false);
-    let w = (pane.width() - 32.0).min(360.0);
+    let r = Rect::from_min_size(pos2(pane.min.x + 8.0, pane.min.y + top + 6.0), vec2(pane.width() - 16.0, 36.0));
+    let two = r.width() < 640.0 && !(facts.is_empty() && files.is_empty());
     let aid = Id::new(("s-term-away", id));
-    egui::Area::new(aid).order(egui::Order::Middle).pivot(Align2::RIGHT_TOP).fixed_pos(pos2(pane.max.x - 16.0, pane.min.y + 44.0)).show(ctx, |ui| {
-        crate::glass::frame(ui, theme, 14.0, theme.elevated, crate::glass::Lift::High, egui::Margin { left: 14.0, right: 10.0, top: 10.0, bottom: 12.0 }, |ui| {
-            ui.set_width(w - 24.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let (r, _) = ui.allocate_exact_size(vec2(w - 24.0, 24.0), egui::Sense::hover());
-            let p = ui.painter().clone();
-            crate::usage_ui::tool_glyph(tool, &p, pos2(r.min.x + 8.0, r.center().y), 6.0, look.ink2, 1.0);
-            look::text_cut(&p, pos2(r.min.x + 26.0, r.center().y), &format!("While you were away · {}", span(away)), look::ui(12.5, W::Medium), look.ink2, r.width() - 56.0);
-            let xr = Rect::from_center_size(pos2(r.max.x - 10.0, r.center().y), vec2(22.0, 22.0));
-            let x = ui.interact(xr, aid.with("x"), CLICK);
-            x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
-            if x.hovered() {
-                p.rect_filled(xr, 6.0, look.raised2);
-            }
-            icons::draw(&p, Icon::Close, icons::center_rect(xr.center(), 12.0), if x.hovered() { look.ink1 } else { look.ink3 });
-            close = x.on_hover_text("Close (typing here closes it too)").clicked();
-            if let Some(s) = says {
-                ui.add_space(6.0);
-                let ink = match state {
-                    Some(State::Error) => look.bad,
-                    _ => look.ink1,
-                };
-                let mut job = egui::text::LayoutJob::simple(s.to_string(), look::ui(13.5, W::Medium), ink, w - 28.0);
-                job.wrap.max_rows = 3;
-                job.wrap.overflow_character = Some('…');
-                let g = p.layout_job(job);
-                let (r, _) = ui.allocate_exact_size(vec2(w - 24.0, g.size().y), egui::Sense::hover());
-                p.galley(r.min, g, ink);
-            }
-            if !facts.is_empty() {
-                ui.add_space(6.0);
-                let (r, _) = ui.allocate_exact_size(vec2(w - 24.0, 18.0), egui::Sense::hover());
-                look::text_cut(&p, pos2(r.min.x, r.center().y), &facts.join("  ·  "), look::ui(12.0, W::Regular), look.ink3, r.width());
-            }
-            if !files.is_empty() {
-                ui.add_space(8.0);
-                // The names, as many as there is room for, then all of them at once.
-                let font = look::ui(12.0, W::Medium);
-                let (r, _) = ui.allocate_exact_size(vec2(w - 24.0, 26.0), egui::Sense::hover());
-                let all = format!("All {} changes", files.len());
-                let all_w = p.layout_no_wrap(all.clone(), font.clone(), look.ink1).size().x + 20.0;
-                let mut x = r.min.x;
-                let chip = |ui: &egui::Ui, r: Rect, s: &str, tip: &str, id: Id| {
-                    let resp = ui.interact(r, id, CLICK);
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, s));
-                    p.rect(r, 7.0, if resp.hovered() { look.line } else { look.raised2 }, Stroke::NONE);
-                    look::text_cut(&p, pos2(r.min.x + 10.0, r.center().y), s, look::ui(12.0, W::Medium), if resp.hovered() { look.ink1 } else { look.ink2 }, r.width() - 18.0);
-                    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
-                };
-                for (i, f) in files.iter().enumerate() {
-                    let name = f.rsplit('/').next().unwrap_or(f);
-                    let cw = (p.layout_no_wrap(name.to_string(), font.clone(), look.ink1).size().x + 20.0).min(180.0);
-                    if x + cw + all_w + 6.0 > r.max.x {
-                        break;
-                    }
-                    if chip(ui, Rect::from_min_size(pos2(x, r.min.y), vec2(cw, 26.0)), name, f, aid.with(("file", i))) {
-                        pick = Some(Pick::File(f.clone()));
-                    }
-                    x += cw + 6.0;
+    egui::Area::new(aid).order(egui::Order::Middle).fixed_pos(r.min).show(ctx, |ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(r.width(), if two { 66.0 } else { 36.0 }), egui::Sense::hover());
+        let p = ui.painter().clone();
+        crate::glass::float(&p, r, 10.0, theme.elevated, theme);
+        let y = r.min.y + 18.0;
+        let xr = Rect::from_center_size(pos2(r.max.x - 18.0, y), vec2(22.0, 22.0));
+        let x = ui.interact(xr, aid.with("x"), CLICK);
+        x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+        if x.hovered() {
+            p.rect_filled(xr, 6.0, look.raised2);
+        }
+        icons::draw(&p, Icon::Close, icons::center_rect(xr.center(), 12.0), if x.hovered() { look.ink1 } else { look.ink3 });
+        close = x.on_hover_text("Close (typing here closes it too)").clicked();
+        // ---- the files and the figures: from the right end back, or on the second line
+        let font = look::ui(12.0, W::Medium);
+        let wide = |s: &str, f: &egui::FontId| p.layout_no_wrap(s.to_string(), f.clone(), look.ink1).size().x;
+        let facts = facts.join("  ·  ");
+        let facts_w = if facts.is_empty() { 0.0 } else { wide(&facts, &look::ui(12.0, W::Regular)) + 14.0 };
+        let all = if files.len() == 1 { files[0].rsplit('/').next().unwrap_or(&files[0]).to_string() } else { format!("All {} changes", files.len()) };
+        let mut chips: Vec<(String, f32, Option<&String>)> = Vec::new();
+        if !files.is_empty() {
+            chips.push((all.clone(), (wide(&all, &font) + 20.0).min(200.0), files.first().filter(|_| files.len() == 1)));
+            // (Names too, as many as there is room for.)
+            let mut room = if two { r.width() - 32.0 - facts_w } else { r.width() * 0.45 - facts_w } - chips[0].1;
+            for f in files.iter().filter(|_| files.len() > 1) {
+                let name = f.rsplit('/').next().unwrap_or(f).to_string();
+                let w = (wide(&name, &font) + 20.0).min(180.0);
+                room -= w + 6.0;
+                if room < 0.0 {
+                    break;
                 }
-                if chip(ui, Rect::from_min_size(pos2(x, r.min.y), vec2(all_w, 26.0)), &all, "Shows them in Review", aid.with("all")) {
-                    pick = Some(Pick::All);
-                }
+                chips.insert(chips.len() - 1, (name, w, Some(f)));
             }
-        });
+        }
+        let chips_w: f32 = chips.iter().map(|c| c.1 + 6.0).sum();
+        let (mut at, cy) = if two { (r.min.x + 14.0, y + 28.0) } else { (xr.min.x - 6.0 - chips_w - facts_w, y) };
+        let end = if two { xr.min.x } else { at } - 12.0;
+        if facts_w > 0.0 {
+            look::text_cut(&p, pos2(at, cy), &facts, look::ui(12.0, W::Regular), look.ink3, facts_w);
+            at += facts_w;
+        }
+        for (i, (name, w, file)) in chips.iter().enumerate() {
+            let c = Rect::from_min_size(pos2(at, cy - 12.0), vec2(*w, 24.0));
+            let resp = ui.interact(c, aid.with(("chip", i)), CLICK);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+            p.rect(c, 7.0, if resp.hovered() { look.line } else { look.raised2 }, Stroke::NONE);
+            look::text_cut(&p, pos2(c.min.x + 10.0, cy), name, font.clone(), if resp.hovered() { look.ink1 } else { look.ink2 }, w - 18.0);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(file.map_or("Shows them in Review", |f| f.as_str())).clicked() {
+                pick = Some(file.map_or(Pick::All, |f| Pick::File(f.clone())));
+            }
+            at += w + 6.0;
+        }
+        // ---- how long, and how it stands
+        crate::usage_ui::tool_glyph(tool, &p, pos2(r.min.x + 18.0, y), 6.0, look.ink2, 1.0);
+        let from = look::text_cut(&p, pos2(r.min.x + 34.0, y), &format!("Away {}", span(away)), look::ui(12.5, W::Regular), look.ink3, end - r.min.x - 34.0).max.x + 12.0;
+        if let Some(s) = says.filter(|_| end - from > 40.0) {
+            let ink = if state == Some(State::Error) { look.bad } else { look.ink1 };
+            let got = look::text_cut(&p, pos2(from, y), s.lines().next().unwrap_or(s), look::ui(13.0, W::Medium), ink, end - from);
+            ui.interact(got, aid.with("says"), egui::Sense::hover()).on_hover_text(s);
+        }
     });
     (pick, close)
 }

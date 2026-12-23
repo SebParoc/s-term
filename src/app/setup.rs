@@ -89,11 +89,11 @@ impl STerm {
                         });
                         ui.add_space(14.0);
                         for (title, desc) in [
-                            ("The roster", "On the left: who is in each pane and what each agent waits for. Answer an agent from its card, or Ctrl+Shift+J goes to it."),
-                            ("Splits and tabs", "Ctrl+Shift+E splits to the right, Ctrl+Shift+O splits down, Ctrl+Shift+T opens a tab."),
-                            ("Your repo at a glance", "Files, Changes, History and Launchpad open beside the panes, from the top right or Ctrl+Shift+B."),
-                            ("AI usage", "Context, plan limits and cost for the AI coding tools you use, at the roster's foot."),
-                            ("Ask S-term", "An assistant in the island at the top that can read your panes, open new ones and run commands for you."),
+                            ("The roster", "On the left: your projects, and under each who works there and what it does. Answer an agent that waits in its row, or Ctrl+Shift+J goes to it."),
+                            ("Panes and tabs", "Ctrl+Shift+E splits to the right, Ctrl+Shift+O down, Ctrl+Shift+T opens a tab. Drag a pane by its header to move it."),
+                            ("Files and Review", "A file, or all that changed in a project, opens beside the panes while you go on typing. Both are at the top right."),
+                            ("One box for everything", "Ctrl+Shift+P finds files, panes, projects, branches, settings and what was printed. Hold Ctrl+Shift to see the other keys."),
+                            ("AI usage", "Context, plan limits and cost of the AI coding tools you use, at the roster's foot."),
                         ] {
                             ui.add_space(6.0);
                             ui.label(RichText::new(title).size(13.5).strong().color(theme.text));
@@ -120,7 +120,7 @@ impl STerm {
                     _ => {
                         ui.label(s_style::tokens::role::TITLE.rich(ui.ctx(), "Ask S-term").color(theme.ink.primary));
                         ui.label(
-                            RichText::new("Pick a provider and add an API key to use the assistant in the island at the top. It's optional: skip this and add a key later in Settings → Assistant.")
+                            RichText::new("An assistant in the box at the top that reads your panes, opens new ones and runs commands for you. It needs an API key of a provider. It's optional: skip this and add a key later in Settings → Assistant.")
                                 .size(12.5)
                                 .color(theme.muted),
                         );

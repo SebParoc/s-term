@@ -134,7 +134,7 @@ paints floats on light itself (s-style's cast a black shadow) and veils the back
 | Settings, setup, New task | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)`, `new_branch_ui(ctx)` (`branches.rs`) | `config`; `Sidebar::repo` | |
 | Closing question | centred on the window, over a dimmed backdrop | `closing_ui(ctx)` (`closing.rs`) | what runs in the panes to be closed, read from /proc twice a second | closes them (`close_now`), or keeps them |
 | Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`), which shows the box (`finder_ui`, `finder.rs`) or the Ask (`ask.rs`) | everything the box searches | a `Go`, carried out by `STerm::go` |
-| Away notes | top right of each pane on screen | `away_ui(ctx)` (`away.rs`) | `sidebar.agents`, the usage snapshot | `ViewAt`, or Review filtered to the agent |
+| Away notes | a line along the top of each pane on screen | `away_ui(ctx)` (`away.rs`) | `sidebar.agents`, the usage snapshot | `ViewAt`, or Review filtered to the agent |
 | Key hints | bottom centre of the terminal area, not interactive | `hints_ui(ctx, area)` (`hints.rs`) | the held modifiers, the bindings | |
 | Toasts, zoom HUD | bottom right and centre of the terminal area | `toasts_ui(ctx, area)`, `zoom_hud(ctx, area)` (`app.rs`) | `toasts`, `zoom_hud` | |
 | Window edge | the whole window, `Order::Foreground` | `window_border(ctx)`: a hairline, no rim light | | |

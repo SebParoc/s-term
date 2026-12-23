@@ -100,6 +100,8 @@ pub(super) struct Idents {
     hues: HashMap<PaneId, usize>,
     /// The number each shell has among those that read the same, given once: closing the first renames no other.
     numbers: HashMap<PaneId, (String, usize)>,
+    /// The numbers the shells that ran nothing yet go by in this frame.
+    fresh: Vec<(String, usize)>,
     /// What each agent (by its process group, other windows' too) has changed, and when that was added up.
     pub edits: HashMap<u32, Edits>,
     edits_read: Option<Instant>,
@@ -124,17 +126,19 @@ impl Idents {
     }
 
     /// The name of the shell `id` at `within` its project, told from the others that would read the same by a number it keeps
-    /// while it stays there: the lowest that is free. A shell nothing was run in yet (`fresh`) keeps none: most go somewhere first.
+    /// while it stays there: the lowest that is free. A shell nothing was run in yet (`fresh`) has one for the frame only: most go
+    /// somewhere first.
     fn shell_name(&mut self, id: PaneId, root: &Path, within: &str, fresh: bool) -> String {
         let name = if within.is_empty() { "Shell" } else { within };
         let key = format!("{}\n{name}", root.display());
         let n = match self.numbers.get(&id) {
             Some((k, n)) if *k == key => *n,
             _ => {
-                let taken: HashSet<usize> = self.numbers.iter().filter(|(p, (k, _))| **p != id && *k == key).map(|(_, (_, n))| *n).collect();
+                let taken: HashSet<usize> = self.numbers.iter().filter(|(p, (k, _))| **p != id && *k == key).map(|(_, (_, n))| *n).chain(self.fresh.iter().filter(|(k, _)| *k == key).map(|(_, n)| *n)).collect();
                 let n = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
                 if fresh {
                     self.numbers.remove(&id);
+                    self.fresh.push((key, n));
                 } else {
                     self.numbers.insert(id, (key, n));
                 }
@@ -183,6 +187,7 @@ impl STerm {
         let ids = &mut self.idents;
         ids.hues.retain(|id, _| self.panes.contains_key(id));
         ids.numbers.retain(|id, _| self.panes.contains_key(id));
+        ids.fresh.clear();
         let mut by_pane = HashMap::new();
         let mut places = Vec::new();
         let usage = self.sidebar.usage.snapshot();
@@ -352,7 +357,8 @@ mod tests {
         assert_eq!(ids.shell_name(4, Path::new("/q"), "", false), "Shell", "another project's");
         ids.numbers.remove(&7);
         assert_eq!(ids.shell_name(3, p, "", false), "Shell 2");
-        assert_eq!(ids.shell_name(9, p, "", true), "Shell", "the free number");
+        assert_eq!([ids.shell_name(9, p, "", true), ids.shell_name(10, p, "", true)], ["Shell", "Shell 3"], "the free numbers, each its own");
+        ids.fresh.clear();
         assert_eq!(ids.shell_name(8, p, "", false), "Shell", "a new one that did nothing yet holds no number");
         assert_eq!([ids.shell_name(3, p, "src", false), ids.shell_name(3, p, "", false)], ["src 2", "Shell 2"]);
     }

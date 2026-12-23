@@ -27,10 +27,11 @@ pub(super) struct Hints {
 }
 
 /// What they do, in the words of the card. The actions left out here come last, under their names in Settings.
-const GROUPS: [(&str, &[(&str, &str)]); 3] = [
+const GROUPS: [(&str, &[(&str, &str)]); 4] = [
     ("Go to", &[("palette", "Anything: search or run"), ("next-waiting", "The agent that waits"), ("write-to-agent", "Write to an agent"), ("go-to-file", "A file"), ("history", "Closed tabs"), ("toggle-sidebar", "Side panel"), ("ask-selection", "Ask about the selection")]),
     ("Panes", &[("new-tab", "New tab"), ("new-branch", "New task for an agent"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
-    ("Here", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick a path, link, hash…")]),
+    ("Here", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick text by a letter")]),
+    ("Beside the panes", &[("review", "Review the changes"), ("review-next", "The next change"), ("review-prev", "The one before"), ("file", "The file, away or back")]),
 ];
 
 /// The key `id` has with Ctrl+Shift, if that is how it is bound now.
@@ -46,8 +47,9 @@ fn cap(config: &Config, id: &str) -> Option<String> {
 /// The groups as they are bound now: what is on other keys isn't here. `skip` says what can't be done at the moment.
 fn groups(config: &Config, skip: impl Fn(&str) -> bool) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
     let mut out: Vec<(&'static str, Vec<(String, &'static str)>)> = GROUPS.iter().map(|(name, rows)| (*name, rows.iter().filter(|r| !skip(r.0)).filter_map(|r| Some((cap(config, r.0)?, r.1))).collect())).collect();
+    out[1].1.push(("Arrows".to_string(), "Resize the pane"));
     let here = &mut out[2].1;
-    here.extend([("C".to_string(), "Copy the selection"), ("V".to_string(), "Paste"), ("Arrows".to_string(), "Resize the pane")]);
+    here.extend([("C".to_string(), "Copy the selection"), ("V".to_string(), "Paste")]);
     let known = |id: &str| GROUPS.iter().any(|g| g.1.iter().any(|r| r.0 == id));
     here.extend(BINDABLE_ACTIONS.iter().filter(|b| !known(b.0) && !skip(b.0)).filter_map(|b| Some((cap(config, b.0)?, b.1))));
     out.retain(|g| !g.1.is_empty());
@@ -127,7 +129,7 @@ fn card(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, area: Rec
                     look::text_cut(p, pos2(x, cy), what, look::ui(13.0, W::Regular), look.ink2, at.x + COL_W - 12.0 - x);
                 }
             }
-            look::text_cut(p, pos2(r.min.x, r.max.y - 8.0), "Alt+arrows: the pane next to this one   ·   Alt+1 to 9: a tab   ·   Ctrl+Alt+Up and Down: the command before and after", look::ui(12.0, W::Regular), look.ink3, r.width() - 10.0);
+            look::text_cut(p, pos2(r.min.x, r.max.y - 8.0), "Alt+arrows: the next pane, with Shift to move it there   ·   Alt+1 to 9: a tab   ·   Ctrl+Alt+Up and Down: from command to command", look::ui(12.0, W::Regular), look.ink3, r.width() - 10.0);
         });
     });
 }

@@ -241,7 +241,7 @@ the panes. There is no title bar, tab strip or status bar.
   failed or finished, in any tab or window; pressed again, to the next, until each has had its turn. A hidden or minimised window still notifies and still answers the
   programs' queries. Programs that don't report their state get S-term's guesses, as before.
 - **While you were away:** back at an agent after a minute and a half or more, in another tab or another program, its
-  pane has a note of what happened meanwhile: what it asks or what it finished, its replies and their cost, and the files
+  pane has a line at its top with what happened meanwhile: what it asks or what it finished, its replies and their cost, and the files
   it edited. Click a file to see it, or *All … changes* for them in Review. The note goes when you type there.
   (Replies and files come from the agents' own logs; Antigravity's don't name files.) Settings → Terminal → *What an agent
   did meanwhile* turns it off.
