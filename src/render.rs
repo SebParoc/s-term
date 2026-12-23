@@ -98,10 +98,15 @@ fn emoji_at(line: &Row<Cell>, col: usize, cols: usize, text: &mut String) -> Opt
     }
     text.push(cell.c);
     text.extend(rest);
-    // ⚠️ and its like move the cursor by one cell only: they are drawn over the blank after them, as large as the
-    // others, and small where there is none.
-    let room = cell.flags.contains(Flags::WIDE_CHAR) || next.is_some_and(|n| n.c == ' ' && n.bg == cell.bg && !n.flags.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES));
-    Some(if room { 2 } else { 1 })
+    // ⚠️ and its like move the cursor by one cell only: they are drawn over the blank after them, as large as the others when
+    // there is another blank, or else over half of it, so that the word after them stays apart; and small where there is none.
+    let blank = |c: usize| c < cols && line[Column(c)].c == ' ' && line[Column(c)].bg == cell.bg && !line[Column(c)].flags.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES);
+    Some(match () {
+        _ if cell.flags.contains(Flags::WIDE_CHAR) => 2,
+        _ if !blank(col + 1) => 1,
+        _ if col + 2 >= cols || blank(col + 2) => 2,
+        _ => sprites::AND_A_HALF,
+    })
 }
 
 /// Paints Unicode block elements (U+2580–U+259F) procedurally. Returns false for other chars.
@@ -615,8 +620,9 @@ mod tests {
         assert_eq!(emoji_in("ok ✅ 漢 ✔ ⏺"), [(3, "✅".into(), 2)]);
         assert_eq!(emoji_in("👩‍💻👍🏽"), [(0, "👩‍💻".into(), 2), (2, "👍🏽".into(), 2)]);
         // One cell for the cursor: over the blank after it, or small.
-        assert_eq!(emoji_in("⚠️ a ⚠️b"), [(0, "⚠️".into(), 2), (4, "⚠️".into(), 1)]);
-        assert_eq!(emoji_in("1️⃣ 2"), [(0, "1️⃣".into(), 2)]);
+        assert_eq!(emoji_in("⚠️ a ⚠️b"), [(0, "⚠️".into(), sprites::AND_A_HALF), (4, "⚠️".into(), 1)]);
+        assert_eq!(emoji_in("⚠️  a")[0].2, 2);
+        assert_eq!(emoji_in("1️⃣ 2"), [(0, "1️⃣".into(), sprites::AND_A_HALF)]);
         // In the last column there is nothing after it.
         assert_eq!(emoji_in("           ⚠️"), [(11, "⚠️".into(), 1)]);
     }

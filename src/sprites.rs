@@ -29,6 +29,8 @@ pub fn style(bold: bool, italic: bool) -> usize {
     bold as usize + 2 * italic as usize
 }
 
+/// As the number of an emoji's cells: its own, and half of the blank after it.
+pub const AND_A_HALF: usize = 3;
 /// The most characters looked at together: longer runs are rules and borders, which no font joins.
 pub const LONGEST: usize = 24;
 
@@ -59,7 +61,7 @@ pub enum Entry {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
-    /// In a picture this many cells wide (1 or 2).
+    /// In a picture this many cells wide (1, 2, or `AND_A_HALF`).
     Emoji(usize),
     /// In this [`style`].
     Run(usize),
@@ -108,8 +110,8 @@ pub struct Sprites {
     tx: Sender<Msg>,
     made: Receiver<Made>,
     setup: Setup,
-    /// By how many cells wide, less one.
-    emoji: [HashMap<String, Entry>; 2],
+    /// By how many cells wide (`Kind::Emoji`), less one.
+    emoji: [HashMap<String, Entry>; 3],
     /// By [`style`].
     runs: [HashMap<String, Entry>; 4],
     waiting: usize,
@@ -156,7 +158,7 @@ impl Sprites {
 
     /// An emoji of one or more characters, `cells` wide. `Nothing` when the font hasn't it, or there is no such font.
     pub fn emoji(&mut self, text: &str, cells: usize) -> Entry {
-        self.get(Kind::Emoji(cells.clamp(1, 2)), text)
+        self.get(Kind::Emoji(cells.clamp(1, 3)), text)
     }
 
     /// Punctuation in a [`style`]. `Nothing` when the font leaves each character as it is.
@@ -278,7 +280,7 @@ fn work(asked: Receiver<Msg>, done: Sender<Made>, ctx: egui::Context) {
         for (i, (kind, text)) in todo.into_iter().enumerate() {
             // (A broken font may make a reader panic: its text is then drawn as text.)
             let image = crate::graphics::safely(|| match kind {
-                Kind::Emoji(cells) => font.get_or_insert_with(emoji::Font::open).as_ref()?.draw(&text, s.cell[0] * cells, s.cell[1]).map(|i| (i, [0.0, 0.0])),
+                Kind::Emoji(cells) => font.get_or_insert_with(emoji::Font::open).as_ref()?.draw(&text, if cells == AND_A_HALF { s.cell[0] * 3 / 2 } else { s.cell[0] * cells }, s.cell[1]).map(|i| (i, [0.0, 0.0])),
                 Kind::Run(style) => draw_run(s.faces[style].as_ref()?, &text, s.font, s.cell[0]),
             });
             if done.send(Made { age: s.age, kind, text, image }).is_err() {
