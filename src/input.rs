@@ -46,8 +46,10 @@ pub enum Action {
     ShowHistory,
     /// The Explorer, with the keyboard in its search.
     GoToFile,
-    /// The dialog for a branch in a worktree of its own, with an agent in it.
+    /// The dialog for a new task: an agent that starts with it, on a branch in a worktree of its own or here.
     NewBranch,
+    /// Opens the field of the agent that most needs a word, in the roster.
+    WriteToAgent,
     /// Every change of the project in one scroll, beside the panes; and its next and previous change.
     Review,
     ReviewNext,
@@ -172,7 +174,7 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("palette", "Command palette", "Ctrl+Shift+P", Action::OpenPalette),
     ("settings", "Settings", "Ctrl+,", Action::OpenSettings),
     ("new-tab", "New tab", "Ctrl+Shift+T", Action::NewTab),
-    ("new-branch", "New branch with an agent", "Ctrl+Shift+Y", Action::NewBranch),
+    ("new-branch", "New task for an agent", "Ctrl+Shift+Y", Action::NewBranch),
     ("split-right", "Split right", "Ctrl+Shift+E", Action::SplitSideBySide),
     ("split-down", "Split down", "Ctrl+Shift+O", Action::SplitStacked),
     ("close-pane", "Close pane", "Ctrl+Shift+W", Action::ClosePane),
@@ -186,6 +188,7 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("ask-selection", "Ask S-term about selection", "Ctrl+Shift+A", Action::AskSelection),
     ("copy-last-output", "Copy last command output", "Ctrl+Shift+L", Action::CopyLastOutput),
     ("next-waiting", "Go to the agent that waits for you", "Ctrl+Shift+J", Action::NextWaiting),
+    ("write-to-agent", "Write to an agent from here", "Ctrl+Shift+M", Action::WriteToAgent),
     ("prev-prompt", "Jump to previous prompt", "Ctrl+Alt+Up", Action::PrevPrompt),
     ("next-prompt", "Jump to next prompt", "Ctrl+Alt+Down", Action::NextPrompt),
     ("zoom-pane", "Maximize / restore pane", "Ctrl+Shift+X", Action::ToggleZoom),
@@ -274,6 +277,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::N => Some(NewWindow),
             Key::P => Some(OpenPalette),
             Key::J => Some(NextWaiting),
+            Key::M => Some(WriteToAgent),
             Key::Tab => Some(PrevTab),
             Key::Plus | Key::Equals => Some(FontBigger),
             _ => None,

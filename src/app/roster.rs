@@ -3,29 +3,39 @@
 //! says where they work: an agent as a live row (a tile in its colour, what it does, since when, what it has changed), a
 //! shell as a short one (what it runs, or ran last). An agent that needs the user has no second place: its row, where it
 //! stands, takes the warning's tint and its question, and opens into a card with the answers while there is room
-//! (`opened`). Then the agents in other windows. "New session", which files dropped on open tabs at, and "New branch"
-//! stay in view under the list, over a foot with the plan, today's cost and the gear. Under `NARROW` it is a rail of
-//! icons. Its container is in `regions.rs`.
+//! (`opened`). Then the agents in other windows. An agent is told what to do from here too: a question with a free answer
+//! has a field in its card, and any other agent's row opens into one ("Reply"); what is written goes to it off the UI
+//! thread, with the checks of `ctl::Handle::send`, and stays in the field, with the reason, when it can't (`Telling`).
+//! "New session", which files dropped on open tabs at, and "New task" stay in view under the list, over a foot with the
+//! plan, today's cost and the gear. The right edge is dragged to make it wider. In a narrow window (`roster_narrow`) it is a
+//! rail of icons, where an agent's whole row floats beside its tile. Its container is in `regions.rs`.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use egui::{pos2, vec2, Align2, Color32, Id, Pos2, Rect, Stroke};
 
 use super::chrome::Act;
 use super::ident::{tool_name, Edits};
 use super::look::{self, Kind, Look, W};
-use super::{STerm, CLICK};
+use super::{STerm, CLICK, CLICK_DRAG};
 use crate::icons::{self, Icon};
 use crate::pane::PaneId;
 use crate::sidebar::Tab as View;
 use crate::status::State;
 use crate::usage_ui::{tool_glyph, AgentPane};
 
-/// The roster's width, and the rail's under `NARROW`.
-pub(super) const ROSTER_W: f32 = 272.0;
-pub(super) const RAIL_W: f32 = 56.0;
-/// Windows narrower than this get the rail.
-pub(super) const NARROW: f32 = 1180.0;
+/// How narrow and how wide the roster's edge can be dragged (`Config::roster_width` is where it was left), and the rail.
+const ROSTER_MIN: f32 = crate::config::ROSTER_W.0;
+const ROSTER_MAX: f32 = crate::config::ROSTER_W.1;
+const RAIL_W: f32 = 56.0;
+/// Windows narrower than this get the rail: the first while the inspector or Review takes its part, else the second (half of
+/// a 1920 screen keeps the whole roster).
+const NARROW_BESIDE: f32 = 1180.0;
+const NARROW: f32 = 940.0;
+/// The card beside the rail.
+const CARD_W: f32 = 300.0;
 /// The rows' left and right edges inside the roster, and the overlines' left edge.
 const EDGE: f32 = 12.0;
 const TEXT: f32 = 24.0;
@@ -37,7 +47,7 @@ const GAP: f32 = 3.0;
 /// A heading, and the space over it.
 const HEAD_H: f32 = 22.0;
 const HEAD_GAP: f32 = 10.0;
-/// "New session" and "New branch", under the list.
+/// "New session" and "New task", under the list.
 const NEW_H: f32 = 34.0;
 const FOOT_H: f32 = 116.0;
 /// An agent's tile, its middle from the row's left edge, and where the rows' text begins.
@@ -73,6 +83,28 @@ struct Row {
     attention: Option<Color32>,
     /// Another pane of its tab is maximized over it.
     hidden: bool,
+    /// A shell: how its last command failed, and how long the one that runs has.
+    exit: Option<i32>,
+    time: Option<String>,
+}
+
+impl Row {
+    fn key(&self) -> Key {
+        (self.window, self.pane)
+    }
+
+    /// What its field asks for, when the agent can be told something from here. Not while it shows a menu or a dialog, which
+    /// take a choice and not words; and in another window only when agents may be written to from outside (`others`:
+    /// `Config::agent_messages`, which that window goes by too).
+    fn hint(&self, others: bool) -> Option<&'static str> {
+        let a = self.agent.as_ref().filter(|_| self.window.is_none() || others)?;
+        match &a.ask {
+            Some(c) if c.failed => Some("Tell it what to do"),
+            Some(c) => c.free.then_some("Your answer"),
+            None if a.state == Some(State::Working) => Some("Tell it something more"),
+            None => Some("Tell it what's next"),
+        }
+    }
 }
 
 struct Live {
@@ -93,7 +125,102 @@ struct Ask {
     said: String,
     failed: bool,
     menu: Option<crate::ctl::Menu>,
+    /// The answer is written, not picked.
+    free: bool,
     since: Option<i64>,
+}
+
+/// What the user writes to agents from their rows, and how it went.
+#[derive(Default)]
+pub(super) struct Telling {
+    /// The row opened to write in (the card of a question with a free answer has its field anyway), and the one whose field
+    /// gets the keyboard next.
+    open: Option<Key>,
+    take: Option<Key>,
+    /// What is written to each, kept until it has arrived.
+    drafts: HashMap<Key, String>,
+    /// On its way, and what came of it: None when it was sent, else why it wasn't.
+    going: HashSet<Key>,
+    said: HashMap<Key, (Option<String>, Instant)>,
+    back: Arc<Mutex<Vec<(Key, Result<String, String>)>>>,
+    /// The field that had the keyboard when it was last drawn: its keys aren't the shell's.
+    typing: Option<Key>,
+    /// The task of an agent about to start that takes none on its command line (`STerm::open_tree`).
+    pub first: Option<String>,
+    /// The roster's width while its edge is dragged; the settings get it once it is let go.
+    width: Option<f32>,
+    /// The card beside the rail.
+    peek: Option<Peek>,
+}
+
+impl Telling {
+    /// Whether a field has the keyboard, or is about to.
+    pub(super) fn typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
+    pub(super) fn opening(&self) -> bool {
+        self.take.is_some()
+    }
+
+    /// Opens the row of the agent at `key` with its field in it, and the keyboard there.
+    fn write_to(&mut self, key: Key) {
+        if self.sent(key) {
+            self.said.remove(&key);
+        }
+        (self.open, self.take) = (Some(key), Some(key));
+    }
+
+    /// It was sent a moment ago.
+    fn sent(&self, key: Key) -> bool {
+        self.said.get(&key).is_some_and(|(why, at)| why.is_none() && at.elapsed() < SENT)
+    }
+}
+
+/// The agent whose row floats beside the rail: since when, when the pointer was last on its tile or the card, and where the
+/// card was drawn.
+struct Peek {
+    key: Key,
+    since: f64,
+    seen: f64,
+    card: Rect,
+}
+
+/// How long a row says "Sent".
+const SENT: Duration = Duration::from_secs(3);
+/// How long the pointer rests on a tile of the rail before its card shows, and how long the card stays once it has left.
+const PEEK_S: f64 = 0.12;
+const LEAVE_S: f64 = 0.3;
+
+/// Why a message wasn't sent, for the row: the advice to look with `s-term read` is for agents.
+fn plain(why: &str) -> String {
+    let cut = why.find("; check with `").or_else(|| why.find(" Check with `")).unwrap_or(why.len());
+    let s = why[..cut].trim_end();
+    if s.ends_with('.') || s.is_empty() { s.to_string() } else { format!("{s}.") }
+}
+
+/// Whom the shortcut writes to: of the agents that can be told something, the first with a question to answer, else one that
+/// failed or finished, the one that has waited longest; then those that idle, and those that work. The focused pane's comes
+/// last, since the keyboard is there already. `who`: each one's key, whether it is focused, whether it asks, its state, and
+/// since when.
+fn whom(who: &[(Key, bool, bool, Option<State>, Option<i64>)]) -> Option<Key> {
+    let rank = |asks: bool, s: Option<State>| match s {
+        Some(State::Blocked) if asks => 0,
+        Some(State::Error | State::Done) => 1,
+        Some(State::Working) => 3,
+        _ => 2,
+    };
+    who.iter().min_by_key(|(_, focused, asks, s, since)| (*focused, rank(*asks, *s), since.unwrap_or(i64::MAX))).map(|w| w.0)
+}
+
+/// What drawing the rows goes by: the list's cards that stand open, and how wide it is.
+struct List<'a> {
+    look: &'a Look,
+    open: &'a [Key],
+    turn: Option<f64>,
+    w: f32,
+    /// One row in the card beside the rail, with all it can open to.
+    float: bool,
 }
 
 /// A tab's rows (or the other windows'), and the heading over them.
@@ -194,7 +321,9 @@ fn asks(a: &AgentPane) -> Option<Ask> {
         };
         what.to_string()
     });
-    Some(Ask { said, failed, menu, since: a.since })
+    // (A menu that isn't told whole, and a dialog, need the pane.)
+    let free = !failed && a.menu.is_none() && !matches!(a.wait, Some(Wait::Permission | Wait::Auth));
+    Some(Ask { said, failed, menu, free, since: a.since })
 }
 
 /// Which of the agents that need the user stand open, with the whole question and the answers. `order` is who comes first, and
@@ -325,49 +454,125 @@ fn tile(p: &egui::Painter, look: &Look, a: &Live, c: Pos2, d: f32, tag: Option<&
     }
 }
 
-/// A card's parts when it is open: its question laid out, its answers and the lines they flow into, and how high it is.
-struct Open {
-    q: Arc<egui::Galley>,
+/// An agent's row laid out: its name, and what it opens to, from the top: the question, the answers and the lines they flow
+/// into, the field, and what is said under it.
+struct Lay {
+    name: Arc<egui::Galley>,
+    /// What the name's second line adds to the row; how high it is as a row, and open.
+    more: f32,
+    shut: f32,
+    h: f32,
+    q: Option<Arc<egui::Galley>>,
     labels: Vec<String>,
     widths: Vec<f32>,
     lines: Vec<Vec<usize>>,
-    h: f32,
+    /// The field's top and height.
+    field: Option<(f32, f32)>,
+    note: Option<(f32, Arc<egui::Galley>)>,
 }
 
-/// The room for a card's question and answers.
-const SPAN: f32 = ROSTER_W - 2.0 * EDGE - NAME_X - 10.0;
+/// The field: its font, the room over and under its text, what its text leaves at the left and right (for the arrow), and
+/// how many lines it grows to.
+const FIELD_PAD: f32 = 6.5;
+const FIELD_L: f32 = 9.0;
+const FIELD_R: f32 = 29.0;
+const FIELD_ROWS: f32 = 5.0;
 
-fn open_card(p: &egui::Painter, look: &Look, c: &Ask) -> Open {
-    // The question, up to three lines.
-    let mut job = egui::text::LayoutJob::simple(c.said.clone(), look::mono(12.0), if c.failed { look.bad } else { look.warn }, SPAN);
-    job.wrap.max_rows = 3;
-    job.wrap.overflow_character = Some('…');
-    let q = p.layout_job(job);
-    // The answers: the first (allow) and the last (deny) side by side, the others after them, flowing onto more lines
-    // when they don't fit.
-    let labels: Vec<String> = c.menu.as_ref().map(|m| m.options.iter().map(|o| crate::ctl::answer_label(o)).collect()).unwrap_or_default();
-    let widths: Vec<f32> = labels.iter().map(|l| look::button_w(p, l, 24.0)).collect();
-    let n = labels.len();
-    let order: Vec<usize> = if n > 2 { [0, n - 1].into_iter().chain(1..n - 1).collect() } else { (0..n).collect() };
-    let mut lines: Vec<Vec<usize>> = Vec::new();
-    let mut used = f32::INFINITY;
-    for &i in &order {
-        if used + 6.0 + widths[i] > SPAN {
-            lines.push(Vec::new());
-            used = -6.0;
-        }
-        used += 6.0 + widths[i];
-        if let Some(l) = lines.last_mut() {
-            l.push(i);
+fn field_font() -> egui::FontId {
+    look::ui(12.5, W::Regular)
+}
+
+/// How high the field is for `text`, `w` wide.
+fn field_h(p: &egui::Painter, text: &str, w: f32) -> f32 {
+    let line = p.fonts(|f| f.row_height(&field_font()));
+    let h = p.layout(text.to_string(), field_font(), Color32::WHITE, w - FIELD_L - FIELD_R).size().y;
+    (h.clamp(line, line * FIELD_ROWS) + 2.0 * FIELD_PAD).ceil()
+}
+
+/// What the user did in the field.
+struct Typed {
+    /// It has the keyboard.
+    on: bool,
+    send: bool,
+    /// Esc, or left with nothing in it.
+    done: bool,
+    changed: bool,
+}
+
+/// The field in `r`, for what is written to an agent: Enter sends, Shift+Enter begins a line. `take` gives it the keyboard;
+/// while `busy` (it is on its way) it can't be changed.
+#[allow(clippy::too_many_arguments)]
+fn compose(ui: &mut egui::Ui, look: &Look, r: Rect, id: Id, text: &mut String, hint: &str, take: bool, busy: bool) -> Typed {
+    let had = ui.memory(|m| m.has_focus(id));
+    // (Shift+Enter is the text edit's own: `Modifiers::matches_logically` would take it for Enter.)
+    let (enter, esc) = ui.input(|i| {
+        let pressed = |k: egui::Key| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == k && !modifiers.shift));
+        (pressed(egui::Key::Enter), pressed(egui::Key::Escape))
+    });
+    let t = ui.ctx().animate_bool_with_time(id.with("on"), had && !busy, 0.1);
+    let hot = ui.ctx().animate_bool_with_time(id.with("h"), ui.rect_contains_pointer(r), 0.1);
+    let p = ui.painter().clone();
+    p.rect_filled(r, 7.0, look.sunk);
+    let w = 1.0 + 0.5 * t;
+    let edge = crate::theme::lerp_color(crate::theme::lerp_color(look.line, look.ink3, 0.5 * hot), look.accent, t);
+    p.rect_stroke(r.shrink(w / 2.0), 7.0, Stroke::new(w, edge));
+    let inner = Rect::from_min_max(pos2(r.min.x + FIELD_L, r.min.y + FIELD_PAD), pos2(r.max.x - FIELD_R, r.max.y - FIELD_PAD));
+    let mut fui = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+    fui.set_clip_rect(ui.clip_rect().intersect(r.shrink(1.0)));
+    let edit = egui::TextEdit::multiline(text)
+        .id(id)
+        .frame(false)
+        .margin(egui::Margin::ZERO)
+        .font(field_font())
+        .text_color(if busy { look.ink3 } else { look.ink1 })
+        .hint_text(egui::RichText::new(hint).color(look.ink3))
+        .desired_rows(1)
+        .desired_width(inner.width())
+        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
+        .interactive(!busy);
+    let resp = egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(inner.height()).auto_shrink(false).drag_to_scroll(false).show(&mut fui, |ui| ui.add(edit)).inner;
+    if take && !busy {
+        resp.request_focus();
+        // (After what is there already.)
+        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+            st.store(ui.ctx(), id);
         }
     }
-    let buttons = if lines.is_empty() { 0.0 } else { 8.0 + lines.len() as f32 * 24.0 + (lines.len() - 1) as f32 * 6.0 };
-    let h = (Q_TOP + q.size().y + buttons + 10.0).max(LIVE_H);
-    Open { q, labels, widths, lines, h }
+    let empty = text.trim().is_empty();
+    let left = resp.lost_focus();
+    // The arrow sends as well; it is filled only once there is something to send.
+    let a = Rect::from_center_size(pos2(r.max.x - 15.0, r.max.y - r.height().min(28.0) / 2.0), vec2(20.0, 20.0));
+    let mut send = had && enter;
+    if busy {
+        look::arc(&p, a.center(), 13.0, look.ink2, Some(ui.input(|i| i.time)));
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    } else {
+        let b = ui.interact(a, id.with("send"), CLICK);
+        b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !empty, "Send"));
+        if !empty {
+            p.rect_filled(a, 6.0, crate::theme::lerp_color(look.accent, Color32::WHITE, if b.hovered() { 0.12 } else { 0.0 }));
+            if b.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        icons::draw(&p, Icon::ArrowUp, icons::center_rect(a.center(), 12.0), if empty { look.ink3.gamma_multiply(0.6) } else { look.on_accent });
+        send |= b.on_hover_text("Send (Enter). Shift+Enter begins a line, Esc closes").clicked();
+    }
+    send &= !empty && !busy;
+    // (egui lets go of the focus by itself on Esc.)
+    let done = !send && ((esc && (had || left)) || (left && empty));
+    if send || (done && had) {
+        ui.memory_mut(|m| m.surrender_focus(id));
+    }
+    Typed { on: ui.memory(|m| m.has_focus(id)), send, done, changed: resp.changed() }
 }
 
 /// Where a card's question begins: on the line where a row says what its agent does.
 const Q_TOP: f32 = 23.0;
+
+/// Where the field of an agent that asks nothing begins: under the line that says what it does.
+const SAID_H: f32 = 38.0;
 
 /// How long a card takes to open, and how long it must stand still before its answers take a click.
 const OPEN_S: f32 = 0.22;
@@ -445,6 +650,9 @@ impl Row {
         }
         if self.hidden {
             tip.push_str("  ·  behind the maximized pane");
+        }
+        if let Some(code) = self.exit {
+            tip.push_str(&format!("\nIt failed: exit {code}"));
         }
         if let Some(a) = &self.agent {
             let time = a.time.as_ref().map(|t| format!("  ·  {t}")).unwrap_or_default();
@@ -529,6 +737,8 @@ impl STerm {
                         focused,
                         attention: p.attention.as_ref().filter(|_| !focused).map(|a| super::chrome::attention_color(a, &self.theme)),
                         hidden: t.zoomed.is_some_and(|z| z != id),
+                        exit: who.run.as_ref().filter(|c| !c.running() && c.failed()).and_then(|c| c.code),
+                        time: who.run.as_ref().filter(|c| c.running()).and_then(|c| c.started).map(|t| t.elapsed().as_secs() as i64).filter(|s| *s >= 10).map(clock),
                     })
                 })
                 .collect();
@@ -557,6 +767,8 @@ impl STerm {
                 focused: false,
                 attention: None,
                 hidden: false,
+                exit: None,
+                time: None,
             }
         }).collect();
         if !others.is_empty() {
@@ -584,15 +796,199 @@ impl STerm {
         }
     }
 
-    /// The roster in `ui.max_rect()` (`ROSTER_W` wide, the window's height). Returns what was clicked, for `apply_acts`.
+    /// Whether a window `width` wide has the rail in place of the roster: an open inspector or Review needs the room sooner.
+    pub(super) fn roster_narrow(&self, width: f32) -> bool {
+        width < if self.sidebar.open || self.sidebar.reviewing() { NARROW_BESIDE } else { NARROW }
+    }
+
+    /// The roster's width, as it was dragged (never most of the window), or the rail's.
+    pub(super) fn roster_width(&self, narrow: bool) -> f32 {
+        if narrow {
+            return RAIL_W;
+        }
+        self.telling.width.unwrap_or(self.config.roster_width).min(self.ctx.screen_rect().width() * 0.45).clamp(ROSTER_MIN, ROSTER_MAX)
+    }
+
+    /// The roster's right edge: a drag makes it wider or narrower, a double click puts back the width it had at first.
+    fn roster_edge(&mut self, ui: &mut egui::Ui, look: &Look, full: Rect) {
+        let r = Rect::from_min_max(pos2(full.max.x - 7.0, full.min.y + 60.0), full.max);
+        let id = Id::new("s-term-roster-edge");
+        let resp = ui.interact(r, id, CLICK_DRAG);
+        let held = resp.dragged();
+        let t = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered() || held, 0.12);
+        if t > 0.0 {
+            ui.painter().rect_filled(Rect::from_min_max(pos2(full.max.x - 4.0, r.min.y + 8.0), pos2(full.max.x - 2.0, r.max.y - 16.0)), 1.0, if held { look.accent } else { look.ink3.gamma_multiply(t) });
+        }
+        if resp.hovered() || held {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if resp.double_clicked() {
+            self.telling.width = None;
+            self.config.roster_width = crate::config::Config::default().roster_width;
+        } else if held {
+            if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.drag_delta().x != 0.0 || self.telling.width.is_some()) {
+                self.telling.width = Some((p.x - full.min.x + 3.0).round().clamp(ROSTER_MIN, ROSTER_MAX));
+            }
+        } else if let Some(w) = self.telling.width.take() {
+            // (Only now: each change of a setting is saved.)
+            self.config.roster_width = w;
+        }
+    }
+
+    // ------------------------------------------------------------------------------- telling agents
+
+    /// Types `text` into the agent at `key` and sends it, off this thread: `Handle::send` waits until the agent's input box
+    /// shows it. `starting`: the agent was just started, and gets a while to be ready. `told_back` takes in what came of it.
+    pub(super) fn tell(&mut self, key: (Option<u32>, PaneId), text: String, starting: bool) {
+        let handle = self.panes.get(&key.1).filter(|_| key.0.is_none()).map(|p| p.handle());
+        self.telling.said.remove(&key);
+        self.telling.going.insert(key);
+        self.telling.drafts.insert(key, text.clone());
+        let (back, ctx) = (self.telling.back.clone(), self.ctx.clone());
+        let work = move || {
+            let r = match (key.0, handle) {
+                // (That window goes by its own setting, and says so when it doesn't take it.)
+                (Some(window), _) => crate::peers::request(window, &format!("send {}\n{text}", key.1)),
+                (None, Some(h)) if starting => h.send_first(&text),
+                (None, Some(h)) => h.send(&text),
+                (None, None) => Err("That pane was closed.".into()),
+            };
+            back.lock().unwrap_or_else(|e| e.into_inner()).push((key, r));
+            ctx.request_repaint();
+        };
+        let _ = std::thread::Builder::new().name("s-term-tell".into()).spawn(work);
+    }
+
+    /// Takes in what came of the messages: one that arrived leaves its field, one that didn't stays there, with why.
+    fn told_back(&mut self) {
+        let back = std::mem::take(&mut *self.telling.back.lock().unwrap_or_else(|e| e.into_inner()));
+        let t = &mut self.telling;
+        for (key, r) in back {
+            t.going.remove(&key);
+            match r {
+                Ok(_) => {
+                    t.drafts.remove(&key);
+                    t.said.insert(key, (None, Instant::now()));
+                    if t.open == Some(key) {
+                        t.open = None;
+                    }
+                }
+                Err(why) => {
+                    t.said.insert(key, (Some(plain(&why)), Instant::now()));
+                    t.open = Some(key);
+                }
+            }
+        }
+    }
+
+    /// The shortcut: opens the field of the agent that most needs a word (`whom`).
+    pub(super) fn write_to_agent(&mut self) {
+        let look = self.look.clone();
+        let others = self.config.agent_messages;
+        let who: Vec<_> = self.roster_model(&look).iter().flat_map(|g| &g.rows).filter(|r| r.hint(others).is_some()).filter_map(|r| {
+            let a = r.agent.as_ref()?;
+            let since = self.sidebar.agents.iter().find(|p| (p.window, p.pane) == r.key()).and_then(|p| p.since);
+            Some((r.key(), r.focused, a.ask.is_some(), a.state, since))
+        }).collect();
+        match whom(&who) {
+            Some(key) => self.telling.write_to(key),
+            None => self.zoom_hud = Some(("No agent to write to".into(), Instant::now())),
+        }
+    }
+
+    /// Opens the field of the agent in `pane` with `text` in it, unsent.
+    pub(super) fn write_draft(&mut self, pane: PaneId, text: String) {
+        self.telling.drafts.insert((None, pane), text);
+        self.telling.write_to((None, pane));
+    }
+
+    /// Screenshot mode's `reply=<text>`: the field of the first agent that finished, with this typed.
+    pub(super) fn reply_demo(&mut self, text: &str) {
+        let done = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.state == Some(State::Done)).or_else(|| self.sidebar.agents.iter().find(|a| a.state == Some(State::Done))).map(|a| (a.window, a.pane));
+        if let Some(key) = done {
+            self.telling.drafts.insert(key, text.to_string());
+            self.telling.write_to(key);
+        }
+    }
+
+    /// An agent's row laid out, `w` wide: its name on two lines before it is cut, and all it can open to. `float`: in the card
+    /// beside the rail, where the field always shows.
+    fn lay(&self, p: &egui::Painter, look: &Look, row: &Row, w: f32, float: bool) -> Option<Lay> {
+        let a = row.agent.as_ref()?;
+        let key = row.key();
+        let span = w - NAME_X - 10.0;
+        let quiet = a.ask.is_none() && matches!(a.state, None | Some(State::Idle));
+        let mark = if !quiet { 30.0 } else if row.attention.is_some() { 27.0 } else { 10.0 };
+        let time = a.time.as_ref().map_or(0.0, |t| p.layout_no_wrap(t.clone(), look::mono(11.0), look.ink3).size().x + 6.0);
+        let cut = |s: &str, font, ink, w: f32, rows| {
+            let mut job = egui::text::LayoutJob::simple(s.to_string(), font, ink, w.max(24.0));
+            (job.wrap.max_rows, job.wrap.overflow_character) = (rows, Some('…'));
+            p.layout_job(job)
+        };
+        let name = cut(&row.name, look::ui(13.0, W::SemiBold), look.ink1, w - NAME_X - mark - time, 2);
+        let more = if name.rows.len() > 1 { (name.size().y - name.rows[0].height()).round() } else { 0.0 };
+        let shut = LIVE_H + more;
+        // ---- the question, up to three lines
+        let q = a.ask.as_ref().map(|c| cut(&c.said, look::mono(12.0), if c.failed { look.bad } else { look.warn }, span, 3));
+        let mut y = q.as_ref().map_or(SAID_H, |q| Q_TOP + q.size().y) + more;
+        // ---- the answers: the first (allow) and the last (deny) side by side, the others after them, flowing onto more lines
+        // when they don't fit. One that failed has "Reply", until it is pressed.
+        let hint = row.hint(self.config.agent_messages);
+        let writes = hint.is_some() && !self.telling.sent(key) && (float || self.telling.open == Some(key) || a.ask.as_ref().is_some_and(|c| c.free));
+        let labels: Vec<String> = match &a.ask {
+            Some(c) if c.failed => hint.filter(|_| !writes).map(|_| "Reply".to_string()).into_iter().collect(),
+            Some(c) => c.menu.as_ref().map(|m| m.options.iter().map(|o| crate::ctl::answer_label(o)).collect()).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let widths: Vec<f32> = labels.iter().map(|l| look::button_w(p, l, 24.0).min(span)).collect();
+        let n = labels.len();
+        let order: Vec<usize> = if n > 2 { [0, n - 1].into_iter().chain(1..n - 1).collect() } else { (0..n).collect() };
+        let mut lines: Vec<Vec<usize>> = Vec::new();
+        let mut used = f32::INFINITY;
+        for &i in &order {
+            if used + 6.0 + widths[i] > span {
+                lines.push(Vec::new());
+                used = -6.0;
+            }
+            used += 6.0 + widths[i];
+            if let Some(l) = lines.last_mut() {
+                l.push(i);
+            }
+        }
+        if !lines.is_empty() {
+            y += 8.0 + lines.len() as f32 * 24.0 + (lines.len() - 1) as f32 * 6.0;
+        }
+        // ---- the field, and under it why what was written didn't arrive
+        let field = writes.then(|| {
+            let at = y + 8.0;
+            let h = field_h(p, self.telling.drafts.get(&key).map(String::as_str).unwrap_or(""), span);
+            y = at + h;
+            (at, h)
+        });
+        let why = self.telling.said.get(&key).and_then(|(why, _)| why.as_deref()).filter(|_| writes).map(|why| (why, look.bad));
+        // (Until the agent says it goes on, its card says that the answer went.)
+        let note = why.or((q.is_some() && self.telling.sent(key)).then_some(("Sent", look.good))).map(|(said, ink)| {
+            let g = cut(said, look::ui(12.0, W::Regular), ink, span, 4);
+            let at = y + 6.0;
+            y = at + g.size().y;
+            (at, g)
+        });
+        let h = if q.is_none() && field.is_none() { shut } else { (y + 10.0).max(shut).ceil() };
+        Some(Lay { name, more, shut, h, q, labels, widths, lines, field, note })
+    }
+
+    /// The roster in `ui.max_rect()` (as wide as `roster_width`, the window's height). Returns what was clicked, for `apply_acts`.
     pub(super) fn roster(&mut self, ui: &mut egui::Ui) -> Vec<Act> {
         let mut acts = Vec::new();
         let look = self.look.clone();
         let full = ui.max_rect();
+        self.told_back();
+        let was = self.telling.typing.take();
+        self.telling.peek = None;
         let groups = self.roster_model(&look);
         let turn = self.config.animations.then(|| ui.input(|i| i.time));
         if turn.is_some() && groups.iter().flat_map(|g| &g.rows).any(|r| r.running || r.agent.as_ref().is_some_and(|a| a.state == Some(State::Working))) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
 
         // ---- head: the mark and the name, and how many agents need the user; its empty space moves the window like the
@@ -623,7 +1019,8 @@ impl STerm {
 
         // ---- the list, scrolling between them
         let list = Rect::from_min_max(pos2(full.min.x, full.min.y + 60.0), pos2(full.max.x, new.min.y - 8.0));
-        let open = self.open_cards(ui, &look, &groups, list);
+        let open = self.open_cards(ui, &look, &groups, list, was);
+        let l = List { look: &look, open: &open, turn, w: full.width(), float: false };
         let mut found = Found::default();
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list).layout(egui::Layout::top_down(egui::Align::Min)));
         lui.set_clip_rect(list);
@@ -631,7 +1028,7 @@ impl STerm {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.add_space(4.0);
             for (i, g) in groups.iter().enumerate() {
-                self.group(ui, &look, g, i == 0, &open, turn, &mut found, &mut acts);
+                self.group(ui, &l, g, i == 0, &mut found, &mut acts);
             }
             ui.add_space(8.0);
         });
@@ -639,7 +1036,7 @@ impl STerm {
 
         // ---- the closed card the pointer rests on opens, and stays open until the pointer leaves the list
         if let Some(k) = found.rested {
-            let mut open = open;
+            let mut open = open.clone();
             open.push(k);
             ui.ctx().data_mut(|d| d.insert_temp(Id::new("s-term-roster-open"), open));
             ui.ctx().request_repaint();
@@ -652,28 +1049,44 @@ impl STerm {
         if next {
             self.next_waiting();
         }
+        self.forget_take(&groups);
+        self.roster_edge(ui, &look, full);
         acts
     }
 
+    /// A field that was to have the keyboard, but whose agent is gone or can't be told anything any more.
+    fn forget_take(&mut self, groups: &[Group]) {
+        let others = self.config.agent_messages;
+        if self.telling.take.is_some_and(|k| !groups.iter().flat_map(|g| &g.rows).any(|r| r.key() == k && r.hint(others).is_some())) {
+            self.telling.take = None;
+        }
+    }
+
     /// The cards that stand open this frame (`opened`): the focused pane's first, then who has waited longest, then the
-    /// failures, as Ctrl+Shift+J goes round them.
-    fn open_cards(&self, ui: &egui::Ui, look: &Look, groups: &[Group], list: Rect) -> Vec<Key> {
+    /// failures, as Ctrl+Shift+J goes round them. The card written in (`was`: its field had the keyboard) stays, and one with
+    /// something unsent in it.
+    fn open_cards(&self, ui: &egui::Ui, look: &Look, groups: &[Group], list: Rect, was: Option<Key>) -> Vec<Key> {
         let id = Id::new("s-term-roster-open");
         let mut taken = 12.0;
         let mut order = Vec::new();
         for (i, g) in groups.iter().enumerate() {
             taken += if g.joined { 0.0 } else { HEAD_H + if i == 0 { 0.0 } else { HEAD_GAP } };
             for r in &g.rows {
-                taken += GAP + if r.agent.is_some() { LIVE_H } else { ROW_H };
-                if let Some(c) = r.agent.as_ref().and_then(|a| a.ask.as_ref()) {
-                    order.push(((!r.focused, c.failed, c.since.unwrap_or(i64::MAX)), ((r.window, r.pane), open_card(ui.painter(), look, c).h - LIVE_H)));
+                let lay = self.lay(ui.painter(), look, r, list.width() - 2.0 * EDGE, false);
+                match (r.agent.as_ref().and_then(|a| a.ask.as_ref()), &lay) {
+                    (Some(c), Some(l)) => {
+                        taken += GAP + l.shut;
+                        order.push(((!r.focused, c.failed, c.since.unwrap_or(i64::MAX)), (r.key(), l.h - l.shut)));
+                    }
+                    (_, l) => taken += GAP + l.as_ref().map_or(ROW_H, |l| l.h),
                 }
             }
         }
         order.sort_by_key(|(rank, _)| *rank);
         let order: Vec<(Key, f32)> = order.into_iter().map(|(_, k)| k).collect();
         let over = ui.ctx().pointer_hover_pos().is_some_and(|p| list.contains(p));
-        let kept: Vec<Key> = if over { ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default() } else { Vec::new() };
+        let mut kept: Vec<Key> = if over { ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default() } else { Vec::new() };
+        kept.extend(self.telling.open.into_iter().chain(was).chain(self.telling.drafts.iter().filter(|d| !d.1.trim().is_empty()).map(|d| *d.0)));
         let open = opened(&order, list.height() - taken, &kept);
         ui.ctx().data_mut(|d| d.insert_temp(id, open.clone()));
         open
@@ -723,17 +1136,17 @@ impl STerm {
 
     /// A tab's rows (or the other windows' agents) under their heading, if it has one of its own; a split tab's are tied by
     /// a line at their left.
-    #[allow(clippy::too_many_arguments)]
-    fn group(&mut self, ui: &mut egui::Ui, look: &Look, g: &Group, first: bool, open: &[Key], turn: Option<f64>, found: &mut Found, acts: &mut Vec<Act>) {
+    fn group(&mut self, ui: &mut egui::Ui, l: &List, g: &Group, first: bool, found: &mut Found, acts: &mut Vec<Act>) {
+        let look = l.look;
         if !g.joined {
             if !first {
                 ui.add_space(HEAD_GAP);
             }
-            self.heading(ui, look, g, acts);
+            self.heading(ui, look, l.w, g, acts);
         }
         let top = ui.cursor().min;
         for row in &g.rows {
-            self.row(ui, look, row, g, open.contains(&(row.window, row.pane)), turn, found, acts);
+            self.row(ui, l, row, g, found, acts);
         }
         if g.tab.is_some() && g.rows.len() > 1 {
             let bottom = ui.cursor().min.y - GAP;
@@ -744,9 +1157,9 @@ impl STerm {
 
     /// Where the tabs under it work, or a tab's own name and then where. A click shows its tab (the first of several: those
     /// are renamed and closed from their rows).
-    fn heading(&mut self, ui: &mut egui::Ui, look: &Look, g: &Group, acts: &mut Vec<Act>) {
+    fn heading(&mut self, ui: &mut egui::Ui, look: &Look, w: f32, g: &Group, acts: &mut Vec<Act>) {
         let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEAD_H), egui::Sense::hover());
-        let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(ROSTER_W - 2.0 * EDGE, HEAD_H));
+        let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(w - 2.0 * EDGE, HEAD_H));
         let p = ui.painter().clone();
         let (x, cy) = (slot.min.x + TEXT, r.center().y - 1.0);
         let mut end = r.max.x - 4.0;
@@ -812,23 +1225,25 @@ impl STerm {
         }
     }
 
-    /// One pane's row: an agent's (44 high; its card, when it needs the user and is `open`) or a shell's (30). The focused
-    /// pane's is raised. A click shows it.
-    #[allow(clippy::too_many_arguments)]
-    fn row(&mut self, ui: &mut egui::Ui, look: &Look, row: &Row, g: &Group, open: bool, turn: Option<f64>, found: &mut Found, acts: &mut Vec<Act>) {
+    /// One pane's row: an agent's (44 high, 60 with a name on two lines; its card, when it needs the user and is open, or when
+    /// something is written to it) or a shell's (30). The focused pane's is raised. A click shows it.
+    fn row(&mut self, ui: &mut egui::Ui, l: &List, row: &Row, g: &Group, found: &mut Found, acts: &mut Vec<Act>) {
+        let (look, turn, key) = (l.look, l.turn, row.key());
         let ctx = ui.ctx().clone();
         let id = Id::new(("s-term-row", row.window, row.pane));
         let ask = row.agent.as_ref().and_then(|a| a.ask.as_ref());
-        let card = ask.map(|c| open_card(ui.painter(), look, c));
+        let lay = self.lay(ui.painter(), look, row, l.w - 2.0 * EDGE, l.float);
+        let writes = lay.as_ref().is_some_and(|l| l.field.is_some());
+        let open = if ask.is_some() { l.open.contains(&key) || self.telling.open == Some(key) } else { writes };
 
         // ---- its height: a card opens and closes smoothly, also when its question has just been answered
         let now = ui.input(|i| i.time);
         let life = ctx.data(|d| d.get_temp::<Life>(id)).unwrap_or(Life { seen: f64::NEG_INFINITY, y: 0.0, h: 0.0, still: now, full: LIVE_H });
-        let full = card.as_ref().map_or(life.full, |c| c.h);
-        let t = ease(ctx.animate_bool_with_time(id.with("open"), open && ask.is_some(), if self.config.animations { OPEN_S } else { 0.0 }));
-        let h = if row.agent.is_some() { (LIVE_H + (full - LIVE_H) * t).round() } else { ROW_H };
+        let full = lay.as_ref().filter(|_| ask.is_some() || writes).map_or(life.full, |l| l.h);
+        let t = ease(ctx.animate_bool_with_time(id.with("open"), open, if self.config.animations && !l.float { OPEN_S } else { 0.0 }));
+        let h = lay.as_ref().map_or(ROW_H, |l| (l.shut + (full.max(l.shut) - l.shut) * t).round());
         let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + GAP), egui::Sense::hover());
-        let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(ROSTER_W - 2.0 * EDGE, h));
+        let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(l.w - 2.0 * EDGE, h));
         let life = Life { full, ..life }.drawn(now, r.min.y, h);
         ctx.data_mut(|d| d.insert_temp(id, life));
         if ask.is_some() {
@@ -837,17 +1252,24 @@ impl STerm {
                 ctx.request_repaint();
             }
         }
-        // The focus moved (Ctrl+Shift+J, Alt+3, a new tab): its row comes into view.
-        if row.focused {
-            let fid = Id::new("s-term-roster-focus");
-            if ctx.data(|d| d.get_temp::<PaneId>(fid)) != Some(row.pane) {
-                ctx.data_mut(|d| d.insert_temp(fid, row.pane));
-                ui.scroll_to_rect(r.expand2(vec2(0.0, 12.0)), None);
+        // The focus moved (Ctrl+Shift+J, Alt+3, a new tab), or its field gets the keyboard: its row comes into view.
+        if !l.float {
+            if row.focused {
+                let fid = Id::new("s-term-roster-focus");
+                if ctx.data(|d| d.get_temp::<PaneId>(fid)) != Some(row.pane) {
+                    ctx.data_mut(|d| d.insert_temp(fid, row.pane));
+                    ui.scroll_to_rect(r.expand2(vec2(0.0, 12.0)), None);
+                }
+            }
+            if self.telling.take == Some(key) {
+                ui.scroll_to_rect(Rect::from_min_size(r.min, vec2(r.width(), full)).expand2(vec2(0.0, 12.0)), None);
             }
         }
 
         // ---- what takes a click: the row, then what lies on it
         let resp = ui.interact(r, id, CLICK);
+        let more = lay.as_ref().map_or(0.0, |l| l.more);
+        let says_y = r.min.y + 31.0 + more;
         let mark = pos2(r.max.x - 17.0, if row.agent.is_some() { r.min.y + 14.0 } else { r.center().y });
         // A pane that is a whole tab closes from its row, as its heading may be other tabs' too: a middle click, or the x of a
         // shell's (an agent has its state there, and too much to lose).
@@ -859,11 +1281,12 @@ impl STerm {
         let parts: Vec<Arc<egui::Galley>> = [(adds, look.good, &small), (dels, look.bad, &small), (count, look.ink3, &look::ui(11.5, W::Regular))].into_iter().filter_map(|(s, ink, font)| Some(p.layout_no_wrap(s?, font.clone(), ink.gamma_multiply(0.9)))).collect();
         let fig_w = parts.iter().map(|g| g.size().x).sum::<f32>() + 5.0 * parts.len().saturating_sub(1) as f32;
         // On the line that says what the agent does, or on an open card beside the last answers.
-        let last_w = card.as_ref().and_then(|c| c.lines.last().map(|l| l.iter().map(|&i| c.widths[i] + 6.0).sum::<f32>()));
+        let last_w = lay.as_ref().filter(|l| l.field.is_none()).and_then(|l| l.lines.last().map(|line| line.iter().map(|&i| l.widths[i] + 6.0).sum::<f32>()));
+        let span = r.width() - NAME_X - 10.0;
         let fig_at = match last_w {
             _ if parts.is_empty() => None,
-            _ if ask.is_none() => Some(pos2(r.max.x - 10.0 - fig_w, r.min.y + 31.0)),
-            Some(w) if t >= 1.0 && w + fig_w + 6.0 <= SPAN => Some(pos2(r.max.x - 10.0 - fig_w, r.max.y - 22.0)),
+            _ if ask.is_none() => Some(pos2(r.max.x - 10.0 - fig_w, says_y)),
+            Some(w) if t >= 1.0 && w + fig_w + 6.0 <= span => Some(pos2(r.max.x - 10.0 - fig_w, r.max.y - 22.0)),
             _ => None,
         };
         let fig = fig_at.map(|at| {
@@ -871,16 +1294,29 @@ impl STerm {
             (at, fr, row.window.is_none().then(|| ui.interact(fr, id.with("changes"), CLICK)))
         });
         let on_fig = fig.as_ref().is_some_and(|(.., resp)| resp.as_ref().is_some_and(|r| r.hovered()));
+        // "Reply", on the same line: always beside an agent that finished, and beside one that idles under the pointer.
+        let hint = row.hint(self.config.agent_messages);
+        let state = row.agent.as_ref().and_then(|a| a.state);
+        let reply = hint.filter(|_| ask.is_none() && !writes && state != Some(State::Working) && !self.telling.sent(key)).map(|_| {
+            let g = p.layout_no_wrap("Reply".into(), look::ui(12.0, W::Medium), Color32::PLACEHOLDER);
+            let right = fig_at.map_or(r.max.x - 10.0, |at| at.x - 12.0);
+            let rr = Rect::from_min_max(pos2(right - g.size().x - 6.0, says_y - 9.0), pos2(right + 6.0, says_y + 9.0));
+            let resp = ui.interact(rr, id.with("reply"), CLICK);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Reply to {}", row.name)));
+            (g, rr, resp)
+        });
+        let on_reply = reply.as_ref().is_some_and(|(.., r)| r.hovered());
         let on_x = x.as_ref().is_some_and(|(_, r)| r.hovered());
-        let over = resp.hovered() || on_fig || on_x;
+        let over = resp.hovered() || on_fig || on_x || on_reply;
         let hot = ctx.animate_bool_with_time(id.with("h"), over, 0.1);
+        let reply = reply.filter(|_| over || state == Some(State::Done));
 
         // ---- the ground. A card's is solid: with glass its tint lies on a raised surface, never on the frame's light
         // (which would lift the tint, and its ink, past their contrast); matte, on the frame. Its quiet inks keep 4.5:1.
         let (mut ink2, mut ink3) = (look.ink2, look.ink3);
         if let Some(c) = ask {
             let tone = if c.failed { look.bad } else { look.warn };
-            let ground = if row.focused { look.raised2 } else if crate::glass::level(&ctx) == crate::glass::Level::Off { look.frame } else { look.raised };
+            let ground = if row.focused { look.raised2 } else if crate::glass::level(&ctx) == crate::glass::Level::Off && !l.float { look.frame } else { look.raised };
             if ground != look.frame {
                 p.rect_filled(r, 8.0, ground);
             }
@@ -891,13 +1327,18 @@ impl STerm {
         } else if row.focused {
             p.rect_filled(r, 8.0, look.raised);
             lit_edge(&p, r, 8.0, &self.theme);
+        } else if t > 0.0 && !l.float {
+            // Written to: a card like the others, with no tone of its own.
+            p.rect_filled(r, 8.0, look.raised.gamma_multiply(t));
+            p.rect_stroke(r.shrink(0.5), 8.0, Stroke::new(1.0_f32, look.line.gamma_multiply(t)));
         } else if hot > 0.0 {
-            p.rect_filled(r, 8.0, look.stage.gamma_multiply(hot));
+            let lit = if l.float { look.raised2 } else { look.stage };
+            p.rect_filled(r, 8.0, lit.gamma_multiply(hot));
         }
 
         let nx = r.min.x + NAME_X;
         let mut picked = None;
-        if let Some(a) = &row.agent {
+        if let (Some(a), Some(lay)) = (&row.agent, &lay) {
             // ---- an agent: its tile, its name, since when, its state; under them what it does (or asks) and what it changed
             tile(&p, look, a, pos2(r.min.x + TILE_X, r.min.y + LIVE_H / 2.0), TILE, None);
             let idle = a.state.is_none() || a.state == Some(State::Idle);
@@ -910,32 +1351,38 @@ impl STerm {
                 end = mark.x - 13.0;
             } else if let Some(c) = row.attention {
                 p.circle_filled(mark, 4.0, c);
-                end = mark.x - 10.0;
             }
-            let y = r.min.y + 14.0;
             if let Some(t) = &a.time {
-                end = p.text(pos2(end, y + 0.5), Align2::RIGHT_CENTER, t, small.clone(), ink3).min.x - 6.0;
+                if idle && row.attention.is_some() {
+                    end = mark.x - 10.0;
+                }
+                p.text(pos2(end, r.min.y + 14.5), Align2::RIGHT_CENTER, t, small.clone(), ink3);
             }
-            look::text_cut(&p, pos2(nx, y), &row.name, look::ui(13.0, W::SemiBold), look.ink1, end - nx);
-            match (ask, &card) {
-                (Some(c), Some(card)) => {
+            let line = lay.name.rows.first().map_or(16.0, |r| r.height());
+            p.galley(pos2(nx, r.min.y + 14.0 - line / 2.0), lay.name.clone(), look.ink1);
+            let sent = self.telling.sent(key);
+            if sent {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            // What it opens to shows as far as it has opened.
+            let clip = ui.clip_rect();
+            match (ask, &lay.q) {
+                (Some(c), Some(q)) => {
                     let tone = if c.failed { look.bad } else { look.warn };
                     if t <= 0.0 {
-                        look::text_cut(&p, pos2(nx, r.min.y + 31.0), &c.said.replace('\n', " "), look::mono(12.0), tone, SPAN);
+                        look::text_cut(&p, pos2(nx, says_y), &if sent { "Sent".to_string() } else { c.said.replace('\n', " ") }, look::mono(12.0), tone, span);
                     } else {
-                        // What it opens to shows as far as it has opened.
-                        let clip = ui.clip_rect();
                         ui.set_clip_rect(clip.intersect(r));
-                        ui.painter().galley(pos2(nx, r.min.y + Q_TOP), card.q.clone(), tone);
-                        let mut by = r.min.y + Q_TOP + card.q.size().y + 8.0;
-                        for line in &card.lines {
+                        ui.painter().galley(pos2(nx, r.min.y + Q_TOP + more), q.clone(), tone);
+                        let mut by = r.min.y + Q_TOP + more + q.size().y + 8.0;
+                        for line in &lay.lines {
                             let mut bx = nx;
                             for &i in line {
-                                let br = Rect::from_min_size(pos2(bx, by), vec2(card.widths[i], 24.0));
-                                bx += card.widths[i] + 6.0;
-                                let kind = if i == 0 { Kind::Primary } else { Kind::Secondary };
-                                let b = look::button(ui, look, br, &card.labels[i], kind, id.with(("answer", i)));
-                                let whole = c.menu.as_ref().and_then(|m| m.options.get(i)).cloned().unwrap_or_default();
+                                let br = Rect::from_min_size(pos2(bx, by), vec2(lay.widths[i], 24.0));
+                                bx += lay.widths[i] + 6.0;
+                                let kind = if i == 0 && !c.failed { Kind::Primary } else { Kind::Secondary };
+                                let b = look::button(ui, look, br, &lay.labels[i], kind, id.with(("answer", i)));
+                                let whole = c.menu.as_ref().and_then(|m| m.options.get(i)).cloned().unwrap_or_else(|| "Write to it from here".into());
                                 // Only once the card has stood still: a click meant for what was under the pointer is dropped.
                                 if b.on_hover_text(whole).clicked() && t >= 1.0 && life.settled(now) {
                                     picked = Some(i);
@@ -943,12 +1390,10 @@ impl STerm {
                             }
                             by += 30.0;
                         }
-                        ui.set_clip_rect(clip);
                     }
                     // The pointer rests on a closed card: it opens where it is.
                     if !open && resp.hovered() {
                         let rid = Id::new("s-term-roster-rest");
-                        let key = (row.window, row.pane);
                         let since = ctx.data_mut(|d| {
                             let v = d.get_temp_mut_or_insert_with::<(Key, f64, f64)>(rid, || (key, now, now));
                             if v.0 != key || now - v.2 > 0.5 {
@@ -960,22 +1405,37 @@ impl STerm {
                         if now - since >= REST_S {
                             found.rested = Some(key);
                         } else {
-                            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                            ctx.request_repaint_after(Duration::from_millis(50));
                         }
                     }
                 }
                 _ => {
-                    let room = fig_at.map_or(r.max.x - 10.0, |at| at.x - 10.0) - nx;
-                    look::text_cut(&p, pos2(nx, r.min.y + 31.0), &a.say, look::ui(12.0, W::Regular), a.ink, room);
+                    let room = reply.as_ref().map(|(_, rr, _)| rr.min.x - 2.0).or(fig_at.map(|at| at.x - 10.0)).unwrap_or(r.max.x - 10.0) - nx;
+                    let (say, ink) = if sent { ("Sent", look.good) } else { (a.say.as_str(), a.ink) };
+                    look::text_cut(&p, pos2(nx, says_y), say, look::ui(12.0, W::Regular), ink, room);
                 }
             }
+            // ---- the field, and under it why what was written didn't arrive
+            if t > 0.0 {
+                ui.set_clip_rect(clip.intersect(r));
+                if let Some((top, h)) = lay.field {
+                    self.field(ui, look, key, Rect::from_min_size(pos2(nx, r.min.y + top), vec2(span, h)), hint.unwrap_or(""));
+                }
+                if let Some((top, g)) = &lay.note {
+                    ui.painter().galley(pos2(nx, r.min.y + top), g.clone(), look.bad);
+                }
+            }
+            ui.set_clip_rect(clip);
         } else {
             // ---- a shell: its command, and what tells it from the others
             let cy = r.center().y;
             let ink = if row.focused { look.ink1 } else { look.ink3 };
             icons::draw(&p, row.icon, icons::center_rect(pos2(r.min.x + TILE_X, cy), 16.0), if row.icon == Icon::Broadcast { look.accent } else { ink });
             let mut end = r.max.x - 10.0;
-            if let Some(c) = row.attention.filter(|_| !on_x) {
+            if row.exit.is_some() {
+                // (The x comes to the right of how it failed.)
+                end = if x.is_some() && hot > 0.0 { mark.x - 14.0 } else { end };
+            } else if let Some(c) = row.attention.filter(|_| !on_x) {
                 p.circle_filled(mark, 4.0, c);
                 end = mark.x - 10.0;
             } else if row.running && !on_x {
@@ -983,6 +1443,14 @@ impl STerm {
                 end = mark.x - 13.0;
             } else if x.is_some() && hot > 0.0 {
                 end = mark.x - 14.0;
+            }
+            // How its last command failed, until the next one; or how long the one that runs has.
+            let (tail, tail_ink) = match (row.exit, &row.time) {
+                (Some(code), _) => (Some(format!("exit {code}")), look.bad),
+                (None, time) => (time.clone().filter(|_| row.running), look.ink3),
+            };
+            if let Some(s) = tail {
+                end = p.text(pos2(end, cy + 0.5), Align2::RIGHT_CENTER, s, small.clone(), tail_ink).min.x - 8.0;
             }
             // Beside a long command there is still room for its number, or the end of its folder.
             let font = look::ui(12.0, W::Regular);
@@ -1015,9 +1483,21 @@ impl STerm {
                 }
             }
         }
+        if let Some((g, rr, resp)) = reply {
+            if on_reply {
+                p.rect_filled(rr, 6.0, look.raised2);
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            p.galley_with_override_text_color(pos2(rr.min.x + 6.0, rr.center().y - g.size().y / 2.0), g, if on_reply { look.ink1 } else { crate::theme::lerp_color(look.ink3, look.ink2, hot) });
+            let keys = self.keys_for("write-to-agent").map(|k| format!("\n{k} writes to the agent that has waited longest")).unwrap_or_default();
+            if resp.on_hover_text(format!("Tell it what's next without leaving this pane{keys}")).clicked() {
+                self.telling.write_to(key);
+                ctx.request_repaint();
+            }
+        }
         if let Some((ti, xr)) = x {
             // Over a mark only with the pointer on it.
-            if on_x || (!row.running && row.attention.is_none() && hot > 0.0) {
+            if on_x || (!row.running && row.attention.is_none() && hot > 0.0) || (row.exit.is_some() && hot > 0.0) {
                 if on_x {
                     p.rect_filled(Rect::from_center_size(mark, vec2(20.0, 20.0)), 5.0, look.raised2);
                 }
@@ -1032,8 +1512,10 @@ impl STerm {
             p.rect_filled(r, 8.0, look.frame.gamma_multiply(0.45));
         }
 
-        let known = row.agent.as_ref().and_then(|_| self.sidebar.agents.iter().find(|a| (a.window, a.pane) == (row.window, row.pane)));
+        // (Not over a field: it would lie on what is written.)
+        let known = row.agent.as_ref().and_then(|_| self.sidebar.agents.iter().find(|a| (a.window, a.pane) == key));
         let resp = match known {
+            _ if writes || l.float => resp,
             Some(a) => resp.on_hover_ui(|ui| {
                 ui.set_max_width(340.0);
                 ui.label(row.tip());
@@ -1045,13 +1527,28 @@ impl STerm {
         };
         match (picked, ask.and_then(|c| c.menu.as_ref())) {
             (Some(i), Some(m)) => acts.push(Act::Answer(row.pane, m.clone(), i)),
-            _ if resp.clicked() => acts.push(Act::Go(row.window, row.pane)),
+            (Some(_), None) => self.telling.write_to(key),
+            _ if resp.clicked() => {
+                // (There, the keyboard writes to it.)
+                if self.telling.open == Some(key) {
+                    self.telling.open = None;
+                }
+                acts.push(Act::Go(row.window, row.pane));
+            }
             _ if resp.middle_clicked() => acts.extend(alone.map(Act::CloseTab)),
             _ => {}
         }
-        if let Some(ti) = g.tab {
+        if let Some(ti) = g.tab.filter(|_| !l.float) {
             let split = g.rows.len() > 1;
+            let mut write = false;
             resp.context_menu(|ui| {
+                if hint.is_some() && !writes {
+                    if ui.button("Write to it…").clicked() {
+                        write = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                }
                 if split {
                     if ui.button("Close pane").clicked() {
                         acts.push(Act::ClosePane(row.pane));
@@ -1061,18 +1558,49 @@ impl STerm {
                 }
                 self.tab_menu(ui, ti, acts);
             });
+            if write {
+                self.telling.write_to(key);
+            }
         }
     }
 
-    /// "New session" and "New branch" side by side in `r`, always in view. Files and folders dragged onto the first open a tab
-    /// each (`plus_rect`); while some are dragged it takes the whole row. The second only while the focused pane is in a
-    /// repository.
+    /// The field an agent is told something in, in `r`: what is typed is kept while it isn't sent, and goes on its way with
+    /// Enter, which gives the keyboard back to the pane, as Esc does.
+    fn field(&mut self, ui: &mut egui::Ui, look: &Look, key: Key, r: Rect, hint: &str) {
+        let busy = self.telling.going.contains(&key);
+        let take = self.telling.take == Some(key);
+        if take {
+            self.telling.take = None;
+        }
+        let mut text = self.telling.drafts.remove(&key).unwrap_or_default();
+        let did = compose(ui, look, r, Id::new(("s-term-tell", key)), &mut text, hint, take, busy);
+        if did.on {
+            self.telling.typing = Some(key);
+        }
+        if did.changed && !busy {
+            self.telling.said.remove(&key);
+        }
+        if did.send {
+            self.tell(key, text, false);
+            return;
+        }
+        if !text.is_empty() {
+            self.telling.drafts.insert(key, text);
+        }
+        if did.done && self.telling.open == Some(key) {
+            self.telling.open = None;
+        }
+    }
+
+    /// "New session" and "New task" side by side in `r`, always in view. Files and folders dragged onto the first open a tab
+    /// each (`plus_rect`); while some are dragged it takes the whole row. The second only where there is an agent to give a
+    /// task to, or a repository to branch.
     fn new_row(&mut self, ui: &mut egui::Ui, look: &Look, r: Rect, acts: &mut Vec<Act>) {
         let dragging = self.sidebar.dragging().is_some() || ui.input(|i| !i.raw.hovered_files.is_empty());
         // (From the roster's own reading: the sidebar's snapshot is gone for a second after each change of pane.)
         let repo = self.tab().and_then(|t| self.idents.by_pane.get(&t.focus)).is_some_and(|w| w.branch.is_some());
         let half = (r.width() - 6.0) / 2.0;
-        let (a, b) = if repo && !dragging { (Rect::from_min_size(r.min, vec2(half, r.height())), Some(Rect::from_min_size(pos2(r.max.x - half, r.min.y), vec2(half, r.height())))) } else { (r, None) };
+        let (a, b) = if (repo || self.config.any_ai_tool()) && !dragging { (Rect::from_min_size(r.min, vec2(half, r.height())), Some(Rect::from_min_size(pos2(r.max.x - half, r.min.y), vec2(half, r.height())))) } else { (r, None) };
         self.plus_rect = a;
         let button = |ui: &egui::Ui, r: Rect, icon: Icon, label: &str, tip: String, drop: bool, id: &str| {
             let id = Id::new(id);
@@ -1090,9 +1618,12 @@ impl STerm {
             let ink = if drop { look.ink1 } else { crate::theme::lerp_color(look.ink2, look.ink1, hot) };
             // The icon and the words together in the middle.
             let g = p.layout_no_wrap(label.to_string(), look::ui(12.5, W::Medium), ink);
-            let x = r.center().x - (g.size().x + 20.0) / 2.0;
-            icons::draw(p, icon, icons::center_rect(pos2(x + 7.0, r.center().y), 14.0), ink);
-            p.galley(pos2(x + 20.0, r.center().y - g.size().y / 2.0), g, ink);
+            let icon_w = if r.width() < g.size().x + 32.0 { 0.0 } else { 20.0 };
+            let x = r.center().x - (g.size().x + icon_w) / 2.0;
+            if icon_w > 0.0 {
+                icons::draw(p, icon, icons::center_rect(pos2(x + 7.0, r.center().y), 14.0), ink);
+            }
+            p.galley(pos2(x + icon_w, r.center().y - g.size().y / 2.0), g, ink);
             resp.on_hover_text(tip).clicked()
         };
         let keys = |name: &str| self.keys_for(name).map(|k| format!(" ({k})")).unwrap_or_default();
@@ -1101,7 +1632,7 @@ impl STerm {
             acts.push(Act::NewTab);
         }
         if let Some(b) = b {
-            if button(ui, b, Icon::Git, "New branch", format!("An agent on a branch of its own, in a folder of its own (a git worktree){}", keys("new-branch")), false, "s-term-new-branch-row") {
+            if button(ui, b, Icon::Sparkle, "New task", format!("Say what should be done, and an agent starts on it: on a branch of its own, or here{}", keys("new-branch")), false, "s-term-new-branch-row") {
                 acts.push(Act::NewBranch);
             }
         }
@@ -1180,13 +1711,16 @@ impl STerm {
         }
     }
 
-    /// The rail, under `NARROW`: the mark; a tile per agent (in its colour, with a letter under the glyph when several run
-    /// the same tool, `rail_tags`) and an icon per shell, a line between places; "+"; the AI view with a count of the agents
-    /// that need the user; the gear. Every name is in a tooltip.
+    /// The rail, in a narrow window: the mark, and how many agents need the user; a tile per agent (in its colour, with a
+    /// letter under the glyph when several run the same tool, `rail_tags`) and an icon per shell, a line between places; "+";
+    /// the AI view; the gear. An agent's whole row shows beside its tile while the pointer is there (`rail_card`); a shell's
+    /// name is in a tooltip.
     pub(super) fn roster_rail(&mut self, ui: &mut egui::Ui) -> Vec<Act> {
         let mut acts = Vec::new();
         let look = self.look.clone();
         let full = ui.max_rect();
+        self.told_back();
+        let was = self.telling.typing.take();
         let groups = self.roster_model(&look);
         let turn = self.config.animations.then(|| ui.input(|i| i.time));
         let cx = full.center().x;
@@ -1197,6 +1731,16 @@ impl STerm {
         let p = ui.painter().clone();
         super::chrome::paint_glyph(&p, self.logo.id(), Rect::from_center_size(pos2(cx, full.min.y + 34.0), vec2(28.0, 28.0)), look.ink1);
         let mut y = full.min.y + 72.0;
+        let asking = groups.iter().flat_map(|g| &g.rows).filter(|r| r.agent.as_ref().is_some_and(|a| a.ask.is_some())).count();
+        let mut next = false;
+        if asking > 0 {
+            let words = asking.min(99).to_string();
+            let keys = self.keys_for("next-waiting").map(|k| format!(" ({k})")).unwrap_or_default();
+            let tip = format!("{asking} agent{} need{} you. Go to the one that has waited longest, then to the next{keys}", if asking == 1 { "" } else { "s" }, if asking == 1 { "s" } else { "" });
+            next = pill(ui, &look, Rect::from_center_size(pos2(cx, y - 2.0), vec2(pill_w(&p, &words).max(32.0), PILL_H)), &words, Id::new("s-term-rail-asking")).on_hover_text(tip).clicked();
+            y += 20.0;
+        }
+        let mut tiles: Vec<(Key, Rect)> = Vec::new();
         let cell = |y: f32| Rect::from_center_size(pos2(cx, y + 20.0), vec2(40.0, 40.0));
         let bottom = full.max.y - 104.0;
         let who: Vec<(&str, &str)> = groups.iter().flat_map(|g| &g.rows).filter_map(|r| r.agent.as_ref().map(|a| (a.tool, r.name.as_str()))).collect();
@@ -1224,6 +1768,7 @@ impl STerm {
                 }
                 match &row.agent {
                     Some(a) => {
+                        tiles.push((row.key(), r));
                         tile(&p, &look, a, r.center(), 30.0, tag.as_deref());
                         let corner = r.center() + vec2(14.0, -14.0);
                         match a.state {
@@ -1245,7 +1790,7 @@ impl STerm {
                     }
                     None => {
                         icons::draw(&p, row.icon, icons::center_rect(r.center(), 18.0), if row.focused { look.ink1 } else { look.ink3 });
-                        if let Some(c) = row.attention {
+                        if let Some(c) = row.exit.map(|_| look.bad).or(row.attention) {
                             p.circle_filled(r.center() + vec2(10.0, -10.0), 4.0, c);
                         }
                     }
@@ -1253,13 +1798,15 @@ impl STerm {
                 if row.hidden {
                     p.rect_filled(r, 10.0, look.frame.gamma_multiply(0.45));
                 }
-                if resp.on_hover_text(row.tip()).clicked() {
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row.name));
+                let resp = if row.agent.is_some() { resp } else { resp.on_hover_text(row.tip()) };
+                if resp.clicked() {
                     acts.push(Act::Go(row.window, row.pane));
                 }
             }
         }
         if turn.is_some() && groups.iter().flat_map(|g| &g.rows).any(|r| r.agent.as_ref().is_some_and(|a| a.state == Some(State::Working))) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
         // New session: a drop target for files too.
         let r = cell(y.min(bottom - 40.0));
@@ -1279,7 +1826,7 @@ impl STerm {
         if resp.on_hover_text(tip).clicked() {
             acts.push(Act::NewTab);
         }
-        // The foot: the AI view (with how many agents need the user) and the gear.
+        // The foot: the AI view and the gear.
         let foot_btn = |icon: Icon, at: Pos2, tip: String, on: bool, idn: &str| {
             let r = Rect::from_center_size(at, vec2(40.0, 40.0));
             let id = Id::new(idn);
@@ -1289,26 +1836,78 @@ impl STerm {
                 p.rect_filled(r, 10.0, look.raised.gamma_multiply(hot));
             }
             icons::draw(&p, icon, icons::center_rect(r.center(), 18.0), crate::theme::lerp_color(look.ink2, look.ink1, hot));
-            (r, resp.on_hover_text(tip).clicked())
+            resp.on_hover_text(tip).clicked()
         };
         if self.config.any_ai_tool() {
-            let n = groups.iter().flat_map(|g| &g.rows).filter(|r| r.agent.as_ref().is_some_and(|a| a.ask.is_some())).count();
-            let tip = if n > 0 { format!("AI usage: {n} agent{} need{} you", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }) } else { "AI usage".into() };
             let on = self.sidebar.open && self.sidebar.view() == View::Ai;
-            let (r, clicked) = foot_btn(Icon::Sparkle, pos2(cx, full.max.y - 82.0), tip, on, "s-term-rail-ai");
-            if n > 0 {
-                look::badge(&p, &look, pos2(r.center().x + 2.0, r.min.y + 8.0), &n.min(99).to_string(), true);
-            }
-            if clicked {
+            if foot_btn(Icon::Sparkle, pos2(cx, full.max.y - 82.0), "AI usage".into(), on, "s-term-rail-ai") {
                 acts.push(Act::View(View::Ai));
             }
         }
         let keys = self.keys_for("settings").map(|k| format!(" ({k})")).unwrap_or_default();
-        let (_, clicked) = foot_btn(Icon::Gear, pos2(cx, full.max.y - 36.0), format!("Settings{keys}"), self.settings_open, "s-term-rail-gear");
-        if clicked {
+        if foot_btn(Icon::Gear, pos2(cx, full.max.y - 36.0), format!("Settings{keys}"), self.settings_open, "s-term-rail-gear") {
             acts.push(Act::Settings);
         }
+        self.rail_card(ui.ctx(), &look, &groups, &tiles, turn, was, &mut acts);
+        self.forget_take(&groups);
+        if next {
+            self.next_waiting();
+        }
         acts
+    }
+
+    /// Beside the rail, the whole row of the agent whose tile the pointer rests on: its name, what it asks, the answers, and
+    /// the field to tell it something. It stays while the pointer is on the tile, on the card or on its way between them, and
+    /// while its field is written in (`was`). The shortcut that writes to an agent opens it too.
+    #[allow(clippy::too_many_arguments)]
+    fn rail_card(&mut self, ctx: &egui::Context, look: &Look, groups: &[Group], tiles: &[(Key, Rect)], turn: Option<f64>, was: Option<Key>, acts: &mut Vec<Act>) {
+        let (now, pointer, held) = ctx.input(|i| (i.time, i.pointer.hover_pos(), i.pointer.any_down()));
+        let mut peek = self.telling.peek.take().filter(|_| !self.modal_open());
+        let on_tile = pointer.and_then(|at| tiles.iter().find(|(_, r)| r.contains(at))).map(|t| t.0);
+        let shown = peek.as_ref().is_some_and(|k| k.card.is_positive());
+        if let Some(key) = self.telling.take.or(was) {
+            match &mut peek {
+                Some(k) if k.key == key => k.seen = now,
+                _ => peek = Some(Peek { key, since: f64::NEG_INFINITY, seen: now, card: Rect::NOTHING }),
+            }
+        } else if let Some(key) = on_tile.filter(|_| !self.modal_open() && (shown || !held)) {
+            match &mut peek {
+                Some(k) if k.key == key => k.seen = now,
+                // (With one open, going down the tiles shows each at once.)
+                _ => peek = Some(Peek { key, since: if shown { f64::NEG_INFINITY } else { now }, seen: now, card: Rect::NOTHING }),
+            }
+        } else if let Some(k) = &mut peek {
+            if shown && pointer.is_some_and(|at| k.card.expand(14.0).contains(at)) {
+                k.seen = now;
+            }
+        }
+        let Some(mut peek) = peek.filter(|k| now - k.seen < LEAVE_S) else { return };
+        let row = groups.iter().find_map(|g| Some((g, g.rows.iter().find(|r| r.key() == peek.key && r.agent.is_some())?)));
+        let (Some((g, row)), Some((_, tile))) = (row, tiles.iter().find(|t| t.0 == peek.key)) else { return };
+        ctx.request_repaint_after(Duration::from_millis(80));
+        if now - peek.since >= PEEK_S {
+            let (theme, screen) = (self.theme.clone(), ctx.screen_rect());
+            // (As high as it was last drawn; the first frame's guess is a card with a field.)
+            let h = if peek.card.is_positive() { peek.card.height() } else { 130.0 };
+            let y = (tile.min.y - 30.0).min(screen.max.y - 10.0 - h).max(screen.min.y + 10.0);
+            let mut found = Found::default();
+            let l = List { look, open: &[peek.key], turn, w: CARD_W, float: true };
+            let out = egui::Area::new(Id::new("s-term-rail-card")).order(egui::Order::Middle).fixed_pos(pos2(screen.min.x + RAIL_W + 2.0, y)).show(ctx, |ui| {
+                crate::glass::frame(ui, &theme, 14.0, look.raised, crate::glass::Lift::High, egui::Margin { left: 0.0, right: 0.0, top: 10.0, bottom: 8.0 }, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.set_width(CARD_W);
+                    let (r, _) = ui.allocate_exact_size(vec2(CARD_W, HEAD_H - 4.0), egui::Sense::hover());
+                    look::overline(ui.painter(), pos2(r.min.x + TEXT, r.center().y - 2.0), row.place.as_deref().unwrap_or(&g.name).replace(" ⎇ ", " · ").as_str(), look.ink3, CARD_W - 2.0 * TEXT);
+                    self.row(ui, &l, row, g, &mut found, acts);
+                });
+            });
+            peek.card = out.response.rect;
+            if let Some((pane, pgid)) = found.changes {
+                self.focus_pane(pane);
+                self.sidebar.show_changes_of(pgid);
+            }
+        }
+        self.telling.peek = Some(peek);
     }
 }
 
@@ -1354,6 +1953,43 @@ mod tests {
         assert_eq!(c(Some(State::Done), Some("All 41 tests pass"), Some(640)), ("Done · All 41 tests pass".into(), Some("6m".into()), look.ink2));
         assert_eq!(c(Some(State::Error), Some("Model overloaded"), None), ("Failed · Model overloaded".into(), None, look.bad));
         assert_eq!((c(None, None, None).0, c(Some(State::Idle), None, Some(0)).0), ("Claude Code".into(), "Idle".into()));
+    }
+
+    /// The shortcut writes to who asks first, then to who finished or failed, by how long; the focused pane's agent only when there is no
+    /// other.
+    #[test]
+    fn it_writes_to_who_most_needs_a_word() {
+        let k = |n: u64| (None, n);
+        let (ask, done, idle, work, fail) = (Some(State::Blocked), Some(State::Done), Some(State::Idle), Some(State::Working), Some(State::Error));
+        assert_eq!(whom(&[(k(1), false, false, work, Some(1)), (k(2), false, false, done, Some(50)), (k(3), false, true, ask, Some(90))]), Some(k(3)));
+        assert_eq!(whom(&[(k(1), false, false, idle, Some(1)), (k(2), false, false, done, Some(50)), (k(3), false, true, fail, Some(40))]), Some(k(3)));
+        assert_eq!(whom(&[(k(1), true, true, ask, Some(1)), (k(2), false, false, None, None)]), Some(k(2)), "the keyboard is at the first already");
+        assert_eq!((whom(&[(k(1), true, false, done, None)]), whom(&[])), (Some(k(1)), None));
+    }
+
+    /// A menu and a dialog take a choice, never words; another window's agent only when agents may be written to.
+    #[test]
+    fn a_field_only_where_words_are_an_answer() {
+        let row = |window, state, wait, menu: bool| {
+            let mut a = agent(window, state, wait, None, true);
+            a.menu = menu.then(|| crate::ctl::Menu { options: vec!["Yes".into(), "No".into()], selected: 0, question: Vec::new() });
+            let agent = Some(Live { tool: "claude", pgid: 1, hue: Color32::WHITE, state, say: String::new(), time: None, ink: Color32::WHITE, edits: None, ask: asks(&a) });
+            Row { window, pane: 1, name: String::new(), agent, place: None, aside: None, icon: Icon::Terminal, running: false, was: false, idle: false, focused: false, attention: None, hidden: false, exit: None, time: None }
+        };
+        let (blocked, done) = (Some(State::Blocked), Some(State::Done));
+        assert_eq!(row(None, blocked, Some(Wait::Question), false).hint(false), Some("Your answer"));
+        assert_eq!(row(None, blocked, Some(Wait::Question), true).hint(true), None, "it is picked");
+        assert_eq!(row(None, blocked, Some(Wait::Permission), false).hint(true), None);
+        assert_eq!(row(None, done, None, false).hint(false), Some("Tell it what's next"));
+        assert_eq!(row(None, Some(State::Error), None, false).hint(false), Some("Tell it what to do"));
+        assert_eq!((row(Some(7), done, None, false).hint(false), row(Some(7), done, None, false).hint(true)), (None, Some("Tell it what's next")));
+    }
+
+    #[test]
+    fn why_it_wasnt_sent_without_the_advice_for_agents() {
+        assert_eq!(plain("Not sent: Codex's screen changed before Enter was pressed. Check with `s-term read`."), "Not sent: Codex's screen changed before Enter was pressed.");
+        assert_eq!(plain("Not sent: it didn't show up. It may be asking something; check with `s-term read`."), "Not sent: it didn't show up. It may be asking something.");
+        assert_eq!(plain("No agent is running in that pane."), "No agent is running in that pane.");
     }
 
     fn agent(window: Option<u32>, state: Option<State>, wait: Option<Wait>, msg: Option<&str>, unseen: bool) -> AgentPane {

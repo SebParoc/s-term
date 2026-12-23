@@ -28,8 +28,8 @@ pub(super) struct Hints {
 
 /// What they do, in the words of the card. The actions left out here come last, under their names in Settings.
 const GROUPS: [(&str, &[(&str, &str)]); 3] = [
-    ("Go to", &[("palette", "Anything: search or run"), ("next-waiting", "The agent that waits"), ("go-to-file", "A file"), ("history", "Closed tabs"), ("toggle-sidebar", "Side panel"), ("ask-selection", "Ask about the selection")]),
-    ("Panes", &[("new-tab", "New tab"), ("new-branch", "New branch with an agent"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
+    ("Go to", &[("palette", "Anything: search or run"), ("next-waiting", "The agent that waits"), ("write-to-agent", "Write to an agent"), ("go-to-file", "A file"), ("history", "Closed tabs"), ("toggle-sidebar", "Side panel"), ("ask-selection", "Ask about the selection")]),
+    ("Panes", &[("new-tab", "New tab"), ("new-branch", "New task for an agent"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
     ("Here", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output")]),
 ];
 
@@ -90,7 +90,7 @@ impl STerm {
         let repo = self.sidebar.snapshot().is_some_and(|s| s.git.is_some());
         let (asks, picked) = (self.can_ask(), self.focused().is_some_and(|p| p.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty())));
         let gs = groups(&self.config, |id| match id {
-            "new-branch" => !repo,
+            "new-branch" => !repo && !self.config.any_ai_tool(),
             "ask-selection" => !asks || !picked,
             _ => false,
         });
@@ -160,7 +160,7 @@ mod tests {
         let gs = groups(&c, |id| id == "new-branch");
         let all: Vec<(&str, &str)> = gs.iter().flat_map(|g| g.1.iter().map(|r| (r.0.as_str(), r.1))).collect();
         assert!(all.contains(&("D", "Split right")) && all.contains(&("P", "Anything: search or run")) && all.contains(&("Q", "Quit S-term")), "{all:?}");
-        assert!(!all.iter().any(|r| ["Split down", "Close", "New branch with an agent", "Settings"].contains(&r.1)), "{all:?}");
+        assert!(!all.iter().any(|r| ["Split down", "Close", "New task for an agent", "Settings"].contains(&r.1)), "{all:?}");
         // Every action the card names is one that can be bound.
         assert!(GROUPS.iter().flat_map(|g| g.1).all(|r| BINDABLE_ACTIONS.iter().any(|b| b.0 == r.0)));
     }
