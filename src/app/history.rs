@@ -72,8 +72,9 @@ fn kept_text<T>(term: &Term<T>) -> String {
 impl STerm {
     /// At startup, once the first tab is open: loads the history, turns the sessions of windows
     /// that are gone into entries, and reopens or offers the last session.
-    pub(super) fn history_start(&mut self) {
-        self.hist.pristine = self.tab().map(|t| t.focus);
+    /// `back`: the window came back with panes that ran on without one, and has no first tab to make way.
+    pub(super) fn history_start(&mut self, back: bool) {
+        self.hist.pristine = self.tab().map(|t| t.focus).filter(|_| !back);
         // Screenshots keep the history in memory: they never touch the user's files.
         if self.devshot.is_some() {
             return;
@@ -84,7 +85,7 @@ impl STerm {
         }
         self.hist.store.adopt_orphans();
         // Another window is open: this one is a new window, not a fresh start.
-        if self.hist.store.others_running() {
+        if back || self.hist.store.others_running() {
             return;
         }
         let Some(id) = self.hist.store.offer().map(|e| e.id) else { return };

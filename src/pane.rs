@@ -1,7 +1,8 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
@@ -10,6 +11,8 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::CursorShape;
 use alacritty_terminal::tty;
+
+use crate::hold::Ring;
 
 pub type PaneId = u64;
 
@@ -24,6 +27,10 @@ pub struct Listener {
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
+        // Printed again for a window that took the pane over: the bell rang then, and the clipboard has moved on.
+        if self.status.replaying() && !matches!(event, Event::Title(_) | Event::ResetTitle) {
+            return;
+        }
         match &event {
             // Answers to the program's queries (device attributes, cursor position) go straight back from
             // here, the pane's I/O thread, so a window that isn't drawn still answers them.
@@ -219,6 +226,24 @@ pub struct Pane {
     /// The command line of the program that runs here, or ran last, as `poll_activity` saw it (empty: none yet). What a
     /// shell that doesn't mark its commands is named by.
     pub ran: Vec<String>,
+    /// What it printed, for a window after this one (`hold.rs`), a second handle on its terminal for this window's holder,
+    /// taken by `held`, and what its programs know it by (`S_TERM_PANE`).
+    ring: Option<Arc<Mutex<Ring>>>,
+    master: Option<OwnedFd>,
+    place: String,
+}
+
+/// What a pane is made around.
+struct Core {
+    id: PaneId,
+    size: GridSize,
+    cell: egui::Vec2,
+    shell: u32,
+    exit_file: Option<PathBuf>,
+    status: Arc<crate::status::Shared>,
+    ring: Option<Arc<Mutex<Ring>>>,
+    master: Option<OwnedFd>,
+    place: String,
 }
 
 impl Pane {
@@ -234,6 +259,7 @@ impl Pane {
         shell: &str,
         scrollback: usize,
         desk: Arc<crate::status::Desk>,
+        hold: bool,
     ) -> anyhow::Result<Self> {
         let mut opts = tty::Options { working_directory: cwd, ..Default::default() };
         // Started so that it reads S-term's prompt and marks after the user's own files (OSC 133).
@@ -245,7 +271,8 @@ impl Pane {
         opts.env.insert("COLORTERM".into(), "truecolor".into());
         opts.env.insert("TERM_PROGRAM".into(), "s-term".into());
         // Where `s-term send` and `s-term read` run from (see `ctl.rs`).
-        opts.env.insert("S_TERM_PANE".into(), format!("{}:{id}", std::process::id()));
+        let place = format!("{}:{id}", std::process::id());
+        opts.env.insert("S_TERM_PANE".into(), place.clone());
         let exit_file = exit_file_path(id);
         if let Some(p) = &exit_file {
             opts.env.insert("S_TERM_EXIT_FILE".into(), p.to_string_lossy().into_owned());
@@ -258,14 +285,53 @@ impl Pane {
         let status = crate::status::Shared::new(ctx.clone(), id, desk);
         status.set_shell(child_pid);
         status.set_size(window_size(size, cell));
-        let pty = crate::status::ScanPty::new(pty, status.clone())?;
+        let ring = hold.then(Ring::new).and_then(|r| r.inspect_err(|e| eprintln!("s-term: a pane can't outlive the window: {e}")).ok()).map(|mut r| {
+            r.resized(size.cols, size.rows);
+            Arc::new(Mutex::new(r))
+        });
+        let master = ring.as_ref().and_then(|_| pty.file().try_clone().ok()).map(OwnedFd::from);
+        let pty = crate::status::ScanPty::new(pty, status.clone(), ring.clone())?;
+        let core = Core { id, size, cell, shell: child_pid, exit_file, status, ring, master, place };
+        Self::over(core, pty, tx, ctx, scrollback, false)
+    }
+
+    /// Takes over a pane of a window that is gone, with all it printed; its programs never notice.
+    pub fn take(id: PaneId, tx: Sender<(PaneId, Event)>, ctx: egui::Context, held: crate::hold::Held, cell: egui::Vec2, scrollback: usize, desk: Arc<crate::status::Desk>) -> anyhow::Result<Self> {
+        let crate::hold::Held { info, master, ring } = held;
+        let size = GridSize { cols: 80, rows: 24 };
+        let status = crate::status::Shared::new(ctx.clone(), id, desk);
+        status.set_shell(info.shell);
+        status.set_size(window_size(size, cell));
+        let ring = Arc::new(Mutex::new(ring));
+        let second = master.try_clone()?;
+        let pty = crate::status::ScanPty::taken(master, info.shell, status.clone(), ring.clone())?;
+        let core = Core { id, size, cell, shell: info.shell, exit_file: info.exit_file, status, ring: Some(ring), master: Some(second), place: info.place };
+        Self::over(core, pty, tx, ctx, scrollback, true)
+    }
+
+    /// The pane over its terminal, whose I/O thread starts here. `again`: what it printed for an earlier window comes first.
+    fn over(core: Core, mut pty: crate::status::ScanPty, tx: Sender<(PaneId, Event)>, ctx: egui::Context, scrollback: usize, again: bool) -> anyhow::Result<Self> {
+        let Core { id, mut size, cell, shell: child_pid, exit_file, status, ring, master, place } = core;
         let listener = Listener { id, tx, ctx, status: status.clone() };
-        let term = Arc::new(FairMutex::new(Term::new(Config {
+        let mut term = Term::new(Config {
                 scrolling_history: scrollback,
                 // Shown in "Auto" cursor mode when the program doesn't ask for a shape.
                 default_cursor_style: alacritty_terminal::vte::ansi::CursorStyle { shape: CursorShape::Beam, blinking: false },
                 ..Config::default()
-            }, &size, listener.clone())));
+            }, &size, listener.clone());
+        if again {
+            pty.replay(&mut term);
+            size = GridSize { cols: term.columns(), rows: term.screen_lines() };
+            // Only its end was kept: the screen may lack what was drawn before. A size of its own for a moment, until the
+            // layout gives it the right one, has a full-screen program draw it all.
+            let cut = ring.as_ref().is_some_and(|r| r.lock().unwrap_or_else(|e| e.into_inner()).cut());
+            if cut && size.rows > 2 {
+                size.rows -= 1;
+                term.resize(size);
+                pty.on_resize(window_size(size, cell));
+            }
+        }
+        let term = Arc::new(FairMutex::new(term));
 
         let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
         let notifier = Notifier(event_loop.channel());
@@ -300,10 +366,27 @@ impl Pane {
             status_seq: 0,
             marks: Default::default(),
             output: 0,
-            used: Default::default(),
+            // (One that was taken over is in use: it offers nothing to start.)
+            used: std::cell::Cell::new(again as u32),
             commands_read: (0, 0),
             ran: Vec::new(),
+            ring,
+            master,
+            place,
         })
+    }
+
+    /// Hands the pane to this window's holder, which keeps its terminal open when the window goes.
+    pub fn held(&mut self, holder: &crate::hold::Holder) -> bool {
+        let (Some(master), Some(ring)) = (self.master.take(), &self.ring) else { return false };
+        let info = crate::hold::PaneInfo { shell: self.child_pid, place: self.place.clone(), exit_file: self.exit_file.clone() };
+        let ring = ring.lock().unwrap_or_else(|e| e.into_inner()).fd();
+        holder.add(&info, master.as_raw_fd(), ring)
+    }
+
+    /// What its programs know it by (`S_TERM_PANE`), from the window that opened it.
+    pub fn place(&self) -> &str {
+        &self.place
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
@@ -350,6 +433,9 @@ impl Pane {
         self.cell = cell;
         self.status.set_size(window_size(size, cell));
         self.term.lock().resize(size);
+        if let Some(r) = &self.ring {
+            r.lock().unwrap_or_else(|e| e.into_inner()).resized(size.cols, size.rows);
+        }
         self.notifier.on_resize(window_size(size, cell));
     }
 
@@ -574,6 +660,10 @@ impl Pane {
             feed(&mut term, &mut proc, "\r\n");
         }
         feed(&mut term, &mut proc, "─── restored from history ───\x1b[0m\r\n");
+        if let Some(r) = &self.ring {
+            let text = text.lines().flat_map(|l| [l, "\r\n"]).collect::<String>();
+            r.lock().unwrap_or_else(|e| e.into_inner()).append(format!("\x1b[2m{text}─── restored from history ───\x1b[0m\r\n").as_bytes());
+        }
     }
 
     /// Reads the last command's exit code recorded by `s-term-prompt.sh` (or zsh/fish), if present.

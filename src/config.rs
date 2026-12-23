@@ -49,6 +49,15 @@ pub enum HeatMetric {
     Total,
 }
 
+/// What becomes of what runs in a window that closes: it can go on without one (`hold.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowClose {
+    Ask,
+    Keep,
+    End,
+}
+
 /// What goes before the `❯` in the shell prompt (see `scripts/s-term-prompt.sh`).
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "kebab-case")]
@@ -244,8 +253,10 @@ pub struct Config {
     pub keep_history: bool,
     /// Reopen the last session at startup. Off: a popup offers it until something is typed.
     pub restore_session: bool,
-    /// Ask before closing a pane, tab or window where something runs.
+    /// Ask before closing a pane or tab where something runs (and the window, with `window_close`).
     pub confirm_close: bool,
+    /// What becomes of what runs in a window that closes.
+    pub window_close: WindowClose,
     /// Show desktop notifications (`notify-send`) when a bell rings, an agent is ready, or a
     /// long command finishes in a background tab or while S-term isn't focused.
     pub desktop_notifications: bool,
@@ -317,6 +328,7 @@ impl Default for Config {
             keep_history: true,
             restore_session: false,
             confirm_close: true,
+            window_close: WindowClose::Ask,
             desktop_notifications: true,
             notification_sound: true,
             notification_tone: NotificationTone::Bubble,

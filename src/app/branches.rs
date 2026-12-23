@@ -366,6 +366,13 @@ impl STerm {
     }
 }
 
+impl Leftovers {
+    /// The offer to clean up is on the screen.
+    pub(super) fn offered(&self) -> bool {
+        self.offer.is_some()
+    }
+}
+
 pub(super) fn tilde(p: &Path) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     home.as_deref().and_then(|h| p.strip_prefix(h).ok()).map_or_else(|| p.display().to_string(), |r| format!("~/{}", r.display()))

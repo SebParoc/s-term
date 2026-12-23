@@ -7,7 +7,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, Strok
 
 use super::STerm;
 use s_style::form;
-use crate::config::{Config, CursorStyle, Glass, HeatMetric, PaneHeaders, PromptPrefix};
+use crate::config::{Config, CursorStyle, Glass, HeatMetric, PaneHeaders, PromptPrefix, WindowClose};
 use crate::icons::{self, Icon};
 use crate::sidebar::Tab as View;
 use crate::theme::{c32, lerp_color, Theme, PRESETS};
@@ -523,7 +523,10 @@ impl STerm {
                     form::switch(ui, theme, "Copy on select", &mut cfg.copy_on_select);
                 });
                 group(ui, theme, "Closing");
-                row(ui, theme, "Ask before closing something that runs", "Names what would end with a pane, a tab or the window: an agent, a server, an editor. An idle shell closes at once.", |ui| {
+                row(ui, theme, "When the window closes while something runs", "Kept running, it goes on without a window, and S-term opens with it the next time: the same panes, where they are by then.", |ui| {
+                    segmented(ui, theme, &mut cfg.window_close, &[(WindowClose::Ask, "Ask"), (WindowClose::Keep, "Keep it running"), (WindowClose::End, "End it")], "seg-window-close");
+                });
+                row(ui, theme, "Ask before closing something that runs", "Names what would end with a pane or a tab: an agent, a server, an editor. An idle shell closes at once.", |ui| {
                     form::switch(ui, theme, "Ask before closing something that runs", &mut cfg.confirm_close);
                 });
                 group(ui, theme, "History");

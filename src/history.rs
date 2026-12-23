@@ -591,6 +591,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// The window `pid` is gone, but its panes aren't (`hold.rs`): its session file goes, so that nothing offers them again.
+pub fn forget_session(pid: u32) {
+    if let Some(d) = default_dir() {
+        let _ = std::fs::remove_file(d.join(format!("sessions/{pid}.json")));
+    }
+}
+
 /// Whether `pid` is a running S-term.
 fn s_term_alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end() == "s-term")

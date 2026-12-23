@@ -24,6 +24,8 @@ use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoopSender, Msg};
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
 
+use crate::hold::Ring;
+
 /// What the terminal answers to `OSC 7501 ; ?`. Nothing from any report is ever sent back.
 /// The answer to the probe. It lists the states and kinds (the spec allows it), so that it isn't itself a
 /// probe: a terminal line that echoes control characters raw (`stty -echoctl`) while a program sleeps
@@ -419,8 +421,14 @@ enum Report {
 impl Records {
     /// Applies one report body (after `7501;`). Returns whether anything changed. A report that breaks a
     /// rule of the protocol changes nothing.
+    #[cfg(test)]
     pub fn apply(&mut self, body: &str) -> bool {
-        let Some(report) = parse(body, self.seq + 1, Instant::now()) else { return false };
+        self.apply_at(body, Instant::now())
+    }
+
+    /// Applies one that came at `now`.
+    pub fn apply_at(&mut self, body: &str, now: Instant) -> bool {
+        let Some(report) = parse(body, self.seq + 1, now) else { return false };
         self.used = true;
         // The same report again (a program repeats its state as it redraws) is no news: the record keeps
         // its time, so "waiting since" stays true and the user isn't told twice.
@@ -655,6 +663,9 @@ pub struct Shared {
     size: Mutex<Option<WindowSize>>,
     /// The commands run in the pane.
     log: Mutex<crate::commands::Log>,
+    /// What the pane printed for an earlier window is being printed again (`ScanPty::replay`): when that was. Nothing is
+    /// answered and nobody is told meanwhile.
+    again: Mutex<Option<Instant>>,
 }
 
 /// The most notifications the I/O thread sends for a pane the user hasn't looked at since: a program can
@@ -677,7 +688,18 @@ impl Shared {
             colors: Mutex::default(),
             size: Mutex::default(),
             log: Mutex::default(),
+            again: Mutex::default(),
         })
+    }
+
+    /// Old output is being printed again.
+    pub fn replaying(&self) -> bool {
+        self.again.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// When what is scanned was printed: now, or then.
+    fn now(&self) -> Instant {
+        self.again.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(Instant::now)
     }
 
     /// The commands run in the pane.
@@ -714,7 +736,7 @@ impl Shared {
 
     /// Writes to the program from the I/O thread (answers to its queries). False before the event loop exists.
     pub fn write(&self, bytes: &[u8]) -> bool {
-        self.reply.get().is_some_and(|s| s.send(Msg::Input(bytes.to_vec().into())).is_ok())
+        self.replaying() || self.reply.get().is_some_and(|s| s.send(Msg::Input(bytes.to_vec().into())).is_ok())
     }
 
     pub fn set_title(&self, title: &str) {
@@ -736,7 +758,7 @@ impl Shared {
     /// isn't drawn, and a program that now waits, finished or failed gets its notification from here.
     fn watch(this: &Arc<Self>) {
         let worth = |s: &Summary| s.state == State::Blocked || (matches!(s.state, State::Done | State::Error) && s.unseen);
-        if !this.summary().is_some_and(|s| worth(&s)) || this.desk.get().is_none() || this.checking.swap(true, Ordering::SeqCst) {
+        if this.replaying() || !this.summary().is_some_and(|s| worth(&s)) || this.desk.get().is_none() || this.checking.swap(true, Ordering::SeqCst) {
             return;
         }
         let frames = |ctx: &egui::Context| ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
@@ -804,10 +826,13 @@ impl Shared {
                 }
                 false
             }
-            Found::Report(body) => self.with(|r| r.apply(&body)),
+            Found::Report(body) => {
+                let now = self.now();
+                self.with(|r| r.apply_at(&body, now))
+            }
             Found::Mark(mark, pid) => {
                 let prompt = mark == Mark::Prompt { more: false };
-                tag = self.log().mark(mark, pid, self.shell.get().copied(), Instant::now());
+                tag = self.log().mark(mark, pid, self.shell.get().copied(), self.now());
                 self.ctx.request_repaint();
                 prompt && self.with(|r| {
                     // The next program must report again before its state is trusted.
@@ -905,36 +930,144 @@ impl<R: Read> Read for ScanReader<R> {
     }
 }
 
+/// Where a pane's bytes come from: its terminal, each of them kept in the pane's ring (`hold.rs`) for a window after this
+/// one. Before that, what was kept for this one.
+pub struct Source {
+    before: std::collections::VecDeque<u8>,
+    file: File,
+    ring: Option<Arc<Mutex<Ring>>>,
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.before.is_empty() {
+            return self.before.read(buf);
+        }
+        let n = self.file.read(buf)?;
+        if let Some(r) = &self.ring {
+            r.lock().unwrap_or_else(|e| e.into_inner()).append(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// The terminal's side of a pane: one this window opened, whose shell is its child, or one taken over from a window that is
+/// gone (`hold.rs`).
+enum End {
+    Own(tty::Pty),
+    Taken { file: File, shell: u32, ended: std::os::fd::OwnedFd },
+}
+
 /// alacritty's PTY, read through a `ScanReader`: the scanning runs on the pane's I/O thread, before
 /// alacritty parses the bytes, so it works while the window isn't drawn and the probe's answer goes out
 /// ahead of the answers alacritty's parser leaves to the UI.
 pub struct ScanPty {
-    pty: tty::Pty,
-    reader: ScanReader<File>,
+    end: End,
+    reader: ScanReader<Source>,
 }
 
 impl ScanPty {
-    pub fn new(pty: tty::Pty, shared: Arc<Shared>) -> io::Result<Self> {
+    pub fn new(pty: tty::Pty, shared: Arc<Shared>, ring: Option<Arc<Mutex<Ring>>>) -> io::Result<Self> {
         // The same open file (and so the same non-blocking mode) as the one the event loop polls.
         let file = pty.file().try_clone()?;
-        Ok(Self { pty, reader: ScanReader::new(file, shared) })
+        Ok(Self { end: End::Own(pty), reader: ScanReader::new(Source { before: Default::default(), file, ring }, shared) })
+    }
+
+    /// A terminal whose shell `shell` was started by another window.
+    pub fn taken(master: std::os::fd::OwnedFd, shell: u32, shared: Arc<Shared>, ring: Arc<Mutex<Ring>>) -> io::Result<Self> {
+        let file = File::from(master);
+        let ended = crate::hold::pidfd(shell)?;
+        Ok(Self { end: End::Taken { file: file.try_clone()?, shell, ended }, reader: ScanReader::new(Source { before: Default::default(), file, ring: Some(ring) }, shared) })
+    }
+
+    /// Prints what the ring kept into `term`, through the same scanner, in the sizes the pane had; `term` is left in the last
+    /// of them. A sequence that isn't whole yet waits for its rest.
+    pub fn replay<L: alacritty_terminal::event::EventListener>(&mut self, term: &mut alacritty_terminal::term::Term<L>) {
+        use crate::hold::Part;
+        let Some(ring) = self.reader.inner.ring.clone() else { return };
+        let (parts, tail) = ring.lock().unwrap_or_else(|e| e.into_inner()).replay();
+        let shared = self.reader.shared.clone();
+        let set = |t: Option<Instant>| *shared.again.lock().unwrap_or_else(|e| e.into_inner()) = t;
+        let (now, now_ms) = (Instant::now(), crate::hold::now_ms());
+        set(Some(now));
+        let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
+        let mut buf = vec![0u8; 1 << 20];
+        for part in parts {
+            match part {
+                Part::At(ms) => set(Some(now.checked_sub(Duration::from_millis(now_ms.saturating_sub(ms))).unwrap_or(now))),
+                Part::Size(cols, rows) => {
+                    let size = crate::pane::GridSize { cols: cols.max(2) as usize, rows: rows.max(1) as usize };
+                    if let Some(mut s) = shared.size() {
+                        (s.num_cols, s.num_lines) = (size.cols as u16, size.rows as u16);
+                        shared.set_size(s);
+                    }
+                    term.resize(size);
+                }
+                Part::Bytes(b) => {
+                    self.reader.inner.before = b.into();
+                    while !self.reader.inner.before.is_empty() {
+                        let Ok(n) = self.reader.read(&mut buf) else { break };
+                        for &b in &buf[..n] {
+                            parser.advance(term, b);
+                        }
+                    }
+                }
+            }
+        }
+        parser.stop_sync(term);
+        self.reader.inner.before = tail.into();
+        set(None);
     }
 }
 
+impl Drop for End {
+    fn drop(&mut self) {
+        // (alacritty's own does this for a child.)
+        if let End::Taken { shell, .. } = self {
+            unsafe { libc::kill(*shell as i32, libc::SIGHUP) };
+        }
+    }
+}
+
+/// How the event loop tells the terminal's events from the shell's end (alacritty keeps its names for them private).
+const TERMINAL: usize = 0;
+const SHELL: usize = 1;
+
 impl EventedReadWrite for ScanPty {
-    type Reader = ScanReader<File>;
+    type Reader = ScanReader<Source>;
     type Writer = File;
 
-    unsafe fn register(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> io::Result<()> {
-        unsafe { self.pty.register(poll, interest, mode) }
+    unsafe fn register(&mut self, poll: &Arc<polling::Poller>, mut interest: polling::Event, mode: polling::PollMode) -> io::Result<()> {
+        match &mut self.end {
+            End::Own(pty) => unsafe { pty.register(poll, interest, mode) },
+            End::Taken { file, ended, .. } => {
+                interest.key = TERMINAL;
+                unsafe {
+                    poll.add_with_mode(&*file, interest, mode)?;
+                    poll.add_with_mode(&*ended, polling::Event::readable(SHELL), polling::PollMode::Level)
+                }
+            }
+        }
     }
 
-    fn reregister(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> io::Result<()> {
-        self.pty.reregister(poll, interest, mode)
+    fn reregister(&mut self, poll: &Arc<polling::Poller>, mut interest: polling::Event, mode: polling::PollMode) -> io::Result<()> {
+        match &mut self.end {
+            End::Own(pty) => pty.reregister(poll, interest, mode),
+            End::Taken { file, .. } => {
+                interest.key = TERMINAL;
+                poll.modify_with_mode(&*file, interest, mode)
+            }
+        }
     }
 
     fn deregister(&mut self, poll: &Arc<polling::Poller>) -> io::Result<()> {
-        self.pty.deregister(poll)
+        match &mut self.end {
+            End::Own(pty) => pty.deregister(poll),
+            End::Taken { file, ended, .. } => {
+                poll.delete(&*file)?;
+                poll.delete(&*ended)
+            }
+        }
     }
 
     fn reader(&mut self) -> &mut Self::Reader {
@@ -942,19 +1075,32 @@ impl EventedReadWrite for ScanPty {
     }
 
     fn writer(&mut self) -> &mut Self::Writer {
-        self.pty.writer()
+        match &mut self.end {
+            End::Own(pty) => pty.writer(),
+            End::Taken { file, .. } => file,
+        }
     }
 }
 
 impl OnResize for ScanPty {
     fn on_resize(&mut self, size: WindowSize) {
-        self.pty.on_resize(size)
+        match &mut self.end {
+            End::Own(pty) => pty.on_resize(size),
+            End::Taken { file, .. } => {
+                let win = libc::winsize { ws_row: size.num_lines, ws_col: size.num_cols, ws_xpixel: size.num_cols * size.cell_width, ws_ypixel: size.num_lines * size.cell_height };
+                unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(file), libc::TIOCSWINSZ, &win as *const _) };
+            }
+        }
     }
 }
 
 impl EventedPty for ScanPty {
     fn next_child_event(&mut self) -> Option<ChildEvent> {
-        self.pty.next_child_event()
+        match &mut self.end {
+            End::Own(pty) => pty.next_child_event(),
+            // (Not this window's child: how it ended is its parent's to know.)
+            End::Taken { .. } => Some(ChildEvent::Exited(None)),
+        }
     }
 }
 

@@ -9,6 +9,7 @@
 //! - `worktrees`: branches in folders of their own: making, listing, merging, cleaning up
 //! - `config` : user settings (~/.config/s-term/config.json)
 //! - `history`: closed tabs and last sessions (~/.local/share/s-term/history.json) + the History view
+//! - `hold`   : `s-term hold`: panes that outlive their window
 //! - `icons`  : vector line icons
 //! - `pane`   : one terminal session (PTY + alacritty_terminal state)
 //! - `layout` : the split tree
@@ -31,6 +32,7 @@ mod fonts;
 mod git;
 mod glass;
 mod history;
+mod hold;
 mod icons;
 mod input;
 mod launchpad;
@@ -53,6 +55,7 @@ mod usage_ui;
 mod worktrees;
 
 fn main() -> eframe::Result<()> {
+    hold::note_after();
     if std::env::args().nth(1).as_deref() == Some("statusline") {
         // Claude Code status-line hook: record usage for S-term, print a short line, exit.
         let _ = usage::statusline_main();
@@ -63,6 +66,12 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, window] = &args[..] {
+        if let ("hold", Ok(window)) = (cmd.as_str(), window.parse()) {
+            hold::main(window);
+            return Ok(());
+        }
+    }
     if let Some(code) = ctl::main(&args) {
         std::process::exit(code);
     }

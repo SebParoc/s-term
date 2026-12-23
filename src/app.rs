@@ -22,6 +22,7 @@ mod closing;
 mod devshot;
 mod finder;
 mod hints;
+mod hold;
 mod history;
 mod ident;
 mod launch;
@@ -152,6 +153,8 @@ pub struct STerm {
     hist: history::HistState,
     /// The question before something that runs is closed.
     closing: closing::Closing,
+    /// What lets the panes outlive the window.
+    holding: hold::Holding,
     /// Who is in each pane (name, project, branch, colour, state), made once a frame for the roster and pane headers.
     idents: ident::Idents,
     /// The other S-term windows: their agents, and requests to show one of this window's panes.
@@ -283,6 +286,7 @@ impl STerm {
             launch_checked: None,
             hist: Default::default(),
             closing: Default::default(),
+            holding: Default::default(),
             idents: Default::default(),
             v_seen: false,
             image_v: false,
@@ -325,8 +329,11 @@ impl STerm {
         if !app.config.setup_done && app.devshot.is_none() {
             app.setup = Some(Default::default());
         }
-        app.new_tab();
-        app.history_start();
+        let back = app.take_held();
+        if !back {
+            app.new_tab();
+        }
+        app.history_start(back);
         app
     }
 
@@ -399,10 +406,9 @@ impl STerm {
         self.next_id += 1;
         let size = GridSize { cols: 80, rows: 24 };
         let (shell, scrollback) = (self.config.shell.clone(), self.config.scrollback);
-        match Pane::spawn(id, self.tx.clone(), self.ctx.clone(), cwd, size, self.cell, &shell, scrollback, self.desk.clone()) {
+        match Pane::spawn(id, self.tx.clone(), self.ctx.clone(), cwd, size, self.cell, &shell, scrollback, self.desk.clone(), self.devshot.is_none()) {
             Ok(p) => {
-                self.peers.add_pane(id, p.handle());
-                self.panes.insert(id, p);
+                self.add_pane(id, p);
                 Some(id)
             }
             Err(e) => {
@@ -528,9 +534,8 @@ impl STerm {
 
     /// Closes a pane without keeping it in the History.
     fn drop_pane(&mut self, id: PaneId) {
-        if self.panes.remove(&id).is_none() {
-            return;
-        }
+        let Some(gone) = self.panes.remove(&id) else { return };
+        self.unhold(gone.shell_pid());
         self.peers.remove_pane(id);
         let Some(ti) = self.tabs.iter().position(|t| t.root.contains(id)) else { return };
         let tab = &mut self.tabs[ti];
@@ -1691,9 +1696,14 @@ impl eframe::App for STerm {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // The open tabs become the "last session" in the History.
-        self.history_exit();
-        self.panes.clear();
+        if self.leave_running() {
+            // All of it goes on (`hold.rs`). The panes aren't dropped, which would hang their shells up.
+            self.hist.store.drop_session();
+        } else {
+            // The open tabs become the "last session" in the History.
+            self.history_exit();
+            self.panes.clear();
+        }
         self.peers.leave();
         // Nothing is left to do or to save, and the threads that share the window's Wayland connection (the clipboard's, the
         // primary selection's) crash now and then when it is taken down under them.

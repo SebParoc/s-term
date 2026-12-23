@@ -307,7 +307,9 @@ type Place = (u32, PaneId);
 
 /// The pane this command runs in: `S_TERM_PANE`, set for every shell S-term starts.
 fn here() -> Option<Place> {
-    parse_place(&std::env::var("S_TERM_PANE").ok()?, None)
+    let place = std::env::var("S_TERM_PANE").ok()?;
+    // (The window it was opened in may be gone, and the pane in another: `hold.rs`.)
+    parse_place(&crate::hold::moved_to(&place).unwrap_or(place), None)
 }
 
 /// `<window>:<pane>`, or `<pane>` in `window`.

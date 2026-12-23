@@ -2,6 +2,9 @@
 //! hold nothing (a pager, `top`); otherwise a dialog names what would end with them, and asks once
 //! (`Config::confirm_close`). What the user closes comes through `STerm::ask_close`, and the window's own × through
 //! `STerm::close_requested`; a pane whose program ended by itself goes straight to `close_pane`.
+//!
+//! What runs in a window needn't end with it (`crate::hold`): the first answer then keeps it running, and the next S-term
+//! window opens with it. The button that has the keyboard is always one that loses nothing.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -15,6 +18,7 @@ use s_style::widgets::Kind;
 use super::ident::tool_name;
 use super::look::{self, Look, W};
 use super::{STerm, CLICK};
+use crate::config::WindowClose;
 use crate::history as hist;
 use crate::icons::{self, Icon};
 use crate::input::{Keybind, BINDABLE_ACTIONS};
@@ -65,6 +69,8 @@ struct Question {
     empty: u8,
     /// Drawn before, so its button has the keyboard.
     shown: bool,
+    /// The answer is to hold for each time.
+    always: bool,
 }
 
 #[derive(Default)]
@@ -109,12 +115,21 @@ impl STerm {
 
     /// Opens the question if closing `what` would end something; false when there is nothing to ask.
     fn ask_first(&mut self, what: &What) -> bool {
-        let rows = if self.config.confirm_close { self.running_in(what) } else { Vec::new() };
+        let window = *what == What::Window;
+        let how = self.config.window_close;
+        if window && how == WindowClose::End || !window && !self.config.confirm_close {
+            return false;
+        }
+        let rows = self.running_in(what);
         if rows.is_empty() {
             return false;
         }
+        if window && how == WindowClose::Keep && self.can_leave() {
+            self.holding.leave = true;
+            return false;
+        }
         self.palette.open = false;
-        self.closing.asked = Some(Question { what: what.clone(), rows, since: Instant::now(), read: Instant::now(), empty: 0, shown: false });
+        self.closing.asked = Some(Question { what: what.clone(), rows, since: Instant::now(), read: Instant::now(), empty: 0, shown: false, always: false });
         true
     }
 
@@ -263,7 +278,9 @@ impl STerm {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         let screen = ctx.screen_rect();
-        let (mut keep, mut end) = (false, false);
+        let (mut keep, mut end, mut stay) = (false, false, false);
+        // A window's programs can do without it.
+        let can_stay = q.what == What::Window && (self.can_leave() || self.closing.demo);
         egui::Area::new(Id::new("s-term-closing-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), CLICK);
             ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(130));
@@ -292,27 +309,44 @@ impl STerm {
                     }
                 });
                 super::dialog_scroll(ui, list.id);
+                let back = if can_stay { Some(goes_on(q.rows.len())) } else { back };
                 if let Some(back) = back {
                     ui.add_space(10.0);
                     ui.add(egui::Label::new(role::SMALL.rich(ui.ctx(), back).color(theme.ink.secondary)).wrap());
                 }
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
-                    let yes = form::button(ui, &theme, Kind::Primary, &end_label(q.rows.len()));
-                    // It has the keyboard from the start, and again when a click beside the buttons took it away: Enter is its.
+                    let several = matches!(&q.what, What::Tabs(t) if t.len() > 1);
+                    // The first button loses nothing, and has the keyboard from the start, and again when a click beside the
+                    // buttons took it away: Enter, the terminal's reflex, is its.
+                    let safe = form::button(ui, &theme, Kind::Primary, if can_stay && q.rows.len() > 1 { "Keep them running" } else if can_stay { "Keep it running" } else if several { "Keep them open" } else { "Keep it open" });
                     let first = !std::mem::replace(&mut q.shown, true);
                     if first || ui.memory(|m| m.focused()).is_none() {
-                        yes.request_focus();
+                        safe.request_focus();
                     }
-                    let no = form::button(ui, &theme, Kind::Secondary, if matches!(&q.what, What::Tabs(t) if t.len() > 1) { "Keep them open" } else { "Keep it open" });
+                    let ends = form::button(ui, &theme, Kind::Secondary, &end_label(q.rows.len(), can_stay));
+                    let back = can_stay && form::button(ui, &theme, Kind::Ghost, "Cancel").clicked();
                     // An Enter held down since before the question came (it was picked in the box, say) doesn't answer it.
                     let held = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, repeat: true, .. })));
-                    end = !first && !held && yes.clicked();
-                    keep |= no.clicked() && !held;
+                    let answered = !first && !held;
+                    end = answered && ends.clicked();
+                    (stay, keep) = (can_stay && answered && safe.clicked(), keep || !held && (back || !can_stay && safe.clicked()));
                 });
+                if can_stay {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        form::switch(ui, &theme, "Do this every time, without asking", &mut q.always);
+                        ui.add_space(6.0);
+                        ui.label(role::SMALL.rich(ui.ctx(), "Do this every time, without asking").color(theme.ink.secondary));
+                    });
+                }
             });
         });
-        if end {
+        if (end || stay) && q.always {
+            self.config.window_close = if stay { WindowClose::Keep } else { WindowClose::End };
+        }
+        if end || stay {
+            self.holding.leave = stay && !self.closing.demo;
             self.close_now(q.what);
         } else if !keep {
             self.closing.asked = Some(q);
@@ -386,12 +420,19 @@ fn title(thing: &str, rows: &[Row]) -> String {
     }
 }
 
-fn end_label(n: usize) -> String {
-    match n {
-        1 => "Close and end it".into(),
-        2 => "Close and end both".into(),
-        n => format!("Close and end all {n}"),
-    }
+/// `short`: beside "Keep them running", which closes too.
+fn end_label(n: usize, short: bool) -> String {
+    let end = match n {
+        1 => "end it".to_string(),
+        2 => "end both".into(),
+        n => format!("end all {n}"),
+    };
+    if short { format!("E{}", &end[1..]) } else { format!("Close and {end}") }
+}
+
+fn goes_on(n: usize) -> String {
+    let (they, go) = if n == 1 { ("It goes", "it is") } else { ("They go", "they are") };
+    format!("{they} on without a window. Open S-term again and {go} back in the same panes.")
 }
 
 /// What Reopen brings back of what would end, when there are conversations among it.
@@ -655,7 +696,8 @@ mod tests {
         assert_eq!(title("this pane", &[program.clone()]), "Close this pane? 1 program is still running");
         assert_eq!(title("this window", &[program.clone(), busy.clone(), idle.clone()]), "Close this window? 3 programs are still running");
         assert_eq!(title("this tab", &[idle.clone()]), "Close this tab? 1 agent is still open");
-        assert_eq!([1, 2, 3].map(end_label), ["Close and end it", "Close and end both", "Close and end all 3"]);
+        assert_eq!([1, 2, 3].map(|n| end_label(n, false)), ["Close and end it", "Close and end both", "Close and end all 3"]);
+        assert_eq!([1, 2, 3].map(|n| end_label(n, true)), ["End it", "End both", "End all 3"]);
         let back = |rows: &[&Row], window| comes_back(&rows.iter().map(|r| (*r).clone()).collect::<Vec<_>>(), window, Some("Ctrl+Shift+R"));
         assert_eq!(back(&[&program, &gone], false), None);
         assert_eq!(back(&[&busy], false).as_deref(), Some("Its conversation can be reopened with Ctrl+Shift+R; what it is doing now would stop."));
