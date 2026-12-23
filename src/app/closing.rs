@@ -202,7 +202,7 @@ impl STerm {
                 rows.push(row);
                 continue;
             }
-            let line = typed.clone().filter(|_| j.typed).unwrap_or_else(|| super::ident::command_line(&j.argv));
+            let line = super::ident::brief(&typed.clone().filter(|_| j.typed).unwrap_or_else(|| super::ident::command_line(&j.argv)));
             let secs = (up - j.start as f64 / ticks()).max(0.0) as i64;
             let does = match (j.stopped, j.front) {
                 (true, _) => SUSPENDED.to_string(),

@@ -25,7 +25,7 @@ panes and runs commands once you say OK. All of that is optional.
   Code, Codex and Antigravity conversations resume.
 - **One box to go anywhere**: panes, files, folders, branches, commits, commands, settings, closed tabs and what your panes printed, in
   one search
-- **Output you can read back**: each command has a line above it and says how it ended and how long it took. Copy its
+- **Output you can read back**: each command stands on a band of its own and says how it ended and how long it took. Copy its
   output with a click, or fold it away
 - **A useful empty pane**: start an agent, go on with a conversation or open a recent folder with one click
 - **What it did while you were away**: back at an agent, its pane says how it stands, what it cost and what it edited
@@ -228,8 +228,8 @@ the panes. There is no title bar, tab strip or status bar.
   5-second frosted glass toast fades in at the bottom-right; when S-term is unfocused it sends a clickable desktop
   notification (using Wayland `xdg_activation_v1` to raise the window) with a selectable sound preset (Deep bubble,
   Steam, Blip, Micro triad, Flourish, or Rhodes) in Settings → Terminal → *Notifications*.
-- **Commands and their output:** in bash, zsh and fish, with [nothing to install](#shell-prompt), a line parts each command from the one before,
-  with a mark beside it and, at its right, how long it took (and its exit code when it failed). Point at a command for
+- **Commands and their output:** in bash, zsh and fish, with [nothing to install](#shell-prompt), each command's line stands on a faint band (red when it
+  failed), with a mark beside it and, at its right, how long it took (and its exit code when it failed). Point at a command for
   buttons that copy its output or fold it to one line. Scroll back through a long output and its command stays at the
   top: click it to go there. *↓ … more lines* at the bottom right goes back to the end. The right-click menu has the same
   for the command under the pointer, and *Type it again at the prompt*. Settings → Appearance → *Mark each command* turns

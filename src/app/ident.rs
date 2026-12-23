@@ -129,7 +129,7 @@ impl Idents {
 
 /// A command as a name: of a path in it only the last part, which is what tells it from others ("python3
 /// /home/ana/thesis/train.py" is python3 train.py).
-fn brief(line: &str) -> String {
+pub(super) fn brief(line: &str) -> String {
     let word = |w: &str| {
         let path = (w.matches('/').count() > 1 || w.starts_with('/')) && !w.contains("://") && !w.contains(['\'', '"', '=', '\\', '$', '`', '(', '|', '>', '<', ';']);
         path.then(|| w.trim_end_matches('/').rsplit('/').next().unwrap_or(w).to_string()).filter(|w| !w.is_empty()).unwrap_or_else(|| w.to_string())

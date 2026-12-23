@@ -538,7 +538,19 @@ pub fn windows(after: Option<u32>) -> Vec<Window> {
     }
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "sock")).collect();
     paths.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    paths.iter().filter_map(|p| take(p)).collect()
+    let found = paths.iter().filter_map(|p| take(p)).collect();
+    forget_gone(&dir);
+    found
+}
+
+/// Names (`moved`) of panes whose window is gone, with nobody holding them. (A pane that is taken over is named again.)
+fn forget_gone(dir: &std::path::Path) {
+    for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "pane")) {
+        let window = std::fs::read_to_string(&p).ok().and_then(|s| s.split_once(':').and_then(|(w, _)| w.parse::<u32>().ok()));
+        if window.is_none_or(|w| !std::path::Path::new(&format!("/proc/{w}")).exists() && !dir.join(format!("{w}.sock")).exists()) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 fn take(path: &std::path::Path) -> Option<Window> {
@@ -909,6 +921,21 @@ mod tests {
         assert_eq!(text(&Ring::from_fd(fds.next().unwrap()).unwrap()), "hello|");
         drop(a);
         assert!(receive(b.as_raw_fd(), Some(Duration::from_secs(2))).is_none());
+    }
+
+    #[test]
+    fn names_of_panes_that_are_gone_go_too() {
+        let dir = std::env::temp_dir().join(format!("s-term-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = std::process::id();
+        for (name, at) in [("1-1", format!("{me}:3")), ("1-2", "999999999:3".into()), ("1-3", "999999998:3".into())] {
+            std::fs::write(dir.join(format!("{name}.pane")), at).unwrap();
+        }
+        std::fs::write(dir.join("999999998.sock"), "").unwrap();
+        super::forget_gone(&dir);
+        let left = |n: &str| dir.join(format!("{n}.pane")).exists();
+        assert_eq!((left("1-1"), left("1-2"), left("1-3")), (true, false, true));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

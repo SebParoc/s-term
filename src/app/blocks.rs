@@ -1,4 +1,4 @@
-//! What a pane shows of the commands run in it (`crate::commands`): a hairline above each, a mark beside it and, at its
+//! What a pane shows of the commands run in it (`crate::commands`): a faint band under each one's line, a mark beside it and, at its
 //! right, how it ended and how long it took; under the pointer, buttons that copy or fold its output; and, scrolled
 //! back, the command whose output is at the top, kept in view. Drawn over the grid by `panes.rs`; a click comes back as
 //! a [`BlockAct`]. Off with `Config::command_marks`, and never over a full-screen program.
@@ -135,13 +135,16 @@ pub(super) fn paint(ui: &egui::Ui, look: &Look, at: &Place, strips: &Strips) -> 
         let y = at.origin.y + s.row as f32 * at.cell.y;
         let row = Rect::from_min_max(pos2(at.body.min.x, y), pos2(at.body.max.x, y + at.cell.y));
         let cy = row.center().y;
-        if s.apart {
-            p.hline(at.body.min.x + 12.0..=at.right, y - 0.5, Stroke::new(1.0_f32, look.hair));
-        }
         let ran = s.cmd.started.is_some() || s.cmd.done();
         if !ran {
+            if s.apart {
+                p.hline(at.body.min.x + 12.0..=at.right, y - 0.5, Stroke::new(1.0_f32, look.hair));
+            }
             continue;
         }
+        // Its line stands on a band, so that in a long output the eye goes from one command to the next. (Over the text, and
+        // so thin that this doesn't matter to it.)
+        p.rect_filled(Rect::from_min_max(pos2(at.body.min.x + 2.0, y), pos2(at.body.max.x - 4.0, y + at.cell.y)), 4.0, if s.cmd.failed() { look.bad.gamma_multiply(0.10) } else { look.ink1.gamma_multiply(0.065) });
         let tone = if s.cmd.running() { look.accent } else if s.cmd.failed() { look.bad } else { look.good.gamma_multiply(0.5) };
         p.rect_filled(Rect::from_min_max(pos2(at.body.min.x + 4.0, y + 3.0), pos2(at.body.min.x + 6.0, y + at.cell.y - 3.0)), 1.0, tone);
         let id = |what: &str| Id::new(("s-term-cmd", at.id, s.cmd.n, what));
