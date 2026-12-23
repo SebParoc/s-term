@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use super::closing::What;
 use super::STerm;
 use crate::input::Action;
 use crate::sidebar::Tab as View;
@@ -317,6 +318,12 @@ impl STerm {
                     "restoreoffer" => self.history_demo(true),
                     // The note of what the first sample agent did meanwhile (after `agents`).
                     "away" => self.away_demo(),
+                    // The question before the active tab closes (`closing=window`: the window), as if each of its panes ran something.
+                    s if s == "closing" || s == "closing=window" => {
+                        (self.config.confirm_close, self.closing.demo) = (true, true);
+                        let tab = self.tab().map(|t| t.id).into_iter().collect();
+                        self.ask_close(if s == "closing" { What::Tabs(tab) } else { What::Window });
+                    }
                     // The card of shortcuts, as if Ctrl+Shift were held.
                     "keyhints" => self.hints.demo = true,
                     // The offer to update the shell's prompt script (its button would write nothing: there is no such file).
@@ -498,6 +505,8 @@ impl STerm {
                 Ok(()) => eprintln!("s-term: screenshot saved to {}", d.path.display()),
                 Err(e) => eprintln!("s-term: screenshot failed: {e}"),
             }
+            // (Whatever still runs in its panes: nobody is there to be asked.)
+            self.closing.sure = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.devshot = Some(d);

@@ -173,6 +173,7 @@ impl STerm {
         if self.setup.is_some() {
             self.setup_ui(ctx);
         }
+        self.closing_ui(ctx);
         self.toasts_ui(ctx, terminal);
         self.zoom_hud(ctx, terminal);
         self.hints_ui(ctx, terminal);

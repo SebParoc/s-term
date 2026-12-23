@@ -2,9 +2,11 @@
 //! session file, offers the last session at startup, and reopens entries.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::term::Term;
 
 use super::{STerm, Tab};
 use crate::history::{self as hist, Entry, History, Kind, Layout, Op, PaneRec, TabRec};
@@ -42,7 +44,7 @@ impl HistState {
     }
 }
 
-/// Maximum lines and bytes of scrollback stored per closed pane in `history.json`.
+/// Maximum lines and bytes of scrollback stored per closed pane in `history.json`, and per open one in the session file.
 const MAX_SAVED_SCROLL_LINES: usize = 200;
 const MAX_SAVED_SCROLL_BYTES: usize = 16 * 1024;
 
@@ -59,6 +61,12 @@ fn clamp_tail(s: String, max_bytes: usize) -> String {
         start += nl + 1;
     }
     s[start..].to_string()
+}
+
+/// The end of a terminal's text, as an entry keeps it. Only those lines are read, not the whole scrollback.
+fn kept_text<T>(term: &Term<T>) -> String {
+    let lines = crate::pane::lines_from(term, -(term.grid().history_size().min(MAX_SAVED_SCROLL_LINES) as i32));
+    clamp_tail(lines[lines.len().saturating_sub(MAX_SAVED_SCROLL_LINES)..].join("\n"), MAX_SAVED_SCROLL_BYTES)
 }
 
 impl STerm {
@@ -103,7 +111,7 @@ impl STerm {
         let cwd = Some(p.cwd()?);
         let (command, agent) = p.foreground_pgid().map(hist::probe).unwrap_or_default();
         let scrollback = if with_scrollback && agent.is_none() {
-            clamp_tail(p.text_tail(MAX_SAVED_SCROLL_LINES), MAX_SAVED_SCROLL_BYTES)
+            kept_text(&p.term.lock())
         } else {
             String::new()
         };
@@ -164,7 +172,19 @@ impl STerm {
         self.hist.live.extend(read);
         if self.config.keep_history && self.devshot.is_none() {
             let tabs: Vec<TabRec> = self.tabs.iter().map(|t| self.tab_rec(t, false)).collect();
-            self.hist.store.write_session(&tabs, self.active);
+            let mut ids = Vec::new();
+            self.tabs.iter().for_each(|t| t.root.leaves(&mut ids));
+            // (Read on the thread that writes the file, every 20 s.)
+            let text = |id: PaneId| -> hist::Reader {
+                match self.panes.get(&id).map(|p| p.term.clone()) {
+                    Some(term) => Arc::new(move || kept_text(&term.lock())),
+                    None => Arc::new(String::new),
+                }
+            };
+            let texts = ids.into_iter().map(|id| (id, text(id))).collect();
+            self.hist.store.keep_session(tabs, self.active, texts);
+        } else {
+            self.hist.store.drop_session();
         }
     }
 

@@ -58,7 +58,7 @@ impl STerm {
             Op::Show => {
                 self.focus_pane(pane);
             }
-            Op::Close => self.close_pane(pane),
+            Op::Close => self.ask_close(super::closing::What::Pane(pane)),
             Op::Run => {}
         }
     }

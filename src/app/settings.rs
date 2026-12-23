@@ -525,6 +525,10 @@ impl STerm {
                 row(ui, theme, "Copy on select", "Copy text to the clipboard as soon as you select it.", |ui| {
                     form::switch(ui, theme, "Copy on select", &mut cfg.copy_on_select);
                 });
+                group(ui, theme, "Closing");
+                row(ui, theme, "Ask before closing something that runs", "Names what would end with a pane, a tab or the window: an agent, a server, an editor. An idle shell closes at once.", |ui| {
+                    form::switch(ui, theme, "Ask before closing something that runs", &mut cfg.confirm_close);
+                });
                 group(ui, theme, "History");
                 row(ui, theme, "Remember closed tabs", "Closed tabs and panes, and the last session, go to the History view (Ctrl+Shift+H). Saves folders and command lines to ~/.local/share/s-term.", |ui| {
                     form::switch(ui, theme, "Remember closed tabs", &mut cfg.keep_history);
