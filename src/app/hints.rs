@@ -28,7 +28,7 @@ pub(super) struct Hints {
 
 /// What they do, in the words of the card. The actions left out here come last, under their names in Settings.
 const GROUPS: [(&str, &[(&str, &str)]); 4] = [
-    ("Go to", &[("palette", "Anything: search or run"), ("next-waiting", "The agent that waits"), ("write-to-agent", "Write to an agent"), ("go-to-file", "A file"), ("history", "Closed tabs"), ("toggle-sidebar", "Side panel"), ("ask-selection", "Ask about the selection")]),
+    ("Go to", &[("palette", "Anything: search or run"), ("next-waiting", "The agent that waits"), ("write-to-agent", "Write to an agent"), ("go-to-file", "A file"), ("history", "History"), ("toggle-sidebar", "Side panel"), ("ask-selection", "Ask about the selection")]),
     ("Panes", &[("new-tab", "New tab"), ("new-branch", "New task for an agent"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
     ("Here", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick text by a letter")]),
     ("Beside the panes", &[("review", "Review the changes"), ("review-next", "The next change"), ("review-prev", "The one before"), ("file", "The file, away or back")]),

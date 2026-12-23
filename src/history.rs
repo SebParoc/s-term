@@ -20,15 +20,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense};
+use egui::{pos2, vec2, Color32, Id, Rect, Sense};
+use s_style::panel::{Action, Body, Empty, Notice, Panel, Row, Section};
+use s_style::tokens::{role, space};
+use s_style::widgets;
 use serde::{Deserialize, Serialize};
 
-use crate::app::CLICK;
-use crate::icons::{self, Icon};
+use crate::icons::Icon;
 use crate::layout::{Node, Orientation};
 use crate::pane::PaneId;
+use crate::panels;
 use crate::sidebar::UiAction;
-use crate::theme::{c32, lerp_color, Theme};
+use crate::theme::Theme;
 
 /// Entries kept; the oldest go first.
 const MAX_ENTRIES: usize = 60;
@@ -40,7 +43,6 @@ const TITLES_EVERY: Duration = Duration::from_secs(30);
 const TEXTS_EVERY: Duration = Duration::from_secs(20);
 /// Longer command lines aren't typed again.
 const MAX_COMMAND: usize = 400;
-const ROW_H: f32 = 46.0;
 
 // ------------------------------------------------------------------------------------------- data
 
@@ -732,6 +734,25 @@ pub struct History {
     session_full: String,
     session_key: String,
     session_at: Option<Instant>,
+    /// What was last deleted here, until it can't be taken back any more (`panels::undo_stands`).
+    gone: Option<Gone>,
+}
+
+/// Entries that were deleted, with those this version can't read when all of them were.
+struct Gone {
+    entries: Vec<Entry>,
+    foreign: Vec<serde_json::Value>,
+    since: Instant,
+}
+
+impl Gone {
+    /// What the foot with Undo says.
+    fn words(&self) -> String {
+        match &self.entries[..] {
+            [one] => format!("Deleted “{}”", named(one, None).0),
+            all => format!("Cleared {} things you closed", all.len()),
+        }
+    }
 }
 
 impl History {
@@ -827,6 +848,7 @@ impl History {
 
     /// Picks up entries other windows added (checks the file every couple of seconds).
     pub fn refresh(&mut self) {
+        self.let_go();
         if self.checked.is_some_and(|t| t.elapsed() < RELOAD_EVERY) {
             return;
         }
@@ -860,11 +882,33 @@ impl History {
         out
     }
 
+    /// Deletes an entry; `put_back` brings it back for a while.
+    pub fn forget(&mut self, id: u64) {
+        if let Some(e) = self.take(id) {
+            self.gone = Some(Gone { entries: vec![e], foreign: vec![], since: Instant::now() });
+        }
+    }
+
+    /// Deletes all of them; `put_back` brings them back for a while.
     pub fn clear(&mut self) {
+        let mut gone = Gone { entries: vec![], foreign: vec![], since: Instant::now() };
+        self.change_all(|v, foreign| (gone.entries, gone.foreign) = (std::mem::take(v), std::mem::take(foreign)));
+        self.gone = Some(gone);
+    }
+
+    /// Takes back the last `forget` or `clear`: each entry where its time puts it, unless one like it was closed since.
+    pub fn put_back(&mut self) {
+        let Some(gone) = self.gone.take() else { return };
         self.change_all(|v, foreign| {
-            v.clear();
-            foreign.clear();
+            let there: Vec<String> = v.iter().map(Entry::signature).collect();
+            v.extend(gone.entries.into_iter().filter(|e| !there.contains(&e.signature())));
+            foreign.extend(gone.foreign);
         });
+    }
+
+    /// What was deleted is let go for good once its Undo has gone.
+    fn let_go(&mut self) {
+        self.gone.take_if(|g| g.since.elapsed() > panels::UNDO_FOR);
     }
 
     pub fn get(&self, id: u64) -> Option<&Entry> {
@@ -977,98 +1021,279 @@ pub enum Op {
     Delete,
     /// Delete every entry (the id doesn't matter).
     Clear,
+    /// Take back the last Delete or Clear (the id doesn't matter).
+    PutBack,
 }
 
 #[derive(Default)]
 pub struct HistoryUi {
-    /// "Clear history" was clicked and waits to be confirmed.
-    pub confirm_clear: bool,
+    /// What is looked for among what was closed.
+    find: String,
+    /// The search has the keyboard, so keys must not also reach the shell.
+    pub typing: bool,
 }
 
-/// The History view.
-pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut HistoryUi, hist: &History, actions: &mut Vec<UiAction>) {
-    st.confirm_clear &= !hist.entries.is_empty();
-    if st.confirm_clear {
-        confirm_clear(ui, theme, st, hist.entries.len(), actions);
-    }
-    if hist.entries.is_empty() {
-        empty_state(ui, theme);
-        return;
-    }
-    let today = crate::usage::day_of(now());
-    let mut group = None;
-    for e in &hist.entries {
-        let g = match today - crate::usage::day_of(e.closed) {
-            ..=0 => "Today",
-            1 => "Yesterday",
-            2..=6 => "This week",
-            _ => "Older",
-        };
-        if group != Some(g) {
-            ui.add_space(if group.is_some() { 8.0 } else { 0.0 });
-            ui.label(RichText::new(g).size(11.0).color(theme.muted));
-            ui.add_space(2.0);
-            group = Some(g);
+/// With more entries than this there is a search.
+const SEARCH_OVER: usize = 10;
+
+/// The History view: the last thing closed and its button, then the rest by day. `here` is the project the focused pane
+/// works in, whose name goes without saying. Returns whether the panel is to be hidden.
+pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut HistoryUi, hist: &History, here: Option<&Path>, actions: &mut Vec<UiAction>) -> bool {
+    st.typing = false;
+    let now = now();
+    let gone = hist.gone.as_ref().filter(|g| panels::undo_stands(ui.ctx(), g.since)).map(Gone::words);
+    let last = hist.entries.first();
+    let answer = last.map_or(String::new(), |e| {
+        let name = named(e, here).0;
+        match crate::words::ago(now - e.closed) {
+            just if just == "now" => format!("Just closed: {name}"),
+            ago => format!("Closed {ago}: {name}"),
         }
-        row(ui, theme, e, actions);
-        ui.add_space(4.0);
-    }
-    ui.add_space(4.0);
-    ui.label(RichText::new("Click to reopen. Right-click for more. Ctrl+Shift+R reopens the newest.").size(10.5).color(theme.muted));
-}
-
-fn confirm_clear(ui: &mut egui::Ui, theme: &Theme, st: &mut HistoryUi, n: usize, actions: &mut Vec<UiAction>) {
-    crate::usage_ui::card(ui, theme, |ui| {
-        ui.label(RichText::new("Clear the history?").size(13.0).strong().color(theme.text));
-        let what = if n == 1 { "1 entry".to_string() } else { format!("{n} entries") };
-        ui.label(RichText::new(format!("Forgets {what}. Open tabs aren't affected.")).size(11.5).color(theme.muted));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let red = c32(theme.palette[1]);
-            if ui.add(egui::Button::new(RichText::new("Clear").color(Color32::WHITE)).fill(red).sense(CLICK)).clicked() {
-                actions.push(UiAction::History(0, Op::Clear));
-                st.confirm_clear = false;
-            }
-            if ui.add(egui::Button::new("Cancel").sense(CLICK)).clicked() {
-                st.confirm_clear = false;
-            }
-        });
     });
-}
-
-fn empty_state(ui: &mut egui::Ui, theme: &Theme) {
-    crate::usage_ui::card(ui, theme, |ui| {
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 17.0, theme.accent.gamma_multiply(0.16));
-            icons::draw(ui.painter(), Icon::History, icons::center_rect(r.center(), 16.0), theme.accent);
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Nothing closed yet").size(13.5).strong().color(theme.text));
-                ui.label(RichText::new("Closed tabs and panes land here").size(11.5).color(theme.muted));
+    let note = last.map_or(String::new(), |e| about(e, here));
+    let mut put_back = false;
+    let foot = if gone.is_some() { panels::UNDO_H } else { 0.0 };
+    let out = Panel::new("history", "History").answer(&answer).note(&note).closes(panels::HIDE).show_with_foot(ui, theme, foot, |ui| put_back = panels::undo(ui, theme, gone.as_deref().unwrap_or_default()), |p| {
+        if hist.unreadable {
+            p.notice(Notice::failed("The history can't be read").text("What you close now is kept only until this window closes. Its file is ~/.local/share/s-term/history.json."));
+        }
+        let Some(last) = last else {
+            p.empty(Empty::new("Nothing closed yet").icon(Icon::History).hint("What you close waits here: its folders and splits come back, and Claude Code and Codex conversations go on where they were."));
+            return;
+        };
+        reopen_last(p, theme, last, actions);
+        let many = hist.entries.len() > SEARCH_OVER;
+        if many {
+            p.space(space::L);
+            p.ui(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), panels::FIELD_H), Sense::hover());
+                let id = Id::new("s-term-history-find");
+                panels::search(ui, theme, id, r, &mut st.find, "Find what you closed", "");
+                st.typing = ui.memory(|m| m.has_focus(id));
             });
-        });
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("Reopen one with a click: its folders and splits come back, and Claude Code or Codex conversations resume where they were. Ctrl+Shift+R reopens the last one.")
-                .size(11.5)
-                .color(theme.muted),
-        );
+        } else {
+            st.find.clear();
+        }
+        let words: Vec<String> = st.find.split_whitespace().map(str::to_lowercase).collect();
+        if !words.is_empty() {
+            let hits: Vec<&Entry> = hist.entries.iter().filter(|e| matches(e, &words)).collect();
+            p.space(space::M);
+            for e in &hits {
+                row(p, theme, e, here, &crate::words::ago(now - e.closed), actions);
+            }
+            if hits.is_empty() {
+                p.text("Nothing you closed has these words.");
+            }
+            return;
+        }
+        let today = crate::usage::day_of(now);
+        let mut rest = &hist.entries[1..];
+        while let Some(first) = rest.first() {
+            let day = day_name(today - crate::usage::day_of(first.closed));
+            let n = rest.iter().position(|e| day_name(today - crate::usage::day_of(e.closed)) != day).unwrap_or(rest.len());
+            let (these, later) = rest.split_at(n);
+            rest = later;
+            let count = n.to_string();
+            let s = Section::new(day).closed_note(&count);
+            p.section(if day == "Older" { s.closed() } else { s }, |p| {
+                for e in these {
+                    let when = match day {
+                        "Yesterday" => crate::words::when(e.closed, now).split(' ').next_back().unwrap_or_default().to_string(),
+                        "This week" => crate::words::when(e.closed, now),
+                        _ => crate::words::ago(now - e.closed),
+                    };
+                    row(p, theme, e, here, &when, actions);
+                }
+            });
+        }
+        p.space(space::XL);
+        if p.row(Row::new("Clear history").key("clear").icon(Icon::Trash).quiet(true)).clicked {
+            actions.push(UiAction::History(0, Op::Clear));
+        }
+    });
+    if put_back {
+        actions.push(UiAction::History(0, Op::PutBack));
+    }
+    out.closed
+}
+
+/// The heading of what was closed `days` ago.
+fn day_name(days: i64) -> &'static str {
+    match days {
+        ..=0 => "Today",
+        1 => "Yesterday",
+        2..=6 => "This week",
+        _ => "Older",
+    }
+}
+
+/// The panel's main button: the last thing closed comes back; its key beside it, and at the right the way to forget it.
+fn reopen_last(p: &mut Body, theme: &Theme, e: &Entry, actions: &mut Vec<UiAction>) {
+    let label = if e.kind == Kind::Session { format!("Reopen its {}", crate::words::count(e.tabs.len(), "tab")) } else { "Reopen".into() };
+    let (resp, forget) = p.ui(|ui| {
+        ui.horizontal(|ui| {
+            let resp = widgets::button(ui, theme, widgets::Kind::Primary, None, &label, false);
+            let r = Rect::from_center_size(pos2(ui.max_rect().max.x - 7.0, resp.rect.center().y), vec2(26.0, 26.0));
+            let font = role::SMALL.font(ui.ctx());
+            let key = ui.painter().layout_no_wrap("Ctrl+Shift+R".into(), font, theme.ink.secondary);
+            if resp.rect.max.x + 10.0 + key.size().x < r.min.x {
+                ui.painter().galley(pos2(resp.rect.max.x + 10.0, resp.rect.center().y - key.size().y / 2.0), key, theme.ink.secondary);
+            }
+            (resp, s_style::panel::icon_button(ui, theme, Id::new("s-term-history-forget"), r, &Action::new(Icon::Trash, "Delete it from the history").danger()).clicked())
+        })
+        .inner
+    });
+    if resp.clicked() {
+        actions.push(UiAction::History(e.id, Op::Restore));
+    }
+    if forget {
+        actions.push(UiAction::History(e.id, Op::Delete));
+    }
+    menu(&resp, e, actions);
+}
+
+/// One entry: what it was, where (when that isn't here), and when it closed; what was in it opens under it.
+fn row(p: &mut Body, theme: &Theme, e: &Entry, here: Option<&Path>, when: &str, actions: &mut Vec<UiAction>) {
+    let (name, place) = named(e, here);
+    let agent = lone_agent(e);
+    let acts = [Action::new(Icon::Undo, if e.kind == Kind::Session { "Reopen its tabs" } else { "Reopen in a new tab" }), Action::new(Icon::Trash, "Delete").danger()];
+    let icon = match e.kind {
+        Kind::Session => Icon::Restore,
+        _ if e.panes().len() > 1 => Icon::SplitRight,
+        _ => Icon::Terminal,
+    };
+    let r = Row::new(&name).detail(&place).value(when).value_ink(theme.ink.secondary).icon(icon).actions(&acts);
+    let r = if agent.is_some() { r.icon_ink(Color32::TRANSPARENT) } else { r };
+    let painter = p.ui(|ui| ui.painter().clone());
+    let mut reopen = None;
+    let single = e.panes().len() == 1;
+    let out = p.fold_row(&e.id.to_string(), r, |p| {
+        const SHOWN: usize = 6;
+        let panes = e.panes();
+        for x in panes.iter().take(SHOWN) {
+            let what = match (&x.agent, nothing_to_type(&x.command)) {
+                (Some(a), _) => format!("{} goes on", a.kind.name()),
+                (None, false) => command_line(&x.command),
+                (None, true) => "a shell".into(),
+            };
+            p.fact(&place_of(x, None), &what);
+        }
+        if panes.len() > SHOWN {
+            p.text(&format!("and {} more", panes.len() - SHOWN));
+        }
+        if panes.iter().any(|x| x.agent.is_none() && !nothing_to_type(&x.command)) {
+            p.text("A command is typed at the prompt, not run.");
+        }
+        p.space(space::S);
+        reopen = p.buttons(if single { &[(widgets::Kind::Secondary, "Reopen"), (widgets::Kind::Ghost, "As a split")] } else { &[(widgets::Kind::Secondary, "Reopen")] });
+    });
+    // An agent's conversation has its tile, in no colour: its own went back when its pane closed.
+    if let Some(a) = agent {
+        let c = pos2(out.response.rect.min.x - s_style::panel::INSET + s_style::panel::AXIS + 7.0, out.response.rect.min.y + 16.0);
+        painter.rect_filled(Rect::from_center_size(c, vec2(18.0, 18.0)), 5.0, theme.surface.overlay);
+        crate::usage_ui::tool_glyph(a.id(), &painter, c, if a == AgentKind::Codex { 5.5 } else { 4.0 }, theme.ink.primary, 0.0);
+    }
+    match (out.action, reopen) {
+        (Some(0), _) | (_, Some(0)) => actions.push(UiAction::History(e.id, Op::Restore)),
+        (Some(_), _) => actions.push(UiAction::History(e.id, Op::Delete)),
+        (_, Some(_)) => actions.push(UiAction::History(e.id, Op::Split)),
+        _ if out.response.double_clicked() => actions.push(UiAction::History(e.id, Op::Restore)),
+        _ => {}
+    }
+    menu(&out.response, e, actions);
+}
+
+/// What can be done with an entry, by the right button.
+fn menu(resp: &egui::Response, e: &Entry, actions: &mut Vec<UiAction>) {
+    resp.context_menu(|ui| {
+        let mut item = |ui: &mut egui::Ui, label: &str, act: UiAction| {
+            if ui.button(label).clicked() {
+                actions.push(act);
+                ui.close_menu();
+            }
+        };
+        let panes = e.panes();
+        item(ui, if e.kind == Kind::Session { "Reopen its tabs" } else { "Reopen in a new tab" }, UiAction::History(e.id, Op::Restore));
+        if panes.len() == 1 {
+            item(ui, "Reopen as a split", UiAction::History(e.id, Op::Split));
+        }
+        if let Some(d) = panes.first().and_then(|p| p.cwd.as_ref()) {
+            item(ui, "Copy folder path", UiAction::Copy(d.to_string_lossy().into_owned()));
+            if e.folders().len() == 1 {
+                item(ui, "New launcher for this folder…", UiAction::History(e.id, Op::Launcher));
+            }
+        }
+        ui.separator();
+        item(ui, "Delete", UiAction::History(e.id, Op::Delete));
     });
 }
 
-fn entry_icon(e: &Entry, theme: &Theme) -> (Icon, Color32) {
-    let panes = e.panes();
-    if e.kind == Kind::Session {
-        (Icon::Restore, theme.accent)
-    } else if panes.len() > 1 {
-        (Icon::SplitRight, c32(theme.palette[4]))
-    } else if panes.iter().any(|p| p.agent.is_some()) {
-        (Icon::Sparkle, theme.accent2)
-    } else if panes.iter().any(|p| !p.command.is_empty()) {
-        (Icon::Terminal, c32(theme.palette[2]))
-    } else {
-        (Icon::Folder, theme.muted)
+/// The agent of an entry that is one pane with a conversation.
+fn lone_agent(e: &Entry) -> Option<AgentKind> {
+    match e.panes()[..] {
+        [p] => p.agent.as_ref().map(|a| a.kind),
+        _ => None,
     }
+}
+
+/// Where a pane was: nothing for the top of the project `here`, a folder in it by its path from there, any other by its name.
+fn place_of(p: &PaneRec, here: Option<&Path>) -> String {
+    match (p.cwd.as_deref(), here) {
+        (Some(d), Some(h)) if d.starts_with(h) => d.strip_prefix(h).map(|r| r.display().to_string()).unwrap_or_default(),
+        (d, _) if d.is_some() && d == home().as_deref() => "Home folder".into(),
+        (d, _) => folder_name(d),
+    }
+}
+
+/// An entry's name in the panel (what the user called it, an agent's task, a command) and where it was.
+fn named(e: &Entry, here: Option<&Path>) -> (String, String) {
+    let given = e.tabs.first().filter(|_| e.tabs.len() == 1 && e.kind != Kind::Session).and_then(|t| t.title.clone());
+    match (e.kind, e.panes().as_slice()) {
+        (Kind::Session, _) => (format!("A window with {}", crate::words::count(e.tabs.len(), "tab")), e.describe().1),
+        (_, [p]) => {
+            let place = place_of(p, here);
+            let name = given.or_else(|| p.name.clone());
+            match (&p.agent, nothing_to_type(&p.command)) {
+                (Some(a), _) => (name.or_else(|| clean_title(&p.title)).unwrap_or_else(|| format!("{} conversation", a.kind.name())), place),
+                (None, false) => (name.unwrap_or_else(|| command_line(&p.command)), place),
+                (None, true) => (name.unwrap_or_else(|| format!("Shell in {}", folder_name(p.cwd.as_deref()))), String::new()),
+            }
+        }
+        (_, ps) => {
+            let (folders, _) = e.describe();
+            let mut progs: Vec<String> = vec![];
+            for n in ps.iter().filter_map(|p| program(p)) {
+                if !progs.contains(&n) {
+                    progs.push(n);
+                }
+            }
+            let panes = crate::words::count(ps.len(), "pane");
+            (given.unwrap_or(folders), if progs.is_empty() { panes } else { format!("{panes}: {}", progs.join(", ")) })
+        }
+    }
+}
+
+/// What is said of the last thing closed under its name: whose conversation it is, and where it was.
+fn about(e: &Entry, here: Option<&Path>) -> String {
+    let place = named(e, here).1;
+    match lone_agent(e) {
+        Some(a) if place.is_empty() => a.name().into(),
+        Some(a) => format!("{} in {place}", a.name()),
+        None => place,
+    }
+}
+
+/// Whether every word (in small letters) is somewhere in what an entry was: its name, commands, folders.
+fn matches(e: &Entry, words: &[String]) -> bool {
+    let mut all = named(e, None).0;
+    for t in &e.tabs {
+        all += &format!(" {}", t.title.as_deref().unwrap_or_default());
+        for p in t.layout.panes() {
+            all += &format!(" {} {} {} {} {}", p.name.as_deref().unwrap_or_default(), clean_title(&p.title).unwrap_or_default(), command_line(&p.command), p.cwd.as_deref().map(crate::launchpad::tilde).unwrap_or_default(), p.agent.as_ref().map_or("", |a| a.kind.name()));
+        }
+    }
+    let all = all.to_lowercase();
+    words.iter().all(|w| all.contains(w))
 }
 
 pub fn ago(closed: i64) -> String {
@@ -1078,104 +1303,6 @@ pub fn ago(closed: i64) -> String {
         s @ 3600..=86399 => format!("{}h", s / 3600),
         s => format!("{}d", s / 86400),
     }
-}
-
-/// One entry: an icon for its kind, what it is and what was in it, and when it closed (a delete
-/// button on hover).
-fn row(ui: &mut egui::Ui, theme: &Theme, e: &Entry, actions: &mut Vec<UiAction>) {
-    let id = Id::new(("s-term-hist", e.id));
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-    let resp = ui.interact(r, id, CLICK);
-    // The delete button sits on top of the row, so "hovered" would go off over it.
-    let hover = ui.ctx().animate_bool_with_time(id.with("h"), ui.rect_contains_pointer(r), 0.1);
-    let p = ui.painter();
-    p.rect_filled(r, 10.0, lerp_color(theme.header.gamma_multiply(0.45), theme.header, hover));
-
-    let (icon, tint) = entry_icon(e, theme);
-    let ic = pos2(r.min.x + 22.0, r.center().y);
-    p.circle_filled(ic, 14.0, tint.gamma_multiply(0.16));
-    icons::draw(p, icon, icons::center_rect(ic, 14.0), tint);
-
-    let xr = Rect::from_center_size(pos2(r.max.x - 18.0, r.center().y), vec2(24.0, 24.0));
-    let del = ui.interact(xr, id.with("del"), CLICK);
-    if hover > 0.0 {
-        if del.hovered() {
-            p.rect_filled(xr, 7.0, theme.header_focused);
-        }
-        let col = if del.hovered() { c32(theme.palette[1]) } else { theme.muted };
-        icons::draw(p, Icon::Close, icons::center_rect(xr.center(), 11.0), col.gamma_multiply(hover));
-    }
-    if hover < 1.0 {
-        p.text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, ago(e.closed), FontId::proportional(10.5), theme.muted.gamma_multiply(1.0 - hover));
-    }
-
-    let (head, detail) = e.describe();
-    let x = r.min.x + 44.0;
-    let clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.max.x - 36.0, r.max.y)));
-    // What ran, as the row's name; where, under it.
-    let name = FontId::new(13.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
-    let name = if ui.ctx().fonts(|f| f.families().contains(&name.family)) { name } else { FontId::proportional(13.0) };
-    // Both lines cut with "…" before the age and the delete button.
-    let room = r.max.x - 40.0 - x;
-    let small = FontId::proportional(12.0);
-    let (head, detail) = (s_style::chrome::elide_title(&clip, &head, &name, room), s_style::chrome::elide_title(&clip, &detail, &small, room));
-    clip.text(pos2(x, r.min.y + 15.5), Align2::LEFT_CENTER, head, name, theme.text);
-    clip.text(pos2(x, r.min.y + 32.0), Align2::LEFT_CENTER, detail, small, theme.ink.secondary);
-
-    if del.on_hover_text("Delete").clicked() {
-        actions.push(UiAction::History(e.id, Op::Delete));
-    }
-    let resp = resp.on_hover_ui(|ui| {
-        for (i, t) in e.tabs.iter().enumerate() {
-            if e.tabs.len() > 1 {
-                ui.label(RichText::new(format!("Tab {}", i + 1)).strong());
-            }
-            for p in t.layout.panes() {
-                let dir = p.cwd.as_deref().map(crate::launchpad::tilde).unwrap_or_else(|| "?".into());
-                ui.label(RichText::new(dir).monospace());
-                let what = match (&p.agent, p.command.is_empty()) {
-                    (Some(a), _) => format!("{} · resumes the conversation", a.kind.name()),
-                    (None, false) => format!("{} · typed at the prompt, not run", command_line(&p.command)),
-                    (None, true) => String::new(),
-                };
-                if !what.is_empty() {
-                    ui.label(RichText::new(format!("  {what}")).color(theme.muted));
-                }
-            }
-        }
-    });
-    if resp.clicked() {
-        actions.push(UiAction::History(e.id, Op::Restore));
-    }
-    let panes = e.panes();
-    let dir = panes.first().and_then(|p| p.cwd.clone());
-    resp.context_menu(|ui| {
-        let item = |ui: &mut egui::Ui, label: &str| {
-            let hit = ui.add(egui::Button::new(label)).clicked();
-            if hit {
-                ui.close_menu();
-            }
-            hit
-        };
-        if item(ui, if e.kind == Kind::Session { "Reopen its tabs" } else { "Reopen in a new tab" }) {
-            actions.push(UiAction::History(e.id, Op::Restore));
-        }
-        if panes.len() == 1 && item(ui, "Reopen as a split") {
-            actions.push(UiAction::History(e.id, Op::Split));
-        }
-        if let Some(d) = &dir {
-            if item(ui, "Copy folder path") {
-                actions.push(UiAction::Copy(d.to_string_lossy().into_owned()));
-            }
-            if e.folders().len() == 1 && item(ui, "New launcher for this folder…") {
-                actions.push(UiAction::History(e.id, Op::Launcher));
-            }
-        }
-        ui.separator();
-        if item(ui, "Delete") {
-            actions.push(UiAction::History(e.id, Op::Delete));
-        }
-    });
 }
 
 #[cfg(test)]
@@ -1551,34 +1678,114 @@ mod tests {
     }
 
     /// Drives real egui frames: a click on a row reopens it, its × deletes it.
-    #[test]
-    fn row_click_restores_and_cross_deletes() {
-        use egui::{Event, PointerButton, RawInput};
-        let ctx = egui::Context::default();
-        let theme = Theme::preset("graphite");
-        let mut hist = History::open(None);
-        hist.push(entry(Kind::Tab, now(), vec![pane("/srv/web", &["make"])]));
-        let id = hist.entries[0].id;
-        let mut st = HistoryUi::default();
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0));
-        let mut frame = |events: Vec<Event>| {
+    /// The panel in a window, driven by real input.
+    struct Rig {
+        ctx: egui::Context,
+        st: HistoryUi,
+        hist: History,
+        here: PathBuf,
+    }
+
+    impl Rig {
+        fn new(entries: Vec<Entry>) -> Self {
+            let mut hist = History::open(None);
+            entries.into_iter().for_each(|e| hist.push(e));
+            let mut r = Rig { ctx: egui::Context::default(), st: HistoryUi::default(), hist, here: "/srv/web".into() };
+            for _ in 0..3 {
+                r.frame(vec![]);
+            }
+            r
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(u64, Op)> {
             let mut actions = Vec::new();
-            let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 900.0))), events, ..Default::default() };
+            let Rig { ctx, st, hist, here } = self;
             let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| panel(ui, &theme, &mut st, &hist, &mut actions));
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| panel(ui, &Theme::preset("graphite"), st, hist, Some(here), &mut actions));
             });
-            actions.into_iter().filter_map(|a| if let UiAction::History(id, op) = a { Some((id, op)) } else { None }).collect::<Vec<_>>()
-        };
-        frame(vec![]);
-        let at = |rid: Id| ctx.read_response(rid).expect("drawn").rect.center();
-        let click = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
-        let row_id = Id::new(("s-term-hist", id));
-        let (row, del) = (at(row_id) - vec2(60.0, 0.0), at(row_id.with("del")));
-        frame(vec![Event::PointerMoved(row)]);
-        frame(vec![click(row, true)]);
-        assert_eq!(frame(vec![click(row, false)]), [(id, Op::Restore)]);
-        frame(vec![Event::PointerMoved(del)]);
-        frame(vec![click(del, true)]);
-        assert_eq!(frame(vec![click(del, false)]), [(id, Op::Delete)]);
+            actions.into_iter().filter_map(|a| if let UiAction::History(id, op) = a { Some((id, op)) } else { None }).collect()
+        }
+
+        fn click(&mut self, pos: egui::Pos2) -> Vec<(u64, Op)> {
+            let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(10));
+                self.frame(vec![]);
+            }
+            self.frame(vec![click(true)]);
+            let out = self.frame(vec![click(false)]);
+            self.frame(vec![]);
+            out
+        }
+
+        fn row(&self, id: u64) -> Id {
+            Id::new(("s-style-panel", "history")).with(Id::new(("fold-row", id.to_string().as_str())))
+        }
+
+        fn at(&self, id: Id) -> egui::Pos2 {
+            self.ctx.read_response(id).expect("drawn").rect.center()
+        }
+    }
+
+    #[test]
+    fn a_row_opens_in_place_and_its_actions_reopen_and_delete() {
+        let mut r = Rig::new(vec![entry(Kind::Tab, now() - 60, vec![pane("/srv/web", &["make"])]), entry(Kind::Tab, now(), vec![pane("/srv/api", &["cargo", "run"])])]);
+        // The last thing closed is the head's, not a row's.
+        let (last, id) = (r.hist.entries[0].id, r.hist.entries[1].id);
+        assert!(r.ctx.read_response(r.row(last)).is_none());
+        let row = r.row(id);
+        let at = r.at(row) - vec2(60.0, 0.0);
+        assert_eq!(r.click(at), [], "a click shows what was in it");
+        assert!(r.ctx.data(|d| d.get_temp::<bool>(Id::new(("s-style-panel", "history")).with(("fold-row", id.to_string().as_str())))).unwrap());
+        for (i, op) in [Op::Restore, Op::Delete].into_iter().enumerate() {
+            let tool = r.at(row.with(("tool", i)));
+            assert_eq!(r.click(tool), [(id, op)]);
+        }
+        let forget = r.at(Id::new("s-term-history-forget"));
+        assert_eq!(r.click(forget), [(last, Op::Delete)]);
+    }
+
+    #[test]
+    fn what_is_deleted_can_be_taken_back() {
+        let mut h = History::open(None);
+        for (t, c) in [(10, "make"), (20, "ls"), (30, "top")] {
+            h.push(entry(Kind::Tab, t, vec![pane("/srv/web", &[c])]));
+        }
+        let names = |h: &History| h.entries.iter().map(|e| e.describe().0).collect::<Vec<_>>();
+        let id = h.entries[1].id;
+        h.forget(id);
+        assert_eq!((names(&h), h.gone.as_ref().unwrap().words()), (vec!["top".to_string(), "make".into()], "Deleted “ls”".into()));
+        h.put_back();
+        assert_eq!(names(&h), ["top", "ls", "make"], "where its time puts it");
+        h.clear();
+        assert!(h.entries.is_empty() && h.gone.as_ref().unwrap().words() == "Cleared 3 things you closed");
+        // One like it was closed since: not twice.
+        h.push(entry(Kind::Tab, 40, vec![pane("/srv/web", &["ls"])]));
+        h.put_back();
+        assert_eq!(names(&h), ["ls", "top", "make"]);
+        h.put_back();
+        assert_eq!(h.entries.len(), 3);
+    }
+
+    #[test]
+    fn a_row_says_where_only_when_that_is_elsewhere() {
+        let here = Some(Path::new("/srv/web"));
+        let one = |cwd: &str, cmd: &[&str]| entry(Kind::Tab, 0, vec![pane(cwd, cmd)]);
+        assert_eq!(named(&one("/srv/web", &["make"]), here), ("make".into(), String::new()));
+        assert_eq!(named(&one("/srv/web/src/app", &["make"]), here), ("make".into(), "src/app".into()));
+        assert_eq!(named(&one("/srv/api", &["make"]), here), ("make".into(), "api".into()));
+        assert_eq!(named(&one("/srv/api", &[]), here), ("Shell in api".into(), String::new()));
+        let mut p = pane("/srv/api", &["claude"]);
+        p.agent = Some(Agent { kind: AgentKind::Claude, session: "ab-12".into() });
+        p.title = "✳ Fix the login".into();
+        let e = entry(Kind::Tab, 0, vec![p]);
+        assert_eq!((named(&e, here), about(&e, here)), (("Fix the login".into(), "api".into()), "Claude Code in api".into()));
+        let mut e = one("/srv/web", &["npm", "run", "dev"]);
+        e.tabs[0].title = Some("Site".into());
+        assert_eq!(named(&e, here).0, "Site", "what the user called it");
+        assert!(matches(&e, &["dev".into(), "site".into()]) && !matches(&e, &["cargo".into()]));
+        assert_eq!([0, 1, 2, 6, 7].map(day_name), ["Today", "Yesterday", "This week", "This week", "Older"]);
     }
 }

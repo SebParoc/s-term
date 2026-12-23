@@ -1,13 +1,24 @@
-//! The Explorer: the focused pane's project as a tree, the folders added under it, the search over their files, and
-//! what can be done to files there (`files.rs` does it, on a thread; a notice under the trees says what came of it, with
-//! Undo).
+//! The Explorer: what is new in the focused pane's project, the search over its files, its tree with the folders that hold
+//! changes open, the folders added under it, and what can be done to files there (`files.rs` does it, on a thread; a notice
+//! under the trees says what came of it, with Undo).
+
+use s_style::panel::{Action, Panel, AXIS, INSET};
+use s_style::tokens::{radius, role, space};
+use s_style::widgets::{self, Kind};
 
 use super::parts::{crumbs, tool, Pic};
 use super::*;
 use crate::files::{Done, Op, Undo};
 use crate::icons::{self, Icon};
+use crate::panels;
 
-const EXTRA_HEAD_H: f32 = 30.0;
+/// A tree's row. Lower than a panel's other rows (32): in a tree one looks for a name among many, and sees more of them.
+const TREE_H: f32 = 26.0;
+/// The middle of what hangs in the margin, as in s-style's panels: a chevron.
+const HANG: f32 = 11.5;
+const EXTRA_HEAD_H: f32 = 32.0;
+/// The rows that the folders opened at the start, for what changed in them, may add to the tree.
+const NEWS_ROWS: usize = 14;
 /// Smallest height an Explorer pane can be dragged down to.
 const PANE_MIN_H: f32 = 60.0;
 const INDENT: f32 = 14.0;
@@ -89,6 +100,15 @@ pub(super) struct Explorer {
     hits_for: Option<(String, Vec<usize>)>,
     /// Which match the arrow keys are at.
     at: usize,
+    /// Only the files that changed show, in a list.
+    changed_only: bool,
+    /// The project whose folders with changes are still to be opened, those being listed for it, and the folders the user
+    /// closed, which stay so.
+    pub(super) news: Option<PathBuf>,
+    pub(super) peek: Vec<PathBuf>,
+    shut: HashSet<PathBuf>,
+    /// The last tree shown: it stays while a pane goes to another folder of the same project and that is read.
+    pub(super) last: Option<Arc<Snapshot>>,
 }
 
 /// Done once the trees are drawn.
@@ -97,6 +117,8 @@ enum Want {
     Toggle(bool, PathBuf),
     Open(PathBuf),
     Act(UiAction),
+    /// Review, at this file of the project.
+    Change(String),
     Run(Op),
     Type(EditKind),
     Pin(PathBuf),
@@ -109,6 +131,15 @@ struct FolderHead {
     toggle: bool,
     remove: bool,
     action: Option<UiAction>,
+}
+
+/// How a row of a tree or a list of files looks: picked, shown by the stage, and with files dragged over it (then nothing
+/// lights up but where they would go).
+#[derive(Clone, Copy)]
+struct Lit {
+    on: bool,
+    shown: bool,
+    dragged: bool,
 }
 
 /// A row of a tree: a file or folder, a name being typed, or a word in place of a folder's contents.
@@ -370,6 +401,26 @@ impl Sidebar {
         }
     }
 
+    /// A project just come to: the folders that hold changes open, as long as that adds few rows. They are listed first, to
+    /// know how many; and what the user closed stays closed.
+    pub(super) fn open_news(&mut self, snap: &Snapshot) {
+        if self.ex.news.as_ref() != Some(&snap.root) {
+            return;
+        }
+        match ways_to_news(snap, &self.ex.shut, self.sent.show_hidden) {
+            Ok(open) => {
+                self.expanded.extend(open);
+                self.ex.news = None;
+                self.ex.peek.clear();
+            }
+            Err(unlisted) if self.ex.peek != unlisted => {
+                self.ex.peek = unlisted;
+                self.send_watch();
+            }
+            Err(_) => {}
+        }
+    }
+
     /// Shows another folder's tree in place of the focused pane's, until that one changes folder.
     fn browse(&mut self, dir: PathBuf) {
         if self.watching.as_ref() != Some(&dir) {
@@ -392,37 +443,144 @@ impl Sidebar {
         match step.split_once('=') {
             Some(("filter", q)) => self.filter = q.into(),
             Some(("reveal", p)) => self.reveal(Path::new(p)),
+            _ if step == "changedonly" => self.ex.changed_only = true,
             _ => self.ex.notice = Some(Notice { done: Done { text: "Moved notes.md to docs".into(), undo: Some(Undo::MoveBack(vec![])), ..Default::default() }, since: Instant::now() }),
         }
     }
 
     // ------------------------------------------------------------------------------------- UI
 
-    /// The buttons at the right of the Explorer's heading, from the right.
-    pub(super) fn explorer_tools(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, cfg: &mut crate::config::Config) {
+    /// The Files tab: what is new in the project, the search, then its tree and one section per extra folder, stacked and
+    /// sharing the height, and the notice of what was last done. Returns whether the panel is to be hidden.
+    pub(super) fn files(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut crate::config::Config, actions: &mut Vec<UiAction>) -> bool {
+        if let Some(p) = lock(&self.picked).take() {
+            Self::add_folder(cfg, p);
+            self.adding = None;
+        }
+        // While another folder of the same project is read, what is known of it stays.
+        let reading = self.shown.is_none();
+        let snap = self.shown.clone().or_else(|| self.ex.last.clone().filter(|l| self.watching.as_ref().is_some_and(|w| w.starts_with(&l.root) && w.exists())));
+        let snap = snap.as_deref();
+        let base = self.cwd.clone().or_else(|| snap.map(|s| s.dir.clone())).unwrap_or_default();
+        let extras = lock(&self.extra_snaps).clone();
+        let away = self.watching != self.cwd && self.cwd.is_some();
+        let changed = snap.and_then(|s| s.git.as_ref()).is_some_and(|g| !g.changes.is_empty());
+        self.ex.changed_only &= changed || reading;
+        let mut want = vec![];
+        let whole = ui.available_rect_before_wrap();
+        let (line, note) = snap.map(|s| headline(s, away)).unwrap_or_default();
+        let head = Panel::new("files", "Files").answer(&line).note(&note).closes(panels::HIDE).busy(reading && snap.is_some());
+        let out = head.show(ui, theme, |p| {
+            if self.adding.is_some() {
+                p.ui(|ui| self.add_row(ui, theme, cfg));
+                p.space(space::L);
+            }
+            match snap {
+                Some(snap) => {
+                    if away {
+                        p.ui(|ui| self.way_back(ui, theme, snap));
+                        p.space(space::S);
+                    }
+                    p.ui(|ui| self.filter_box(ui, theme, changed, &mut want));
+                    p.space(space::M);
+                }
+                None => p.loading("Reading the folder", 6),
+            }
+            p.place(0.0).min.y
+        });
+        self.head_tools(ui, theme, whole, snap, cfg);
+        // The trees scroll each on its own, so they stand under the panel's head and not in its scroll.
+        if let Some(snap) = snap {
+            let notice_h = self.notice_height(ui, whole.width() - 16.0);
+            let below = Rect::from_min_max(pos2(whole.min.x, out.body.min(whole.max.y)), pos2(whole.max.x, whole.max.y - if notice_h > 0.0 { notice_h + 8.0 } else { 6.0 }));
+            let mut area = ui.new_child(egui::UiBuilder::new().max_rect(below).id_salt("s-term-files-trees"));
+            area.set_clip_rect(below.intersect(ui.clip_rect()));
+            area.spacing_mut().scroll = egui::style::ScrollStyle { floating_width: 3.0, bar_width: 6.0, floating_allocated_width: 0.0, bar_inner_margin: 2.0, bar_outer_margin: 1.0, ..egui::style::ScrollStyle::floating() };
+            if self.filter.trim().is_empty() && !self.ex.changed_only {
+                self.ex.hits_for = None;
+                self.sections(&mut area, theme, Some(snap), &extras, &base, cfg, &mut want);
+            } else {
+                self.matches(&mut area, theme, snap, &extras, &base, &mut want);
+            }
+            if notice_h > 0.0 {
+                self.notice(ui, theme, Rect::from_min_max(pos2(whole.min.x + 8.0, whole.max.y - notice_h - 2.0), whole.max - vec2(8.0, 8.0)));
+            }
+        }
+        for w in want {
+            match w {
+                Want::Toggle(main, d) => {
+                    let set = if main { &mut self.expanded } else { &mut self.extra_expanded };
+                    if set.remove(&d) {
+                        self.ex.shut.insert(d);
+                    } else {
+                        self.ex.shut.remove(&d);
+                        set.insert(d);
+                    }
+                    self.send_watch();
+                }
+                Want::Open(p) if !p.exists() && self.shown.as_deref().is_some_and(|s| file_news(s, &p).is_some()) => {
+                    // (Deleted: what there is to see of it is its change.)
+                    self.show_review(self.shown.as_deref().and_then(|s| p.strip_prefix(&s.root).ok()).map(|r| r.to_string_lossy().into_owned()));
+                }
+                Want::Open(p) => self.open_preview(p),
+                Want::Act(UiAction::Reveal(p)) => self.reveal(&p),
+                Want::Act(a) => actions.push(a),
+                Want::Change(rel) => self.show_review(Some(rel)),
+                Want::Run(op) => self.run(op),
+                Want::Type(k) => self.start_edit(k),
+                Want::Pin(p) => Self::add_folder(cfg, p),
+                Want::Launcher(p) => self.new_launcher(Some(p)),
+            }
+        }
+        out.closed
+    }
+
+    /// The head's own buttons, before its ×: a new file, and the menu with everything else.
+    fn head_tools(&mut self, ui: &mut egui::Ui, theme: &Theme, whole: Rect, snap: Option<&Snapshot>, cfg: &mut crate::config::Config) {
+        let mut place = |n: usize| {
+            let r = Rect::from_min_size(pos2(whole.max.x - AXIS + 6.0 - 26.0 * (n + 2) as f32, whole.min.y + 14.0), vec2(26.0, 26.0));
+            ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(1.0)).id_salt(("s-term-files-head", n)))
+        };
+        let (mut first, mut second) = (place(0), place(1));
         let menu = Id::new("s-term-explorer-menu");
         let open = ui.memory(|m| m.is_popup_open(menu));
-        let dots = tool(ui, theme, Pic::Dots, "More", (true, open));
+        let dots = tool(&mut first, theme, Pic::Dots, "More", (true, open));
         if dots.clicked() {
             ui.memory_mut(|m| m.toggle_popup(menu));
         }
-        let top = snap.map(|s| s.root.clone());
-        let mut open_in = None;
+        if let Some(s) = snap {
+            if tool(&mut second, theme, Pic::NewFile, "New file", (true, false)).clicked() {
+                self.new_here(s, EditKind::NewFile);
+            }
+        }
         egui::popup::popup_below_widget(ui, menu, &dots, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(230.0);
             let tick = |on: bool, s: &str| format!("{}{s}", if on { "✓  " } else { "     " });
+            if let Some(s) = snap {
+                if ui.button("New folder…").clicked() {
+                    self.new_here(s, EditKind::NewFolder);
+                }
+                ui.separator();
+                if ui.button("Open this folder in the file manager").clicked() {
+                    self.later.push(UiAction::OpenExternal(s.root.clone()));
+                }
+                if ui.button("Open a terminal here").clicked() {
+                    self.later.push(UiAction::Terminal(s.root.clone()));
+                }
+                if let Some(up) = s.root.parent() {
+                    if ui.button(format!("Go up to {}", crate::launchpad::tilde(up))).clicked() {
+                        self.browse(up.to_path_buf());
+                    }
+                }
+            }
             if ui.button("Add a folder…").clicked() {
                 self.start_adding();
             }
-            if let Some(top) = &top {
-                if ui.button("Open this folder in the file manager").clicked() {
-                    open_in = Some(UiAction::OpenExternal(top.clone()));
-                }
-                if ui.button("Open a terminal here").clicked() {
-                    open_in = Some(UiAction::Terminal(top.clone()));
-                }
-            }
             ui.separator();
+            if ui.add_enabled(!self.expanded.is_empty() || !self.extra_expanded.is_empty(), egui::Button::new("Fold every folder")).clicked() {
+                self.ex.shut.extend(self.expanded.drain().chain(self.extra_expanded.drain()));
+                self.send_watch();
+            }
             if ui.button(tick(cfg.show_hidden, "Show hidden files")).clicked() {
                 cfg.show_hidden ^= true;
             }
@@ -430,111 +588,37 @@ impl Sidebar {
                 cfg.hide_ignored ^= true;
             }
         });
-        self.later.extend(open_in);
-        if tool(ui, theme, Pic::Collapse, "Fold every folder", (!self.expanded.is_empty() || !self.extra_expanded.is_empty(), false)).clicked() {
-            self.expanded.clear();
-            self.extra_expanded.clear();
-            self.send_watch();
-        }
-        if let Some(s) = snap {
-            if tool(ui, theme, Pic::NewFolder, "New folder", (true, false)).clicked() {
-                self.filter.clear();
-                let d = self.new_in(s);
-                self.start_edit(EditKind::NewFolder(d));
-            }
-            if tool(ui, theme, Pic::NewFile, "New file", (true, false)).clicked() {
-                self.filter.clear();
-                let d = self.new_in(s);
-                self.start_edit(EditKind::NewFile(d));
-            }
-        }
     }
 
-    /// The Files tab: where the project is, the search, then its tree and one section per extra folder, stacked and
-    /// sharing the height, and the notice of what was last done.
-    pub(super) fn files(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, cfg: &mut crate::config::Config, actions: &mut Vec<UiAction>) {
-        if let Some(p) = lock(&self.picked).take() {
-            Self::add_folder(cfg, p);
-            self.adding = None;
-        }
-        if self.adding.is_some() {
-            self.add_row(ui, theme, cfg);
-            ui.add_space(8.0);
-        }
-        let base = self.cwd.clone().or_else(|| snap.map(|s| s.dir.clone())).unwrap_or_default();
-        let extras = lock(&self.extra_snaps).clone();
-        let mut want = vec![];
-        if let Some(snap) = snap {
-            self.place(ui, theme, snap);
-            ui.add_space(8.0);
-            self.filter_box(ui, theme, &mut want);
-            ui.add_space(6.0);
-        }
-        // The notice's place, under everything.
-        let all = ui.available_rect_before_wrap();
-        let notice_h = self.notice_height(ui, all.width());
-        let mut area = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(all.min, pos2(all.max.x, all.max.y - notice_h))));
-        if self.filter.trim().is_empty() {
-            self.ex.hits_for = None;
-            self.sections(&mut area, theme, snap, &extras, &base, cfg, &mut want);
-        } else {
-            self.matches(&mut area, theme, snap, &extras, &base, &mut want);
-        }
-        ui.allocate_rect(all, Sense::hover());
-        if notice_h > 0.0 {
-            self.notice(ui, theme, Rect::from_min_max(pos2(all.min.x, all.max.y - notice_h + 6.0), all.max));
-        }
-        for w in want {
-            match w {
-                Want::Toggle(main, d) => {
-                    let set = if main { &mut self.expanded } else { &mut self.extra_expanded };
-                    if !set.remove(&d) {
-                        set.insert(d);
-                    }
-                    self.send_watch();
-                }
-                Want::Open(p) => self.open_preview(p),
-                Want::Act(UiAction::Reveal(p)) => self.reveal(&p),
-                Want::Act(a) => actions.push(a),
-                Want::Run(op) => self.run(op),
-                Want::Type(k) => self.start_edit(k),
-                Want::Pin(p) => Self::add_folder(cfg, p),
-                Want::Launcher(p) => self.new_launcher(Some(p)),
-            }
-        }
+    /// A name to type in the tree, which shows for it.
+    fn new_here(&mut self, snap: &Snapshot, what: fn(PathBuf) -> EditKind) {
+        self.filter.clear();
+        self.ex.changed_only = false;
+        let d = self.new_in(snap);
+        self.start_edit(what(d));
     }
 
-    /// Where the tree is, as a path whose folders open theirs, with the way back to the terminal's, and git's branch.
-    fn place(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot) {
+    /// Browsing outside the pane's project: the way back to it, and the path to where the tree is, whose folders open theirs.
+    fn way_back(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let (r, _) = ui.allocate_exact_size(vec2(20.0, 22.0), Sense::hover());
-            icons::draw(ui.painter(), Icon::FolderOpen, icons::center_rect(r.center(), 16.0), theme.accent);
-            let away = self.watching != self.cwd && self.cwd.is_some();
-            let room = ui.available_width() - if away { 28.0 } else { 0.0 };
-            if let Some(d) = crumbs(ui, theme, &snap.root, 13.5, theme.ink.primary, room) {
+            let home = self.cwd.clone().unwrap_or_default();
+            if tool(ui, theme, Pic::I(Icon::ArrowLeft), &format!("Back to the terminal's folder, {}", crate::launchpad::tilde(&home)), (true, false)).clicked() {
+                self.browse(home);
+            }
+            let room = ui.available_width();
+            if let Some(d) = crumbs(ui, theme, &snap.root, role::SMALL.size, theme.ink.primary, room) {
                 self.browse(d);
             }
-            if away {
-                let tip = format!("Back to the terminal's folder, {}", crate::launchpad::tilde(self.cwd.as_deref().unwrap_or(Path::new(""))));
-                if tool(ui, theme, Pic::I(Icon::Terminal), &tip, (true, true)).clicked() {
-                    if let Some(c) = self.cwd.clone() {
-                        self.browse(c);
-                    }
-                }
-            }
         });
-        if let Some(g) = &snap.git {
-            Self::branch_line(ui, theme, g);
-        }
     }
 
     /// The search over every file of the project and the extra folders: arrows go through the matches, Enter opens one,
-    /// Shift+Enter types its path into the terminal.
-    fn filter_box(&mut self, ui: &mut egui::Ui, theme: &Theme, want: &mut Vec<Want>) {
+    /// Shift+Enter types its path into the terminal. Beside it, while something `changed`, the switch that shows only that.
+    fn filter_box(&mut self, ui: &mut egui::Ui, theme: &Theme, changed: bool, want: &mut Vec<Want>) {
         use egui::{Key, Modifiers};
         let id = Id::new("s-term-files-filter");
-        if ui.memory(|m| m.has_focus(id)) && !self.filter.is_empty() {
+        if ui.memory(|m| m.has_focus(id)) && (!self.filter.is_empty() || self.ex.changed_only) {
             let hit = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
             let last = self.ex.hits.len().saturating_sub(1);
             if hit(Modifiers::NONE, Key::ArrowDown) {
@@ -557,35 +641,33 @@ impl Sidebar {
                 }
             }
         }
-        let focused = ui.memory(|m| m.has_focus(id));
-        self.ex.only_search &= focused || self.ex.filter_focus;
-        let line = if focused { theme.accent.gamma_multiply(0.8) } else { theme.border };
-        egui::Frame::none().fill(theme.bar).stroke(egui::Stroke::new(1.0_f32, line)).rounding(8.0).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
-                icons::draw(ui.painter(), Icon::Search, icons::center_rect(ir.center(), 12.0), theme.muted);
-                // (Less the field's own margins and the button, or the row would push the panel wider each frame.)
-                let clear = !self.filter.is_empty();
-                let fw = (ui.available_width() - 12.0 - if !clear { 0.0 } else { 18.0 + ui.spacing().item_spacing.x }).max(40.0);
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.filter).id(id).hint_text(RichText::new("Go to file…  Ctrl+Shift+G").color(theme.ink.tertiary)).frame(false).desired_width(fw).font(FontId::proportional(13.0)));
-                if std::mem::take(&mut self.ex.filter_focus) {
-                    super::viewer::select_all(ui, &resp, &self.filter);
-                }
-                let has = ui.memory(|m| m.has_focus(resp.id));
-                self.typing |= has;
-                if resp.changed() {
-                    self.ex.at = 0;
-                }
-                // (egui has already taken the focus from the field when Esc was pressed in it.)
-                if (has || resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Escape)) {
-                    self.filter.clear();
-                    resp.surrender_focus();
-                }
-                if clear && icons::button(ui, Icon::Close, 18.0, theme.muted, theme.header, false, Id::new("s-term-files-filter-x")).clicked() {
-                    self.filter.clear();
-                }
-            });
-        });
+        self.ex.only_search &= ui.memory(|m| m.has_focus(id)) || self.ex.filter_focus;
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), panels::FIELD_H), Sense::hover());
+        let mut field = r;
+        if changed {
+            let g = ui.painter().layout_no_wrap("Changed".into(), role::LABEL.font(ui.ctx()), theme.ink.primary);
+            let chip = Rect::from_min_max(pos2(r.max.x - g.size().x - 22.0, r.min.y), r.max);
+            field.max.x = chip.min.x - 6.0;
+            let on = self.ex.changed_only;
+            let resp = ui.interact(chip, Id::new("s-term-files-changed"), CLICK);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, "Changed"));
+            let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.1);
+            let (fill, line, ink) = if on { (theme.tone.accent.soft, theme.tone.accent.fg, theme.ink.primary) } else { (lerp_color(theme.surface.overlay, theme.surface.hover, hover), lerp_color(theme.surface.overlay, theme.ink.tertiary, 0.2), theme.ink.primary) };
+            ui.painter().rect(chip, radius::M, fill, egui::Stroke::new(1.0_f32, line));
+            ui.painter().galley_with_override_text_color(chip.center() - g.size() / 2.0, g, ink);
+            if resp.on_hover_text(if on { "Show every file" } else { "Show only the files that changed" }).clicked() {
+                (self.ex.changed_only, self.ex.at) = (!on, 0);
+            }
+        }
+        let before = self.filter.clone();
+        let resp = panels::search(ui, theme, id, field, &mut self.filter, if self.ex.changed_only { "Find a changed file" } else { "Find a file" }, "Ctrl+Shift+G");
+        if std::mem::take(&mut self.ex.filter_focus) {
+            super::viewer::select_all(ui, &resp, &self.filter);
+        }
+        self.typing |= ui.memory(|m| m.has_focus(id));
+        if self.filter != before {
+            self.ex.at = 0;
+        }
         // The lists of files are only read while they are searched.
         self.ex.searching = ui.memory(|m| m.has_focus(id)) || !self.filter.is_empty();
         let files = self.ex.searching || self.box_files;
@@ -595,47 +677,55 @@ impl Sidebar {
         }
     }
 
-    fn matches(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, extras: &[Arc<Snapshot>], base: &Path, want: &mut Vec<Want>) {
-        let lists: Vec<&Snapshot> = snap.into_iter().chain(extras.iter().map(|s| &**s)).filter(|s| !s.all_files.is_empty()).collect();
-        let key = (self.filter.trim().to_string(), lists.iter().map(|s| Arc::as_ptr(&s.all_files) as *const u8 as usize).collect::<Vec<_>>());
-        if self.ex.hits_for.as_ref() != Some(&key) {
-            self.ex.hits = search(&key.0, &lists);
-            self.ex.at = self.ex.at.min(self.ex.hits.len().saturating_sub(1));
-            self.ex.hits_for = Some(key);
-        }
-        let loading = lists.is_empty() && self.sent.files;
-        let hits = std::mem::take(&mut self.ex.hits);
-        let moved = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
-        egui::ScrollArea::vertical().id_salt("s-term-files-filtered").auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if hits.is_empty() {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new(if loading { "Reading the files…" } else { "No file matches" }).color(theme.muted)));
+    /// A list in place of the trees: the files that match what is searched, or those that changed.
+    fn matches(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, extras: &[Arc<Snapshot>], base: &Path, want: &mut Vec<Want>) {
+        let query = self.filter.trim().to_string();
+        let mut loading = false;
+        if self.ex.changed_only {
+            let key = (query.clone(), vec![snap as *const Snapshot as usize]);
+            if self.ex.hits_for.as_ref() != Some(&key) {
+                let files: Vec<PathBuf> = snap.git.iter().flat_map(|g| &g.changes).map(|c| snap.root.join(&c.rel)).collect();
+                self.ex.hits = if query.is_empty() {
+                    files.into_iter().map(|p| Hit { rel: p.strip_prefix(&snap.root).unwrap_or(&p).to_string_lossy().into_owned(), path: p, at: vec![] }).collect()
+                } else {
+                    search_in(&query, &[(&snap.root, &files)])
+                };
+                self.ex.hits_for = Some(key);
             }
-            let (font, small) = (FontId::proportional(13.0), FontId::proportional(11.5));
-            for (k, h) in hits.iter().enumerate() {
-                let split = h.rel.rfind('/').map_or(0, |i| i + 1);
-                let chars_before = h.rel[..split].chars().count();
-                let resp = Self::row(ui, theme, Id::new(("s-term-flt", &h.path)), k == self.ex.at, |p, r| {
-                    let (icon, ic) = file_icon(&h.path, false, false, theme);
-                    icons::draw(p, icon, icons::center_rect(pos2(r.min.x + 12.0, r.center().y), 13.0), ic);
-                    // The name with what matched in it lit, then its folder the same way.
-                    let mut job = egui::text::LayoutJob::default();
-                    let mut put = |s: &str, from: usize, font: &FontId, ink: Color32| {
-                        for (i, c) in s.chars().enumerate() {
-                            let on = h.at.binary_search(&(from + i)).is_ok();
-                            job.append(c.encode_utf8(&mut [0; 4]), 0.0, egui::TextFormat { font_id: font.clone(), color: if on { theme.accent } else { ink }, ..Default::default() });
-                        }
-                    };
-                    put(&h.rel[split..], chars_before, &font, theme.text);
-                    put("  ", usize::MAX / 2, &small, theme.muted);
-                    put(h.rel[..split].trim_end_matches('/'), 0, &small, theme.muted);
-                    job.wrap = egui::text::TextWrapping { max_width: r.width() - 32.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                    let g = p.layout_job(job);
-                    p.galley(pos2(r.min.x + 24.0, r.center().y - g.size().y / 2.0), g, theme.text);
-                });
-                if k == self.ex.at && moved {
-                    resp.scroll_to_me(None);
+        } else {
+            let lists: Vec<&Snapshot> = std::iter::once(snap).chain(extras.iter().map(|s| &**s)).filter(|s| !s.all_files.is_empty()).collect();
+            let key = (query.clone(), lists.iter().map(|s| Arc::as_ptr(&s.all_files) as *const u8 as usize).collect::<Vec<_>>());
+            if self.ex.hits_for.as_ref() != Some(&key) {
+                self.ex.hits = search(&key.0, &lists);
+                self.ex.hits_for = Some(key);
+            }
+            loading = lists.is_empty() && self.sent.files;
+        }
+        self.ex.at = self.ex.at.min(self.ex.hits.len().saturating_sub(1));
+        let hits = std::mem::take(&mut self.ex.hits);
+        if hits.is_empty() {
+            say_at_axis(ui, theme, &if loading { "Reading the files…".into() } else { format!("No {}file matches “{query}”.", if self.ex.changed_only { "changed " } else { "" }) });
+        }
+        // The arrows' row is marked while they go through the list, and brought into view.
+        let typing = ui.memory(|m| m.has_focus(Id::new("s-term-files-filter")));
+        let moved = typing && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+        let area = ui.available_rect_before_wrap();
+        egui::ScrollArea::vertical().id_salt("s-term-files-filtered").auto_shrink(false).show_viewport(ui, |ui, vp| {
+            let (origin, w) = (ui.max_rect().min, area.width());
+            ui.allocate_rect(Rect::from_min_size(origin, vec2(w, hits.len() as f32 * TREE_H)), Sense::hover());
+            let row_rect = |i: usize| Rect::from_min_size(origin + vec2(0.0, i as f32 * TREE_H), vec2(w, TREE_H));
+            if moved && !hits.is_empty() {
+                ui.scroll_to_rect(row_rect(self.ex.at), None);
+            }
+            let first = ((vp.min.y / TREE_H).floor().max(0.0) as usize).min(hits.len());
+            let last = ((vp.max.y / TREE_H).ceil() as usize + 1).min(hits.len());
+            for (k, h) in hits.iter().enumerate().take(last).skip(first) {
+                let news = file_news(snap, &h.path);
+                let acts = file_actions(news.is_some());
+                let look = Lit { on: k == self.ex.at && (typing || !query.is_empty()), shown: self.view.doc.as_ref().is_some_and(|d| d.abs == h.path), dragged: self.drag.is_some() };
+                let (resp, act) = tree_row(ui, theme, row_rect(k), Id::new(("s-term-flt", &h.path)), look, &acts, |p, r, end, dim| paint_hit(p, theme, h, news, r, end, dim));
+                if let Some(i) = act {
+                    want.push(self.file_act(i, snap, base, &h.path, news.is_some()));
                 }
                 if resp.clicked() {
                     self.ex.at = k;
@@ -655,6 +745,15 @@ impl Sidebar {
         self.ex.hits = hits;
     }
 
+    /// What a file's `i`th action (`file_actions`) does.
+    fn file_act(&self, i: usize, snap: &Snapshot, base: &Path, path: &Path, changed: bool) -> Want {
+        match (i, path.strip_prefix(&snap.root)) {
+            (0, Ok(rel)) if changed => Want::Change(rel.to_string_lossy().into_owned()),
+            (0, _) => Want::Act(UiAction::Edit(path.to_path_buf(), None)),
+            _ => Want::Act(UiAction::Insert(Self::insert_text(base, path))),
+        }
+    }
+
     /// The project's tree and the extra folders', each scrolling on its own, with lines between them to drag.
     #[allow(clippy::too_many_arguments)]
     fn sections(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, extras: &[Arc<Snapshot>], base: &Path, cfg: &mut crate::config::Config, want: &mut Vec<Want>) {
@@ -669,14 +768,13 @@ impl Sidebar {
         let total_w: f32 = open_keys.iter().map(|k| self.pane_weight(k)).sum();
         let height_of = |w: f32| (trees_h * w / total_w).max(PANE_MIN_H);
         let word = |ui: &mut egui::Ui, text: &str| {
-            ui.add_space(12.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new(text).color(theme.muted)));
+            say_at_axis(ui, theme, text);
             ui.allocate_space(ui.available_size());
         };
         let each = height_of(self.pane_weight(&main_key));
         ui.allocate_ui(vec2(width, each), |ui| match snap {
             Some(snap) => self.tree(ui, theme, snap, true, base, cfg.hide_ignored, want),
-            None => word(ui, "Loading…"),
+            None => word(ui, "Reading the folder…"),
         });
 
         // ---- extra folders
@@ -716,7 +814,7 @@ impl Sidebar {
             let each = height_of(self.pane_weight(folder));
             ui.allocate_ui(vec2(width, each), |ui| match fsnap {
                 Some(s) => self.tree(ui, theme, s, false, base, cfg.hide_ignored, want),
-                None => word(ui, if folder.is_dir() { "Loading…" } else { "Folder not found" }),
+                None => word(ui, if folder.is_dir() { "Reading the folder…" } else { "This folder is gone" }),
             });
         }
         if let Some(f) = remove {
@@ -776,8 +874,8 @@ impl Sidebar {
         // ---- scroll to a row that is to be shown
         if let Some((p, since)) = self.ex.reveal.clone() {
             if let Some(i) = of(&p) {
-                let top = (i as f32 + 0.5) * ROW_H - area.height() * 0.4;
-                scroll = scroll.vertical_scroll_offset(top.clamp(0.0, (rows.len() as f32 * ROW_H - area.height()).max(0.0)));
+                let top = (i as f32 + 0.5) * TREE_H - area.height() * 0.4;
+                scroll = scroll.vertical_scroll_offset(top.clamp(0.0, (rows.len() as f32 * TREE_H - area.height()).max(0.0)));
                 self.ex.lit = Some((p, Instant::now()));
                 self.ex.reveal = None;
             } else if main && since.elapsed() > Duration::from_secs(4) {
@@ -795,7 +893,7 @@ impl Sidebar {
         if let Some(p) = pointer {
             // Near the top or the bottom, the tree scrolls on.
             let dy = if p.y < area.min.y + 24.0 { area.min.y + 24.0 - p.y } else if p.y > area.max.y - 24.0 { area.max.y - 24.0 - p.y } else { 0.0 };
-            if dy != 0.0 && rows.len() as f32 * ROW_H > area.height() {
+            if dy != 0.0 && rows.len() as f32 * TREE_H > area.height() {
                 ui.scroll_with_delta(vec2(0.0, dy * 0.4));
                 ctx.request_repaint();
             }
@@ -806,13 +904,12 @@ impl Sidebar {
         scroll.show_viewport(ui, |ui, vp| {
             let origin = ui.max_rect().min;
             let w = ui.available_width();
-            let h = rows.len() as f32 * ROW_H;
+            let h = rows.len() as f32 * TREE_H;
             ui.allocate_rect(Rect::from_min_size(origin, vec2(w, h)), Sense::hover());
             if let Some(note) = empty_note(total, rows.len()) {
-                let at = Rect::from_min_size(origin + vec2(0.0, 18.0), vec2(w, 60.0));
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(at), |ui| ui.vertical_centered(|ui| ui.label(RichText::new(note).size(12.5).color(theme.ink.secondary))));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(Rect::from_min_size(origin, vec2(w, 60.0))), |ui| say_at_axis(ui, theme, note));
             }
-            let row_rect = |i: usize| Rect::from_min_size(origin + vec2(0.0, i as f32 * ROW_H), vec2(w, ROW_H));
+            let row_rect = |i: usize| Rect::from_min_size(origin + vec2(0.0, i as f32 * TREE_H), vec2(w, TREE_H));
 
             // Below the last row: a click picks nothing, the menu is the top folder's.
             let below = Rect::from_min_max(pos2(origin.x, origin.y + h), pos2(origin.x + w, area.max.y));
@@ -837,7 +934,7 @@ impl Sidebar {
 
             // ---- where a drop would go
             if let Some(p) = pointer {
-                let row = ((p.y - origin.y) / ROW_H).floor();
+                let row = ((p.y - origin.y) / TREE_H).floor();
                 let e = (row >= 0.0).then(|| rows.get(row as usize)).flatten();
                 let dir = match e {
                     Some((_, RowOf::Entry(e))) if e.is_dir => e.path.clone(),
@@ -852,8 +949,9 @@ impl Sidebar {
                         (Some(&a), Some(&b)) if dir != snap.root => row_rect(a).union(row_rect(b)),
                         _ => Rect::from_min_max(area.min, area.max),
                     };
-                    ui.painter().rect_filled(r, 6.0, theme.accent.gamma_multiply(0.13));
-                    ui.painter().rect_stroke(r.shrink(0.5), 6.0, egui::Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.7)));
+                    let r = r.shrink2(vec2(INSET, 0.0));
+                    ui.painter().rect_filled(r, radius::M, theme.accent.gamma_multiply(0.13));
+                    ui.painter().rect_stroke(r.shrink(0.5), radius::M, egui::Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.7)));
                     self.ex.drop_dir = Some(dir);
                 }
                 // A folder the drag rests on opens.
@@ -875,20 +973,21 @@ impl Sidebar {
                 }
             }
 
-            let first = ((vp.min.y / ROW_H).floor().max(0.0) as usize).min(rows.len());
-            let last = ((vp.max.y / ROW_H).ceil() as usize + 1).min(rows.len());
+            let first = ((vp.min.y / TREE_H).floor().max(0.0) as usize).min(rows.len());
+            let last = ((vp.max.y / TREE_H).ceil() as usize + 1).min(rows.len());
             for (i, (depth, row)) in rows.iter().enumerate() {
                 let r = row_rect(i);
-                let x = r.min.x + 8.0 + *depth as f32 * INDENT;
+                // (Where its icon begins; its words 22 px on, its chevron in the margin before it.)
+                let x = r.min.x + AXIS + *depth as f32 * INDENT;
                 let e = match row {
                     // (Drawn out of view too: it has the keyboard.)
                     RowOf::Edit => {
-                        self.edit_row(ui, theme, Rect::from_min_max(pos2(x + 8.0, r.min.y), r.max), want);
+                        self.edit_row(ui, theme, Rect::from_min_max(pos2(x, r.min.y), pos2(r.max.x - INSET - 4.0, r.max.y)), want);
                         continue;
                     }
                     _ if !(first..last).contains(&i) => continue,
                     RowOf::Note(s) => {
-                        ui.painter().text(pos2(x + 27.0, r.center().y), Align2::LEFT_CENTER, *s, FontId::proportional(12.0), theme.ink.tertiary);
+                        ui.painter().text(pos2(x + 22.0, r.center().y), Align2::LEFT_CENTER, *s, role::SMALL.font(&ctx), theme.ink.secondary);
                         continue;
                     }
                     RowOf::Entry(e) => *e,
@@ -898,10 +997,19 @@ impl Sidebar {
                 let shown = viewing.as_ref() == Some(&e.path);
                 let lit = self.ex.lit.as_ref().filter(|l| l.0 == e.path).map(|l| 1.0 - l.1.elapsed().as_secs_f32() / 1.6).filter(|&t| t > 0.0);
                 if let Some(t) = lit {
-                    ui.painter().rect_filled(r, 5.0, theme.accent.gamma_multiply(0.45 * t));
+                    ui.painter().rect_filled(r.shrink2(vec2(INSET, 0.0)), radius::M, theme.accent.gamma_multiply(0.45 * t));
                     ctx.request_repaint();
                 }
-                let resp = Self::row_at(ui, theme, r, Id::new(("s-term-tree", &e.path)), on || shown, |p, r| paint_entry(p, theme, snap, e, r, *depth, x, (is_open, shown)));
+                let news = file_news(snap, &e.path);
+                let acts = if e.is_dir { [Action::new(Icon::Plus, "New file in it"), Action::new(Icon::Terminal, "Open a terminal here")] } else { file_actions(news.is_some()) };
+                let look = Lit { on, shown, dragged: !carried.is_empty() };
+                let (resp, act) = tree_row(ui, theme, r, Id::new(("s-term-tree", &e.path)), look, &acts, |p, r, end, k| paint_entry(p, theme, snap, e, news, (r, x, end, k), (*depth, is_open)));
+                match act {
+                    Some(0) if e.is_dir => want.push(Want::Type(EditKind::NewFile(e.path.clone()))),
+                    Some(_) if e.is_dir => want.push(Want::Act(UiAction::Terminal(e.path.clone()))),
+                    Some(i) => want.push(self.file_act(i, snap, base, &e.path, news.is_some())),
+                    None => {}
+                }
                 if resp.clicked() {
                     let mods = ui.input(|i| i.modifiers);
                     picked = Some((e.path.clone(), mods));
@@ -917,7 +1025,7 @@ impl Sidebar {
                     self.ex.selected = vec![e.path.clone()];
                     self.ex.anchor = Some(e.path.clone());
                 }
-                if !resp.context_menu_opened() && carried.is_empty() {
+                if act.is_none() && !resp.context_menu_opened() && carried.is_empty() {
                     resp.clone().on_hover_ui(|ui| entry_tip(ui, theme, snap, e));
                 }
                 resp.context_menu(|ui| self.entry_menu(ui, snap, base, e, want));
@@ -950,16 +1058,16 @@ impl Sidebar {
         let Some(e) = &mut self.ex.edit else { return };
         let dir = matches!(&e.what, EditKind::NewFolder(_)) || matches!(&e.what, EditKind::Rename(p) if p.is_dir());
         let (icon, ic) = file_icon(Path::new(&e.text), dir, false, theme);
-        icons::draw(ui.painter(), icon, icons::center_rect(pos2(r.min.x + 8.0, r.center().y), 13.0), ic);
-        let field = Rect::from_min_max(pos2(r.min.x + 17.0, r.min.y + 1.0), pos2(r.max.x - 4.0, r.max.y - 1.0));
-        ui.painter().rect(field, 4.0, theme.bar, egui::Stroke::new(1.0_f32, theme.accent));
+        icons::draw(ui.painter(), icon, icons::center_rect(pos2(r.min.x + 7.0, r.center().y), 14.0), ic);
+        let field = Rect::from_min_max(pos2(r.min.x + 17.0, r.min.y + 1.0), pos2(r.max.x, r.max.y - 1.0));
+        ui.painter().rect(field, radius::S, theme.surface.sunk, egui::Stroke::new(1.0_f32, theme.line.focus));
         let id = Id::new("s-term-tree-edit");
         let hint = match e.what {
             EditKind::NewFile(_) => "name, or folder/name",
             EditKind::NewFolder(_) => "folder name",
             EditKind::Rename(_) => "",
         };
-        let edit = egui::TextEdit::singleline(&mut e.text).id(id).hint_text(hint).frame(false).margin(egui::Margin::symmetric(2.0, 0.0)).vertical_align(egui::Align::Center).font(FontId::proportional(13.0));
+        let edit = egui::TextEdit::singleline(&mut e.text).id(id).hint_text(hint).frame(false).margin(egui::Margin::symmetric(2.0, 0.0)).vertical_align(egui::Align::Center).font(role::BODY.font(ui.ctx()));
         let resp = ui.put(field.shrink2(vec2(3.0, 0.0)), edit);
         if std::mem::take(&mut e.focus) {
             // The name without its extension, which is what changes most often.
@@ -1114,7 +1222,7 @@ impl Sidebar {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
         let y = r.center().y;
-        let inset = 10.0 * (1.0 - t);
+        let inset = AXIS * (1.0 - t);
         let color = lerp_color(theme.border.gamma_multiply(0.55), theme.accent.gamma_multiply(0.8), t);
         ui.painter().hline(r.min.x + inset..=r.max.x - inset, y, egui::Stroke::new(1.0 + t, color));
         if !active {
@@ -1139,76 +1247,73 @@ impl Sidebar {
     /// Inline "add folder" field: type a path, or browse.
     fn add_row(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut crate::config::Config) {
         let Some(text) = self.adding.as_mut() else { return };
-        let mut done = false;
-        let mut browse = false;
-        crate::usage_ui::card(ui, theme, |ui| {
-            ui.label(RichText::new("Add a folder to Files").size(12.0).color(theme.text));
-            ui.add_space(4.0);
-            let r = ui.add(egui::TextEdit::singleline(text).hint_text("~/projects/other").desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-            if std::mem::take(&mut self.adding_focus) {
-                r.request_focus();
-            }
-            self.typing |= ui.memory(|m| m.has_focus(r.id));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let path = PathBuf::from(text.trim());
-            let expanded = match (path.strip_prefix("~"), std::env::var_os("HOME")) {
-                (Ok(rest), Some(h)) => PathBuf::from(h).join(rest),
-                _ => path.clone(),
-            };
-            let valid = !text.trim().is_empty() && expanded.is_dir();
-            if !text.trim().is_empty() && !valid {
-                ui.label(RichText::new("Not a folder").size(10.5).color(c32(theme.palette[1])));
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.add_enabled(valid, egui::Button::new("Add")).clicked() || (enter && valid) {
-                    Self::add_folder(cfg, path.clone());
-                    done = true;
-                }
-                if ui.button("Browse…").clicked() {
-                    browse = true;
-                }
-                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    done = true;
-                }
-            });
+        let small = role::SMALL.font(ui.ctx());
+        ui.label(RichText::new("Add a folder under the project's").font(small.clone()).color(theme.ink.secondary));
+        let id = Id::new("s-term-files-add");
+        let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), panels::FIELD_H));
+        let r = panels::field(ui, theme, id, r, text, "~/projects/other", (1, true), (12.0, 12.0));
+        if std::mem::take(&mut self.adding_focus) {
+            r.request_focus();
+        }
+        self.typing |= ui.memory(|m| m.has_focus(id));
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let mine = r.has_focus() || r.lost_focus();
+        let path = PathBuf::from(text.trim());
+        let expanded = match (path.strip_prefix("~"), std::env::var_os("HOME")) {
+            (Ok(rest), Some(h)) => PathBuf::from(h).join(rest),
+            _ => path.clone(),
+        };
+        let valid = !text.trim().is_empty() && expanded.is_dir();
+        if !text.trim().is_empty() && !valid {
+            ui.label(RichText::new("There is no such folder").font(small).color(theme.tone.bad.fg));
+        }
+        let (mut add, mut browse, mut cancel) = (enter && valid, false, mine && ui.input(|i| i.key_pressed(egui::Key::Escape)));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // (Without a folder it leads to where one is chosen.)
+            let main = widgets::button(ui, theme, if valid { Kind::Primary } else { Kind::Secondary }, None, if valid { "Add" } else { "Browse…" }, true).clicked();
+            (add, browse) = (add || (main && valid), main && !valid);
+            cancel |= widgets::button(ui, theme, Kind::Ghost, None, "Cancel", true).clicked();
         });
+        if add {
+            Self::add_folder(cfg, path);
+        }
         if browse {
             pick_folder("Add a folder to Files", self.picked.clone());
         }
-        if done {
+        if add || cancel {
             self.adding = None;
         }
     }
 
-    /// Header of an extra Explorer section: fold arrow, folder name, path, branch and a remove button.
+    /// The head of an extra folder: a section's, with its branch and changes, since it is another project, and under the pointer
+    /// the way to take it away.
     fn folder_head(&self, ui: &mut egui::Ui, theme: &Theme, folder: &Path, snap: Option<&Snapshot>, collapsed: bool) -> FolderHead {
         let mut out = FolderHead::default();
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), EXTRA_HEAD_H), CLICK);
-        let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-xhead", folder)), resp.hovered(), 0.1);
-        let p = ui.painter().with_clip_rect(r);
-        p.rect_filled(r, 8.0, lerp_color(theme.header.gamma_multiply(0.5), theme.header, hover));
-        let y = r.center().y;
-        let chev = if collapsed { Icon::ChevronRight } else { Icon::ChevronDown };
-        icons::draw(&p, chev, icons::center_rect(pos2(r.min.x + 12.0, y), 11.0), theme.muted);
-        icons::draw(&p, Icon::Folder, icons::center_rect(pos2(r.min.x + 30.0, y), 14.0), theme.accent);
-        let close = Rect::from_center_size(pos2(r.max.x - 14.0, y), vec2(20.0, 20.0));
-        let nr = p.text(pos2(r.min.x + 44.0, y), Align2::LEFT_CENTER, file_name(folder), FontId::proportional(13.0), theme.text);
-        let tail = match snap.and_then(|s| s.git.as_ref()) {
-            Some(g) if !g.changes.is_empty() => format!("{} · {} changed", g.branch, g.changes.len()),
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), EXTRA_HEAD_H), Sense::hover());
+        let ground = r.shrink2(vec2(INSET, 0.0));
+        let resp = ui.interact(ground, Id::new(("s-term-xhead", folder)), CLICK);
+        let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), ui.rect_contains_pointer(ground), 0.1);
+        let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+        p.rect_filled(ground, radius::M, theme.surface.hover.gamma_multiply(0.55 * hover));
+        let open = ui.ctx().animate_bool_with_time(resp.id.with("open"), !collapsed, 0.15);
+        widgets::chevron(&p, pos2(r.min.x + HANG, r.center().y), open, lerp_color(theme.ink.tertiary, theme.ink.primary, hover));
+        let note = match snap.and_then(|s| s.git.as_ref()) {
+            Some(g) if !g.changes.is_empty() => format!("{}, {} changed", g.branch, g.changes.len()),
             Some(g) => g.branch.clone(),
             None => String::new(),
         };
-        p.with_clip_rect(Rect::from_min_max(r.min, pos2(close.min.x - 4.0, r.max.y)))
-            .text(pos2(nr.max.x + 8.0, y), Align2::LEFT_CENTER, tail, FontId::monospace(10.5), theme.accent2.gamma_multiply(0.85));
-        let x = ui.interact(close, Id::new(("s-term-xhead-rm", folder)), CLICK);
-        let xc = if x.hovered() { c32(theme.palette[1]) } else { theme.muted.gamma_multiply(0.4 + 0.6 * hover) };
-        icons::draw(&p, Icon::Close, icons::center_rect(close.center(), 12.0), xc);
-        if x.on_hover_text("Remove from Files").clicked() {
-            out.remove = true;
-        } else if resp.clicked() {
-            out.toggle = true;
+        let (l, right) = (r.min.x + AXIS, r.max.x - AXIS);
+        let g = cut(&p, &note, &role::SMALL.font(ui.ctx()), theme.ink.secondary, (right - l) * 0.55);
+        let end = right - g.size().x;
+        p.galley_with_override_text_color(pos2(end, r.center().y - g.size().y / 2.0), g, theme.ink.secondary.gamma_multiply(1.0 - hover));
+        let g = cut(&p, &file_name(folder), &role::HEADING.font(ui.ctx()), theme.ink.primary, end.min(right - 20.0) - 10.0 - l);
+        p.galley(pos2(l, r.center().y - g.size().y / 2.0), g, theme.ink.primary);
+        if hover > 0.0 {
+            let at = Rect::from_center_size(pos2(right - 7.0, r.center().y), vec2(26.0, 26.0));
+            out.remove = s_style::panel::icon_button(ui, theme, Id::new(("s-term-xhead-rm", folder)), at, &Action::new(Icon::Close, "Take it off Files")).clicked();
         }
+        out.toggle = resp.clicked() && !out.remove;
         let resp = resp.on_hover_text(folder.to_string_lossy());
         resp.context_menu(|ui| {
             for (label, a) in [
@@ -1221,7 +1326,7 @@ impl Sidebar {
                     ui.close_menu();
                 }
             }
-            if ui.button("Remove from Files").clicked() {
+            if ui.button("Take it off Files").clicked() {
                 out.remove = true;
                 ui.close_menu();
             }
@@ -1242,59 +1347,188 @@ pub fn chip_label(paths: &[PathBuf]) -> String {
     }
 }
 
-/// A file or folder in the tree: its icon and name in git's colour, and at the right git's letter and how long ago it
-/// changed, when that is just now.
+/// The panel's first line, and what is said under it. At home the project's name goes without saying (the roster has it): what is
+/// new there comes first, then where in it the terminal is. Somewhere else (`away`) it is that folder's name.
+fn headline(s: &Snapshot, away: bool) -> (String, String) {
+    let name = if std::env::var_os("HOME").is_some_and(|h| s.root == Path::new(&h)) { "Home folder".to_string() } else { file_name(&s.root) };
+    let place = s.dir.strip_prefix(&s.root).ok().filter(|r| !r.as_os_str().is_empty()).map(|r| r.display().to_string());
+    let news = s.git.as_ref().filter(|g| !g.changes.is_empty()).map(|g| match g.truncated {
+        true => format!("More than {} changed", crate::words::count(g.changes.len(), "file")),
+        false => format!("{} changed", crate::words::count(g.changes.len(), "file")),
+    });
+    match (away, news, place) {
+        (true, news, _) => (name, news.unwrap_or_default()),
+        (_, Some(n), place) => (n, place.map(|p| format!("The terminal is in {p}")).unwrap_or_default()),
+        (_, None, Some(p)) => (p, if s.git.is_some() { "Nothing changed in the project".into() } else { String::new() }),
+        (_, None, None) => (if s.git.is_some() { "Nothing changed".into() } else { name }, String::new()),
+    }
+}
+
+/// The folders to open so that what changed can be seen: the way down to each changed file, as long as all of them add no more
+/// than `NEWS_ROWS` rows, but for those in `shut` or out of sight (`hidden`: hidden ones show). Err: these have to be listed first.
+fn ways_to_news(snap: &Snapshot, shut: &HashSet<PathBuf>, hidden: bool) -> Result<Vec<PathBuf>, Vec<PathBuf>> {
+    let out_of_sight = |d: &Path| shut.contains(d) || (!hidden && file_name(d).starts_with('.'));
+    let ways: Vec<Vec<PathBuf>> = snap.git.iter().flat_map(|g| &g.changes).map(|c| {
+        let mut way: Vec<PathBuf> = snap.root.join(c.rel.trim_end_matches('/')).ancestors().skip(1).take_while(|a| *a != snap.root).map(Path::to_path_buf).collect();
+        way.reverse();
+        way
+    }).filter(|w| !w.iter().any(|d| out_of_sight(d))).collect();
+    let mut all: Vec<PathBuf> = vec![];
+    for d in ways.iter().flatten() {
+        if all.len() < 40 && !all.contains(d) {
+            all.push(d.clone());
+        }
+    }
+    if all.iter().any(|d| !snap.tree.contains_key(d)) {
+        return Err(all);
+    }
+    let (mut open, mut rows) = (vec![], 0);
+    for way in ways {
+        let new: Vec<PathBuf> = way.into_iter().filter(|d| !open.contains(d)).collect();
+        let adds: usize = new.iter().map(|d| snap.tree.get(d).map_or(NEWS_ROWS + 1, Vec::len)).sum();
+        if rows + adds <= NEWS_ROWS {
+            rows += adds;
+            open.extend(new);
+        }
+    }
+    Ok(open)
+}
+
+/// The change of a file that isn't committed.
+fn file_news<'a>(snap: &'a Snapshot, path: &Path) -> Option<&'a Change> {
+    let g = snap.git.as_ref()?;
+    g.by_path.get(path)?;
+    let rel = path.strip_prefix(&snap.root).ok()?;
+    g.changes.iter().find(|c| Path::new(&c.rel) == rel)
+}
+
+/// What can be done with a file under the pointer; `Sidebar::file_act` does it.
+fn file_actions(changed: bool) -> [Action<'static>; 2] {
+    [if changed { Action::new(Icon::Git, "See its change in Review") } else { Action::new(Icon::Pencil, "Edit") }, Action::new(Icon::Terminal, "Insert its path into the terminal")]
+}
+
+/// One line in `font`, cut with "…" to `width`.
+fn cut(p: &egui::Painter, text: &str, font: &FontId, ink: Color32, width: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font.clone(), ink);
+    job.wrap = egui::text::TextWrapping { max_width: width.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    p.layout_job(job)
+}
+
+/// A quiet sentence in the place of a list, on the panel's axes.
+fn say_at_axis(ui: &mut egui::Ui, theme: &Theme, text: &str) {
+    let g = ui.painter().layout(text.into(), role::SMALL.font(ui.ctx()), theme.ink.secondary, ui.available_width() - 2.0 * AXIS);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y + 12.0), Sense::hover());
+    ui.painter().galley(r.min + vec2(AXIS, 4.0), g, theme.ink.secondary);
+}
+
+/// A row of a tree or a list of files in `r`: its ground, and its two actions in its value's place under the pointer. `paint` gets
+/// the painter, `r`, where the row's words have to end, and how much its value shows (0 to 1).
+fn tree_row(ui: &mut egui::Ui, theme: &Theme, r: Rect, id: Id, lit: Lit, actions: &[Action; 2], paint: impl FnOnce(&egui::Painter, Rect, f32, f32)) -> (egui::Response, Option<usize>) {
+    let ground = r.shrink2(vec2(INSET, 0.0));
+    // Stable id (not a positional one) so a drag survives the tree refreshing under it.
+    let resp = ui.interact(ground, id.with("row"), CLICK_DRAG);
+    let over = !lit.dragged && ui.rect_contains_pointer(ground);
+    let hover = ui.ctx().animate_bool_with_time(id, over, 0.1);
+    let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    if lit.on || lit.shown {
+        p.rect_filled(ground, radius::M, theme.surface.overlay);
+    }
+    if lit.shown {
+        p.rect_filled(Rect::from_center_size(pos2(ground.min.x + 1.0, r.center().y), vec2(2.0, 14.0)), 1.0, theme.tone.accent.fill);
+    }
+    p.rect_filled(ground, radius::M, theme.surface.hover.gamma_multiply(0.55 * hover));
+    let tools = r.max.x - AXIS + 6.0 - 52.0;
+    paint(&p, r, tools, 1.0 - hover);
+    let mut act = None;
+    if hover > 0.0 {
+        for (i, a) in actions.iter().enumerate() {
+            let at = Rect::from_min_size(pos2(tools + i as f32 * 26.0, r.center().y - 13.0), vec2(26.0, 26.0));
+            if s_style::panel::icon_button(ui, theme, id.with(("tool", i)), at, a).clicked() {
+                act = Some(i);
+            }
+        }
+    }
+    (resp, act)
+}
+
+/// A change at the right end of a file's row: how many lines came and went, and git's letter in a column of its own. Shown `dim`
+/// (0 to 1). Returns where it begins.
+fn paint_news(p: &egui::Painter, theme: &Theme, c: &Change, r: Rect, dim: f32) -> f32 {
+    let (y, font) = (r.center().y, role::SMALL.font(p.ctx()));
+    let letter = Rect::from_center_size(pos2(r.max.x - AXIS - 5.0, y), vec2(10.0, 14.0));
+    p.text(letter.center(), Align2::CENTER_CENTER, c.kind.badge(), font.clone(), c.kind.color(theme).gamma_multiply(dim));
+    let count = |n: Option<u32>, sign: &str| n.filter(|&n| n > 0).map(|n| format!("{sign}{n}"));
+    let lines = [count(c.adds, "+"), count(c.dels, "−")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    if lines.is_empty() {
+        return letter.min.x;
+    }
+    p.text(pos2(letter.min.x - 8.0, y), Align2::RIGHT_CENTER, lines, font, theme.ink.secondary.gamma_multiply(dim)).min.x
+}
+
+/// A file or folder in the tree: its icon and name in git's colour, and at the right its change, how many changed in a
+/// folder that is closed, and how long ago a file was written when that is just now. `x`: where its icon begins; `end`: where its
+/// words do; `dim`: how much the right end shows.
 #[allow(clippy::too_many_arguments)]
-fn paint_entry(p: &egui::Painter, theme: &Theme, snap: &Snapshot, e: &Entry, r: Rect, depth: usize, x: f32, (is_open, shown): (bool, bool)) {
+fn paint_entry(p: &egui::Painter, theme: &Theme, snap: &Snapshot, e: &Entry, news: Option<&Change>, (r, x, end, dim): (Rect, f32, f32, f32), (depth, is_open): (usize, bool)) {
     let y = r.center().y;
     let git = snap.git.as_ref();
     let ignored = git.is_some_and(|g| g.ignored.contains(&e.path));
-    let kind = git.and_then(|g| g.by_path.get(&e.path).copied());
-    let dirty = e.is_dir && kind.is_none() && git.is_some_and(|g| g.dirty.contains(&e.path));
     for d in 0..depth {
-        let gx = r.min.x + 11.0 + d as f32 * INDENT;
-        p.vline(gx, r.y_range(), egui::Stroke::new(1.0_f32, theme.ink.primary.gamma_multiply(0.08)));
+        p.vline(r.min.x + HANG + d as f32 * INDENT, r.y_range(), egui::Stroke::new(1.0_f32, theme.line.subtle));
     }
-    let mut color = theme.text;
-    if let Some(k) = kind {
-        color = k.color(theme);
-    } else if dirty {
-        color = lerp_color(color, c32(theme.palette[3]), 0.6);
-    }
+    let mut color = git.and_then(|g| g.by_path.get(&e.path)).map_or(theme.ink.primary, |k| k.color(theme));
     if ignored {
-        color = theme.muted.gamma_multiply(0.7);
-    }
-    if shown {
-        p.rect_filled(Rect::from_min_size(r.min + vec2(0.0, 4.0), vec2(2.5, r.height() - 8.0)), 1.0, theme.accent);
+        color = theme.ink.tertiary;
     }
     if e.is_dir {
-        let chev = if is_open { Icon::ChevronDown } else { Icon::ChevronRight };
-        icons::draw(p, chev, icons::center_rect(pos2(x + 3.0, y), 10.0), theme.muted);
+        widgets::chevron(p, pos2(x - AXIS + HANG, y), f32::from(is_open), lerp_color(theme.ink.tertiary, theme.ink.primary, 1.0 - dim));
     }
     let (icon, ic) = file_icon(&e.path, e.is_dir, is_open, theme);
-    let ic = if ignored { color } else { ic.gamma_multiply(0.9) };
-    icons::draw(p, icon, icons::center_rect(pos2(x + 16.0, y), 13.0), ic);
-    let small = FontId::proportional(11.5);
-    let mut right = r.max.x - 8.0;
-    if let Some(k) = kind {
-        right = p.text(pos2(right, y), Align2::RIGHT_CENTER, k.badge(), FontId::monospace(11.0), k.color(theme)).min.x - 8.0;
-    } else if dirty {
-        p.circle_filled(pos2(right - 3.0, y), 2.5, c32(theme.palette[3]).gamma_multiply(0.8));
-        right -= 14.0;
+    icons::draw(p, icon, icons::center_rect(pos2(x + 7.0, y), 14.0), if ignored { color } else { ic.gamma_multiply(0.9) });
+    let small = role::SMALL.font(p.ctx());
+    let mut right = r.max.x - AXIS;
+    if let Some(c) = news.filter(|_| !e.is_dir) {
+        right = paint_news(p, theme, c, r, dim) - 8.0;
+    } else if let Some(g) = git.filter(|g| e.is_dir && !is_open && g.dirty.contains(&e.path)) {
+        let n = g.changes.iter().filter(|c| snap.root.join(&c.rel).starts_with(&e.path)).count();
+        right = p.text(pos2(right, y), Align2::RIGHT_CENTER, format!("{n} changed"), small.clone(), theme.ink.secondary.gamma_multiply(dim)).min.x - 8.0;
     }
-    let (when, age) = ago(e.mtime);
-    let recent = if e.is_dir { 0.0 } else { (1.0 - age / RECENT_SECS).clamp(0.0, 1.0) };
-    if recent > 0.0 {
-        right = p.text(pos2(right, y), Align2::RIGHT_CENTER, &when, small.clone(), theme.accent.gamma_multiply(recent.max(0.4))).min.x - 8.0;
+    let (_, age) = ago(e.mtime);
+    if !e.is_dir && age < RECENT_SECS {
+        let fades = (1.0 - age / RECENT_SECS).max(0.5) * dim;
+        right = p.text(pos2(right, y), Align2::RIGHT_CENTER, crate::words::ago(age as i64), small, theme.tone.accent.fg.gamma_multiply(fades)).min.x - 8.0;
     }
-    let mut job = egui::text::LayoutJob::simple_singleline(e.name.clone(), FontId::proportional(13.0), color);
-    job.wrap = egui::text::TextWrapping { max_width: (right - x - 27.0).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    let g = p.layout_job(job);
+    let words = x + 22.0;
+    let g = cut(p, &e.name, &role::BODY.font(p.ctx()), color, right.min(end) - words);
     let w = g.size().x;
-    p.galley(pos2(x + 27.0, y - g.size().y / 2.0), g, color);
-    if e.link && right - (x + 27.0 + w) > 18.0 {
-        icons::draw(p, Icon::Link, icons::center_rect(pos2(x + 27.0 + w + 9.0, y), 10.0), theme.ink.tertiary);
+    p.galley(pos2(words, y - g.size().y / 2.0), g, color);
+    if e.link && right - (words + w) > 18.0 {
+        icons::draw(p, Icon::Link, icons::center_rect(pos2(words + w + 9.0, y), 10.0), theme.ink.tertiary);
     }
+}
+
+/// A file in a list: its name with what matched in it lit, then its folder the same way, and its change.
+fn paint_hit(p: &egui::Painter, theme: &Theme, h: &Hit, news: Option<&Change>, r: Rect, end: f32, dim: f32) {
+    let y = r.center().y;
+    let split = h.rel.rfind('/').map_or(0, |i| i + 1);
+    let (icon, ic) = file_icon(&h.path, false, false, theme);
+    icons::draw(p, icon, icons::center_rect(pos2(r.min.x + AXIS + 7.0, y), 14.0), ic.gamma_multiply(0.9));
+    let right = news.map_or(r.max.x - AXIS, |c| paint_news(p, theme, c, r, dim) - 8.0);
+    let mut job = egui::text::LayoutJob::default();
+    let mut put = |s: &str, from: usize, font: &FontId, ink: Color32| {
+        for (i, c) in s.chars().enumerate() {
+            let on = h.at.binary_search(&(from + i)).is_ok();
+            job.append(c.encode_utf8(&mut [0; 4]), 0.0, egui::TextFormat { font_id: font.clone(), color: if on { theme.tone.accent.fg } else { ink }, ..Default::default() });
+        }
+    };
+    let (font, small) = (role::BODY.font(p.ctx()), role::SMALL.font(p.ctx()));
+    put(&h.rel[split..], h.rel[..split].chars().count(), &font, news.map_or(theme.ink.primary, |c| c.kind.color(theme)));
+    put("  ", usize::MAX / 2, &small, theme.ink.secondary);
+    put(h.rel[..split].trim_end_matches('/'), 0, &small, theme.ink.secondary);
+    let x = r.min.x + AXIS + 22.0;
+    job.wrap = egui::text::TextWrapping { max_width: (right.min(end) - x).max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let g = p.layout_job(job);
+    p.galley(pos2(x, y - g.size().y / 2.0), g, theme.ink.primary);
 }
 
 fn entry_tip(ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, e: &Entry) {
@@ -1303,9 +1537,11 @@ fn entry_tip(ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, e: &Entry) {
     if !e.is_dir {
         facts.push(crate::files::size(e.size));
     }
-    let (when, _) = ago(e.mtime);
-    if !when.is_empty() {
-        facts.push(if when == "now" { "changed just now".into() } else { format!("changed {when} ago") });
+    if e.mtime.is_some() {
+        facts.push(match crate::words::ago(ago(e.mtime).1 as i64) {
+            now if now == "now" => "changed just now".into(),
+            t => format!("changed {t}"),
+        });
     }
     if let Some(k) = snap.git.as_ref().and_then(|g| g.by_path.get(&e.path)) {
         facts.push(k.word().to_lowercase());
@@ -1313,7 +1549,7 @@ fn entry_tip(ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, e: &Entry) {
     if e.link {
         facts.push(std::fs::read_link(&e.path).map_or("a link".into(), |t| format!("a link to {}", t.display())));
     }
-    ui.label(RichText::new(facts.join("  ·  ")).size(12.0).color(theme.ink.secondary));
+    ui.label(RichText::new(facts.join("  ·  ")).font(role::SMALL.font(ui.ctx())).color(theme.ink.secondary));
 }
 
 /// What a folder's tree says when it shows nothing: `total` entries, `shown` of them not hidden as ignored.
@@ -1812,5 +2048,82 @@ mod tests {
         let other = Rig::new("reveal-other", &["x/there.txt"]);
         r.sb.reveal(&other.dir.join("x/there.txt"));
         r.until("the other folder", |r| r.ctx.read_response(Id::new(("s-term-tree", &other.dir.join("x/there.txt"))).with("row")).is_some());
+    }
+
+    /// A repository whose last commit isn't the last word: a change in a small folder, one in a crowded one, a new file.
+    fn changed_repo(name: &str) -> crate::git::tests::Repo {
+        let r = crate::git::tests::Repo::new(name);
+        for f in ["src/lib.rs", "src/net/tcp.rs", "docs/notes.md"] {
+            r.write(f, "one\n");
+        }
+        (0..40).for_each(|i| r.write(&format!("data/{i}.csv"), "1\n"));
+        r.sh("git add . && git commit -qm all");
+        r.write("src/net/tcp.rs", "one\ntwo\n");
+        r.write("data/7.csv", "2\n");
+        r.write("src/new.rs", "a\nb\n");
+        r
+    }
+
+    #[test]
+    fn the_folders_that_hold_changes_are_open_but_for_the_crowded_and_the_closed() {
+        let repo = changed_repo("news");
+        let mut r = Rig::new("news", &["x.txt"]);
+        r.sb.follow(Some(repo.root()));
+        let row = |r: &Rig, rel: &str| r.ctx.read_response(Id::new(("s-term-tree", &repo.root().join(rel))).with("row")).is_some();
+        r.until("the changed file", |r| row(r, "src/net/tcp.rs"));
+        assert!(row(&r, "src/new.rs") && row(&r, "data") && !row(&r, "data/7.csv") && !row(&r, "docs/notes.md"));
+        // What the user closes stays closed, also after a while in another project.
+        let src = repo.root().join("src");
+        let at = r.ctx.read_response(Id::new(("s-term-tree", &src)).with("row")).unwrap().rect.center();
+        r.to(at);
+        r.button(at, true);
+        r.button(at, false);
+        r.until("it closes", |r| !row(r, "src/new.rs"));
+        let first = r.dir.clone();
+        r.sb.follow(Some(first));
+        r.until("the other one", |r| r.has("x.txt"));
+        r.sb.follow(Some(repo.root()));
+        r.until("back", |r| row(r, "src") && r.sb.ex.news.is_none());
+        assert!(!row(&r, "src/new.rs"));
+    }
+
+    #[test]
+    fn only_what_changed_shows_also_what_is_deleted() {
+        let repo = changed_repo("only");
+        std::fs::remove_file(repo.root().join("docs/notes.md")).unwrap();
+        let mut r = Rig::new("only", &["x.txt"]);
+        r.sb.follow(Some(repo.root()));
+        r.until("the project", |r| r.sb.shown.as_ref().is_some_and(|s| s.root == repo.root()));
+        r.sb.ex.changed_only = true;
+        r.frame(vec![]);
+        let mut rels: Vec<&str> = r.sb.ex.hits.iter().map(|h| h.rel.as_str()).collect();
+        rels.sort();
+        assert_eq!(rels, ["data/7.csv", "docs/notes.md", "src/net/tcp.rs", "src/new.rs"]);
+        r.sb.filter = "tcp".into();
+        r.frame(vec![]);
+        assert_eq!(r.sb.ex.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), ["src/net/tcp.rs"]);
+        // With nothing changed any more every file shows again.
+        r.sb.filter.clear();
+        repo.sh("git checkout -q . && git clean -qfd");
+        r.until("the tree", |r| !r.sb.ex.changed_only);
+    }
+
+    #[test]
+    fn the_first_line_says_what_is_new_or_where_one_is() {
+        let of = |rel: &str, changes: usize, git: bool| {
+            let mut s = snap("/srv/web", &[]);
+            s.dir = Path::new("/srv/web").join(rel);
+            let one = |i: usize| Change { rel: format!("{i}"), from: None, kind: ChangeKind::Modified, staged: false, unstaged: true, adds: None, dels: None, mtime: None };
+            s.git = git.then(|| GitInfo { branch: "main".into(), upstream: None, ahead: 0, behind: 0, remote: false, worktrees: 0, changes: (0..changes).map(one).collect(), truncated: false, commits: vec![], ignored: Default::default(), by_path: Default::default(), dirty: Default::default() });
+            s
+        };
+        let says = |s: &Snapshot, away| { let (a, b) = headline(s, away); format!("{a}|{b}") };
+        assert_eq!(says(&of("", 5, true), false), "5 files changed|");
+        assert_eq!(says(&of("src/app", 1, true), false), "1 file changed|The terminal is in src/app");
+        assert_eq!(says(&of("src/app", 0, true), false), "src/app|Nothing changed in the project");
+        assert_eq!(says(&of("", 0, true), false), "Nothing changed|");
+        assert_eq!(says(&of("", 0, false), false), "web|");
+        // Somewhere else, that place comes first.
+        assert_eq!(says(&of("", 2, true), true), "web|2 files changed");
     }
 }

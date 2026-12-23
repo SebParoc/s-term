@@ -410,7 +410,7 @@ impl STerm {
                         }
                     }
                     s if s.starts_with("viewfind=") => self.sidebar.viewer_find(&s[9..]),
-                    s if s.starts_with("filter=") || s.starts_with("reveal=") || s == "filenotice" => self.sidebar.explorer_demo(s),
+                    s if s.starts_with("filter=") || s.starts_with("reveal=") || s == "filenotice" || s == "changedonly" => self.sidebar.explorer_demo(s),
                     s if s.starts_with("folder=") => crate::sidebar::Sidebar::add_folder(&mut self.config, PathBuf::from(&s[7..])),
                     s if s.starts_with("theme=") => self.config.wear_theme(&s[6..]),
                     s if s.starts_with("glass=") => {

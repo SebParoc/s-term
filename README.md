@@ -306,8 +306,13 @@ it won't get in the way of git commands an agent is running.
 
 ### Files
 
-The project tree of the focused pane's folder. Changed files are colored, and git-ignored files are dimmed (or hidden,
-see Settings → Files).
+What is new in the focused pane's project, and its tree. The first line says how many files changed; the folders that hold
+them are open from the start (unless that would add more than a dozen rows or so, or you closed them), and each has its git letter and
+its +/− lines at the right. Git-ignored files are dimmed (or hidden, see Settings → Files).
+
+- **Changed**, beside the search, shows only what changed, deleted files too.
+- **Under the pointer** a file has its change in Review (or your editor, when it has none) and its path for the terminal; a folder
+  has a new file and a terminal there.
 
 - **Click a file** to see it in [the viewer](#the-viewer). `Ctrl+Click` and `Shift+Click` pick several rows, to drag them or
   right-click them together.
@@ -321,12 +326,12 @@ see Settings → Files).
   - from another program into the tree, to copy them into the folder you let them go on. A closed folder opens when you wait
     over it.
   - onto a pane, to paste their paths, or onto the viewer, to see them.
-- **New files and folders:** the two buttons in the heading, or right-click a folder. `sub/name.txt` makes the folder too.
+- **New files and folders:** the button in the heading and its **⋯** menu, or right-click a folder. `sub/name.txt` makes the folder too.
 - **Right-click** a row to edit it, open it with its program, open its folder in the file manager, open a terminal there,
   insert or copy its path, rename it, duplicate it, or move it to the trash. Nothing is ever overwritten, and the notice
   that follows has an **Undo**.
-- **Where the tree is:** click a folder of the path at the top to show that one instead. The terminal button beside it goes
-  back to the pane's folder.
+- **Other folders:** **⋯** → *Go up to…* shows the folder above the project. There, a line at the top has the path, whose
+  folders you can click, and the arrow back to the pane's folder.
 - **Middle-click a file** to type its path into the terminal.
 - **More folders:** add one from the **⋯** menu in the heading, by right-clicking a folder, or in Settings →
   Files. Each folder gets a section under the focused pane's project, which you can fold or remove. Drag the line
@@ -436,9 +441,10 @@ touched. **Undo** brings back worktrees and branches, but not ignored files or b
 ### Launchpad
 
 The Launchpad starts projects in one click. A **launcher** is a folder plus the commands you'd type there every time,
-for example `npm install` and then `npm run dev`. Press its play button and S-term opens a new tab in the folder,
+for example `npm install` and then `npm run dev`. Click it and S-term opens a new tab in the folder,
 waits for the prompt, and types `npm install && npm run dev`, so each command runs only if the one before it
-succeeded. The output stays in a normal terminal tab, where you can watch it, type into it or press `Ctrl+C`.
+succeeded. The output stays in a normal terminal tab, where you can watch it, type into it or press `Ctrl+C`. The panel's first
+line says what runs and for how long, or how many there are to start here; those of this project stand before the others.
 
 - **Make one** with the **+** in the Launchpad header, from [the box](#the-box), or by right-clicking a folder in
   Files or an entry in History. The editor fills in the name and folder from the focused pane's folder, and you
@@ -446,9 +452,10 @@ succeeded. The output stays in a normal terminal tab, where you can watch it, ty
   folder the focused pane is in. `Ctrl+Enter` saves and `Esc` cancels.
 - **Run in** a new tab (the default), a split to the right, or the focused pane. *This pane* types into the focused
   pane only when it's idle at a prompt, and otherwise opens a new tab.
-- **While it runs,** its play button turns into a stop button (`Ctrl+C`), the row shows the running program and its
-  tab, and the tab is named after the launcher. Click the row to go to that tab. Pressing play again later reruns it
+- **While it runs,** it stands first, its row shows the running program, its tab and for how long, and the tab is named after
+  the launcher. Click the row to go to that tab; the button under the pointer stops it (`Ctrl+C`). A click later on reruns it
   in the same tab if that tab is back at its prompt.
+- **Edit** and **Delete** are under the pointer too, and a deleted one can be taken back for a while (**Undo**).
 - **Right-click** a launcher to restart it, go to its tab, close its pane, edit, duplicate, reorder or delete it, or
   copy the exact command line it types.
 - Every launcher is also in the box as **Run: *name***.
@@ -457,9 +464,10 @@ Launchers are saved with your settings, in `~/.config/s-term/config.json`.
 
 ### History
 
-History (`Ctrl+Shift+H`) lists the tabs and panes you closed, newest first, grouped by day. Click one to reopen it in
-a new tab, or press `Ctrl+Shift+R` to reopen the newest. A closed shell can't come back to life, so reopening starts
-new shells from what was saved:
+History (`Ctrl+Shift+H`) has the tabs and panes you closed. The last one is at the top with its **Reopen** (`Ctrl+Shift+R`), the
+others under it by day. Click one to see what was in it; **Reopen** and **Delete** are under the pointer, and a double click
+reopens it too. With more than ten there is a search. A closed shell can't come back to life, so reopening starts new shells
+from what was saved:
 
 - **The layout, folders and scrollback:** a tab with splits comes back with the same splits, each pane in its old
   folder and with the name you gave it, and with what it printed last, in its colours, above the fresh prompt.
@@ -475,8 +483,8 @@ new shells from what was saved:
   their panes' text as it was at most 20 seconds before, because each window keeps its open tabs in
   `~/.local/share/s-term/sessions/<pid>.json`.
 
-Right-click an entry to reopen a single pane as a split, copy its folder, make a launcher for it, or delete it. The
-trash button in the header clears everything. A lone idle shell in your home folder isn't kept, and the list holds
+Right-click an entry to reopen a single pane as a split, copy its folder, make a launcher for it, or delete it. *Clear
+history* at the end deletes everything. What was deleted can be taken back for 20 seconds (**Undo**, at the foot). A lone idle shell in your home folder isn't kept, and the list holds
 the newest 60 entries.
 
 History is saved in `~/.local/share/s-term/history.json`, readable only by you, since it holds folder names, command
@@ -846,6 +854,7 @@ glibc as new as yours.
 | `vendor/alacritty_terminal/` | The terminal emulation crate, with emoji made of several characters kept in one cell (its README says why) |
 | `vendor/smithay-clipboard/` | The clipboard crate egui uses on Wayland, with drag and drop added (its README says why) |
 | `src/launchpad.rs` | Launchpad view: the launcher list and editor, and the command lines they type |
+| `src/panels.rs` | What Files, History and Launchpad share: a text field with an id of its own, and the foot with Undo |
 | `src/history.rs` | History: entries and their files, reading what a pane runs (agent conversation ids), the History view |
 | `src/usage.rs` | Claude Code, Codex and Antigravity usage readers |
 | `src/pricing.rs` | API list prices per model, the user's own (`prices.json`), and which price stands in for a newer model's |

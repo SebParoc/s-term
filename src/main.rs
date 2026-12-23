@@ -42,6 +42,7 @@ mod layout;
 mod links;
 mod notify;
 mod pane;
+mod panels;
 mod status;
 mod peers;
 mod pricing;

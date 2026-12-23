@@ -84,7 +84,7 @@ impl STerm {
                 let look = self.look.clone();
                 if shares.inspector.is_some() || !(shares.review || shares.file) {
                     let most = shares.inspector.unwrap_or(f32::INFINITY).min(900.0).min(body.width() * 0.7).max(280.0);
-                    let sheet = egui::Frame::none().fill(look.raised).rounding(10.0).inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 10.0 }).outer_margin(egui::Margin { left: INSET, ..Default::default() });
+                    let sheet = egui::Frame::none().fill(look.raised).rounding(10.0).outer_margin(egui::Margin { left: INSET, ..Default::default() });
                     egui::SidePanel::right(inspector_id())
                         .resizable(true)
                         .default_width(INSPECTOR_W)
