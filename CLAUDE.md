@@ -346,7 +346,7 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   `Branch` or `Commit`. `Sidebar::show_range` sets `Review::next`, which `follow` takes; the worker's `find_range` lists the files and
   `viewer::load_between` reads a diff between two commits, or a commit and the disk (`load_diff` stays for what isn't committed).
   `worktrees::OwnWork` says what a branch has of its own. Marks and remarks are kept by project and range (`Kept`). Only
-  `Range::Open` may show anything that stages, discards or commits.
+  `Range::Open` may show anything that stages, discards or commits. Of a long new file only its beginning is kept (`shorten`).
 - **Formatted Markdown** (`sidebar/formatted.rs`): `blocks` cuts a file into blocks on the viewer's thread (it looks there whether
   its pictures exist) and `show` draws them. Headings, words, lists, tables, code and the cards for diagrams are S-term's own;
   `What::Rest` (pictures, quotes, footnotes) goes through `egui_commonmark`. Nothing on the web is fetched.

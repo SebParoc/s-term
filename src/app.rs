@@ -82,6 +82,9 @@ fn in_front(there: &[bool], active: usize) -> Option<usize> {
     if there.get(active) == Some(&true) { Some(active) } else { there.iter().position(|t| *t) }
 }
 
+/// How long the card of a question that was answered may still stand.
+const ANSWERED: std::time::Duration = std::time::Duration::from_millis(1000);
+
 /// The pane of a toast that is about S-term itself.
 const NO_PANE: PaneId = PaneId::MAX;
 
@@ -219,6 +222,8 @@ pub struct STerm {
     /// The shortcuts shown while Ctrl+Shift is held.
     hints: hints::Hints,
     used: Vec<PaneId>,
+    /// The question that was answered last from its card, in which pane and when.
+    answered: Option<(PaneId, crate::ctl::Menu, std::time::Instant)>,
     /// The primary selection: set by selecting in a pane, pasted by middle-click and Shift+Insert.
     primary: crate::primary::Primary,
     /// The pane last told it has the keyboard (focus reporting, mode 1004); None while the window hasn't it.
@@ -348,6 +353,7 @@ impl STerm {
             away: Default::default(),
             hints: Default::default(),
             used: Vec::new(),
+            answered: None,
             primary: crate::primary::Primary::new(ctx.clone(), {
                 use raw_window_handle::HasDisplayHandle;
                 cc.display_handle().ok().map(|d| d.as_raw())
@@ -960,8 +966,8 @@ impl STerm {
             Action::ReviewNext => self.sidebar.step_review(1),
             Action::ReviewPrev => self.sidebar.step_review(-1),
             Action::NewBranch => {
-                // (In the project of the pane, not of the one Review was opened on.)
-                self.sidebar.unpin();
+                // (In the project of the pane, not of the one Review or Files went to look at.)
+                self.sidebar.back_to(self.focused_cwd());
                 self.new_branch(None);
             }
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
@@ -1506,7 +1512,7 @@ impl STerm {
                 UiAction::OpenTree(path) => self.open_tree(path, None),
                 UiAction::Finish(f) => self.finish_tree(f),
                 UiAction::Next(next) => self.next_step(next),
-                UiAction::Tell(pane, text) => self.tell_agent(pane, text),
+                UiAction::Tell(pane, text, comment) => self.tell_agent(pane, text, comment),
                 UiAction::Terminal(dir) => drop(self.split_at(Orientation::SideBySide, Some(dir))),
                 UiAction::Run(line) => {
                     let pane = self.split_at(Orientation::SideBySide, self.focused_cwd());
@@ -1524,6 +1530,13 @@ impl STerm {
                     // can't be given (the question changed, or was answered in the pane), the pane comes into view.
                     let (Some(pane), shown) = (self.panes.get(&id), self.notify_tx.clone()) else { continue };
                     let handle = pane.handle();
+                    // (Its card stands until the screen is read again: a second click there is no answer to what comes next, and
+                    // may not take the keyboard to the pane either.)
+                    let again = self.answered.as_ref().is_some_and(|(p, m, at)| *p == id && m.same_question(&menu) && at.elapsed() < ANSWERED);
+                    if again {
+                        continue;
+                    }
+                    self.answered = Some((id, menu.clone(), std::time::Instant::now()));
                     let ctx = ctx.clone();
                     std::thread::Builder::new().name("s-term-answer".into()).spawn(move || {
                         if let Err(e) = handle.choose(&menu, pick) {

@@ -969,6 +969,7 @@ impl STerm {
             Some(Go::View(View::Ai)) if !cfg.any_ai_tool() => self.settings.section = Section::Ai,
             Some(Go::Task) => {
                 self.settings_open = false;
+                self.sidebar.back_to(self.focused_cwd());
                 self.new_branch(None);
             }
             Some(Go::Review) => {

@@ -460,8 +460,30 @@ fn read_diff(root: &Path, item: &Item, sides: Option<&(String, Option<String>)>)
             None => std::fs::metadata(root.join(rel)).ok().and_then(|m| m.modified().ok()).hash(&mut h),
         }
     }
+    if item.untracked {
+        shorten(&mut v);
+    }
     let words = changed_words(&v);
     Diff { rel: rel.into(), kind: item.kind, old: item.old.clone(), words, hash: h.finish(), picture, v }
+}
+
+/// The most lines, and bytes of them, kept of a new file: there may be hundreds (data, logs), and all are kept.
+const NEW_LINES: usize = 5_000;
+const NEW_BYTES: usize = 512 * 1024;
+
+/// Cuts a long new file to its beginning, and says so. (How many lines it has was counted before.)
+fn shorten(v: &mut FileView) {
+    let mut bytes = 0;
+    // (The first two are the heading's, and one line shows whatever its length.)
+    let n = v.lines.iter().take(NEW_LINES + 2).take_while(|l| {
+        let room = bytes <= NEW_BYTES;
+        bytes += l.1.len();
+        room
+    }).count();
+    if n < v.lines.len() {
+        v.cut(n);
+        v.note = Some(format!("A long new file: its first {} here.", crate::worktrees::plural(n.saturating_sub(2) as u32, "line")));
+    }
 }
 
 /// A picture as large as Review shows it, and half as large again for a finer screen: there may be hundreds of them, and all
@@ -1366,7 +1388,7 @@ impl Sidebar {
         if let Some((pane, ids, dir)) = send {
             let path = |rel: &str| self.review.root.join(rel).strip_prefix(&dir).map_or(rel.to_string(), |p| p.to_string_lossy().into_owned());
             let all: Vec<_> = self.review.notes.iter().filter(|n| ids.contains(&n.id)).map(|n| (path(&n.rel), n.nums, n.lines.clone(), n.text.clone())).collect();
-            actions.push(UiAction::Tell(pane, letter(&all, about)));
+            actions.push(UiAction::Tell(pane, letter(&all, about), false));
             self.review.sending = ids;
         }
     }
@@ -1940,7 +1962,8 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
         word("changed since you read it", theme.accent);
     }
     if folded && !read && d.long() && !review.folds.contains_key(&d.rel) {
-        word(&format!("{} lines, folded", d.v.lines.len()), theme.ink.tertiary);
+        // (Of a long new file only the beginning is kept: `shorten`.)
+        word(&format!("{} lines, folded", d.v.lines.len().max((d.v.adds + d.v.dels) as usize)), theme.ink.tertiary);
     }
     let by: Vec<&Author> = authors.iter().filter(|a| a.files.contains(&d.rel)).collect();
     if by.len() > 1 {

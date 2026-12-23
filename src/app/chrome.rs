@@ -158,7 +158,7 @@ impl STerm {
                 }
                 Act::NewTab => self.new_tab(),
                 Act::NewBranch => {
-                    self.sidebar.unpin();
+                    self.sidebar.back_to(self.focused_cwd());
                     self.new_branch(None);
                 }
                 Act::Select(i) => self.active = i.min(self.tabs.len().saturating_sub(1)),

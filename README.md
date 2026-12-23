@@ -380,7 +380,8 @@ share the room out, and double-click it to reset. In a narrow window Review has 
   the commit box then takes only those.
 - **Reading:** code has its colours, and in a line that changed the words that differ are marked. `Ctrl+Shift+PageDown` and
   `Ctrl+Shift+PageUp`, or the arrows, go to the next and previous change. New pictures show as pictures. A long diff
-  (over 600 lines, or a log or a lock file over 80) starts folded.
+  (over 600 lines, or a log or a lock file over 80) starts folded. Of a new file of thousands of lines Review shows the first
+  5,000 (or half a megabyte) and says so; open the file to read the rest.
 - **Read** folds a file away and counts it. If it changes again, it comes back and says so.
 - **Remarks:** the **+** at a line's left, or select some lines and *Write a remark*. `Enter` keeps it, `Shift+Enter` begins
   a new line. Remarks wait under their lines, and move with them, until **Send to …** types them all into the agent's input

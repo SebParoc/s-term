@@ -881,10 +881,16 @@ mod tests {
         use crate::status::tests::Reader;
         let mut r = Reader::new(120, 50, 7);
         r.print(&format!("{}{{\"url\":\"https://example.com/a?b=c\"}}", "{\"type\":\"text\",\"n\":12},".repeat(300)));
-        let (lines, began) = ((0..50).collect::<Vec<i32>>(), std::time::Instant::now());
+        // (This thread's own time: other builds may have the PC.)
+        let spent = || {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+        };
+        let (lines, began) = ((0..50).collect::<Vec<i32>>(), spent());
         let found = picks(&shown(&r.term, &lines), Some(Path::new("/tmp")), &mut Known::new());
-        // (It took most of a minute. Generous: other builds may have the PC.)
-        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+        // (It took most of a minute.)
+        assert!(spent() - began < 5.0, "{} s", spent() - began);
         assert!(found.iter().any(|p| p.text == "https://example.com/a?b=c"));
     }
 

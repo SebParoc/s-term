@@ -31,6 +31,8 @@ const MAX_PIXELS: u64 = 64_000_000;
 /// The most bytes of pixels kept of a picture (a bigger one is scaled down), and of all those in a pane (the oldest go).
 const MAX_PICTURE: usize = 32 << 20;
 const MAX_PANE: usize = 200 << 20;
+/// The most pictures kept in a pane, however small.
+const MAX_IMAGES: usize = 4_000;
 const MAX_PLACED: usize = 20_000;
 /// The most rows of cells a picture takes: a taller one is scaled down.
 const MAX_ROWS: usize = 1000;
@@ -201,7 +203,7 @@ impl Store {
         let key = self.next;
         let bytes = (dims.0 as usize * dims.1 as usize * 4).min(MAX_PICTURE);
         self.images.insert(key, Image { id, number, dims, bytes, alt, pixels: None, texture: None, seen: 0.0 });
-        while self.images.len() > 1 && self.images.values().map(|m| m.bytes).sum::<usize>() > MAX_PANE {
+        while self.images.len() > 1 && (self.images.len() > MAX_IMAGES || self.images.values().map(|m| m.bytes).sum::<usize>() > MAX_PANE) {
             self.images.pop_first();
         }
         self.sweep();
@@ -1221,6 +1223,13 @@ mod tests {
         assert_eq!(r, Rect::from_min_max(pos2(1.0, 2.0), pos2(3.0, 2.5)));
         assert_eq!(uv, Rect::from_min_max(pos2(0.25, 0.8), pos2(0.75, 1.0)));
         assert!(piece(&lay, 3, 0, 4).is_none() && piece(&lay, 0, 4, 6).is_none());
+    }
+
+    #[test]
+    fn tiny_pictures_without_end_are_not_all_kept() {
+        let mut s = Store::default();
+        let last = (0..MAX_IMAGES + 50).map(|_| s.insert(0, 0, (1, 1), false)).last().unwrap();
+        assert!(s.images.len() == MAX_IMAGES && s.images.contains_key(&last), "{}", s.images.len());
     }
 
     #[test]

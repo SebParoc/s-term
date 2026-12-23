@@ -470,10 +470,10 @@ impl STerm {
         }
     }
 
-    /// Sends a message the user wrote in the viewer to the agent in `pane`. It is typed into its input box and sent only
-    /// once it shows there.
-    pub(super) fn tell_agent(&self, pane: PaneId, text: String) {
-        let told = self.sidebar.told();
+    /// Sends a message the user wrote in Review or in the viewer (`comment`) to the agent in `pane`. It is typed into its input
+    /// box and sent only once it shows there.
+    pub(super) fn tell_agent(&self, pane: PaneId, text: String, comment: bool) {
+        let told = self.sidebar.told(comment);
         let Some(p) = self.panes.get(&pane) else { return told(Err("That pane was closed.".into())) };
         let handle = p.handle();
         let _ = std::thread::Builder::new().name("s-term-tell".into()).spawn(move || told(handle.send(&text)));

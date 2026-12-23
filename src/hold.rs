@@ -455,9 +455,27 @@ fn dir() -> Option<PathBuf> {
 
 // ------------------------------------------------------------------------------------------ the window's side
 
+/// The window's end of the line to a holder. The holder reads the panes by itself once it closes, so in a window that is
+/// falling, whose own threads read them to the last, it stays open until the process is gone: two must never read one.
+struct Line(OwnedFd);
+
+impl AsRawFd for Line {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        }
+    }
+}
+
 /// This window's holder.
 pub struct Holder {
-    sock: OwnedFd,
+    sock: Line,
     state: String,
 }
 
@@ -474,7 +492,7 @@ pub struct Window {
     /// Its tabs, as `Holder::state` last said (empty when it never did).
     pub state: String,
     pub panes: Vec<Held>,
-    sock: OwnedFd,
+    sock: Line,
 }
 
 impl Holder {
@@ -494,7 +512,7 @@ impl Holder {
         }
         let mut child = cmd.spawn()?;
         std::thread::Builder::new().name("s-term-holder".into()).spawn(move || child.wait())?;
-        Ok(Self { sock: mine, state: String::new() })
+        Ok(Self { sock: Line(mine), state: String::new() })
     }
 
     pub fn add(&self, info: &PaneInfo, master: RawFd, ring: RawFd) -> bool {
@@ -508,7 +526,7 @@ impl Holder {
     /// The window's tabs, for the window after it. Sent when they changed. False when the holder is gone.
     pub fn state(&mut self, state: String) -> bool {
         if state == self.state {
-            return true;
+            return self.alive();
         }
         let ok = send(self.sock.as_raw_fd(), &Msg::State(state.clone()), &[]).is_ok();
         self.state = state;
@@ -620,7 +638,7 @@ fn take(path: &std::path::Path) -> Option<Window> {
                     panes.push(Held { info, master, ring });
                 }
             }
-            (Msg::Window { pid, state }, _) => return Some(Window { pid, state, panes, sock }),
+            (Msg::Window { pid, state }, _) => return Some(Window { pid, state, panes, sock: Line(sock) }),
             _ => return None,
         }
     }
@@ -905,6 +923,25 @@ mod tests {
             r.append_at(b".", 1000 + i * TIME_EVERY_MS);
         }
         assert!(matches!(r.replay().0.first(), Some(Part::Size(150, 45))));
+    }
+
+    #[test]
+    fn the_holder_waits_until_a_falling_window_is_gone() {
+        let hung_up = |fall: bool| {
+            let mut pair = [0; 2];
+            assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) }, 0);
+            let (mine, _theirs) = unsafe { (Line(OwnedFd::from_raw_fd(pair[0])), OwnedFd::from_raw_fd(pair[1])) };
+            let _ = std::thread::spawn(move || {
+                let _mine = mine;
+                if fall {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+            }).join();
+            let mut p = [libc::pollfd { fd: pair[1], events: 0, revents: 0 }];
+            unsafe { libc::poll(p.as_mut_ptr(), 1, 0) };
+            p[0].revents & libc::POLLHUP != 0
+        };
+        assert!(hung_up(false) && !hung_up(true));
     }
 
     #[test]

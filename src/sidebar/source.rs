@@ -835,14 +835,14 @@ mod tests {
         r.until("the new diff", |r| r.sees("zero"));
         assert!(r.sees("why not four?") && !r.sees("On lines that changed since"));
         r.click("Send to Fix the login", 0);
-        let told = r.acts.iter().find_map(|a| if let UiAction::Tell(p, t) = a { Some((*p, t.clone())) } else { None }).expect("nothing was sent");
+        let told = r.acts.iter().find_map(|a| if let UiAction::Tell(p, t, false) = a { Some((*p, t.clone())) } else { None }).expect("nothing was sent");
         assert!(told.0 == 11 && told.1.contains("a.txt, line 4") && told.1.contains("three") && told.1.contains("why not four?"), "{told:?}");
         // Not sent: it stays. Sent: it goes.
-        r.sb.told()(Err("It is busy.".into()));
+        r.sb.told(false)(Err("It is busy.".into()));
         r.settle();
         assert!(r.sees("It is busy.") && r.sees("why not four?"));
         r.click("Send to Fix the login", 0);
-        r.sb.told()(Ok("Sent.".into()));
+        r.sb.told(false)(Ok("Sent.".into()));
         r.settle();
         assert!(r.sees("Sent.") && !r.sees("why not four?") && !r.sees("1 remark"));
     }
@@ -916,7 +916,7 @@ mod tests {
         r.key(egui::Key::Enter, Default::default());
         r.settle();
         r.click("Send to Fix the login", 0);
-        let told = r.acts.iter().find_map(|a| if let UiAction::Tell(_, t) = a { Some(t.clone()) } else { None }).expect("nothing was sent");
+        let told = r.acts.iter().find_map(|a| if let UiAction::Tell(_, t, false) = a { Some(t.clone()) } else { None }).expect("nothing was sent");
         assert!(told.contains("line 4") && told.contains("three") && told.contains("why not four?"), "{told}");
     }
 
@@ -963,6 +963,41 @@ mod tests {
         r.until("its changes", |r| r.sees("11"));
         r.settle();
         assert_eq!(r.sb.source.only, Some(Some(pgid)));
+    }
+
+    #[test]
+    fn a_new_task_goes_where_the_pane_is_wherever_files_was_looking() {
+        let mut r = Rig::new("ui-task", "git worktree add -q -b wip ../wip; echo other >> ../wip/a.txt");
+        let (here, there) = (r.repo.root(), r.repo.0.join("wip"));
+        r.sb.reveal(&there.join("a.txt"));
+        r.sb.want_trees = true;
+        r.until("the other project's branches", |r| r.sb.repo().is_some_and(|b| b.root == there));
+        // (What New task does before its dialog opens.)
+        r.sb.back_to(Some(here.clone()));
+        r.until("those of the pane's", |r| r.sb.repo().is_some_and(|b| b.root == here));
+        assert!(r.sb.watching.as_ref() == Some(&here) && r.sb.pin.is_none());
+    }
+
+    #[test]
+    fn remarks_that_were_sent_leave_the_comment_being_written() {
+        let mut r = Rig::new("ui-told", "sed -i 's/^3$/three/' a.txt");
+        r.sb.view.comment = "half a thou".into();
+        r.sb.told(false)(Ok("Sent.".into()));
+        r.settle();
+        assert_eq!(r.sb.view.comment, "half a thou");
+        r.sb.told(true)(Ok("Sent.".into()));
+        r.settle();
+        assert_eq!(r.sb.view.comment, "");
+    }
+
+    #[test]
+    fn long_new_files_are_kept_by_their_beginning() {
+        let mut r = Rig::new("ui-long", "seq 60000 | sed 's/^/row /' > data.csv");
+        r.sb.toggle_review();
+        r.until("how long it is", |r| r.sees("60000 lines, folded"));
+        r.click("60000 lines, folded", 0);
+        r.until("its beginning", |r| r.sees("A long new file: its first 5000 lines here."));
+        assert!(r.sees("+60000") && r.sees("row 1"), "{:?}", r.words.iter().map(|w| &w.0).take(60).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1028,7 +1063,7 @@ mod tests {
         // A remark says which branch it is about.
         assert!(r.sb.remark_demo("a.txt", 0, "why three?", false));
         r.click("Send to Fix the login", 0);
-        let told = r.acts.iter().find_map(|a| if let UiAction::Tell(_, t) = a { Some(t.clone()) } else { None }).expect("nothing was sent");
+        let told = r.acts.iter().find_map(|a| if let UiAction::Tell(_, t, false) = a { Some(t.clone()) } else { None }).expect("nothing was sent");
         assert!(told.starts_with("A remark on the branch wip:\n\nAbout a.txt, line 3:"), "{told}");
         // One of its commits, from the list; and back to what isn't committed.
         r.click("Three in words", 0);

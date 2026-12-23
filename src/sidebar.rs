@@ -583,8 +583,9 @@ pub enum UiAction {
     Finish(crate::worktrees::Finish),
     /// What an operation leaves to do: open a tab in a new worktree, close the panes in one that goes.
     Next(crate::worktrees::Next),
-    /// Send a message to the agent in a pane of this window, for the viewer to say how that went.
-    Tell(crate::pane::PaneId, String),
+    /// Send a message to the agent in a pane of this window: the viewer's comment (true) or Review's remarks, which hears how
+    /// that went (`Sidebar::told`).
+    Tell(crate::pane::PaneId, String, bool),
 }
 
 pub struct Sidebar {

@@ -258,9 +258,11 @@ impl Sidebar {
     /// Every frame: what finished, on the notice under the trees. What was renamed or moved keeps its place in the
     /// tree and in the viewer.
     pub(super) fn take_done(&mut self) {
-        if let Some(r) = self.view.take_told() {
+        for (comment, r) in self.view.take_told() {
             let failed = r.is_err();
-            self.remarks_told(!failed);
+            if !comment {
+                self.remarks_told(!failed);
+            }
             let (Ok(text) | Err(text)) = r;
             self.tell(Done { text, failed, ..Default::default() });
         }

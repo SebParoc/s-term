@@ -302,6 +302,15 @@ pub(super) fn load_preview(abs: &Path) -> FileView {
 }
 
 impl FileView {
+    /// Keeps the first `n` lines.
+    pub(super) fn cut(&mut self, n: usize) {
+        self.lines.truncate(n);
+        self.lines.shrink_to_fit();
+        self.lens.truncate(n);
+        self.nums.truncate(n);
+        self.hunks.retain(|h| h.0 < n);
+    }
+
     /// Says the same as `o`, part for part.
     pub(super) fn same(&self, o: &Self) -> bool {
         self.lines == o.lines && self.nums == o.nums && self.hunks == o.hunks && self.note == o.note && self.binary == o.binary
@@ -553,9 +562,9 @@ pub(super) struct Viewer {
     /// Formatted text was copied from it: the next Ctrl+C is the program's again.
     copied: bool,
     /// A comment on the selected lines, for an agent; whom it is for; and how sending it went.
-    comment: String,
+    pub(super) comment: String,
     to: Option<crate::pane::PaneId>,
-    told: Arc<Mutex<Option<Result<String, String>>>>,
+    told: Arc<Mutex<Vec<(bool, Result<String, String>)>>>,
     sending: bool,
     /// The comment has the keyboard.
     commenting: bool,
@@ -868,11 +877,11 @@ impl Sidebar {
         (self.view.held, self.view.copied) = (false, true);
     }
 
-    /// Where the app says how sending a comment went.
-    pub fn told(&self) -> impl FnOnce(Result<String, String>) + Send + 'static {
+    /// Where the app says how sending went: the viewer's comment, or else Review's remarks.
+    pub fn told(&self, comment: bool) -> impl FnOnce(Result<String, String>) + Send + 'static {
         let (told, ctx) = (self.view.told.clone(), self.ctx.clone());
         move |r| {
-            *lock(&told) = Some(r);
+            lock(&told).push((comment, r));
             ctx.request_repaint();
         }
     }
@@ -1021,15 +1030,17 @@ impl Viewer {
         Some((v.numbers(a.0, b.0), lines.iter().map(|l| l.1.clone()).collect()))
     }
 
-    /// Sending a comment came to something: words for the notice.
-    pub(super) fn take_told(&mut self) -> Option<Result<String, String>> {
-        let r = lock(&self.told).take()?;
-        self.sending = false;
-        if r.is_ok() {
-            self.comment.clear();
-            self.sel = None;
+    /// Sending a comment (true) or remarks came to something: words for the notice. Only its own message ends the comment.
+    pub(super) fn take_told(&mut self) -> Vec<(bool, Result<String, String>)> {
+        let all = std::mem::take(&mut *lock(&self.told));
+        for (_, r) in all.iter().filter(|t| t.0) {
+            self.sending = false;
+            if r.is_ok() {
+                self.comment.clear();
+                self.sel = None;
+            }
         }
-        Some(r)
+        all
     }
 
     /// Under the file while lines of it are selected: a comment on them, sent to the agent that works on the file.
@@ -1067,7 +1078,7 @@ impl Viewer {
         if go {
             let path = v.abs.strip_prefix(&who.dir).unwrap_or(&v.abs).to_string_lossy().into_owned();
             self.sending = true;
-            todo.push(Do::Act(UiAction::Tell(who.pane, crate::changes::comment(&path, at, &lines, &self.comment))));
+            todo.push(Do::Act(UiAction::Tell(who.pane, crate::changes::comment(&path, at, &lines, &self.comment), true)));
         }
     }
 
