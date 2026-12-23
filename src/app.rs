@@ -484,10 +484,11 @@ impl STerm {
 
     // ---------------------------------------------------------------- panes & tabs
 
-    fn spawn_pane(&mut self, cwd: Option<PathBuf>) -> Option<PaneId> {
+    /// (`size`: what it will have on screen. A shell that hears of its size only after it has begun draws what was typed
+    /// meanwhile over its own prompt.)
+    fn spawn_pane(&mut self, cwd: Option<PathBuf>, size: GridSize) -> Option<PaneId> {
         let id = self.next_id;
         self.next_id += 1;
-        let size = GridSize { cols: 80, rows: 24 };
         let (shell, scrollback) = (self.config.shell.clone(), self.config.scrollback);
         match Pane::spawn(id, self.tx.clone(), self.ctx.clone(), cwd, size, self.cell, &shell, scrollback, self.desk.clone(), self.devshot.is_none()) {
             Ok(p) => {
@@ -563,7 +564,7 @@ impl STerm {
     }
 
     fn open_tab_at(&mut self, cwd: Option<PathBuf>) -> Option<PaneId> {
-        let id = self.spawn_pane(cwd)?;
+        let id = self.spawn_pane(cwd, self.size_in(&Node::Leaf(self.next_id), self.next_id))?;
         self.tabs.push(Tab { id, root: Node::Leaf(id), focus: id, zoomed: None, broadcast: false, custom_title: None });
         self.active = self.tabs.len() - 1;
         Some(id)
@@ -599,7 +600,9 @@ impl STerm {
         if self.tabs.is_empty() {
             return None;
         }
-        let new = self.spawn_pane(cwd)?;
+        let mut then = self.tabs[self.active].root.clone();
+        then.split(self.tabs[self.active].focus, self.next_id, orient);
+        let new = self.spawn_pane(cwd, self.size_in(&then, self.next_id))?;
         let tab = &mut self.tabs[self.active];
         tab.root.split(tab.focus, new, orient);
         tab.focus = new;

@@ -219,7 +219,7 @@ impl STerm {
         for t in &e.tabs {
             let mut started = Vec::new();
             let root = hist::build(&t.layout, &mut |p| {
-                let id = self.spawn_pane(folder(p))?;
+                let id = self.spawn_pane(folder(p), self.size_in(&crate::layout::Node::Leaf(0), 0))?;
                 started.push((id, p.clone()));
                 Some(id)
             });

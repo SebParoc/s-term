@@ -69,6 +69,11 @@ fn pane_parts(r: Rect, header_h: f32) -> (Rect, Rect, Rect) {
     (header, body, body.shrink2(PAD))
 }
 
+/// How many cells fit in `inner`.
+fn grid_of(inner: Rect, cell: egui::Vec2) -> GridSize {
+    GridSize { cols: ((inner.width() / cell.x).floor() as usize).max(2), rows: ((inner.height() / cell.y).floor() as usize).max(1) }
+}
+
 impl STerm {
     /// Where the tab's panes are, for the keys that go from one to the next. Beside Review, with no room for them all, the
     /// others keep their places in the layout.
@@ -83,6 +88,20 @@ impl STerm {
     pub(super) fn text_place(&self, id: crate::pane::PaneId, ppp: f32) -> Option<(Rect, Pos2)> {
         let (_, body, inner) = pane_parts(*self.anim_rects.get(&id)?, self.stage.header);
         Some((body, pos2((inner.min.x * ppp).round() / ppp, (inner.min.y * ppp).round() / ppp)))
+    }
+
+    /// How many cells pane `id` will have in a tab laid out as `root`, before it is drawn there for the first time.
+    pub(super) fn size_in(&self, root: &crate::layout::Node, id: crate::pane::PaneId) -> GridSize {
+        let mut at = Vec::new();
+        if self.central.is_positive() && self.cell.x > 0.0 && self.cell.y > 0.0 {
+            root.layout(self.central, GAP, &mut at, &mut Vec::new(), &mut Vec::new());
+        }
+        let header = match self.config.pane_headers {
+            PaneHeaders::Always => HEADER_H,
+            PaneHeaders::Splits if at.len() > 1 => HEADER_H,
+            _ => 0.0,
+        };
+        at.iter().find(|p| p.0 == id).map_or(GridSize { cols: 80, rows: 24 }, |(_, r)| grid_of(pane_parts(*r, header).2, self.cell))
     }
 
     /// No pane shows: something else has the stage's `body`. They keep their size, and nothing finds them under the pointer.
@@ -244,10 +263,7 @@ impl STerm {
 
             // The PTY is sized from the final layout, so it doesn't reflow on every animation frame.
             let (_, _, target_inner) = pane_parts(target, header_h);
-            let size = GridSize {
-                cols: ((target_inner.width() / cell.x).floor() as usize).max(2),
-                rows: ((target_inner.height() / cell.y).floor() as usize).max(1),
-            };
+            let size = grid_of(target_inner, cell);
             pane.resize(size, cell);
             // Which lines are in which rows: with folded outputs, not simply the last ones.
             let newest = pane.status.log().last();

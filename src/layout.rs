@@ -66,6 +66,7 @@ impl Zone {
 }
 
 /// The split tree of one tab.
+#[derive(Clone)]
 pub enum Node {
     Leaf(PaneId),
     Split { orient: Orientation, ratio: f32, a: Box<Node>, b: Box<Node> },
