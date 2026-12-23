@@ -155,6 +155,8 @@ To move or replace one:
   Everything clickable in the roster and the stage head uses `CLICK` (`look::button` too), never a focusable sense.
 - With a frameless window, the empty space of the stage's head and of the roster's head moves and maximizes it
   (`shell::title_drag`, made before their widgets so they win). A layout without them needs another drag surface.
+- `on_exit` ends the process itself (`_exit`) once everything is saved, because the clipboard's threads can crash while the
+  window's Wayland connection is taken down. Whatever must happen at the end has to be called there; `Drop` isn't enough.
 - A hidden window runs no `update()`, so nothing in `regions` runs; what must work hidden lives on the I/O threads.
 
 ### Panes, tabs and terminal I/O

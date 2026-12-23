@@ -183,6 +183,13 @@ impl Peers {
 
 impl Drop for Peers {
     fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+impl Peers {
+    /// The window goes: the others don't list it any more.
+    pub fn leave(&self) {
         if let Some(d) = &self.dir {
             let me = std::process::id();
             let _ = std::fs::remove_file(d.join(format!("{me}.json")));

@@ -1106,7 +1106,12 @@ impl STerm {
                         break;
                     }
                 }
-                input::KeyOut::Bytes(b) => self.send_input(b),
+                // Text just selected in Review is what Ctrl+C is about; anything typed lets go of it, so that the next one
+                // interrupts the program again.
+                input::KeyOut::Bytes(b) => match self.sidebar.take_review_selection().filter(|_| b == [3]) {
+                    Some(t) => ctx.output_mut(|o| o.copied_text = t),
+                    None => self.send_input(b),
+                },
                 input::KeyOut::CopySelection => self.copy_selection(ctx),
                 input::KeyOut::Paste(s) => self.paste(&s),
                 input::KeyOut::CloseSearch => self.search.close(),
@@ -1688,6 +1693,11 @@ impl eframe::App for STerm {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // The open tabs become the "last session" in the History.
         self.history_exit();
+        self.panes.clear();
+        self.peers.leave();
+        // Nothing is left to do or to save, and the threads that share the window's Wayland connection (the clipboard's, the
+        // primary selection's) crash now and then when it is taken down under them.
+        unsafe { libc::_exit(0) }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

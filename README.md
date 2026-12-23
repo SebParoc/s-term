@@ -315,6 +315,7 @@ edge between them to share the room out.
   a new line. Remarks wait under their lines, and move with them, until **Send to …** types them all into the agent's input
   box as one message, each with its file and lines. They go to the agent that edited the file; with several agents in the
   project, click the name on a remark for another. **Copy** takes them anywhere else.
+- Select text and `Ctrl+C` copies it; with nothing selected, or once you typed, `Ctrl+C` goes to the pane as always.
 - **Stage** and **Discard** (or **Unstage**) one change from its heading, or a whole file from the file's. A partly staged
   file shows both halves.
 - The list of files and the commit box are at the left, or the commit box alone under the diffs when there is less room.

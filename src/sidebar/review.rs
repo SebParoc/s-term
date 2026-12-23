@@ -599,6 +599,13 @@ impl Sidebar {
         self.review.picked_text().filter(|_| self.reviewing())
     }
 
+    /// The same, let go of.
+    pub fn take_review_selection(&mut self) -> Option<String> {
+        let t = self.review_selection();
+        self.review.picked = None;
+        t
+    }
+
     /// Screenshot mode: a remark on the `n`th added line of a file; written, or (`open`) still being written.
     pub fn remark_demo(&mut self, rel: &str, n: usize, text: &str, open: bool) -> bool {
         let Some(d) = self.review.files.iter().find(|d| d.rel == rel) else { return false };
@@ -1158,7 +1165,7 @@ impl Sidebar {
                     if button(&mut pill, theme, "Write a remark", "On the selected lines, for the agent", Tone::Main, true) {
                         todo.push(Do::Write(review.files[f].rel.clone(), (a.0, b.0)));
                     }
-                    if button(&mut pill, theme, "Copy", "Copy the selected text (Ctrl+Shift+C)", Tone::Plain, true) {
+                    if button(&mut pill, theme, "Copy", "Copy the selected text (Ctrl+C)", Tone::Plain, true) {
                         todo.extend(review.picked_text().map(Do::Copy));
                     }
                     let r = pill.min_rect().expand2(vec2(4.0, 3.0));
