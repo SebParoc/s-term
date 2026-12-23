@@ -137,7 +137,6 @@ impl STerm {
         self.history_tick(ctx);
         self.restore_offer(ctx, terminal);
         self.leftover_offer(ctx, terminal);
-        self.scripts_offer(ctx, terminal);
         self.away_ui(ctx);
         if self.settings_open {
             self.settings_page(ctx);

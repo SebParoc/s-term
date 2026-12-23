@@ -186,7 +186,8 @@ pub struct Config {
     pub away_notes: bool,
     /// Holding Ctrl+Shift shows what each key does with them (`app/hints.rs`).
     pub key_hints: bool,
-    /// The last version of the prompt scripts the user didn't want (`app/blocks.rs`).
+    /// Not used any more (it was the last version of an installed prompt script the user didn't want): new panes get the
+    /// script from S-term itself (`shell.rs`). It stays, so that a file written by an older S-term keeps it.
     pub prompt_update_skipped: u32,
     pub system_titlebar: bool,
     /// Minimize and maximize buttons next to close in the stage's head.

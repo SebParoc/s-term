@@ -305,8 +305,6 @@ impl STerm {
                     "away" => self.away_demo(),
                     // The card of shortcuts, as if Ctrl+Shift were held.
                     "keyhints" => self.hints.demo = true,
-                    // The offer to update the shell's prompt script (its button would write nothing: there is no such file).
-                    "scriptsoffer" => self.old_scripts = vec![(PathBuf::from("/nonexistent/.bashrc.d/s-term-prompt.sh"), "")],
                     "launchdemo" => {
                         self.config.launchers = demo_launchers();
                         self.sidebar.show_view(View::Launch);

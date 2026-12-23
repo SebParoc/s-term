@@ -1,0 +1,28 @@
+# S-term starts zsh with ZDOTDIR here, so zsh reads this in place of your .zshenv. It puts ZDOTDIR back and reads yours;
+# zsh goes on with your other files by itself, and S-term's prompt and marks come after all of them, at the first prompt.
+if [[ -n "${S_TERM_ZDOTDIR+set}" ]]; then
+    export ZDOTDIR="$S_TERM_ZDOTDIR"
+    unset S_TERM_ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+if [[ -o interactive ]]; then
+    typeset -g __s_term_file="${${(%):-%x}:A:h}/s-term-prompt.zsh"
+    __s_term_load() {
+        # zsh goes through the precmd functions there were before this one ran: what an installed script put there runs
+        # by itself, and what is new has to be called this once.
+        local had=$+functions[__s_term_precmd]
+        precmd_functions=(${precmd_functions:#__s_term_load})
+        unfunction __s_term_load
+        [[ -r "$__s_term_file" ]] && source "$__s_term_file"
+        unset __s_term_file
+        (( $+functions[__s_term_last] )) || return 0
+        if (( ! had )); then true; __s_term_precmd; fi
+        __s_term_last
+    }
+fi
+{
+    [[ -r "${ZDOTDIR-$HOME}/.zshenv" ]] && source "${ZDOTDIR-$HOME}/.zshenv"
+} always {
+    [[ -o interactive ]] && precmd_functions+=(__s_term_load)
+}

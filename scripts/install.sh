@@ -19,7 +19,7 @@ DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 APPS_DIR="$DATA_HOME/applications"
 ICONS_DIR="$DATA_HOME/icons/hicolor"
 SIZES="16 24 32 48 64 128 256 512"
-# The prompt script goes in ~/.bashrc.d when it exists (Fedora sources it), otherwise next to S-term's data.
+# Where earlier versions put the prompt script. S-term now gives it to the shells it starts by itself (src/shell.rs).
 PROMPT_RC="$HOME/.bashrc.d/s-term-prompt.sh"
 PROMPT_DATA="$DATA_HOME/s-term/s-term-prompt.sh"
 # "Open in S-term" in the right-click menu of Files (Nautilus).
@@ -108,17 +108,14 @@ StartupWMClass=s-term
 DESKTOP
 refresh_caches
 
-# Short prompt for bash inside S-term (reads Settings → Terminal → "Before the ❯").
-if [ -d "$HOME/.bashrc.d" ]; then
-  install -m644 scripts/s-term-prompt.sh "$PROMPT_RC"
-  say "Added the S-term prompt to ~/.bashrc.d/"
-else
-  install -Dm644 scripts/s-term-prompt.sh "$PROMPT_DATA"
-  if ! grep -qs "s-term-prompt.sh" "$HOME/.bashrc"; then
-    say "For the S-term prompt, add this line to ~/.bashrc:"
-    note "source \"$PROMPT_DATA\""
+# The prompt needs no installing. A copy an earlier version installed still serves a bash started inside another one, so
+# it is brought up to date; none is added.
+for f in "$PROMPT_RC" "$PROMPT_DATA"; do
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    install -m644 scripts/s-term-prompt.sh "$f"
+    say "Updated the prompt script in $f"
   fi
-fi
+done
 
 # The right-click entry. Files loads it through nautilus-python, which needs root to install, so only point at it.
 if command -v nautilus >/dev/null; then

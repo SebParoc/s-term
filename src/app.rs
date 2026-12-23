@@ -180,8 +180,6 @@ pub struct STerm {
     /// The shortcuts shown while Ctrl+Shift is held.
     hints: hints::Hints,
     used: Vec<PaneId>,
-    /// Installed prompt scripts of an older version, and this version's text for each.
-    old_scripts: Vec<(PathBuf, &'static str)>,
     /// The primary selection: set by selecting in a pane, pasted by middle-click and Shift+Insert.
     primary: crate::primary::Primary,
     /// The pane last told it has the keyboard (focus reporting, mode 1004); None while the window hasn't it.
@@ -291,7 +289,6 @@ impl STerm {
             away: Default::default(),
             hints: Default::default(),
             used: Vec::new(),
-            old_scripts: Vec::new(),
             primary: crate::primary::Primary::new(ctx.clone(), {
                 use raw_window_handle::HasDisplayHandle;
                 cc.display_handle().ok().map(|d| d.as_raw())
@@ -317,7 +314,6 @@ impl STerm {
         }
         app.new_tab();
         app.history_start();
-        app.find_old_scripts();
         app
     }
 
