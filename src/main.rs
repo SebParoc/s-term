@@ -45,6 +45,7 @@ mod status;
 mod peers;
 mod pricing;
 mod primary;
+mod projects;
 mod render;
 mod search;
 mod shell;

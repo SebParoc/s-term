@@ -160,6 +160,8 @@ pub struct STerm {
     holding: hold::Holding,
     /// Who is in each pane (name, project, branch, colour, state), made once a frame for the roster and pane headers.
     idents: ident::Idents,
+    /// The projects the panes work in, and what isn't committed in each.
+    projects: crate::projects::Projects,
     /// The other S-term windows: their agents, and requests to show one of this window's panes.
     peers: crate::peers::Peers,
     /// A V press or a Paste event arrived since the last V release, and a Ctrl+V that sent neither came (`feed_keys`).
@@ -297,6 +299,7 @@ impl STerm {
             closing: Default::default(),
             holding: Default::default(),
             idents: Default::default(),
+            projects: crate::projects::Projects::new(cc.egui_ctx.clone()),
             v_seen: false,
             image_v: false,
             held: Vec::new(),
