@@ -47,6 +47,12 @@ pub fn when(t: i64, now: i64) -> String {
     }
 }
 
+/// The same as the end of a sentence: "at 14:00", "tomorrow at 09:00", "Tue at 12:00".
+pub fn at(t: i64, now: i64) -> String {
+    let w = when(t, now);
+    w.rsplit_once(' ').map_or(format!("at {w}"), |(day, clock)| format!("{day} at {clock}"))
+}
+
 /// "1 file", "5 files".
 pub fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
@@ -73,6 +79,8 @@ mod tests {
         assert_eq!(when(now + 3600, now), "13:00");
         assert_eq!(when(now + 86400 - 3 * 3600, now), "tomorrow 09:00");
         assert!(when(now + 3 * 86400, now).ends_with(" 12:00") && when(now + 3 * 86400, now).len() == 9);
+        assert_eq!([3600, 86400 - 3 * 3600].map(|s| at(now + s, now)), ["at 13:00", "tomorrow at 09:00"]);
+        assert!(at(now + 3 * 86400, now).ends_with(" at 12:00"));
         assert_eq!((percent(70.6), count(1, "file"), count(5, "file")), ("71 %".into(), "1 file".into(), "5 files".into()));
     }
 }

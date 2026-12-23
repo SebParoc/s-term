@@ -303,10 +303,8 @@ impl STerm {
                         p.circle_filled(pos2(tr.max.x + 9.0, r.center().y), 2.5, look.accent);
                     }
                 } else if *view == View::Changes && changes > 0 {
+                    // (Its place is kept without one, so that nothing beside it moves with the count.)
                     p.text(pos2(tr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, changes.min(999).to_string(), look::ui(11.0, W::Medium), look.ink3);
-                } else if *view == View::Changes {
-                    // (Its place is kept, so that nothing beside it moves with the count.)
-                    p.circle_filled(pos2(tr.max.x + 13.0, r.center().y), 1.5, look.ink3.gamma_multiply(0.7));
                 }
             } else {
                 icons::draw(&p, *icon, icons::center_rect(r.center(), 16.0), ink);

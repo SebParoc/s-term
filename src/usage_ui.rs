@@ -599,7 +599,7 @@ pub struct Left {
     hours: f32,
     /// Seconds until it starts again, and that time in words.
     resets: Option<(i64, String)>,
-    /// When it is gone at the pace so far.
+    /// When it is gone at the pace so far: "at 14:41", "tomorrow at 10:58".
     gone: Option<String>,
     /// How many minutes that is before it resets, by the two times as they are written.
     early: Option<i64>,
@@ -615,7 +615,7 @@ impl Left {
             now + (been.max(0) as f32 * (1.0 - used) / used) as i64
         });
         let early = gone.zip(l.resets_at).map(|(g, t)| t.div_euclid(60) - g.div_euclid(60));
-        let gone = gone.map(|g| words::when(g, now));
+        let gone = gone.map(|g| words::at(g, now));
         Self { label, who: who.to_owned(), used, hours, resets: l.resets_at.map(|t| (t - now, words::when(t, now))), gone, early }
     }
 
@@ -699,7 +699,7 @@ fn answer(left: &[Left], today: &Spend) -> (String, bool) {
     let some = format!("{} of {} left{until}", words::percent(l.part() * 100.0), l.who);
     match l.standing() {
         Standing::Out => (format!("{} is used up{until}", l.who), true),
-        Standing::Short(_) => (l.gone.as_ref().map_or(format!("{} runs out before it resets", l.who), |t| format!("{} runs out at {t}", l.who)), true),
+        Standing::Short(_) => (l.gone.as_ref().map_or(format!("{} runs out before it resets", l.who), |t| format!("{} runs out {t}", l.who)), true),
         Standing::Low => (some, true),
         // One tool is named; several are told together.
         Standing::Fine if left.iter().any(|x| x.judged()) => {
@@ -978,7 +978,10 @@ mod tests {
         let spend = Spend { usd: Some(3.4), ..Default::default() };
         // 78 % gone with 3 of 5 hours: 22 % more lasts 51 minutes of the 2 hours left.
         let (line, warns) = answer(&[left("Claude", 5.0, 78.0, 2.0), left("Claude", 168.0, 41.0, 74.0)], &spend);
-        assert!(line.starts_with("Claude runs out at ") && warns, "{line}");
+        assert!(line.starts_with("Claude runs out ") && line.contains("at ") && warns, "{line}");
+        // 45 % of a week's plan gone in 60 hours, the rest in 73 more: it ends on another day, which is said before the time.
+        let (line, warns) = answer(&[left("Claude", 168.0, 45.0, 108.0)], &spend);
+        assert!(line.starts_with("Claude runs out ") && !line.contains("out at ") && line.contains(" at ") && warns, "{line}");
         assert_eq!(answer(&[left("Claude", 5.0, 30.0, 2.0), left("Claude", 168.0, 41.0, 74.0)], &spend), ("Claude lasts until it resets".into(), false));
         assert_eq!(answer(&[left("Claude", 5.0, 30.0, 2.0), left("Gemini", 168.0, 41.0, 74.0)], &spend).0, "Your plans last until they reset");
         let (line, warns) = answer(&[left("Claude", 5.0, 100.0, 2.0)], &spend);
