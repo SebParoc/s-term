@@ -579,7 +579,9 @@ impl STerm {
         }
         f.text_due = None;
         let (out, query, ctx) = (f.text.clone(), query.to_string(), self.ctx.clone());
-        let terms: Vec<_> = self.used.iter().filter_map(|id| Some((*id, self.panes.get(id)?.term.clone()))).collect();
+        // (Those nobody was in yet too: after a restart that is most of them.)
+        let others = self.panes.keys().filter(|id| !self.used.contains(id));
+        let terms: Vec<_> = self.used.iter().chain(others).filter_map(|id| Some((*id, self.panes.get(id)?.term.clone()))).collect();
         let _ = std::thread::Builder::new().name("s-term-find".into()).spawn(move || {
             let mut found = Vec::new();
             for (id, term) in terms {

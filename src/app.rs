@@ -342,8 +342,15 @@ impl STerm {
             app.setup = Some(Default::default());
         }
         let back = app.take_held();
+        // Started in a folder (from a terminal, or a file manager): it is what the user wants to see, also when panes came back.
+        let here = std::env::current_dir().ok().filter(|d| crate::hold::after().is_none() && d.parent().is_some() && std::env::var_os("HOME").is_none_or(|h| *d != PathBuf::from(h)));
         if !back {
             app.new_tab();
+        } else if let Some(d) = here {
+            match app.tabs.iter().position(|t| app.panes.get(&t.focus).and_then(|p| p.cwd()).is_some_and(|c| c == d)) {
+                Some(i) => app.active = i,
+                None => drop(app.open_tab_at(Some(d))),
+            }
         }
         app.history_start(back);
         app
@@ -1081,6 +1088,9 @@ impl STerm {
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
         let image_ctrl_v = std::mem::take(&mut self.image_v);
+        if menu_takes_keys(ctx, &events) {
+            return;
+        }
         // So does a text field in the side panel, search bar, or tab rename (they report this from the last frame).
         // And while files are dragged, Esc lets go of them.
         if self.modal_open() || self.sidebar.typing() || self.sidebar.dragging().is_some() || self.search.typing || self.tab_typing || self.telling.typing() {
@@ -1772,6 +1782,28 @@ impl eframe::App for STerm {
     }
 }
 
+/// A right-click menu is open and there are keys: they are for it, and none may reach the program behind it (Esc stops an agent,
+/// and Enter answers its question). Any key but the arrows, Tab and Enter closes it. egui 0.29 has no such rule of its own.
+fn menu_takes_keys(ctx: &egui::Context, events: &[egui::Event]) -> bool {
+    // (`CONTEXT_MENU_ID_STR` in egui's menu.rs, which isn't public. The test below holds it to that.)
+    let id = egui::Id::new("__egui::context_menu");
+    let mut menu = egui::menu::BarState::load(ctx, id);
+    let Some(root) = menu.as_ref().map(|m| m.id) else { return false };
+    let typed = events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut));
+    let mut keys = events.iter().filter_map(|e| match e { egui::Event::Key { key, pressed: true, .. } => Some(*key), _ => None }).peekable();
+    if keys.peek().is_none() && !typed {
+        return false;
+    }
+    // One whose widget went out of view stays "open" without being drawn: that one takes nothing.
+    let shown = ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Foreground, root.with("__menu"))));
+    if !shown || keys.any(|k| !matches!(k, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Tab | Key::Enter)) || typed {
+        **menu = None;
+        menu.store(ctx, id);
+        ctx.request_repaint();
+    }
+    shown
+}
+
 /// S-term's program, as it is on the disk now.
 pub fn own_program() -> PathBuf {
     resolve_self_exe(std::env::current_exe().ok(), std::env::args_os().next())
@@ -1940,6 +1972,46 @@ mod tests {
         frame(0);
         assert_eq!(frame(1), Some(ids[0]));
         assert_eq!(frame(2), Some(ids[2]), "the second Tab of the frame was lost");
+    }
+
+    /// Keys typed while a right-click menu is open are never the program's behind it.
+    #[test]
+    fn an_open_menu_takes_the_keys() {
+        use egui::{pos2, Event, Id, Key, Modifiers, PointerButton, RawInput, Sense};
+        let ctx = egui::Context::default();
+        let here = |events: Vec<Event>, there: bool| {
+            let mut took = false;
+            let _ = ctx.run(RawInput { events, ..Default::default() }, |ctx| {
+                took = super::menu_takes_keys(ctx, &ctx.input(|i| i.events.clone()));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if there {
+                        ui.interact(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(200.0, 200.0)), Id::new("pane"), Sense::click()).context_menu(|ui| drop(ui.button("Copy")));
+                    }
+                });
+            });
+            took
+        };
+        let key = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        let press = |pressed| Event::PointerButton { pos: pos2(50.0, 50.0), button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        let open = || {
+            here(vec![Event::PointerMoved(pos2(50.0, 50.0))], true);
+            here(vec![press(true)], true);
+            here(vec![press(false)], true);
+            here(vec![], true);
+        };
+        here(vec![], true);
+        assert!(!here(key(Key::Enter), true), "no menu: the program's");
+        open();
+        assert!(here(key(Key::ArrowDown), true) && here(key(Key::Enter), true) && here(key(Key::Escape), true));
+        assert!(!here(key(Key::Escape), true), "it closed");
+        open();
+        assert!(here(vec![Event::Text("y".into())], true));
+        assert!(!here(vec![Event::Text("y".into())], true));
+        // One whose pane went away isn't in the way for ever.
+        open();
+        here(vec![], false);
+        here(vec![], false);
+        assert!(!here(key(Key::Enter), false));
     }
 
     #[test]

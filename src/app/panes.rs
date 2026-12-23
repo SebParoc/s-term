@@ -544,7 +544,7 @@ impl STerm {
                 let cost = who.filter(|w| w.tool.is_some() && !roster).and_then(|_| self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id)).and_then(|a| crate::usage_ui::cost_of(usage.as_deref(), &self.sidebar.usage_ui, a));
                 let elsewhere = who.is_some_and(|w| w.where_() != place);
                 // What Review keeps out of view, and the way back to it.
-                let more = (hidden > 0).then(|| format!("+{hidden} pane{}", if hidden == 1 { "" } else { "s" }));
+                let more = (hidden > 0).then(|| if header.width() < 420.0 { format!("+{hidden}") } else { format!("Show all {} panes", hidden + 1) });
                 let end = header.max.x - 12.0 - more.as_ref().map_or(0.0, |m| painter.layout_no_wrap(m.clone(), super::look::ui(11.5, super::look::W::Medium), self.look.ink2).size().x + 24.0);
                 let head = Head { who, focused: t, broadcast, attention: att, cost, elsewhere, state: !roster, end, now, anim };
                 if head.paint(&painter.with_clip_rect(header), header, corners, theme, &self.look) {

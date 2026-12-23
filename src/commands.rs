@@ -118,9 +118,10 @@ impl Command {
         Some(self.ended?.duration_since(self.started?))
     }
 
-    /// It ended with an exit status other than 0. Ctrl+C (130) and a closed pipe (141) aren't failures.
+    /// It ended with an exit status other than 0. Ctrl+C (130), a closed pipe (141) and being suspended (Ctrl+Z, 146 to 150)
+    /// aren't failures.
     pub fn failed(&self) -> bool {
-        self.code.is_some_and(|c| !matches!(c, 0 | 130 | 141))
+        self.code.is_some_and(|c| !matches!(c, 0 | 130 | 141 | 146..=150))
     }
 }
 
@@ -230,6 +231,11 @@ impl Log {
         if let Some(c) = n.checked_sub(first).and_then(|i| self.list.get_mut(i as usize)) {
             c.text = Some(text);
         }
+    }
+
+    /// The prompt that waits for a command.
+    pub fn waiting(&self) -> Option<u64> {
+        self.list.back().filter(|c| c.started.is_none() && !c.done()).map(|c| c.n)
     }
 
     /// The commands that ran and whose line hasn't been read yet.
@@ -644,6 +650,12 @@ mod tests {
 
     fn text(r: &Reader, (from, to): (i32, i32)) -> String {
         crate::pane::lines_between(&r.term, from, to).join("|")
+    }
+
+    #[test]
+    fn stopping_or_suspending_is_not_failing() {
+        let failed = |code| Command { n: 1, code: Some(code), ..Default::default() }.failed();
+        assert_eq!([0, 130, 141, 148, 1, 127, 137].map(failed), [false, false, false, false, true, true, true]);
     }
 
     #[test]

@@ -31,8 +31,6 @@ pub(super) enum BlockAct {
 struct Strip {
     cmd: Command,
     row: usize,
-    /// Something is above it, to be apart from.
-    apart: bool,
     /// The column its line's text ends at.
     text_end: usize,
     /// How many lines are folded away.
@@ -71,7 +69,6 @@ pub(super) fn strips<T>(term: &Term<T>, marks: &Marks, log: &Log, view: &View, a
     let cols = term.grid().columns();
     let folding = last - first + 1 != view.rows.len() as i32;
     let seen = if folding { marks.prompts().to_vec() } else { commands::prompts(term, first, last + 1, true) };
-    let top = -(term.grid().history_size() as i32);
     let mut out = Strips::default();
     for (i, p) in seen.iter().enumerate() {
         let (Some(row), Some(cmd)) = (view.row_of(p.top), log.get(p.n)) else { continue };
@@ -81,7 +78,7 @@ pub(super) fn strips<T>(term: &Term<T>, marks: &Marks, log: &Log, view: &View, a
         let lines = folded.is_none() && p.end < last && next.is_none_or(|q| q.top > p.end + 1);
         let output = folded.is_some() || lines || next.is_some_and(|q| q.col > 0);
         out.running |= cmd.running();
-        out.list.push(Strip { cmd: cmd.clone(), row, apart: row > 0 && p.top > top, text_end, folded, output, lines });
+        out.list.push(Strip { cmd: cmd.clone(), row, text_end, folded, output, lines });
     }
     if view.offset > 0 {
         out.over = marks.at(first).filter(|p| p.top < first).and_then(|p| {
@@ -137,9 +134,6 @@ pub(super) fn paint(ui: &egui::Ui, look: &Look, at: &Place, strips: &Strips) -> 
         let cy = row.center().y;
         let ran = s.cmd.started.is_some() || s.cmd.done();
         if !ran {
-            if s.apart {
-                p.hline(at.body.min.x + 12.0..=at.right, y - 0.5, Stroke::new(1.0_f32, look.hair));
-            }
             continue;
         }
         // Its line stands on a band, so that in a long output the eye goes from one command to the next. (Over the text, and

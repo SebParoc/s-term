@@ -43,6 +43,8 @@ pub fn frame<R>(ui: &mut egui::Ui, theme: &Theme, rounding: f32, fill: Color32, 
 /// frosted than on dark: what shows through a white sheet is dark text), and a hairline. A fading `fill` takes its shadow along.
 fn light_float(ctx: &Context, r: Rect, rounding: f32, fill: Color32, theme: &Theme, lift: Lift) -> Vec<Shape> {
     let solid = match level(ctx) {
+        // (The box and dialogs lie over titles and text: those would be read through a white sheet.)
+        _ if r.height() >= 60.0 => 1.0,
         Level::Off => 1.0,
         Level::Touch => 0.985,
         Level::Middle => 0.965,

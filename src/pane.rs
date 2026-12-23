@@ -222,6 +222,8 @@ pub struct Pane {
     pub output: u64,
     /// How often something was typed here (`typed`).
     used: std::cell::Cell<u32>,
+    /// The last line entered at a prompt, by the prompt's number.
+    entered: std::cell::RefCell<Option<(u64, String)>>,
     commands_read: (u64, u64),
     /// The command line of the program that runs here, or ran last, as `poll_activity` saw it (empty: none yet). What a
     /// shell that doesn't mark its commands is named by.
@@ -369,6 +371,7 @@ impl Pane {
             // (One that was taken over is in use: it offers nothing to start.)
             used: std::cell::Cell::new(again as u32),
             commands_read: (0, 0),
+            entered: Default::default(),
             ran: Vec::new(),
             ring,
             master,
@@ -391,7 +394,24 @@ impl Pane {
 
     pub fn write(&self, bytes: Vec<u8>) {
         self.used.set(self.used.get() + 1);
+        if let Some(end) = bytes.iter().position(|&b| b == b'\r') {
+            self.note_entered(&bytes[..end]);
+        }
         self.notifier.notify(bytes);
+    }
+
+    /// Enter goes to a prompt: what stands there, with `more` typed at the end, is the command's line in case its output pushes
+    /// the prompt out of the scrollback before `read_commands` sees it.
+    fn note_entered(&self, more: &[u8]) {
+        let Some(n) = self.status.log().waiting() else { return };
+        let term = self.term.lock();
+        let bottom = term.grid().screen_lines() as i32;
+        let there = crate::commands::prompts(&term, 0, bottom, false).iter().rev().find(|p| p.n == n).and_then(|p| crate::commands::typed(&term, p));
+        let line = format!("{}{}", there.unwrap_or_default(), String::from_utf8_lossy(more));
+        let line = line.trim();
+        if !line.is_empty() && !line.contains(char::is_control) {
+            self.entered.replace(Some((n, line.to_string())));
+        }
     }
 
     /// Writes what the program asked the terminal for, which nobody typed.
@@ -685,7 +705,7 @@ impl Pane {
         if want.is_empty() {
             return;
         }
-        let found: Vec<(u64, String)> = {
+        let mut found: Vec<(u64, String)> = {
             let term = self.term.lock();
             let bottom = term.grid().screen_lines() as i32;
             let from = -(term.grid().history_size() as i32).min(2000);
@@ -693,6 +713,14 @@ impl Pane {
             let below = term.grid().cursor.point.line.0;
             crate::commands::prompts(&term, from, bottom, false).iter().filter(|p| want.contains(&p.n) && below > p.end).filter_map(|p| Some((p.n, crate::commands::typed(&term, p)?))).collect()
         };
+        // Its prompt is gone from the grid: the line as it was when Enter was pressed.
+        if let Some((n, line)) = self.entered.borrow().as_ref().filter(|(n, _)| want.contains(n) && found.iter().all(|f| f.0 != *n)) {
+            let term = self.term.lock();
+            let (from, bottom) = (-(term.grid().history_size() as i32), term.grid().screen_lines() as i32);
+            if term.grid().history_size() > 2000 && !crate::commands::prompts(&term, from.max(-4000), bottom, false).iter().any(|p| p.n == *n) {
+                found.push((*n, line.clone()));
+            }
+        }
         let mut log = self.status.log();
         for (n, text) in found {
             log.set_text(n, text);
