@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
 /// What the links round prompts begin with; the command's number follows.
 pub const TAG: &str = "s-term-prompt:";
@@ -28,8 +29,9 @@ const MAX_TEXT: usize = 4000;
 /// A mark of the shell's (OSC 133).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mark {
-    /// `A`: a prompt begins; `more` for the prompt of a command's next line (`k=s`, bash's PS2).
-    Prompt { more: bool },
+    /// `A`: a prompt begins; `more` for the prompt of a command's next line (`k=s`, bash's PS2), `clicks` when the shell moves
+    /// its cursor to a click by itself, once it is told of one (`click_events=1`, fish 4).
+    Prompt { more: bool, clicks: bool },
     /// `B`: the prompt ends, and what is typed follows.
     Typed,
     /// `C`: the command runs; with its line when the shell says it (fish).
@@ -48,7 +50,7 @@ pub fn parse(body: &[u8]) -> Option<(Mark, Option<u32>)> {
     let value = |k: &str| rest.iter().find_map(|p| p.strip_prefix(k)?.strip_prefix('='));
     let pid = value("s").and_then(|p| p.parse().ok());
     let mark = match kind {
-        "A" => Mark::Prompt { more: value("k").is_some_and(|k| k != "i") },
+        "A" => Mark::Prompt { more: value("k").is_some_and(|k| k != "i"), clicks: value("click_events") == Some("1") },
         "B" => Mark::Typed,
         "C" => Mark::Runs(value("cmdline_url").map(percent).map(|t| clean(&t)).filter(|t| !t.is_empty())),
         "D" => Mark::Ended(rest.first().and_then(|c| c.parse().ok())),
@@ -152,6 +154,8 @@ pub struct Log {
     own: bool,
     runs: bool,
     ends: bool,
+    /// The shell takes clicks at its prompt.
+    clicks: bool,
     /// Goes up with each change.
     pub changes: u64,
 }
@@ -171,8 +175,9 @@ impl Log {
         self.changes += 1;
         match m {
             Mark::Typed => Some(Tag::Close),
-            Mark::Prompt { more: true } => self.list.back().map(|c| Tag::Open(c.n)),
-            Mark::Prompt { more: false } => {
+            Mark::Prompt { more: true, .. } => self.list.back().map(|c| Tag::Open(c.n)),
+            Mark::Prompt { more: false, clicks } => {
+                self.clicks = clicks;
                 if let Some(last) = self.list.back_mut() {
                     if last.started.is_none() && !self.ended && self.ends {
                         return Some(Tag::Open(last.n));
@@ -396,6 +401,131 @@ pub fn typed<T>(term: &Term<T>, p: &Prompt) -> Option<String> {
     let s = s.rfind("        ").filter(|_| edge && l == p.top.max(p.tagged)).map_or(s, |i| s[..i].trim_end());
     let s = clean(s);
     (!s.is_empty()).then(|| if l < p.end && whole(&s) { format!("{s} …") } else { s })
+}
+
+// ---------------------------------------------------------------------------------------------------- a click in the command line
+
+/// How far up from the cursor the prompt of what is being typed is looked for.
+const TYPED_ROWS: usize = 200;
+/// So many blanks before what stands at the right edge make it a prompt on the right (zsh's RPROMPT, fish's).
+const RIGHT_GAP: usize = 3;
+
+/// What a shell suggests after what was typed (fish, zsh-autosuggestions) is dim or grey.
+fn faint(c: &Cell) -> bool {
+    let grey = |r: u8, g: u8, b: u8| {
+        let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+        hi <= 0xa8 && hi - lo <= 70
+    };
+    c.flags.contains(Flags::DIM)
+        || match c.fg {
+            Color::Named(n) => matches!(n, NamedColor::BrightBlack | NamedColor::DimForeground),
+            Color::Indexed(i @ 16..=231) => {
+                let level = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+                let i = i - 16;
+                grey(level(i / 36), level(i / 6 % 6), level(i % 6))
+            }
+            Color::Indexed(i) => i == 8 || (232..=248).contains(&i),
+            Color::Spec(c) => grey(c.r, c.g, c.b),
+        }
+}
+
+/// What is being typed at a prompt: the row and column its first character is or will be at, and every place the shell's
+/// cursor can stand, in order (the last is after its end). One place to the next is one press of an arrow key.
+struct Typing {
+    from: (i32, usize),
+    stops: Vec<(i32, usize)>,
+}
+
+/// Reads what is being typed at prompt `n`, up to the end of the cursor's line. The lines of a command of several that come
+/// before the cursor's count with `lines`: only where nothing but what was typed is on them (fish indents them).
+fn typing<T>(term: &Term<T>, n: u64, lines: bool) -> Option<Typing> {
+    let grid = term.grid();
+    let (cols, bottom, cursor) = (grid.columns(), grid.screen_lines() as i32, &grid.cursor);
+    let here = (cursor.point.line.0, cursor.point.column.0 + cursor.input_needs_wrap as usize);
+    let cell = |(l, c): (i32, usize)| &grid[Line(l)][Column(c)];
+    let blank = |at: (i32, usize)| matches!(cell(at).c, ' ' | '\0' | '\t');
+    let wraps = |l: i32| cell((l, cols - 1)).flags.contains(Flags::WRAPLINE);
+    // It begins after the last cell of the prompt: each line of a command typed at bash's PS2 has its own.
+    let top = -(grid.history_size() as i32);
+    let (l, c) = (top..=here.0).rev().take(TYPED_ROWS).find_map(|l| Some((l, (0..cols).rev().find(|&c| tag_of(cell((l, c))) == Some(n))?)))?;
+    let from = if c + 1 < cols { (l, c + 1) } else { (l + 1, 0) };
+    if here < from {
+        return None;
+    }
+    let (mut stops, mut l, mut c) = (Vec::new(), from.0, from.1);
+    let end = loop {
+        let wrapped = wraps(l) && l + 1 < bottom;
+        let mut end = if wrapped { cols } else { (c..cols).rev().find(|&c| !blank((l, c))).map_or(c, |c| c + 1) };
+        if l == from.0 && !wrapped && end + 1 >= cols {
+            let gap = (c + RIGHT_GAP..=end).rev().find(|&e| (e - RIGHT_GAP..e).all(|c| blank((l, c))));
+            end = gap.map_or(end, |e| (c..e).rev().find(|&c| !blank((l, c))).map_or(c, |c| c + 1));
+        }
+        if l == here.0 {
+            end = end.max(here.1);
+        }
+        stops.extend((c..end.min(cols)).filter(|&c| !cell((l, c)).flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)).map(|c| (l, c)));
+        if !wrapped {
+            if l >= here.0 {
+                break (l, end);
+            }
+            if lines {
+                stops.push((l, end));
+            } else {
+                // The line before the cursor's is out of reach, and so is what indents this one.
+                stops.clear();
+                c = (0..cols).find(|&c| !blank((l + 1, c))).unwrap_or(0);
+                (l, c) = (l + 1, if l + 1 == here.0 { c.min(here.1) } else { c });
+                continue;
+            }
+        }
+        (l, c) = (l + 1, 0);
+    };
+    // Not what the shell suggests from the cursor on: an arrow at the end of the line would take it.
+    let mut end = end;
+    while let Some(&s) = stops.last().filter(|&&s| s >= here && faint(cell(s))) {
+        end = s;
+        stops.pop();
+    }
+    stops.push(end);
+    Some(Typing { from, stops })
+}
+
+/// What to send the shell for a click on the cell `to`, at the right half of it with `right`, so that its cursor goes there:
+/// arrow keys, or the click itself for a shell that takes it. None when the click isn't in a command being typed, or has
+/// nothing to move. Past the end of a line it goes to that end, and on the prompt to the beginning.
+pub fn click_keys<T>(term: &Term<T>, log: &Log, to: Point, right: bool) -> Option<Vec<u8>> {
+    let n = log.waiting().filter(|_| !term.mode().intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE))?;
+    let (grid, cols) = (term.grid(), term.grid().columns());
+    let t = typing(term, n, log.own)?;
+    let to = (to.line.0, to.column.0.min(cols - 1));
+    if log.clicks {
+        // Its lines go on under the cursor's, down to the last one with something on it.
+        let used = |l: i32| (0..cols).any(|c| !matches!(grid[Line(l)][Column(c)].c, ' ' | '\0'));
+        let last = (grid.cursor.point.line.0..grid.screen_lines() as i32).take_while(|&l| l == grid.cursor.point.line.0 || used(l)).last()?;
+        if to.0 < t.from.0.max(0) || to.0 > last || (t.stops.len() < 2 && t.from.0 == grid.cursor.point.line.0) {
+            return None;
+        }
+        let next = right && !grid[Line(to.0)][Column(to.1)].flags.contains(Flags::WIDE_CHAR);
+        return Some(crate::input::mouse_report(0, to.1 + next as usize, to.0 as usize, crate::input::MouseEnc::Sgr, true));
+    }
+    let (first, last) = (t.stops[0], t.stops[t.stops.len() - 1]);
+    if !(first.0..=last.0).contains(&to.0) {
+        return None;
+    }
+    // The last place at or before a cell: a wide character's second cell is still that character.
+    let place = |at: (i32, usize)| t.stops.partition_point(|&s| s <= at).saturating_sub(1);
+    let mut there = place(to);
+    let stop = t.stops[there];
+    let wide = stop.1 < cols && grid[Line(stop.0)][Column(stop.1)].flags.contains(Flags::WIDE_CHAR);
+    let past = right && to >= stop && (!wide || to.1 > stop.1);
+    if past && there + 1 < t.stops.len() {
+        there += 1;
+    }
+    let cursor = &grid.cursor;
+    let here = place((cursor.point.line.0, cursor.point.column.0 + cursor.input_needs_wrap as usize));
+    let key = if there < here { egui::Key::ArrowLeft } else { egui::Key::ArrowRight };
+    let (press, _) = crate::input::key_to_bytes(key, egui::Modifiers::NONE, term.mode().contains(TermMode::APP_CURSOR))?;
+    (there != here).then(|| press.repeat(there.abs_diff(here)))
 }
 
 // ---------------------------------------------------------------------------------------------------- folding
@@ -668,9 +798,9 @@ mod tests {
 
     #[test]
     fn marks_say_what_they_are() {
-        assert_eq!(parse(b"A"), Some((Mark::Prompt { more: false }, None)));
-        assert_eq!(parse(b"A;k=s;s=42"), Some((Mark::Prompt { more: true }, Some(42))));
-        assert_eq!(parse(b"A;click_events=1"), Some((Mark::Prompt { more: false }, None)));
+        assert_eq!(parse(b"A"), Some((Mark::Prompt { more: false, clicks: false }, None)));
+        assert_eq!(parse(b"A;k=s;s=42"), Some((Mark::Prompt { more: true, clicks: false }, Some(42))));
+        assert_eq!(parse(b"A;click_events=1"), Some((Mark::Prompt { more: false, clicks: true }, None)));
         assert_eq!(parse(b"D;130;s=9"), Some((Mark::Ended(Some(130)), Some(9))));
         assert_eq!(parse(b"D"), Some((Mark::Ended(None), None)));
         assert_eq!(parse(b"C;cmdline_url=echo%20%22a%22%0Ab"), Some((Mark::Runs(Some("echo \"a\" …".into())), None)));
@@ -758,6 +888,105 @@ mod tests {
         let mut r = Reader::new(60, 8, SHELL);
         r.print("\x1b]133;A;s=7\x07❯ \x1b]133;B\x07git status\x1b[50Gmain 12:30\r\n\x1b]133;C;s=7\x07x\r\n");
         assert_eq!(typed(&r.term, &marks(&r).prompts()[0]).as_deref(), Some("git status"));
+    }
+
+    /// Where a click takes the cursor of an unfinished command: the arrow keys it is worth, left when negative.
+    fn moved(r: &Reader, line: i32, col: usize) -> i32 {
+        let keys = click_keys(&r.term, &r.log(), Point::new(Line(line), Column(col)), false).unwrap_or_default();
+        let count = |k: &[u8]| keys.chunks(3).filter(|c| *c == k).count() as i32;
+        assert_eq!((count(b"\x1b[C") + count(b"\x1b[D")) as usize * 3, keys.len());
+        count(b"\x1b[C") - count(b"\x1b[D")
+    }
+
+    #[test]
+    fn a_click_moves_the_cursor_in_an_unfinished_command() {
+        let mut r = Reader::new(40, 8, SHELL);
+        r.print(&run("ls", "a.rs\r\n", 0));
+        r.print(&format!("{}git status", prompt()));
+        // On a letter the cursor goes before it; on the prompt to the beginning; past the end to the end, where it is.
+        assert_eq!([2, 6, 11, 0, 12, 30].map(|c| moved(&r, 2, c)), [-10, -6, -1, -10, 0, 0]);
+        // What is above and below isn't the command.
+        assert_eq!([(1, 2), (0, 3), (4, 2)].map(|(l, c)| moved(&r, l, c)), [0; 3]);
+        // From the middle, both ways.
+        r.print("\x1b[6D");
+        assert_eq!([2, 6, 9, 30].map(|c| moved(&r, 2, c)), [-4, 0, 3, 6]);
+        // At the right half of a letter, for a cursor that stands between two.
+        let right = |c| click_keys(&r.term, &r.log(), Point::new(Line(2), Column(c)), true);
+        assert_eq!((right(7), right(5), right(30)), (Some(b"\x1b[C\x1b[C".to_vec()), None, Some(b"\x1b[C".repeat(6))));
+        // The arrows as the shell asked for them.
+        r.print("\x1b[?1h");
+        assert_eq!(click_keys(&r.term, &r.log(), Point::new(Line(2), Column(5)), false).as_deref(), Some(&b"\x1bOD"[..]));
+        // A command that runs, and a full-screen program, have the pane to themselves.
+        r.print("\x1b[?1l\r\n\x1b]133;C;s=7\x07");
+        assert_eq!(moved(&r, 2, 5), 0);
+    }
+
+    #[test]
+    fn a_click_counts_characters_and_follows_wrapped_lines() {
+        // A wide character and a letter with an accent of its own are one press each.
+        let mut r = Reader::new(40, 8, SHELL);
+        r.print(&format!("{}echo 日本 e\u{301}x", prompt()));
+        assert_eq!([7, 8, 9, 11, 12, 13].map(|c| moved(&r, 0, c)), [-5, -5, -4, -3, -2, -1]);
+        // Twenty columns: "❯ " and 18 letters, then the rest.
+        let mut r = Reader::new(20, 8, SHELL);
+        r.print(&format!("{}abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG", prompt()));
+        assert_eq!([(0, 2), (0, 19), (1, 0), (1, 19), (2, 0), (2, 4), (2, 15)].map(|(l, c)| moved(&r, l, c)), [-43, -26, -25, -6, -5, -1, 0]);
+        for cols in [11, 60, 20] {
+            r.resize(cols, 8);
+        }
+        let top = marks(&r).prompts()[0].top;
+        assert_eq!((moved(&r, top, 2), moved(&r, top + 1, 0)), (-43, -25), "also wrapped again");
+    }
+
+    #[test]
+    fn what_the_shell_adds_isnt_typed() {
+        // zsh's prompt on the right, a blank from the edge.
+        let mut r = Reader::new(40, 8, SHELL);
+        r.print(&format!("{}git status\x1b[30Gmain 12:30\x1b[7G", prompt()));
+        assert_eq!([20, 32, 2].map(|c| moved(&r, 0, c)), [6, 6, -4]);
+        let mut r = Reader::new(40, 8, SHELL);
+        r.print(&format!("{}\x1b[30Gmain 12:30\x1b[3G", prompt()));
+        assert_eq!(moved(&r, 0, 34), 0, "with nothing typed");
+        // What is suggested: an arrow too many would take it.
+        for grey in ["90", "2", "38;5;8", "38;5;240", "38;2;85;85;85", "38;2;150;152;150"] {
+            let mut r = Reader::new(40, 8, SHELL);
+            r.print(&format!("{}git\x1b[{grey}m status --short\x1b[0m\x1b[6G", prompt()));
+            assert_eq!([3, 9, 30].map(|c| moved(&r, 0, c)), [-2, 0, 0], "{grey}");
+            r.print("\x1b[3G");
+            assert_eq!([3, 9, 30].map(|c| moved(&r, 0, c)), [1, 3, 3], "{grey}");
+        }
+        // What the shell colours isn't grey.
+        let mut r = Reader::new(40, 8, SHELL);
+        r.print(&format!("{}\x1b[34mgit\x1b[36m status\x1b[0m\x1b[3G", prompt()));
+        assert_eq!(moved(&r, 0, 30), 10);
+    }
+
+    #[test]
+    fn a_click_in_a_command_of_several_lines() {
+        // Each line typed at bash's second prompt is finished once the next begins.
+        let mut r = Reader::new(40, 8, SHELL);
+        r.print(&format!("{}for i in 1 2; do\r\n\x1b]133;A;k=s;s=7\x07> \x1b]133;B\x07echo $i", prompt()));
+        assert_eq!([(1, 2), (1, 0), (0, 5)].map(|(l, c)| moved(&r, l, c)), [-7, -7, 0]);
+        // Pasted, it is one line to the shell, with a new line in it.
+        let mut r = Reader::new(40, 8, SHELL);
+        r.print(&format!("{}echo a\r\necho b", prompt()));
+        assert_eq!([(1, 5), (1, 0), (0, 8), (0, 7), (0, 2), (0, 30)].map(|(l, c)| moved(&r, l, c)), [-1, -6, -7, -8, -13, -7]);
+        // A shell that doesn't say who it is (an old fish) may have indented them: only the cursor's line is sure.
+        let mut r = Reader::new(40, 8, SHELL);
+        r.print("\x1b]133;A\x07> \x1b]133;B\x07if true\r\n      echo b");
+        assert_eq!([(1, 6), (1, 2), (0, 4)].map(|(l, c)| moved(&r, l, c)), [-6, -6, 0]);
+    }
+
+    /// fish 4 is told where the click was, and moves its cursor itself.
+    #[test]
+    fn a_shell_that_takes_clicks_gets_them() {
+        let mut r = Reader::new(40, 8, SHELL);
+        r.print("\x1b]133;A;click_events=1\x07> \x1b]133;B\x07");
+        let click = |r: &Reader, l, c| click_keys(&r.term, &r.log(), Point::new(Line(l), Column(c)), false).map(|k| String::from_utf8(k).unwrap());
+        assert_eq!(click(&r, 0, 5), None, "there is nothing to move in");
+        r.print("echo abc");
+        assert_eq!(click(&r, 0, 7).as_deref(), Some("\x1b[<0;8;1M"));
+        assert_eq!((click(&r, 3, 7), click(&r, 7, 0)), (None, None));
     }
 
     /// Folding a command hides its output and nothing else: the rows show what is above and below it, scrolling goes

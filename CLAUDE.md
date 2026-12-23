@@ -199,6 +199,9 @@ To move or replace one:
   `commands::Marks` finds them again. Those links are not for opening: `links.rs` must keep skipping them.
   `Folds` and `View` map screen rows to grid lines. Painting, the mouse, the wheel, the scrollbar and the search all go
   through the pane's view: never compute a line from `display_offset` yourself. `blocks.rs` draws it.
+  `click_keys` says what a click in an unfinished command sends: `typing` lists every place the shell's cursor can stand, from the
+  prompt's last tagged cell on, so the arrows are the places between; fish 4 (`click_events=1` in its `A`) gets the click itself. An
+  arrow too many would accept fish's suggestion, which is why `faint` cells after the cursor and a prompt on the right are left out.
 - `Pane::write` is for what the user (or S-term for them) types: it counts (`typed`, `untouched`), and the new pane's
   offers and the away note go by that. At a `\r` it notes the line at the prompt (`note_entered`; it locks the `Term`, so don't call
   `write` with the lock held), which names a command whose output pushed its prompt out of the scrollback. What a program asked for (focus reports, `PtyWrite`) goes through `Pane::answer`.

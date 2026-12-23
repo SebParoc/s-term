@@ -192,6 +192,9 @@ the panes. There is no title bar, tab strip or status bar.
   keep it open, and when everything in it ends meanwhile it closes by itself. Idle shells close at once, and so do programs
   that hold nothing (`less`, `man`, `htop`, `tail -f`, `git log`, and `tmux`). Settings → Terminal → *Ask before closing
   something that runs* turns the question off.
+- **Click in the command you are typing** and the cursor goes there, on wrapped lines too, in bash, zsh and fish. A click past
+  its end goes to the end, and one on the prompt to the beginning. It never types into a program that runs, and the click that
+  gives a pane the keyboard or lets go of a selection does only that.
 - **Pictures** show in the panes and scroll with the text: the Kitty graphics protocol (`kitten icat plot.png`, matplotlib's
   kitty backends), iTerm2's inline images (`imgcat`) and Sixel (`img2sixel`, `chafa -f sixel`). Animations show their first
   frame.
@@ -652,7 +655,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Esc` | Close the viewer, the box or Settings, or let go of a drag |
 | `Ctrl+Shift+Q` | Close the window (what runs can go on without it) |
 
-**Mouse:** click a pane to focus it, drag to select, double-click to select a word and triple-click to select a line.
+**Mouse:** click a pane to focus it, click in the command you are typing to put the cursor there, drag to select, double-click to select a word and triple-click to select a line.
 Scroll for scrollback; scroll with the button still held, or drag past the top or bottom of the text, to stretch the
 selection through it (the further out, the faster it scrolls). Programs that ask for
 mouse input (Claude Code's fullscreen view, vim with `mouse=a`, htop) get the clicks, drags and wheel and select text
@@ -762,7 +765,7 @@ glibc as new as yours.
 | `src/hold.rs` | The small process beside each window that keeps its panes when it goes (`s-term hold`), what they printed, and handing them on |
 | `src/graphics.rs` | Pictures in the panes: the three protocols, decoding, painting |
 | `src/shell.rs` | How bash, zsh and fish are started so that they read S-term's prompt script after your own files |
-| `src/commands.rs` | The commands run in a pane (OSC 133): their text, output, result and time, folding, and the shells' history files |
+| `src/commands.rs` | The commands run in a pane (OSC 133): their text, output, result and time, folding, what a click in the command line sends, and the shells' history files |
 | `src/status.rs` | The Program Status Protocol (OSC 7501): reads each pane's output on its I/O thread, answers the probe, keeps what each program says it is doing, and notifies while the window isn't drawn |
 | `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows. Its socket also answers `s-term read` and `send` |
 | `src/layout.rs` | The split tree |

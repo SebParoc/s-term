@@ -652,7 +652,7 @@ impl Watch {
             match f {
                 Found::Report(body) => drop(self.records.apply_at(&body, Instant::now())),
                 Found::Mark(Mark::Ended(code), _) => ended = self.runs.take().map(|r| (r, code)),
-                Found::Mark(Mark::Prompt { more: false }, _) => drop(self.records.program_ended()),
+                Found::Mark(Mark::Prompt { more: false, .. }, _) => drop(self.records.program_ended()),
                 _ => {}
             }
         }

@@ -409,7 +409,14 @@ impl STerm {
                             } else if resp.double_clicked() {
                                 term.selection = Some(Selection::new(SelectionType::Semantic, pt, side));
                             } else if resp.clicked() && !started {
-                                term.selection = None;
+                                // In a command being typed, the shell's cursor goes to the click (`commands::click_keys`). Not when
+                                // the click only let go of a selection or gave the pane the keyboard, nor where one is typed in
+                                // several panes at once. A cursor that is a bar goes to the nearest side of the letter.
+                                let selected = term.selection.take().is_some_and(|s| !s.is_empty());
+                                if !selected && focused && !broadcast && !modal && mods.is_none() && pane.foreground().1 {
+                                    let bar = cursor_shape.unwrap_or(term.cursor_style().shape) == CursorShape::Beam;
+                                    out.extend(commands::click_keys(&term, &pane.status.log(), pt, bar && side == Side::Right).unwrap_or_default());
+                                }
                             }
                         }
                         if resp.drag_started() && !started {

@@ -941,7 +941,7 @@ impl Shared {
                 self.with(|r| r.apply_at(&body, now))
             }
             Found::Mark(mark, pid) => {
-                let prompt = mark == Mark::Prompt { more: false };
+                let prompt = matches!(mark, Mark::Prompt { more: false, .. });
                 slip = self.log().mark(mark, pid, self.shell.get().copied(), self.now()).map_or(Slip::Nothing, Slip::Tag);
                 self.ctx.request_repaint();
                 prompt && self.with(|r| {
@@ -1356,7 +1356,7 @@ pub mod tests {
     #[test]
     fn finds_probes_reports_prompts_and_resets_in_any_pieces() {
         let stream = b"hello \x1b[1mbold\x1b[0m \x1b]7501;?\x1b\\\x1b[c\x1b]7501;state=working:app=claude-code\x07text\x1b]133;A\x07$ \x1b]0;title\x07\x1bc";
-        let want = vec![Found::Probe, Found::Report("state=working:app=claude-code".into()), Found::Mark(Mark::Prompt { more: false }, None), Found::Reset];
+        let want = vec![Found::Probe, Found::Report("state=working:app=claude-code".into()), Found::Mark(Mark::Prompt { more: false, clicks: false }, None), Found::Reset];
         assert_eq!(scan(&[stream]), want);
         // Byte by byte, as a slow PTY could hand it over.
         let bytes: Vec<&[u8]> = stream.chunks(1).collect();
