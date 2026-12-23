@@ -291,6 +291,12 @@ impl STerm {
                 d.demo.remove(i);
             }
         }
+        // (`range=branch` and `range=commit`, after `review`: what the branch has of its own, and the last commit.)
+        if let Some(i) = d.demo.iter().position(|s| s.starts_with("range=")).filter(|_| d.frame > 3) {
+            if self.sidebar.range_demo(&d.demo[i][6..]) {
+                d.demo.remove(i);
+            }
+        }
         // (So do remarks: `remark=<file>:<n>:<text>`, on its nth added line; `remarking=` is still being written.)
         if let Some(i) = d.demo.iter().position(|s| s.starts_with("remark")).filter(|_| d.frame > 6) {
             let step = d.demo[i].clone();

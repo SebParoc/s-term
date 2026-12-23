@@ -196,6 +196,54 @@ pub(super) fn load_diff(root: &Path, rel: &str, untracked: bool) -> FileView {
     view.stat()
 }
 
+/// What became of a file from the commit `from` to the commit `to`, or to the file as it is on disk. `old`: its name in
+/// `from`, when that was another.
+pub(super) fn load_between(root: &Path, rel: &str, old: Option<&str>, from: &str, to: Option<&str>) -> FileView {
+    let mut args = vec!["diff", "--no-color", "-U3", "--src-prefix=a/", "--dst-prefix=b/", "-M", from];
+    args.extend(to);
+    args.push("--");
+    args.extend(old);
+    args.push(rel);
+    let out = crate::git::git_env(root, &[("GIT_LITERAL_PATHSPECS", "1".into())], &args);
+    let mut v = classify(out.as_deref().unwrap_or_default().split_inclusive(|&b| b == b'\n').map(crate::changes::shown), true);
+    let says = |what: &str| v.lines.iter().any(|l| l.0 == LineKind::Meta && l.1.starts_with(what));
+    let (binary, gone, new, mode) = (says("Binary files "), says("deleted file mode"), says("new file mode"), says("old mode"));
+    let text = v.lines.iter().any(|l| l.0 == LineKind::Hunk);
+    v.binary = binary && !text;
+    v.note = match old {
+        _ if out.is_none() => Some("Git couldn't tell what changed in it.".into()),
+        _ if text => None,
+        _ if binary => gone.then(|| "Not text, and deleted.".into()),
+        Some(old) => Some(format!("Renamed from {old}, and nothing else.")),
+        None if new || gone => Some("There is nothing in it.".into()),
+        None if mode => Some("Only its mode changed.".into()),
+        None => Some("Nothing to compare: it is as it was.".into()),
+    };
+    let abs = root.join(rel);
+    v.title = abs.file_name().map_or_else(|| rel.to_string(), |n| n.to_string_lossy().into_owned());
+    v.abs = abs;
+    v.stat()
+}
+
+/// A picture as it was in the commit `rev`; None when it can't be shown.
+pub(super) fn load_image_at(root: &Path, rev: &str, rel: &str) -> Option<egui::ColorImage> {
+    let name = format!("{rev}:{rel}");
+    let small = |n: String| n.parse::<u64>().is_ok_and(|n| n <= MAX_IMAGE_BYTES);
+    if !ext_in(Path::new(rel), DECODABLE_EXTS) || !crate::git::line(root, &["cat-file", "-s", &name]).is_some_and(small) {
+        return None;
+    }
+    Some(fit(image::load_from_memory(&crate::git::git(root, &["cat-file", "blob", &name])?).ok()?).0)
+}
+
+/// The picture as the screen gets it, and its own size.
+fn fit(img: image::DynamicImage) -> (egui::ColorImage, (u32, u32)) {
+    let dims = (img.width(), img.height());
+    let img = if dims.0.max(dims.1) > MAX_IMAGE_SIDE { img.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE) } else { img };
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    (egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), dims)
+}
+
 fn load_image(abs: &Path) -> Result<(egui::ColorImage, (u32, u32)), String> {
     let meta = std::fs::metadata(abs).map_err(|e| e.to_string())?;
     if !meta.is_file() {
@@ -209,11 +257,7 @@ fn load_image(abs: &Path) -> Result<(egui::ColorImage, (u32, u32)), String> {
         .map_err(|e| e.to_string())?
         .decode()
         .map_err(|e| format!("Can't decode image: {e}"))?;
-    let dims = (img.width(), img.height());
-    let img = if dims.0.max(dims.1) > MAX_IMAGE_SIDE { img.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE) } else { img };
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok((egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), dims))
+    Ok(fit(img))
 }
 
 pub(super) fn load_preview(abs: &Path) -> FileView {

@@ -1,16 +1,19 @@
 //! Review: everything that changed in the project in one scroll, beside the panes, which stay in view and keep the
 //! keyboard. The files of each agent come together, in the colours of their language, with the words that changed marked;
 //! a remark can be left on any line, and all of them go to the agent as one message; a file that was read folds away and
-//! comes back when it changes again. Source control's list and commit box are part of it. A thread of its own reads the
-//! diffs (`viewer::load_diff`), only those that changed.
+//! comes back when it changes again. Source control's list and commit box are part of it. What it shows has a range
+//! (`Range`): what isn't committed, all the branch has of its own, or one commit; the last two are only read, never staged,
+//! thrown away or committed. A thread of its own finds the files of the range and reads the diffs (`viewer::load_diff`,
+//! `load_between`), only those that changed.
 
 use super::parts::{button, tool, Pic, Tone};
 use super::source::{Author, Click};
-use super::viewer::{load_diff, FileView, LineKind};
+use super::viewer::{load_between, load_diff, load_image_at, FileView, LineKind};
 use super::*;
 use crate::changes::{How, Side};
 use crate::icons::{self, Icon};
 use crate::pane::PaneId;
+use crate::worktrees::{plural, Own, OwnWork};
 
 const ROW: f32 = 19.0;
 const HUNK_H: f32 = 30.0;
@@ -27,9 +30,25 @@ const INDEX_FROM: f32 = 860.0;
 const INDEX_W: f32 = 268.0;
 const MAX_PICTURE_H: f32 = 340.0;
 
+/// What Review shows the changes of.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum Range {
+    /// What isn't committed.
+    #[default]
+    Open,
+    /// All the branch has that the main one hasn't: its commits, and what isn't committed.
+    Branch,
+    /// One commit, by its hash; a merge against the branch it was merged into.
+    Commit(String),
+}
+
 /// A changed file as it is shown.
 struct Diff {
     rel: String,
+    /// In a range of commits: what became of it, and its name before when that was another. (What isn't committed is in the
+    /// snapshot, as staged as it is.)
+    kind: Option<ChangeKind>,
+    old: Option<String>,
     v: FileView,
     /// Of each line: the characters that differ from the line it replaces, or was replaced by.
     words: Vec<Vec<(u32, u32)>>,
@@ -50,22 +69,60 @@ impl Diff {
 /// What tells that a diff has to be read again.
 #[derive(Clone, PartialEq)]
 struct Key {
-    rel: String,
-    untracked: bool,
+    item: Item,
     stamp: Option<(Option<SystemTime>, u64)>,
     index: Option<SystemTime>,
     head: String,
 }
 
+/// A file of the range.
+#[derive(Clone, PartialEq)]
+struct Item {
+    rel: String,
+    old: Option<String>,
+    kind: Option<ChangeKind>,
+    untracked: bool,
+}
+
 struct Want {
     root: PathBuf,
     head: String,
+    /// What isn't committed, and whether git doesn't know it yet.
     files: Vec<(String, bool)>,
+    range: Range,
+    /// There is nothing to show yet: what is known is sent, though it is the same as before.
+    fresh: bool,
 }
 
 struct Ready {
     root: PathBuf,
+    range: Range,
     files: Vec<Arc<Diff>>,
+    /// What the branch has of its own.
+    own: Option<Own>,
+    /// The commit's subject.
+    name: String,
+    /// It has more files than are read.
+    cut: bool,
+    /// The commit isn't there any more, or the branch has nothing of its own.
+    gone: bool,
+}
+
+/// The files of a range, and what they are compared between.
+#[derive(Clone, Default)]
+struct Plan {
+    items: Vec<Item>,
+    /// None: what isn't committed, by halves. Else from a commit to another, or to the disk.
+    sides: Option<(String, Option<String>)>,
+    name: String,
+    cut: bool,
+}
+
+enum Found {
+    Plan(Plan),
+    Gone,
+    /// Git didn't say, this time.
+    Failed,
 }
 
 /// A remark on some lines, until it is sent.
@@ -124,9 +181,20 @@ pub(super) struct Review {
     tx: Sender<Want>,
     ready: Arc<Mutex<Option<Ready>>>,
     root: PathBuf,
+    range: Range,
+    /// The range to go to, from the next frame on.
+    pub(super) next: Option<Range>,
+    /// What the branch has of its own, which is what `Range::Branch` shows.
+    own: Option<Own>,
+    /// The subject of the commit on show.
+    name: String,
+    /// Only the first files of the range are here.
+    cut: bool,
     files: Vec<Arc<Diff>>,
     loaded: bool,
-    kept: HashMap<PathBuf, Kept>,
+    kept: HashMap<(PathBuf, Range), Kept>,
+    /// The range it asked for last.
+    sent: Range,
     /// The list it asked for last.
     asked: Option<Arc<Snapshot>>,
     /// Files that were read, by the state they were read in.
@@ -142,6 +210,7 @@ pub(super) struct Review {
     clearing: bool,
     picked: Option<Picked>,
     copied: Option<Instant>,
+    hash_copied: Option<Instant>,
     /// The file at the top of the view, and where to go once it is there.
     pub(super) at: Option<String>,
     /// How far that file's heading is above the view's top.
@@ -303,21 +372,91 @@ fn changed_words(v: &FileView) -> Vec<Vec<(u32, u32)>> {
     out
 }
 
-fn read_diff(root: &Path, rel: &str, untracked: bool) -> Diff {
+/// The files that differ between two commits, or a commit and the disk.
+fn differing_files(root: &Path, from: &str, to: Option<&str>) -> Option<Vec<Item>> {
+    let mut args = vec!["diff", "--name-status", "-z", "-M", from];
+    args.extend(to);
+    args.push("--");
+    let raw = nul_split(&git(root, &args)?);
+    let (mut out, mut seen, mut words) = (vec![], HashSet::new(), raw.into_iter());
+    while let (Some(what), Some(name)) = (words.next(), words.next()) {
+        let c = what.chars().next().unwrap_or(' ');
+        // (A renamed one has both its names: "R096", the old, the new.)
+        let (old, rel) = if matches!(c, 'R' | 'C') { (Some(name), words.next()?) } else { (None, name) };
+        // (One in conflict comes twice.)
+        if seen.insert(rel.clone()) {
+            out.push(Item { rel, old, kind: Some(ChangeKind::from_xy(c, ' ')), untracked: false });
+        }
+    }
+    Some(out)
+}
+
+/// What there is to read of what is wanted. `kept`: the commit found last, which doesn't change.
+fn find_range(w: &Want, own: Option<&Own>, kept: &mut Option<(String, Plan)>) -> Found {
+    let plan = |mut items: Vec<Item>, sides: (String, Option<String>), name: String| {
+        let cut = items.len() > MAX_CHANGES;
+        items.truncate(MAX_CHANGES);
+        Plan { items, sides: Some(sides), name, cut }
+    };
+    match &w.range {
+        Range::Open => Found::Plan(Plan { items: w.files.iter().map(|(rel, untracked)| Item { rel: rel.clone(), old: None, kind: None, untracked: *untracked }).collect(), ..Default::default() }),
+        Range::Branch => {
+            let Some(own) = own else { return Found::Gone };
+            let Some(mut items) = differing_files(&w.root, &own.from, None) else { return Found::Failed };
+            // (Git compares only what it knows.)
+            let new: Vec<Item> = w.files.iter().filter(|f| f.1 && !items.iter().any(|i| i.rel == f.0)).map(|f| Item { rel: f.0.clone(), old: None, kind: Some(ChangeKind::Untracked), untracked: true }).collect();
+            items.extend(new);
+            items.sort_by(|a, b| a.rel.cmp(&b.rel));
+            Found::Plan(plan(items, (own.from.clone(), None), String::new()))
+        }
+        Range::Commit(hash) => {
+            if let Some((_, p)) = kept.as_ref().filter(|k| k.0 == *hash) {
+                let there = p.sides.as_ref().and_then(|s| s.1.as_deref()).is_some_and(|c| git(&w.root, &["cat-file", "-e", c]).is_some());
+                return if there { Found::Plan(p.clone()) } else { Found::Gone };
+            }
+            let Some(raw) = git(&w.root, &["log", "-1", "--format=%H%x00%P%x00%s", hash, "--"]) else { return Found::Gone };
+            let raw = String::from_utf8_lossy(&raw).into_owned();
+            let mut f = raw.trim_end().splitn(3, '\0');
+            let (Some(full), Some(parents)) = (f.next().filter(|h| !h.is_empty()), f.next()) else { return Found::Gone };
+            let name = f.next().unwrap_or("").to_string();
+            // (The first commit of all has nothing before it: that is a tree with nothing in it.)
+            let from = match parents.split(' ').next().filter(|p| !p.is_empty()) {
+                Some(p) => Some(p.to_string()),
+                None => crate::git::line(&w.root, &["hash-object", "-t", "tree", "--stdin"]),
+            };
+            let Some(from) = from else { return Found::Failed };
+            let Some(items) = differing_files(&w.root, &from, Some(full)) else { return Found::Failed };
+            let p = plan(items, (from, Some(full.to_string())), name);
+            *kept = Some((hash.clone(), p.clone()));
+            Found::Plan(p)
+        }
+    }
+}
+
+fn read_diff(root: &Path, item: &Item, sides: Option<&(String, Option<String>)>) -> Diff {
     use std::hash::{Hash, Hasher};
-    let mut v = load_diff(root, rel, untracked);
+    let rel = item.rel.as_str();
+    let mut v = match sides {
+        Some((from, to)) if !item.untracked => load_between(root, rel, item.old.as_deref(), from, to.as_deref()),
+        _ => load_diff(root, rel, item.untracked),
+    };
+    // (The commit it is in, else it is the one on disk.)
+    let commit = sides.and_then(|s| s.1.as_deref());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // (Which half a line is in, staged or not, doesn't make it another change to read.)
     v.lines.iter().filter(|l| matches!(l.0, LineKind::Add | LineKind::Del)).for_each(|l| l.1.hash(&mut h));
-    let picture = v.is_binary().then(|| load_preview_image(&root.join(rel))).flatten();
+    let picture = v.is_binary().then(|| commit.map_or_else(|| load_preview_image(&root.join(rel)), |c| load_image_at(root, c, rel))).flatten();
     if picture.is_some() {
         v.note = None;
     }
     if v.is_binary() {
-        std::fs::metadata(root.join(rel)).ok().and_then(|m| m.modified().ok()).hash(&mut h);
+        match commit {
+            Some(c) => c.hash(&mut h),
+            None => std::fs::metadata(root.join(rel)).ok().and_then(|m| m.modified().ok()).hash(&mut h),
+        }
     }
     let words = changed_words(&v);
-    Diff { rel: rel.into(), words, hash: h.finish(), picture, v }
+    Diff { rel: rel.into(), kind: item.kind, old: item.old.clone(), words, hash: h.finish(), picture, v }
 }
 
 fn load_preview_image(p: &Path) -> Option<egui::ColorImage> {
@@ -325,26 +464,48 @@ fn load_preview_image(p: &Path) -> Option<egui::ColorImage> {
 }
 
 fn worker(rx: std::sync::mpsc::Receiver<Want>, out: Arc<Mutex<Option<Ready>>>, ctx: egui::Context) {
-    let mut have: HashMap<PathBuf, (Key, Arc<Diff>)> = HashMap::new();
-    let mut last: (PathBuf, Vec<String>) = Default::default();
+    // What was read of each range, for going from one to another.
+    let mut read_of: HashMap<Range, HashMap<PathBuf, (Key, Arc<Diff>)>> = HashMap::new();
+    let mut last: (PathBuf, Range, Vec<String>, Option<Own>) = Default::default();
+    let (mut own_work, mut commit) = (OwnWork::default(), None);
     while let Ok(first) = rx.recv() {
         // (Only the last of several.)
         let w = rx.try_iter().last().unwrap_or(first);
         if last.0 != w.root {
-            have.clear();
+            read_of.clear();
+            commit = None;
         }
-        let index = crate::git::git_dir(&w.root).and_then(|d| std::fs::metadata(d.join("index")).ok()?.modified().ok());
-        let keys: Vec<Key> = w.files.iter().map(|(rel, untracked)| Key {
-            rel: rel.clone(),
-            untracked: *untracked,
-            stamp: std::fs::metadata(w.root.join(rel)).ok().map(|m| (m.modified().ok(), m.len())),
+        let own = own_work.look(&w.root);
+        let p = match find_range(&w, own.as_ref(), &mut commit) {
+            Found::Plan(p) => p,
+            Found::Failed => continue,
+            Found::Gone => {
+                (last, commit) = (Default::default(), None);
+                *lock(&out) = Some(Ready { root: w.root, range: w.range, files: vec![], own, name: String::new(), cut: false, gone: true });
+                ctx.request_repaint();
+                continue;
+            }
+        };
+        // (Of commits, only the last one's diffs are kept.)
+        read_of.retain(|r, _| !matches!(r, Range::Commit(_)) || *r == w.range);
+        let have = read_of.entry(w.range.clone()).or_default();
+        // What a diff depends on: a commit's on nothing that changes, the branch's on the file, and what isn't committed on what
+        // is staged as well.
+        let on_disk = p.sides.as_ref().is_none_or(|s| s.1.is_none());
+        let (index, head) = match &p.sides {
+            None => (crate::git::git_dir(&w.root).and_then(|d| std::fs::metadata(d.join("index")).ok()?.modified().ok()), w.head.clone()),
+            Some((from, _)) => (None, from.clone()),
+        };
+        let keys: Vec<Key> = p.items.iter().map(|i| Key {
+            item: i.clone(),
+            stamp: std::fs::metadata(w.root.join(&i.rel)).ok().filter(|_| on_disk).map(|m| (m.modified().ok(), m.len())),
             index,
-            head: w.head.clone(),
+            head: head.clone(),
         }).collect();
-        let todo: Vec<&Key> = keys.iter().filter(|k| have.get(Path::new(&k.rel)).is_none_or(|h| h.0 != **k)).collect();
-        let names: Vec<String> = w.files.iter().map(|f| f.0.clone()).collect();
-        let first_time = last.0 != w.root;
-        if todo.is_empty() && !first_time && last.1 == names {
+        let todo: Vec<&Key> = keys.iter().filter(|k| have.get(Path::new(&k.item.rel)).is_none_or(|h| h.0 != **k)).collect();
+        let names: Vec<String> = p.items.iter().map(|i| i.rel.clone()).collect();
+        let first_time = w.fresh || last.0 != w.root || last.1 != w.range;
+        if todo.is_empty() && !first_time && last.2 == names && last.3 == own {
             continue;
         }
         // Several at a time: each asks git twice.
@@ -352,30 +513,30 @@ fn worker(rx: std::sync::mpsc::Receiver<Want>, out: Arc<Mutex<Option<Ready>>>, c
         let read: Vec<(Key, Arc<Diff>)> = std::thread::scope(|s| {
             let hands: Vec<_> = (0..lanes)
                 .map(|n| {
-                    let (todo, root) = (&todo, &w.root);
-                    s.spawn(move || todo.iter().skip(n).step_by(lanes).map(|k| ((*k).clone(), Arc::new(read_diff(root, &k.rel, k.untracked)))).collect::<Vec<_>>())
+                    let (todo, root, sides) = (&todo, &w.root, p.sides.as_ref());
+                    s.spawn(move || todo.iter().skip(n).step_by(lanes).map(|k| ((*k).clone(), Arc::new(read_diff(root, &k.item, sides)))).collect::<Vec<_>>())
                 })
                 .collect();
             hands.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
-        have.retain(|p, _| w.files.iter().any(|f| Path::new(&f.0) == p));
-        let mut news = first_time || last.1 != names;
+        have.retain(|at, _| p.items.iter().any(|i| Path::new(&i.rel) == at));
+        let mut news = first_time || last.2 != names || last.3 != own;
         for (k, d) in read {
             // (Any git command may touch the index, and most find the same after it: that one stays, and so does what is
             // selected in it.)
-            let p = PathBuf::from(&k.rel);
-            let d = have.get(&p).map(|h| h.1.clone()).filter(|old| old.hash == d.hash && old.v.same(&d.v)).unwrap_or_else(|| {
+            let at = PathBuf::from(&k.item.rel);
+            let d = have.get(&at).map(|h| h.1.clone()).filter(|old| old.hash == d.hash && old.kind == d.kind && old.v.same(&d.v)).unwrap_or_else(|| {
                 news = true;
                 d
             });
-            have.insert(p, (k, d));
+            have.insert(at, (k, d));
         }
-        last = (w.root.clone(), names);
+        last = (w.root.clone(), w.range.clone(), names, own.clone());
         if !news {
             continue;
         }
-        let files = w.files.iter().filter_map(|f| have.get(Path::new(&f.0)).map(|h| h.1.clone())).collect();
-        *lock(&out) = Some(Ready { root: w.root, files });
+        let files = p.items.iter().filter_map(|i| have.get(Path::new(&i.rel)).map(|h| h.1.clone())).collect();
+        *lock(&out) = Some(Ready { root: w.root, range: w.range, files, own, name: p.name, cut: p.cut, gone: false });
         ctx.request_repaint();
     }
 }
@@ -389,33 +550,69 @@ impl Review {
         let out = ready.clone();
         std::thread::Builder::new().name("s-term-review".into()).spawn(move || worker(rx, out, ctx)).expect("spawn review thread");
         Self {
-            open: true, alone: false, tx, ready, root: PathBuf::new(), files: vec![], loaded: false, kept: HashMap::new(), asked: None, read: HashMap::new(), folds: HashMap::new(), notes: vec![], next_note: 1, draft: None,
-            sending: vec![], clearing: false, picked: None, copied: None, at: None, past: 0.0, go: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
+            open: true, alone: false, tx, ready, root: PathBuf::new(), range: Range::Open, next: None, own: None, name: String::new(), cut: false, files: vec![], loaded: false, kept: HashMap::new(), sent: Range::Open, asked: None, read: HashMap::new(), folds: HashMap::new(), notes: vec![], next_note: 1, draft: None,
+            sending: vec![], clearing: false, picked: None, copied: None, hash_copied: None, at: None, past: 0.0, go: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
         }
     }
 
-    /// Asks for the diffs of what `snap` lists, and takes those that were read.
+    /// Shows more than what isn't committed: nothing in it can be staged, thrown away or committed.
+    pub(super) fn ranged(&self) -> bool {
+        self.range != Range::Open
+    }
+
+    /// The commit on show, by its hash.
+    pub(super) fn commit(&self) -> Option<&str> {
+        if let Range::Commit(h) = &self.range { Some(h) } else { None }
+    }
+
+    /// Goes to the project and the range that are wanted, takes the diffs that were read, and asks for those of what `snap`
+    /// lists.
     fn follow(&mut self, snap: &Arc<Snapshot>) {
-        if self.asked.as_ref().is_none_or(|a| !Arc::ptr_eq(a, snap)) {
-            self.asked = Some(snap.clone());
+        let next = self.next.take();
+        if self.root != snap.root {
+            // (Another project begins with what isn't committed.)
+            self.own = None;
+            self.turn_to(snap.root.clone(), next.unwrap_or_default());
+        } else if let Some(r) = next.filter(|r| *r != self.range) {
+            self.turn_to(snap.root.clone(), r);
+        }
+        self.take_ready();
+        if self.sent != self.range || self.asked.as_ref().is_none_or(|a| !Arc::ptr_eq(a, snap)) {
+            (self.asked, self.sent) = (Some(snap.clone()), self.range.clone());
             if let Some(g) = &snap.git {
                 let files = g.changes.iter().map(|c| (c.rel.clone(), c.kind == ChangeKind::Untracked)).collect();
                 let head = g.commits.first().map(|c| c.hash.clone()).unwrap_or_default();
-                let _ = self.tx.send(Want { root: snap.root.clone(), head, files });
-            }
-            if self.root != snap.root {
-                let was = Kept { read: std::mem::take(&mut self.read), folds: std::mem::take(&mut self.folds), notes: std::mem::take(&mut self.notes), draft: self.draft.take(), offset: self.offset };
-                self.kept.insert(std::mem::replace(&mut self.root, snap.root.clone()), was);
-                let now = self.kept.remove(&snap.root).unwrap_or_default();
-                (self.read, self.folds, self.notes, self.draft) = (now.read, now.folds, now.notes, now.draft);
-                if self.go.is_none() {
-                    self.go = Some(Go::Y(now.offset));
-                }
-                self.files.clear();
-                (self.loaded, self.picked, self.clearing) = (false, None, false);
+                let _ = self.tx.send(Want { root: snap.root.clone(), head, files, range: self.range.clone(), fresh: !self.loaded });
             }
         }
-        let Some(r) = lock(&self.ready).take().filter(|r| r.root == snap.root) else { return };
+    }
+
+    /// Shows another project, or another range of it. What was read, folded and remarked waits with the one it leaves.
+    fn turn_to(&mut self, root: PathBuf, range: Range) {
+        let was = Kept { read: std::mem::take(&mut self.read), folds: std::mem::take(&mut self.folds), notes: std::mem::take(&mut self.notes), draft: self.draft.take(), offset: self.offset };
+        let left = (std::mem::replace(&mut self.root, root.clone()), std::mem::replace(&mut self.range, range.clone()));
+        self.kept.insert(left, was);
+        let now = self.kept.remove(&(root, range)).unwrap_or_default();
+        (self.read, self.folds, self.notes, self.draft) = (now.read, now.folds, now.notes, now.draft);
+        if self.go.is_none() {
+            self.go = Some(Go::Y(now.offset));
+        }
+        self.files.clear();
+        self.name.clear();
+        (self.loaded, self.cut, self.picked, self.clearing) = (false, false, None, false);
+    }
+
+    /// Takes the diffs that were read.
+    fn take_ready(&mut self) {
+        let Some(r) = lock(&self.ready).take().filter(|r| r.root == self.root) else { return };
+        self.own = r.own;
+        if r.range != self.range {
+            return;
+        }
+        if r.gone {
+            return self.turn_to(self.root.clone(), Range::Open);
+        }
+        (self.name, self.cut) = (r.name, r.cut);
         let picked = |fs: &[Arc<Diff>], p: &Picked| fs.iter().find(|d| d.rel == p.rel).cloned();
         let same = self.picked.as_ref().is_some_and(|p| matches!((picked(&self.files, p), picked(&r.files, p)), (Some(a), Some(b)) if Arc::ptr_eq(&a, &b)));
         if !same {
@@ -496,7 +693,7 @@ impl Review {
             } else if d.v.is_binary() || d.v.note.is_some() {
                 push(&mut y, MSG_H, Part::Msg(f));
             }
-            let plain_new = d.v.lines.first().is_some_and(|l| l.1.starts_with("new file:"));
+            let plain_new = d.kind == Some(ChangeKind::Added) || d.v.lines.first().is_some_and(|l| l.1.starts_with("new file:"));
             for i in 0..d.v.lines.len() {
                 match d.v.lines[i].0 {
                     LineKind::Hunk if plain_new => continue,
@@ -545,12 +742,14 @@ fn hunk_words(l: &str) -> (String, String) {
     (what.to_string(), if line.is_empty() || line == "0" { String::new() } else { format!("line {line}") })
 }
 
-/// Every remark for one agent, as one message.
-fn letter(notes: &[(String, (u32, u32), Vec<String>, String)]) -> String {
+/// Every remark for one agent, as one message. `about`: the commit or the branch they are on; nothing for what isn't
+/// committed.
+fn letter(notes: &[(String, (u32, u32), Vec<String>, String)], about: &str) -> String {
     let one = |n: &(String, (u32, u32), Vec<String>, String)| crate::changes::comment(&n.0, n.1, &n.2, &n.3);
     match notes {
-        [n] => one(n),
-        _ => format!("{} remarks on your changes:\n\n{}", notes.len(), notes.iter().enumerate().map(|(i, n)| format!("{}. {}", i + 1, one(n))).collect::<Vec<_>>().join("\n\n")),
+        [n] if about.is_empty() => one(n),
+        [n] => format!("A remark on {about}:\n\n{}", one(n)),
+        _ => format!("{} remarks on {}:\n\n{}", notes.len(), if about.is_empty() { "your changes" } else { about }, notes.iter().enumerate().map(|(i, n)| format!("{}. {}", i + 1, one(n))).collect::<Vec<_>>().join("\n\n")),
     }
 }
 
@@ -576,11 +775,33 @@ impl Sidebar {
         self.source.only = self.agents.iter().find(|a| a.window.is_none() && Some(a.pane) == pane).map(|a| Some(a.pgid));
     }
 
-    /// Shows Review, at this file of the project (its path from the project's folder) if there is one.
+    /// Shows a commit in Review.
+    pub fn show_commit(&mut self, hash: &str) {
+        self.show_review(None);
+        self.show_range(Range::Commit(hash.into()));
+    }
+
+    fn show_range(&mut self, range: Range) {
+        self.review.next = Some(range);
+        self.ctx.request_repaint();
+    }
+
+    /// Screenshot mode: all of the `branch`, or its last commit. False: the project wasn't read yet.
+    pub fn range_demo(&mut self, what: &str) -> bool {
+        if what == "branch" {
+            self.show_range(Range::Branch);
+            return true;
+        }
+        let last = self.snapshot().and_then(|s| Some(s.git.as_ref()?.commits.first()?.hash.clone()));
+        last.map(|h| self.show_commit(&h)).is_some()
+    }
+
+    /// Shows Review of what isn't committed, at this file of the project (its path from the project's folder) if there is one.
     pub fn show_review(&mut self, rel: Option<String>) {
         self.show_view(Tab::Changes);
         self.source.branches = false;
         self.review.open = true;
+        self.review.next = Some(Range::Open);
         if let Some(rel) = rel {
             // (A file that was read is looked at again.)
             self.review.folds.insert(rel.clone(), false);
@@ -628,6 +849,10 @@ impl Sidebar {
 
     /// Screenshot mode: a remark on the `n`th added line of a file; written, or (`open`) still being written.
     pub fn remark_demo(&mut self, rel: &str, n: usize, text: &str, open: bool) -> bool {
+        // (The range it is for comes first.)
+        if self.review.next.is_some() {
+            return false;
+        }
         let Some(d) = self.review.files.iter().find(|d| d.rel == rel) else { return false };
         let Some(i) = (0..d.v.lines.len()).filter(|&i| d.v.lines[i].0 == LineKind::Add).nth(n) else { return false };
         self.review.draft = Some(Draft { rel: rel.into(), at: (i, i), text: text.into(), focus: open, of: None });
@@ -657,15 +882,18 @@ impl Sidebar {
         };
         self.review.follow(&snap);
         let Some(g) = &snap.git else {
-            self.review_head(ui, theme, &snap, &[]);
+            self.review_head(ui, theme, &snap, &[], actions);
             ui.add_space(24.0);
             ui.vertical_centered(|ui| ui.label(RichText::new("This folder isn't in a git repository, so there are no changes to review.").color(theme.ink.secondary)));
             return;
         };
-        let authors = self.authors(theme, &snap);
+        let ranged = self.review.ranged();
+        let sync = self.review.commit().is_none();
+        // (Whose a change is, is known of what isn't committed.)
+        let authors = if ranged { vec![] } else { self.authors(theme, &snap) };
         // The files shown, those of each agent together, in the order of the list.
-        let (order, starts, groups) = self.in_groups(g, &authors);
-        self.review_head(ui, theme, &snap, &order);
+        let (order, starts, groups) = if ranged { ((0..self.review.files.len()).collect(), vec![], vec![]) } else { self.in_groups(g, &authors) };
+        self.review_head(ui, theme, &snap, &order, actions);
         ui.add_space(8.0);
         let all = ui.available_rect_before_wrap();
         ui.allocate_rect(all, Sense::hover());
@@ -679,7 +907,7 @@ impl Sidebar {
             let index = Rect::from_min_max(area.min, pos2(area.min.x + INDEX_W, area.max.y));
             area.min.x = index.max.x + 14.0;
             let mut col = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-index").max_rect(index));
-            self.review_index(&mut col, theme, &snap, g, &authors, actions);
+            self.review_index(&mut col, theme, &snap, g, &authors, &order, actions);
         } else {
             if !authors.is_empty() && !g.changes.is_empty() {
                 let mut top = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-chips").max_rect(area));
@@ -690,12 +918,12 @@ impl Sidebar {
             let foot = egui::TopBottomPanel::bottom("s-term-review-foot").frame(egui::Frame::none().inner_margin(egui::Margin { top: 8.0, ..Default::default() })).show_separator_line(false).resizable(false);
             let mut low = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-low").max_rect(area));
             foot.show_inside(&mut low, |ui| {
-                if !g.changes.is_empty() {
+                if !g.changes.is_empty() && !ranged {
                     let shown = self.shown_changes(g, &authors);
                     self.commit_box(ui, theme, &snap, g, &shown, self.source.only.map(|w| who_name(w, &authors)).as_deref(), 1);
                 }
                 // (With nothing to send or to take, its line isn't worth the room here.)
-                if g.remote && (g.ahead > 0 || g.behind > 0 || g.upstream.is_none()) {
+                if sync && g.remote && (g.ahead > 0 || g.behind > 0 || g.upstream.is_none()) {
                     self.sync_row(ui, theme, &snap, g);
                 }
             });
@@ -705,21 +933,21 @@ impl Sidebar {
         if !self.review.notes.is_empty() {
             let bar = Rect::from_min_max(pos2(area.min.x, area.max.y - 42.0), area.max);
             area.max.y = bar.min.y - 8.0;
-            self.remarks_bar(ui, theme, bar, actions);
+            let about = self.review.about(&g.branch);
+            self.remarks_bar(ui, theme, bar, &about, actions);
         }
-        if g.changes.is_empty() {
-            let mut mid = ui.new_child(egui::UiBuilder::new().max_rect(area));
-            mid.add_space(area.height() * 0.3);
-            mid.vertical_centered(|ui| {
-                ui.label(RichText::new("Nothing to review").size(16.0).color(theme.ink.primary));
-                ui.add_space(4.0);
-                ui.label(RichText::new("What you or an agent changes shows up here by itself.").size(12.5).color(theme.ink.secondary));
-            });
-            return;
+        if g.changes.is_empty() && !ranged {
+            return self.nothing_open(ui, theme, g, area);
         }
         if !self.review.loaded {
             let mut mid = ui.new_child(egui::UiBuilder::new().max_rect(area));
             mid.centered_and_justified(|ui| ui.label(RichText::new("Reading the changes…").color(theme.muted)));
+            return;
+        }
+        if ranged && order.is_empty() {
+            let mut mid = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            let words = if sync { "All in all, the branch changes nothing." } else { "This commit changes no file." };
+            mid.centered_and_justified(|ui| ui.label(RichText::new(words).color(theme.ink.secondary)));
             return;
         }
         let mut body = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-body").max_rect(area));
@@ -727,6 +955,35 @@ impl Sidebar {
         let mut todo = vec![];
         self.diffs(&mut body, theme, &snap, &authors, &order, &starts, &groups, &mut todo);
         self.carry_out(&snap, todo, actions);
+    }
+
+    /// Everything is committed: what the branch has of its own is there to read, or else the last commit.
+    fn nothing_open(&mut self, ui: &mut egui::Ui, theme: &Theme, g: &GitInfo, area: Rect) {
+        let (title, words, label, tip, to) = match (&self.review.own, g.commits.first()) {
+            (Some(o), _) => {
+                let n = plural(o.commits, "commit");
+                let label = if o.commits == 1 { "Read the branch's commit".to_string() } else { format!("Read the branch's {n}") };
+                ("Everything is committed", format!("{} has {n} that {} hasn't.", g.branch, o.base), label, "All they changed, as one".to_string(), Some(Range::Branch))
+            }
+            (None, Some(c)) => ("Nothing to review", "What you or an agent changes shows up here by itself.".into(), "Read the last commit".into(), c.subject.clone(), Some(Range::Commit(c.hash.clone()))),
+            (None, None) => ("Nothing to review", "What you or an agent changes shows up here by itself.".into(), String::new(), String::new(), None),
+        };
+        let mut mid = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        mid.add_space(area.height() * 0.3);
+        let mut go = false;
+        mid.vertical_centered(|ui| {
+            ui.label(RichText::new(title).size(16.0).color(theme.ink.primary));
+            ui.add_space(4.0);
+            ui.label(RichText::new(words).size(12.5).color(theme.ink.secondary));
+            // (Whether the branch has something of its own is known in a moment.)
+            if to.is_some() && self.review.loaded {
+                ui.add_space(14.0);
+                go = button(ui, theme, &label, &tip, Tone::Plain, true);
+            }
+        });
+        if let Some(to) = to.filter(|_| go) {
+            self.show_range(to);
+        }
     }
 
     /// The changes as Review has them: each agent's together, by name. (By time, they would trade places while an agent works
@@ -755,7 +1012,67 @@ impl Sidebar {
         (order.into_iter().map(|o| o.1).collect(), starts, groups)
     }
 
-    fn review_head(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, order: &[usize]) {
+    /// What Review shows the changes of, and the way to the others: a pill from `at` (its left, middle) on, before `end`.
+    /// Where it ends.
+    fn range_pill(&mut self, ui: &mut egui::Ui, theme: &Theme, g: &GitInfo, at: egui::Pos2, end: f32) -> f32 {
+        fn of_branch(o: &Own) -> String {
+            format!("This branch · {}", plural(o.commits, "commit"))
+        }
+        let (now, own) = (self.review.range.clone(), self.review.own.clone());
+        let (label, tip) = match &now {
+            Range::Open => ("Not committed".to_string(), "What isn't committed yet. Click for the branch's commits, or one of them".to_string()),
+            Range::Branch => (own.as_ref().map_or("This branch".into(), of_branch), own.as_ref().map_or(String::new(), |o| format!("All that {} has and {} hasn't, what isn't committed too", g.branch, o.base))),
+            Range::Commit(h) if self.review.name.is_empty() => (format!("Commit {h}"), h.clone()),
+            Range::Commit(h) => (format!("{h} · {}", self.review.name), format!("{}\n{h}", self.review.name)),
+        };
+        let font = FontId::proportional(12.5);
+        // (A long subject leaves room for how much it changed.)
+        let room = (end - at.x - 34.0).min(((end - at.x) * 0.62).max(150.0)).max(20.0);
+        let text = s_style::chrome::elide_title(ui.painter(), &label, &font, room);
+        let text = ui.painter().layout_no_wrap(text, font.clone(), theme.ink.primary);
+        let r = Rect::from_min_size(pos2(at.x, at.y - 12.0), vec2(text.size().x + 32.0, 24.0));
+        let menu = Id::new("s-term-review-range");
+        let open = ui.memory(|m| m.is_popup_open(menu));
+        let resp = ui.interact(r, menu.with("pill"), CLICK);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+        let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() || open, 0.1);
+        ui.painter().rect_filled(r, 7.0, lerp_color(theme.header, theme.header_focused, hover));
+        ui.painter().galley(pos2(r.min.x + 10.0, at.y - text.size().y / 2.0), text, theme.ink.primary);
+        icons::draw(ui.painter(), Icon::ChevronDown, icons::center_rect(pos2(r.max.x - 13.0, at.y), 9.0), theme.ink.secondary);
+        let resp = resp.on_hover_text(tip);
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(menu));
+        }
+        let mut to = None;
+        egui::popup::popup_below_widget(ui, menu, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            ui.set_min_width(300.0);
+            let mut item = |ui: &mut egui::Ui, text: String, range: Range| {
+                let text = s_style::chrome::elide_title(ui.painter(), &text, &font, 280.0);
+                if ui.selectable_label(now == range, RichText::new(text).size(12.5)).clicked() {
+                    to = Some(range);
+                }
+            };
+            item(ui, if g.changes.is_empty() { "Not committed · nothing".into() } else { format!("Not committed · {}", plural(g.changes.len() as u32, "file")) }, Range::Open);
+            if let Some(o) = &own {
+                item(ui, of_branch(o), Range::Branch);
+            }
+            // One that was opened from the box may be older than the last ones.
+            let older = matches!(&now, Range::Commit(h) if !g.commits.iter().any(|c| c.hash == *h));
+            if older {
+                item(ui, label.clone(), now.clone());
+            }
+            if !g.commits.is_empty() {
+                ui.separator();
+                g.commits.iter().take(8).for_each(|c| item(ui, format!("{} · {}", c.hash, c.subject), Range::Commit(c.hash.clone())));
+            }
+        });
+        if let Some(to) = to {
+            self.show_range(to);
+        }
+        r.max.x
+    }
+
+    fn review_head(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, order: &[usize], actions: &mut Vec<UiAction>) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
         bar.spacing_mut().item_spacing.x = 4.0;
@@ -784,51 +1101,91 @@ impl Sidebar {
                 self.review.folds.insert(rel, open);
             }
         }
+        if let Some(hash) = self.review.commit().map(String::from) {
+            let copied = self.review.hash_copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
+            if tool(&mut bar, theme, if copied { Pic::I(Icon::Check) } else { Pic::Copy }, if copied { "Copied" } else { "Copy hash" }, (true, false)).clicked() {
+                actions.push(UiAction::Copy(hash));
+                self.review.hash_copied = Some(Instant::now());
+                ui.ctx().request_repaint_after(Duration::from_millis(1500));
+            }
+        }
         let end = bar.min_rect().min.x - 10.0;
         let p = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(end, r.max.y)));
         let semi = FontId::new(15.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
-        let t = p.text(r.left_center(), Align2::LEFT_CENTER, "Review", semi, theme.ink.primary);
+        // (In a narrow one, what is reviewed is title enough.)
+        let titled = snap.git.is_none() || end - r.min.x > 300.0;
+        let mut x = if titled { p.text(r.left_center(), Align2::LEFT_CENTER, "Review", semi, theme.ink.primary).max.x + 12.0 } else { r.min.x };
+        if let Some(g) = &snap.git {
+            x = self.range_pill(ui, theme, g, pos2(x, r.center().y), end) + 12.0;
+        }
         let small = FontId::proportional(12.5);
         let (adds, dels) = order.iter().map(|&f| &self.review.files[f].v).fold((0, 0), |s, v| (s.0 + v.adds, s.1 + v.dels));
         let read = order.iter().filter(|&&f| self.review.is_read(&self.review.files[f])).count();
         let name = snap.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let what = snap.git.as_ref().map_or(name.clone(), |g| format!("{name} · {}", g.branch));
-        let mut x = t.max.x + 12.0;
-        if any {
-            let words = if read > 0 { format!("{read} of {} read", order.len()) } else { crate::worktrees::plural(order.len() as u32, "file") };
+        if any && end - x > 50.0 {
+            let words = if read > 0 { format!("{read} of {} read", order.len()) } else if self.review.cut { format!("the first {} files", order.len()) } else { plural(order.len() as u32, "file") };
             x = p.text(pos2(x, r.center().y + 0.5), Align2::LEFT_CENTER, words, small.clone(), theme.ink.secondary).max.x + 10.0;
-            x = counts(&p, theme, pos2(x, r.center().y + 0.5), adds, dels) + 14.0;
+            // (Half a number says something else.)
+            if x + 7.4 * (format!("{adds}{dels}").len() + 2) as f32 + 6.0 < end {
+                x = counts(&p, theme, pos2(x, r.center().y + 0.5), adds, dels) + 14.0;
+            }
         }
         if self.review.alone && end - x > 60.0 {
             p.text(pos2(x, r.center().y + 0.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, &what, &small, end - x), small, theme.ink.tertiary);
         }
     }
 
+    /// A row for each file of a range of commits, which goes to it.
+    fn range_list(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, order: &[usize], actions: &mut Vec<UiAction>) {
+        for &f in order {
+            let d = &self.review.files[f];
+            let c = Change { rel: d.rel.clone(), from: d.old.clone(), kind: d.kind.unwrap_or(ChangeKind::Modified), staged: false, unstaged: false, adds: Some(d.v.adds), dels: Some(d.v.dels), mtime: None };
+            let abs = d.v.abs.clone();
+            let resp = self.change_row(ui, theme, &c, &[]);
+            if resp.clicked() {
+                self.review.folds.insert(c.rel.clone(), false);
+                self.review.go = Some(Go::File(c.rel.clone()));
+            }
+            self.drag_source(&resp, &abs);
+            resp.context_menu(|ui| Self::path_menu(ui, &snap.dir, None, &abs, false, actions));
+        }
+        if self.review.cut {
+            ui.label(RichText::new(format!("… showing first {MAX_CHANGES}")).color(theme.muted));
+        }
+    }
+
     /// The list of files with whose they are, and the commit box under it.
-    fn review_index(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, authors: &[Author], actions: &mut Vec<UiAction>) {
+    #[allow(clippy::too_many_arguments)]
+    fn review_index(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, authors: &[Author], order: &[usize], actions: &mut Vec<UiAction>) {
+        let ranged = self.review.ranged();
         egui::TopBottomPanel::bottom("s-term-review-commit").frame(egui::Frame::none()).show_separator_line(false).resizable(false).show_inside(ui, |ui| {
             ui.add_space(10.0);
-            if !g.changes.is_empty() {
+            if !g.changes.is_empty() && !ranged {
                 let shown = self.shown_changes(g, authors);
                 self.commit_box(ui, theme, snap, g, &shown, self.source.only.map(|w| who_name(w, authors)).as_deref(), 3);
             }
-            if g.remote {
+            if g.remote && self.review.commit().is_none() {
                 self.sync_row(ui, theme, snap, g);
             }
         });
         egui::ScrollArea::vertical().id_salt("s-term-review-list").auto_shrink(false).show(ui, |ui| {
-            self.author_chips(ui, theme, g, authors);
-            let shown = self.in_order(g, authors);
-            self.change_list(ui, theme, snap, g, &shown, authors, actions);
+            if ranged {
+                self.range_list(ui, theme, snap, order, actions);
+            } else {
+                self.author_chips(ui, theme, g, authors);
+                let shown = self.in_order(g, authors);
+                self.change_list(ui, theme, snap, g, &shown, authors, actions);
+            }
             if !g.commits.is_empty() {
                 Self::section(ui, theme, "RECENT COMMITS");
-                g.commits.iter().for_each(|c| Self::commit_row(ui, theme, c, actions));
+                self.commit_list(ui, theme, g, actions);
             }
         });
     }
 
-    /// The remarks that wait, and whom they go to.
-    fn remarks_bar(&mut self, ui: &mut egui::Ui, theme: &Theme, r: Rect, actions: &mut Vec<UiAction>) {
+    /// The remarks that wait, and whom they go to. `about`: what they are on, for the message (see `letter`).
+    fn remarks_bar(&mut self, ui: &mut egui::Ui, theme: &Theme, r: Rect, about: &str, actions: &mut Vec<UiAction>) {
         let mut to: Vec<(PaneId, String, Color32, Vec<u64>, PathBuf)> = vec![];
         let mut nobody = 0;
         for n in &self.review.notes {
@@ -859,7 +1216,7 @@ impl Sidebar {
         let copied = self.review.copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
         if button(&mut bar, theme, if copied { "Copied" } else { "Copy" }, "Copies them as one message, each with its file and lines", if to.is_empty() { Tone::Main } else { Tone::Plain }, true) {
             let all: Vec<_> = self.review.notes.iter().map(|n| (n.rel.clone(), n.nums, n.lines.clone(), n.text.clone())).collect();
-            actions.push(UiAction::Copy(letter(&all)));
+            actions.push(UiAction::Copy(letter(&all, about)));
             self.review.copied = Some(Instant::now());
             ui.ctx().request_repaint_after(Duration::from_millis(1500));
         }
@@ -882,7 +1239,7 @@ impl Sidebar {
         if let Some((pane, ids, dir)) = send {
             let path = |rel: &str| self.review.root.join(rel).strip_prefix(&dir).map_or(rel.to_string(), |p| p.to_string_lossy().into_owned());
             let all: Vec<_> = self.review.notes.iter().filter(|n| ids.contains(&n.id)).map(|n| (path(&n.rel), n.nums, n.lines.clone(), n.text.clone())).collect();
-            actions.push(UiAction::Tell(pane, letter(&all)));
+            actions.push(UiAction::Tell(pane, letter(&all, about)));
             self.review.sending = ids;
         }
     }
@@ -915,7 +1272,7 @@ impl Sidebar {
             None => None,
         };
         // (A file whose diff isn't read yet is waited for.)
-        if to.is_some() || !matches!(self.review.go, Some(Go::File(_))) || self.review.loaded && snap.git.as_ref().is_none_or(|g| g.changes.len() == self.review.files.len()) {
+        if to.is_some() || !matches!(self.review.go, Some(Go::File(_))) || self.review.loaded && (self.review.ranged() || snap.git.as_ref().is_none_or(|g| g.changes.len() == self.review.files.len())) {
             self.review.go = None;
         }
         let room = view_h * 0.6;
@@ -1263,6 +1620,17 @@ impl Sidebar {
 }
 
 impl Review {
+    /// What remarks here are on, in the message to the agent; nothing for what isn't committed.
+    fn about(&self, branch: &str) -> String {
+        match &self.range {
+            Range::Open => String::new(),
+            Range::Branch if branch.starts_with("HEAD") => "the commits here".into(),
+            Range::Branch => format!("the branch {branch}"),
+            Range::Commit(h) if self.name.is_empty() => format!("commit {h}"),
+            Range::Commit(h) => format!("commit {h} ({})", self.name),
+        }
+    }
+
     /// What is being written becomes a remark (or changes the one it was).
     fn add_note(&mut self) {
         let Some(d) = self.draft.take() else { return };
@@ -1328,7 +1696,9 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
     let d = &review.files[f];
     let folded = review.folded(d);
     let read = review.is_read(d);
-    let change = snap.git.as_ref().and_then(|g| g.changes.iter().find(|c| c.rel == d.rel));
+    // (Of a range of commits, nothing can be staged or thrown away.)
+    let change = snap.git.as_ref().filter(|_| !review.ranged()).and_then(|g| g.changes.iter().find(|c| c.rel == d.rel));
+    let kind = change.map(|c| c.kind).or(d.kind);
     let id = Id::new(("s-term-review-file", &d.rel));
     let resp = ui.interact(r, id, CLICK);
     let hover = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
@@ -1356,7 +1726,7 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
         }
     }
     bar.add_space(4.0);
-    let gone = change.is_some_and(|c| c.kind == ChangeKind::Deleted);
+    let gone = kind == Some(ChangeKind::Deleted);
     if !gone {
         // What is wanted now and then, under one button.
         let menu = id.with("menu");
@@ -1368,7 +1738,7 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
         let md = ext_in(&d.v.abs, &["md", "markdown", "mdx"]);
         egui::popup::popup_below_widget(&bar, menu, &dots, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(220.0);
-            if ui.button("See the whole file").clicked() {
+            if ui.button(if review.commit().is_some() { "See the whole file, as it is today" } else { "See the whole file" }).clicked() {
                 todo.push(Do::View(d.v.abs.clone()));
             }
             if ui.button("Edit it, in a pane").clicked() {
@@ -1418,15 +1788,16 @@ fn file_head(ui: &mut egui::Ui, theme: &Theme, r: Rect, review: &Review, f: usiz
             x = p.text(pos2(x, cy + 0.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, s, &small, end - x), small.clone(), c).max.x + 10.0;
         }
     };
-    if let Some(c) = change {
-        match c.kind {
-            ChangeKind::Untracked | ChangeKind::Added => word("new", c.kind.color(theme)),
-            ChangeKind::Deleted | ChangeKind::Conflict | ChangeKind::Renamed => word(&c.kind.word().to_lowercase(), c.kind.color(theme)),
-            _ => {}
-        }
-        if c.staged {
-            word(if c.unstaged { "partly staged" } else { "staged" }, c32(theme.palette[2]));
-        }
+    match kind {
+        Some(k @ (ChangeKind::Untracked | ChangeKind::Added)) => word("new", k.color(theme)),
+        Some(k @ (ChangeKind::Deleted | ChangeKind::Conflict | ChangeKind::Renamed)) => word(&k.word().to_lowercase(), k.color(theme)),
+        _ => {}
+    }
+    if let Some(old) = &d.old {
+        word(&format!("was {old}"), theme.ink.tertiary);
+    }
+    if let Some(c) = change.filter(|c| c.staged) {
+        word(if c.unstaged { "partly staged" } else { "staged" }, c32(theme.palette[2]));
     }
     if review.read.contains_key(&d.rel) && !read {
         word("changed since you read it", theme.accent);
@@ -1529,6 +1900,7 @@ fn draft_card(ui: &mut egui::Ui, theme: &Theme, r: Rect, gutter: f32, d: &mut Dr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::Repo;
 
     fn cut(s: &str, r: &[(u32, u32)]) -> Vec<String> {
         r.iter().map(|&(a, b)| s.chars().skip(a as usize).take((b - a) as usize).collect()).collect()
@@ -1566,10 +1938,76 @@ mod tests {
     #[test]
     fn remarks_go_as_one_message() {
         let n = |rel: &str, line: u32, text: &str| (rel.to_string(), (line, line), vec!["+a".to_string()], text.to_string());
-        let one = letter(&[n("a.py", 3, "why?")]);
+        let one = letter(&[n("a.py", 3, "why?")], "");
         assert!(one.starts_with("About a.py, line 3:\n> +a\n") && one.ends_with("why?"), "{one}");
-        let two = letter(&[n("a.py", 3, "why?"), n("b.py", 9, "no")]);
+        let two = letter(&[n("a.py", 3, "why?"), n("b.py", 9, "no")], "");
         assert!(two.starts_with("2 remarks on your changes:") && two.contains("1. About a.py, line 3") && two.contains("2. About b.py, line 9"), "{two}");
+        // Those on what is committed say where that is.
+        let one = letter(&[n("a.py", 3, "why?")], "commit 1a2b3c4 (Sign in)");
+        assert!(one.starts_with("A remark on commit 1a2b3c4 (Sign in):\n\nAbout a.py, line 3:"), "{one}");
+        assert!(letter(&[n("a.py", 3, "why?"), n("b.py", 9, "no")], "the branch wip").starts_with("2 remarks on the branch wip:\n\n1. About"));
+    }
+
+    /// The files of a range of `r`, with what became of each, and their diffs.
+    fn range(r: &Repo, range: Range, new: &[&str]) -> Option<(Plan, Vec<Diff>)> {
+        let w = Want { root: r.root(), head: String::new(), files: new.iter().map(|f| (f.to_string(), true)).collect(), range, fresh: false };
+        let Found::Plan(p) = find_range(&w, OwnWork::default().look(&w.root).as_ref(), &mut None) else { return None };
+        let diffs = p.items.iter().map(|i| read_diff(&w.root, i, p.sides.as_ref())).collect();
+        Some((p, diffs))
+    }
+
+    fn said(diffs: &[Diff]) -> Vec<String> {
+        diffs.iter().map(|d| format!("{} {} +{} -{}", d.kind.map_or("", |k| k.badge()), d.rel, d.v.adds, d.v.dels)).collect()
+    }
+
+    fn line_of(d: &Diff, text: &str) -> Option<u32> {
+        d.v.lines.iter().position(|l| l.1 == text).map(|i| d.v.number(i))
+    }
+
+    #[test]
+    fn a_branch_is_all_it_has_of_its_own() {
+        let r = Repo::new("range-branch");
+        r.sh("git switch -q -c wip");
+        assert!(OwnWork::default().look(&r.root()).is_none() && range(&r, Range::Branch, &[]).is_none(), "it has nothing of its own yet");
+        r.sh("sed -i 's/^3$/three/' a.txt && echo b > b.txt && git add . && git commit -qm wip && git switch -q main && echo m > main.txt && sed -i 's/^1$/one/' a.txt && git add . && git commit -qm newer && git switch -q wip && echo 11 >> a.txt && echo c > c.txt");
+        // Committed, not committed and not known to git; not what the main branch did since.
+        let (p, diffs) = range(&r, Range::Branch, &["c.txt"]).unwrap();
+        assert_eq!(said(&diffs), ["M a.txt +2 -1", "A b.txt +1 -0", "U c.txt +1 -0"]);
+        assert_eq!((line_of(&diffs[0], "+three"), line_of(&diffs[0], "+11"), p.cut), (Some(3), Some(11), false));
+        assert!(diffs.iter().all(|d| (0..d.v.lines.len()).all(|i| d.v.side(i).is_none())), "a part of it could be staged");
+        let mut own = OwnWork::default();
+        let o = own.look(&r.root()).unwrap();
+        assert_eq!((o.base.as_str(), o.commits, o.from), ("main", 1, r.sh("git merge-base main wip")));
+        // It follows new commits, and the main branch when that is merged in.
+        r.sh("git add . && git commit -qm more && git merge -q --no-edit main 2>/dev/null || (git checkout -q --theirs . && git add . && git commit -qm merged)");
+        assert_eq!(own.look(&r.root()).unwrap().from, r.sh("git rev-parse main"));
+        assert!(range(&r, Range::Branch, &[]).unwrap().1.iter().all(|d| d.rel != "main.txt"));
+        // The main branch is measured against the remote's.
+        r.sh("git switch -q main");
+        assert!(own.look(&r.root()).is_none());
+        r.sh("git clone -q --bare . ../far.git && git remote add origin ../far.git && git fetch -q && git branch -q -u origin/main && echo x > x.txt && git add . && git commit -qm x");
+        assert_eq!(own.look(&r.root()).map(|o| (o.base, o.commits)), Some(("origin/main".into(), 1)));
+    }
+
+    #[test]
+    fn a_commit_is_what_it_changed() {
+        let r = Repo::new("range-commit");
+        let at = |rev: &str| Range::Commit(r.sh(&format!("git rev-parse --short {rev}")));
+        // The first of all, against nothing.
+        let (p, diffs) = range(&r, at("HEAD"), &[]).unwrap();
+        assert_eq!((said(&diffs), p.name.as_str()), (vec!["A a.txt +10 -0".to_string()], "first"));
+        // A renamed file, with a change and without; what is on disk since doesn't count.
+        r.sh("git mv a.txt z.txt && git commit -qm moved && mkdir d && git mv z.txt d/y.txt && sed -i 's/^3$/three/' d/y.txt && git commit -qam 'moved again' && echo later >> d/y.txt");
+        let (_, diffs) = range(&r, at("HEAD~1"), &[]).unwrap();
+        assert_eq!((said(&diffs), diffs[0].v.note.as_deref()), (vec!["R z.txt +0 -0".to_string()], Some("Renamed from a.txt, and nothing else.")));
+        let (_, diffs) = range(&r, at("HEAD"), &[]).unwrap();
+        assert_eq!((said(&diffs), diffs[0].old.as_deref(), line_of(&diffs[0], "+three")), (vec!["R d/y.txt +1 -1".to_string()], Some("z.txt"), Some(3)));
+        // A merge, against the branch it went into; and files that aren't text.
+        r.sh("git commit -qam later && git switch -q -c side HEAD~1 && printf '\\0\\1' > b.bin && echo s > s.txt && git add . && git commit -qm side && git switch -q main && git merge -q --no-ff -m 'Merge side' side");
+        let (p, diffs) = range(&r, at("HEAD"), &[]).unwrap();
+        assert_eq!((said(&diffs), p.name.as_str()), (vec!["A b.bin +0 -0".to_string(), "A s.txt +1 -0".into()], "Merge side"));
+        assert!(diffs[0].v.is_binary() && !diffs[1].v.is_binary());
+        assert!(range(&r, Range::Commit("0123456789".into()), &[]).is_none(), "there is no such commit");
     }
 
     #[test]
