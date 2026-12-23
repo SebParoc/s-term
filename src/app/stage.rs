@@ -599,11 +599,10 @@ mod tests {
     #[test]
     fn the_head_says_what_the_roster_doesnt() {
         let w = |name: &str, within: &str| super::super::ident::Ident { name: name.into(), project: Some("tesi".into()), branch: Some("main".into()), place: Some("~/tesi".into()), within: within.into(), ..Default::default() };
-        let of = |w: &super::super::ident::Ident, named, roster| { let (a, b) = about(w, named, roster); (a, b) };
-        assert_eq!(of(&w("Fix the login", ""), true, true), ("Fix the login".into(), String::new()));
-        assert_eq!(of(&w("Shell", ""), false, true), (String::new(), String::new()));
-        assert_eq!(of(&w("src", "src"), false, true), (String::new(), "src".into()));
-        assert_eq!(of(&w("Shell", ""), false, false), ("Shell".into(), "tesi ⎇ main".into()));
+        assert_eq!(about(&w("Fix the login", ""), true, true), ("Fix the login".into(), String::new()));
+        assert_eq!(about(&w("Shell", ""), false, true), (String::new(), String::new()));
+        assert_eq!(about(&w("src", "src"), false, true), (String::new(), "src".into()));
+        assert_eq!(about(&w("Shell", ""), false, false), ("Shell".into(), "tesi ⎇ main".into()));
     }
 
     /// Beside Review a pane has eighty columns or more, whatever the window and the cell, or it isn't there at all.

@@ -125,7 +125,8 @@ impl STerm {
                         ui.add_space(12.0);
                         super::ask::key_editor(ui, &theme, &mut cfg, &mut self.ask);
                         ui.add_space(4.0);
-                        row(ui, &theme, "Run commands without asking", "Off: you approve each command first. Recommended.", |ui| {
+                        let said = if cfg.ai_auto_run { "It runs them right away." } else { "You approve each command first. Recommended." };
+                        row(ui, &theme, "Run commands without asking", said, |ui| {
                             form::switch(ui, &theme, "Run commands without asking", &mut cfg.ai_auto_run);
                         });
                     }

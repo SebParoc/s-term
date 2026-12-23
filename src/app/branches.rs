@@ -337,8 +337,7 @@ impl STerm {
                 if st.open {
                     // ---- who
                     if starters.len() > 1 {
-                        let what = if starts == Starts::Nothing { "No agent: only a shell there." } else { "It starts with the task, in a new tab." };
-                        super::settings::row(ui, &theme, "Who", what, |ui| {
+                        super::settings::row(ui, &theme, "Who", "", |ui| {
                             if form::segmented(ui, &theme, "Who", &mut starts, &starters).changed() {
                                 st.starts = Some(starts);
                             }
@@ -381,7 +380,8 @@ impl STerm {
                     let far = repo.remote.iter().find(|(_, short)| *short == name);
                     let new = !name.is_empty() && there.is_none() && far.is_none();
                     if st.open {
-                        let folder = tilde(&worktrees::folder_for(repo.main_path(), &name));
+                        // (Its name is enough: it is always beside the project.)
+                        let folder = worktrees::folder_for(repo.main_path(), &name).file_name().unwrap_or_default().to_string_lossy().into_owned();
                         match (there, place, far) {
                             _ if name.is_empty() => {
                                 let free: Vec<_> = repo.branches.iter().filter(|b| b.tree.is_none() && Some(&b.name) != repo.base.as_ref() && !b.done()).take(4).collect();
@@ -397,9 +397,9 @@ impl STerm {
                                 }
                             }
                             (Some(_), Some(p), _) => say(ui, format!("{name} is in {} already.", tilde(p))),
-                            (Some(b), None, _) => say(ui, format!("{name} exists ({}). It goes on in {folder}.", b.standing(&base))),
-                            (None, _, Some((full, _))) => say(ui, format!("{full} is on the remote. It goes on in {folder}.")),
-                            _ => say(ui, format!("In {folder}, with the .env files and Claude Code's local settings copied there.")),
+                            (Some(b), None, _) => say(ui, format!("{name} exists ({}). It goes on in the folder {folder}.", b.standing(&base))),
+                            (None, _, Some((full, _))) => say(ui, format!("{full} is on the remote. It goes on in the folder {folder}.")),
+                            _ => say(ui, format!("In the folder {folder}, beside the project. The .env files and Claude Code's local settings are copied there.")),
                         }
                         // ---- where it starts
                         let current = repo.tree(&repo.root).and_then(|t| t.branch.clone()).filter(|b| *b != base);
@@ -410,7 +410,7 @@ impl STerm {
                         from.extend(remote.map(|r| (Some(r.clone()), cut(ui, &r, ", as last fetched", most))));
                         from.extend(current.map(|c| (Some(c.clone()), cut(ui, &c, if in_pane { ", this pane's branch" } else { ", the one it is on" }, most))));
                         if from.len() > 1 && (new || name.is_empty()) {
-                            super::settings::row(ui, &theme, "Starts from", "The commits it begins with.", |ui| {
+                            super::settings::row(ui, &theme, "Starts from", "", |ui| {
                                 let options: Vec<(Option<String>, &str)> = from.iter().map(|(v, l)| (v.clone(), l.as_str())).collect();
                                 form::select(ui, &theme, "Starts from", &mut st.from, &options);
                             });

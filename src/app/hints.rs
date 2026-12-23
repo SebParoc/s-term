@@ -31,7 +31,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 5] = [
     ("Go to", &[("palette", "Anything: search or run"), ("next-waiting", "The agent that waits"), ("write-to-agent", "Write to an agent"), ("go-to-file", "A file")]),
     ("Panes", &[("new-tab", "New tab"), ("new-branch", "New task"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
     ("In this pane", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick text by a letter"), ("ask-selection", "Ask about the selection")]),
-    ("Beside the panes", &[("toggle-sidebar", "Files"), ("review", "Review"), ("review-next", "Review: the next change"), ("review-prev", "Review: the one before"), ("history", "History"), ("usage", "AI usage"), ("launchpad", "Launchpad"), ("file", "The file, away or back")]),
+    ("Beside the panes", &[("toggle-sidebar", "Files"), ("review", "Review"), ("review-next", "The next change"), ("review-prev", "The one before"), ("history", "History"), ("usage", "AI usage"), ("launchpad", "Launchpad"), ("file", "The file, away or back")]),
     ("Window", &[("new-window", "New window"), ("quit", "Quit S-term")]),
 ];
 
