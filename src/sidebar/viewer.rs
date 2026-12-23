@@ -925,7 +925,8 @@ impl Sidebar {
         self.view.keys(ui, &mut todo);
         let change = self.view.doc.as_ref().and_then(|d| self.change_of(&d.abs));
         let base = self.cwd.clone().unwrap_or_default();
-        self.view.head(ui, theme, change, &base, self.under(), &mut todo);
+        let under = self.under();
+        self.view.head(ui, theme, change, &base, under, &mut todo);
         self.view.find_bar(ui, theme);
         ui.add_space(6.0);
         // ---- under it: what was last done, and the comment on the selected lines
@@ -1195,7 +1196,8 @@ impl Viewer {
                 resp.on_hover_text(format!("Esc {back}"));
             }
             let menu = Id::new("s-term-viewer-menu");
-            let dots = tool(ui, theme, Pic::Dots, "More", (true, ui.memory(|m| m.is_popup_open(menu))));
+            let open = ui.memory(|m| m.is_popup_open(menu));
+            let dots = tool(ui, theme, Pic::Dots, "More", (true, open));
             if dots.clicked() {
                 ui.memory_mut(|m| m.toggle_popup(menu));
             }
