@@ -19,6 +19,8 @@ use crate::theme::lerp_color;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(150);
 /// How long the typing pauses before the other panes are searched.
 const PAUSE: Duration = Duration::from_millis(160);
+/// How often they are searched again while none has it.
+const AGAIN: Duration = Duration::from_secs(2);
 /// The bar's height with one line, and the room its commands' times are left at the right of a pane without a header.
 const BAR_H: f32 = 38.0;
 const TIMES_W: f32 = 118.0;
@@ -188,8 +190,17 @@ impl STerm {
                 ctx.request_repaint();
             });
         }
-        let found = self.search.others.lock().unwrap_or_else(|e| e.into_inner());
-        first_other(&found, &want, self.search.pane, |id| self.panes.contains_key(&id))
+        let (hit, none) = {
+            let found = self.search.others.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = first_other(&found, &want, self.search.pane, |id| self.panes.contains_key(&id));
+            (hit, found.0 == want.0 && found.1 == want.1 && hit.is_none())
+        };
+        if none {
+            // They may print it yet.
+            self.search.other_due = Some(Instant::now() + AGAIN);
+            self.ctx.request_repaint_after(AGAIN);
+        }
+        hit
     }
 
     /// Goes to the pane `id` with the same search.

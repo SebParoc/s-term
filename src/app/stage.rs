@@ -34,6 +34,11 @@ const COLS_MOST: f32 = 100.0;
 const PANE_PART: f32 = 0.45;
 const REVIEW_MIN: f32 = 420.0;
 
+/// The More menu's popup.
+pub(super) fn more_id() -> Id {
+    Id::new("s-term-more-menu")
+}
+
 /// How the stage is shared, kept from frame to frame.
 #[derive(Default)]
 pub(super) struct Staging {
@@ -64,7 +69,8 @@ pub(super) fn review_split(room: f32, cell: f32, gap: f32, cols: f32) -> Option<
     let wide = |cols: f32| (cols * cell + super::panes::SIDES + 0.5).ceil();
     let most = room - gap - REVIEW_MIN;
     let least = wide(COLS_MIN);
-    (most >= least).then(|| if cols > 0.0 { wide(cols) } else { (room * PANE_PART).min(wide(COLS_MOST)) }.clamp(least, most))
+    let want = if cols > 0.0 { wide(cols) } else { (room * PANE_PART).min(wide(COLS_MOST)) };
+    (most >= least).then(|| want.clamp(least, most))
 }
 
 /// The columns a pane `width` wide beside Review has, for the edge under the pointer.
@@ -100,6 +106,7 @@ impl STerm {
             (review, alone) = (false, false);
         }
         self.stage.alone = if alone { self.stage.alone.or(here) } else { None };
+        self.sidebar.review_alone(alone);
         self.stage.turned = review != self.stage.review;
         self.stage.review = review;
         if beside.is_none() {
@@ -357,7 +364,7 @@ impl STerm {
     /// a launcher runs.
     fn more_menu(&self, ui: &mut egui::Ui, look: &Look, r: Rect, open: Option<View>, acts: &mut Vec<Act>) {
         let id = Id::new("s-term-more");
-        let menu = id.with("menu");
+        let menu = more_id();
         let resp = ui.interact(r, id, CLICK);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More"));
         let shown = ui.memory(|m| m.is_popup_open(menu));

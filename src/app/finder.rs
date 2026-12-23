@@ -1,10 +1,11 @@
 //! The box (Ctrl+Shift+P, or a click on the island): one place to go anywhere. Empty, it offers what is likely next: the
 //! agents that wait, the other panes (the last used first), recent files and commands. With something typed it searches the
-//! panes, files, folders, commands and settings, recent command lines, closed tabs and what the panes have printed, all at
-//! once, and the best group comes first. "Ask S-term" is always one of the rows.
+//! panes, the repository's branches and last commits, files, folders, commands and settings, recent command lines, closed
+//! tabs and what the panes have printed, all at once, and the best group comes first. "Ask S-term" is always one of the
+//! rows; with nothing found for a single word it is there to be chosen, but Enter alone doesn't take it.
 //!
 //! What it shows is made again when the query changes and a few times a second (`STerm::find`); the panes' text is searched
-//! on a thread of its own, since a long scrollback takes a while.
+//! on a thread of its own, since a long scrollback takes a while, and another asks git when the box opens.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,12 @@ pub(super) enum Go {
     Closed(u64),
     /// A line a pane printed: its place in the pane's grid.
     Text(PaneId, i32),
+    /// The worktree that has a branch out, and whether a pane works in it.
+    Tree(PathBuf, bool),
+    /// A branch no worktree has out, for the one at this path to switch to.
+    Switch(PathBuf, String),
+    /// A commit, by its hash.
+    Commit(String),
 }
 
 impl Go {
@@ -48,6 +55,10 @@ impl Go {
             Go::Line(_) => "type it at the prompt",
             Go::Closed(_) => "reopen",
             Go::Text(..) => "show it",
+            Go::Tree(_, true) => "go to its pane",
+            Go::Tree(_, false) => "open its folder in a new tab",
+            Go::Switch(..) => "switch to it",
+            Go::Commit(_) => "copy its hash",
         }
     }
 }
@@ -56,10 +67,12 @@ impl Go {
 pub(super) enum Kind {
     Waiting,
     Panes,
+    Branches,
     Commands,
     Files,
     Folders,
     Lines,
+    Commits,
     Closed,
     Text,
 }
@@ -72,6 +85,8 @@ impl Kind {
             Kind::Commands => if empty { "Commands" } else { "Commands and settings" },
             Kind::Files => if empty { "Recent files" } else { "Files" },
             Kind::Folders => "Folders",
+            Kind::Branches => "Branches",
+            Kind::Commits => "Commits",
             Kind::Lines => "Recent commands",
             Kind::Closed => "Closed",
             Kind::Text => "Printed in a pane",
@@ -86,7 +101,7 @@ impl Kind {
             Kind::Commands | Kind::Files => if empty { 4 } else { 6 },
             Kind::Folders | Kind::Closed => 3,
             Kind::Lines => if empty { 4 } else { 5 },
-            Kind::Text => 5,
+            Kind::Text | Kind::Branches | Kind::Commits => 5,
         }
     }
 }
@@ -128,6 +143,49 @@ pub(super) struct Section {
 /// A line found in a pane: the pane, its line in the grid, its words.
 type Printed = (PaneId, i32, String);
 
+/// The repository the focused pane works in, as the box searches it.
+#[derive(Default)]
+struct Repo {
+    root: PathBuf,
+    /// The latest first.
+    branches: Vec<Branch>,
+    /// The last commits: hash, subject, how long ago.
+    commits: Vec<[String; 3]>,
+}
+
+struct Branch {
+    name: String,
+    /// The worktree that has it out.
+    tree: Option<PathBuf>,
+    when: String,
+    subject: String,
+}
+
+/// How many commits back the box looks.
+const COMMITS: &str = "-300";
+
+/// Asks git for the branches and the last commits of the repository `dir` is in; nothing outside one.
+fn read_repo(dir: &Path) -> Repo {
+    use crate::git::{git, line, nul_split};
+    let Some(root) = line(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from) else { return Repo::default() };
+    let format = "--format=%(refname:lstrip=2)%00%(worktreepath)%00%(committerdate:relative)%00%(contents:subject)";
+    let refs = git(&root, &["for-each-ref", "--sort=-committerdate", "--count=500", format, "refs/heads"]).unwrap_or_default();
+    let refs = String::from_utf8_lossy(&refs).into_owned();
+    let branches = refs.lines().filter_map(|l| {
+        let mut f = l.splitn(4, '\0').map(str::to_string);
+        Some(Branch { name: f.next().filter(|n| !n.is_empty())?, tree: f.next().filter(|t| !t.is_empty()).map(PathBuf::from), when: f.next().unwrap_or_default(), subject: f.next().unwrap_or_default() })
+    });
+    let branches = branches.collect();
+    let log = git(&root, &["log", COMMITS, "-z", "--format=%h%x1f%s%x1f%cr"]).unwrap_or_default();
+    let log = nul_split(&log);
+    let commits = log.iter().filter_map(|c| {
+        let mut f = c.trim_start_matches('\n').splitn(3, '\x1f').map(str::to_string);
+        Some([f.next()?, f.next()?, f.next()?])
+    });
+    let commits = commits.collect();
+    Repo { root, branches, commits }
+}
+
 #[derive(Default)]
 pub(super) struct Finder {
     pub query: String,
@@ -146,6 +204,10 @@ pub(super) struct Finder {
     text: Arc<Mutex<(String, Vec<Printed>)>>,
     /// The shell's own history, read when the box opens.
     shell: Arc<Mutex<Vec<String>>>,
+    /// The repository, read when the box opens; None until then.
+    repo: Arc<Mutex<Option<Repo>>>,
+    /// The user went to a row (with an arrow or the pointer) since the words last changed.
+    picked: bool,
 }
 
 impl Finder {
@@ -206,6 +268,12 @@ fn asks(q: &str) -> bool {
     q.ends_with('?') || q.split_whitespace().count() >= 4
 }
 
+/// Words that aren't a question may be a name with a slip in it: when nothing is found for a single one, Enter doesn't send
+/// it to the assistant, which costs money.
+fn may_be_a_name(q: &str) -> bool {
+    !asks(q) && q.split_whitespace().count() == 1
+}
+
 /// Only the best `room` of them, best first; `None` when nothing is left.
 fn section(kind: Kind, mut hits: Vec<Hit>, room: usize) -> Option<Section> {
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -253,6 +321,12 @@ impl STerm {
     pub(super) fn open_finder(&mut self) {
         self.palette.open_commands();
         self.finder.open();
+        let (out, dir, ctx) = (self.finder.repo.clone(), self.focused_cwd(), self.ctx.clone());
+        let _ = std::thread::Builder::new().name("s-term-box-git".into()).spawn(move || {
+            let repo = dir.map(|d| read_repo(&d)).unwrap_or_default();
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(repo);
+            ctx.request_repaint();
+        });
         // (The user's own command lines have no place in a screenshot.)
         if std::env::var_os("S_TERM_SCREENSHOT").is_none() {
             let (out, shell, ctx) = (self.finder.shell.clone(), self.config.shell.clone(), self.ctx.clone());
@@ -354,6 +428,43 @@ impl STerm {
         out
     }
 
+    /// The repository's branches with `query` in their name, and its last commits with it in their subject (or their hash): a
+    /// branch leads to the pane or the folder that has it, or is switched to.
+    fn repo_hits(&self, query: &str) -> (Vec<Hit>, Vec<Hit>) {
+        let repo = self.finder.repo.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(repo) = repo.as_ref() else { return Default::default() };
+        // Who works in a worktree, an agent first; a worktree inside another is its own.
+        let trees: Vec<&PathBuf> = repo.branches.iter().filter_map(|b| b.tree.as_ref()).collect();
+        let home = |dir: &Path| trees.iter().copied().filter(|t| dir.starts_with(t)).max_by_key(|t| t.as_os_str().len());
+        let at_work: Vec<(&PathBuf, &super::ident::Ident)> = self.used.iter().filter_map(|id| Some((home(self.hist.live.get(id)?.cwd.as_deref()?)?, self.idents.by_pane.get(id)?))).collect();
+        let branches = repo.branches.iter().filter_map(|b| {
+            let (s, at) = rate_all(query, &b.name, "branch").filter(|r| r.0 >= 1.0)?;
+            let who = b.tree.as_ref().map(|t| at_work.iter().filter(|w| w.0 == t).map(|w| w.1).min_by_key(|w| w.tool.is_none()));
+            let (detail, go) = match (&b.tree, who.flatten()) {
+                (Some(t), Some(w)) => (w.name.clone(), Go::Tree(t.clone(), true)),
+                (Some(t), None) => (super::branches::tilde(t), Go::Tree(t.clone(), false)),
+                (None, _) => (b.subject.clone(), Go::Switch(repo.root.clone(), b.name.clone())),
+            };
+            let mut h = Hit::new(b.name.clone(), detail, Mark::Icon(Icon::Git), go);
+            (h.keys, h.score, h.at) = (b.when.clone(), s, at);
+            Some(h)
+        });
+        let branches = branches.collect();
+        let commits = repo.commits.iter().enumerate().filter_map(|(i, [hash, subject, when])| {
+            let (s, at) = match rate(query, subject).filter(|r| r.0 >= 1.4) {
+                Some(r) => r,
+                None if query.len() >= 4 && hash.starts_with(&query.to_lowercase()) => (3.0, vec![]),
+                None => return None,
+            };
+            let mut h = Hit::new(subject.clone(), hash.clone(), Mark::Icon(Icon::Clock), Go::Commit(hash.clone()));
+            // (After the branches, and after files and commands as good.)
+            (h.keys, h.score, h.at) = (when.clone(), s - 0.8 - i as f32 * 0.0005, at);
+            Some(h)
+        });
+        let commits = commits.collect();
+        (branches, commits)
+    }
+
     /// What the box shows for `query`.
     fn find(&self, query: &str) -> Vec<Section> {
         let only = self.finder.only;
@@ -409,6 +520,9 @@ impl STerm {
         out.extend(section(Kind::Lines, lines, room(Kind::Lines)));
 
         if !empty {
+            let (branches, commits) = self.repo_hits(query);
+            out.extend(section(Kind::Branches, branches, room(Kind::Branches)));
+            out.extend(section(Kind::Commits, commits, room(Kind::Commits)));
             let folders = self.recent_folders().into_iter().filter_map(|d| {
                 let name = d.file_name()?.to_string_lossy().into_owned();
                 let (s, at) = rate_all(query, &name, &super::branches::tilde(&d))?;
@@ -480,7 +594,7 @@ impl STerm {
     pub(super) fn finder_ui(&mut self, ctx: &egui::Context) {
         let query = self.finder.query.trim().to_string();
         self.find_text(&query);
-        let listed = self.sidebar.files_listed();
+        let listed = self.sidebar.files_listed() && self.finder.repo.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let stale = self.finder.enter || self.finder.made.as_ref().is_none_or(|(q, at)| *q != query || at.elapsed() > Duration::from_millis(300));
         if stale {
             let was = self.finder.rows().nth(self.finder.selected).map(|h| h.go.clone()).filter(|_| self.finder.selected > 0 && self.finder.made.as_ref().is_some_and(|m| m.0 == query));
@@ -497,10 +611,15 @@ impl STerm {
         let best = self.finder.sections.first().map_or(0.0, |s| s.hits[0].score);
         let ask_first = can_ask && (best == 0.0 || (asks(&query) && best < 1.9));
         let n = self.finder.rows().count() + usize::from(can_ask);
+        // Nothing has the word: that is said, and Enter waits for the user to go to the one row there is.
+        let nothing = can_ask && self.finder.sections.is_empty();
+        let looking = nothing && query.chars().count() >= 3 && self.finder.text.lock().unwrap_or_else(|e| e.into_inner()).0 != query;
         // (A slow frame can hold several presses of an arrow: each is a step.)
         let (down, up, enter) = ctx.input_mut(|i| (i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown), i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::Enter)));
         let (pg_down, pg_up) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::PageDown), i.consume_key(Modifiers::NONE, Key::PageUp)));
         let keyed = down > 0 || up > 0 || pg_down || pg_up;
+        self.finder.picked |= keyed;
+        let idle = nothing && may_be_a_name(&query) && !self.finder.picked;
         if n > 0 {
             let s = self.finder.selected.min(n - 1);
             self.finder.selected = if down != up { (s + down + n - up % n) % n } else if pg_down { (s + 8).min(n - 1) } else if pg_up { s.saturating_sub(8) } else { s };
@@ -538,7 +657,7 @@ impl STerm {
                         self.finder.just_opened = false;
                     }
                     if resp.changed() {
-                        (self.finder.selected, self.finder.only, self.finder.enter) = (0, None, false);
+                        (self.finder.selected, self.finder.only, self.finder.enter, self.finder.picked) = (0, None, false, false);
                     }
                 });
                 ui.add_space(4.0);
@@ -552,7 +671,7 @@ impl STerm {
                     let ask = Hit::new(format!("Ask S-term: “{query}”"), "", Mark::Icon(Icon::Sparkle), Go::Ask);
                     let mut i = 0;
                     let mut row = |ui: &mut egui::Ui, h: &Hit, i: &mut usize| {
-                        let sel = *i == self.finder.selected;
+                        let sel = *i == self.finder.selected && !idle;
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), CLICK);
                         if resp.hovered() && ui.input(|i| i.pointer.delta().length() > 0.0) {
                             over = Some(*i);
@@ -567,6 +686,11 @@ impl STerm {
                         }
                         *i += 1;
                     };
+                    if nothing {
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::hover());
+                        let said = if looking { "Looking…".to_string() } else { format!("Nothing named “{query}”") };
+                        look::text_cut(ui.painter(), pos2(r.min.x + 12.0, r.center().y + 3.0), &said, look::ui(13.5, W::Regular), look.ink2, r.width() - 24.0);
+                    }
                     if ask_first {
                         ui.add_space(6.0);
                         row(ui, &ask, &mut i);
@@ -596,14 +720,14 @@ impl STerm {
                     (self.finder.only, self.finder.made, self.finder.selected, self.finder.just_opened) = (only, None, 0, true);
                 }
                 if let Some(i) = over {
-                    self.finder.selected = i;
+                    (self.finder.selected, self.finder.picked) = (i, true);
                 }
                 let (f, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::hover());
                 ui.painter().hline(f.x_range(), f.min.y, Stroke::new(1.0_f32, look.line));
                 look::text_cut(ui.painter(), pos2(f.min.x + 10.0, f.max.y - 8.0), "↑↓ move    esc close", look::ui(11.5, W::Regular), look.ink3, f.width() - 20.0);
             });
         });
-        if enter && n > 0 {
+        if enter && n > 0 && !idle {
             let s = self.finder.selected;
             run = match (ask_first, s) {
                 (true, 0) => Some(Go::Ask),
@@ -643,6 +767,16 @@ impl STerm {
             Go::Text(id, line) => {
                 self.focus_pane(id);
                 self.find_at(&query, line);
+            }
+            Go::Tree(path, _) => self.run_sidebar_actions(ctx, vec![UiAction::OpenTree(path)]),
+            // (As in Source control: git refuses when it would lose changes, and the notice there says so.)
+            Go::Switch(root, branch) => {
+                self.sidebar.show_branches(false, None);
+                self.sidebar.branch_job(crate::worktrees::Job::Switch { root, branch });
+            }
+            Go::Commit(hash) => {
+                self.zoom_hud = Some((format!("Copied {hash}"), Instant::now()));
+                ctx.output_mut(|o| o.copied_text = hash);
             }
         }
     }
@@ -767,6 +901,28 @@ mod tests {
             let quiet = s_style::color::contrast(rgb(crate::theme::lerp_color(look.ink3, look.ink1, 0.6)), rgb(fill));
             assert!(quiet >= 3.0, "{id}: its place at {quiet}");
         }
+    }
+
+    /// Branches come with the worktree that has them out, and commits the last first; a folder outside git has neither.
+    #[test]
+    fn the_repository_is_read_for_the_box() {
+        let r = crate::git::tests::Repo::new("box");
+        r.sh("git branch feat/reranker && git worktree add -q -b wip ../wip && echo x >> a.txt && git commit -qam 'Rerank with squared weights'");
+        std::fs::create_dir_all(r.root().join("src")).unwrap();
+        let repo = read_repo(&r.root().join("src"));
+        let of = |n: &str| repo.branches.iter().find(|b| b.name == n).unwrap();
+        assert_eq!(repo.branches.len(), 3);
+        assert_eq!((of("main").tree.as_deref(), of("feat/reranker").tree.as_deref(), of("wip").tree.as_deref()), (Some(r.root().as_path()), None, Some(r.0.join("wip").as_path())));
+        assert_eq!((of("wip").subject.as_str(), of("main").subject.as_str()), ("first", "Rerank with squared weights"));
+        assert_eq!(repo.commits.iter().map(|c| c[1].as_str()).collect::<Vec<_>>(), ["Rerank with squared weights", "first"]);
+        assert!(rate_all("rerank", "feat/reranker", "branch").unwrap().0 > 2.0);
+        assert!(read_repo(Path::new("/")).branches.is_empty());
+    }
+
+    #[test]
+    fn a_word_nobody_has_isnt_sent_to_the_assistant() {
+        assert!(may_be_a_name("rerank") && may_be_a_name("feat/x"));
+        assert!(!may_be_a_name("why?") && !may_be_a_name("undo commit") && !may_be_a_name("how do I undo a commit"));
     }
 
     #[test]

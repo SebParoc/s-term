@@ -1109,6 +1109,8 @@ impl STerm {
         if events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. })) {
             // Esc closes an open menu, and doesn't also stop the agent in the pane.
             if ctx.memory(|m| m.any_popup_open()) {
+                // (Here too: one whose button is out of view would stay open, and keep every Esc.)
+                ctx.memory_mut(|m| m.close_popup());
                 return;
             }
             // With the whole stage for Review, it goes back to the panes.

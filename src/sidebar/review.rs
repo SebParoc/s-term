@@ -119,6 +119,8 @@ impl Picked {
 pub(super) struct Review {
     /// Source control shows as Review, not as a list alone.
     pub(super) open: bool,
+    /// It has the stage to itself: it says the project and the branch, which the stage's head says otherwise.
+    alone: bool,
     tx: Sender<Want>,
     ready: Arc<Mutex<Option<Ready>>>,
     root: PathBuf,
@@ -387,7 +389,7 @@ impl Review {
         let out = ready.clone();
         std::thread::Builder::new().name("s-term-review".into()).spawn(move || worker(rx, out, ctx)).expect("spawn review thread");
         Self {
-            open: true, tx, ready, root: PathBuf::new(), files: vec![], loaded: false, kept: HashMap::new(), asked: None, read: HashMap::new(), folds: HashMap::new(), notes: vec![], next_note: 1, draft: None,
+            open: true, alone: false, tx, ready, root: PathBuf::new(), files: vec![], loaded: false, kept: HashMap::new(), asked: None, read: HashMap::new(), folds: HashMap::new(), notes: vec![], next_note: 1, draft: None,
             sending: vec![], clearing: false, picked: None, copied: None, at: None, past: 0.0, go: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
         }
     }
@@ -562,6 +564,11 @@ impl Sidebar {
     pub fn review_of(&self) -> Option<PaneId> {
         let pgid = self.source.only??;
         self.agents.iter().find(|a| a.window.is_none() && a.pgid == pgid).map(|a| a.pane)
+    }
+
+    /// Whether Review has the stage to itself (no pane beside it).
+    pub fn review_alone(&mut self, on: bool) {
+        self.review.alone = on;
     }
 
     /// Filters Review to the agent in this pane; with none there, shows every change.
@@ -792,7 +799,7 @@ impl Sidebar {
             x = p.text(pos2(x, r.center().y + 0.5), Align2::LEFT_CENTER, words, small.clone(), theme.ink.secondary).max.x + 10.0;
             x = counts(&p, theme, pos2(x, r.center().y + 0.5), adds, dels) + 14.0;
         }
-        if end - x > 60.0 {
+        if self.review.alone && end - x > 60.0 {
             p.text(pos2(x, r.center().y + 0.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&p, &what, &small, end - x), small, theme.ink.tertiary);
         }
     }

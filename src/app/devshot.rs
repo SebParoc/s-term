@@ -307,6 +307,10 @@ impl STerm {
                     s if s == "agents" || s.starts_with("agents=") => self.agents_demo(d.agents().unwrap_or(6)),
                     "changes" => self.sidebar.show_changes_list(),
                     "review" => self.sidebar.show_review(None),
+                    // Review filtered to the nth sample agent (after `agents`): its pane is the one beside it.
+                    s if s.starts_with("reviewof=") => self.sidebar.show_changes_of(990_000 + s[9..].parse::<u32>().unwrap_or(1).saturating_sub(1)),
+                    // The stage's More menu, open.
+                    "more" => ctx.memory_mut(|m| m.open_popup(super::stage::more_id())),
                     "files" => self.sidebar.show_view(View::Files),
                     "branches" => self.sidebar.show_branches(false, None),
                     "cleanup" => self.sidebar.show_branches(true, None),
