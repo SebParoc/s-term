@@ -158,6 +158,7 @@ impl STerm {
                 cell,
                 focused: false,
                 faux_bold: self.faux_bold,
+                ligatures: self.config.ligatures,
                 cursor_k: 1.0,
                 cursor_tail_k: 1.0,
                 cursor_shape: None,

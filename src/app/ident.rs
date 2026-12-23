@@ -1,8 +1,7 @@
-//! Who is in each pane, as the roster and the pane headers name it: a name, the project and branch it works in,
-//! an agent's colour (kept while its pane lives), what it is doing and what it has changed (`Edits`). `STerm::idents`
+//! Who is in each pane, as the roster and the pane headers name it: a name that stays, the project and branch it works in
+//! (`projects.rs`), what a shell runs or ran last, an agent's colour (kept while its pane lives), what it is doing and what it has changed (`Edits`). `STerm::idents`
 //! makes it once a frame from what other parts already read (titles, `track_agents`, the History's reads of /proc
-//! every 2 s, the last program `Pane::poll_activity` saw), and reads a repository's HEAD at most every 2 s, so drawing
-//! reads nothing itself.
+//! every 2 s, the last program `Pane::poll_activity` saw), so drawing reads nothing itself.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,27 +15,28 @@ use crate::sidebar::Change;
 use crate::status::State;
 use crate::theme::AGENT_HUES;
 
-/// How long a repository's branch is trusted before HEAD is read again.
-const BRANCH_FOR: Duration = Duration::from_secs(2);
 /// How often what the agents changed is added up again.
 const EDITS_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Ident {
-    /// What the pane is called: an agent's conversation (its title), else the command that runs, else the last one that
-    /// did, else the shell.
+    /// What the pane is called, which no command changes: an agent's conversation (its title), the name its tab was given or
+    /// its launcher's, else a shell's place in its project ("Shell", "src", "src 2").
     pub name: String,
-    /// The command a shell's name is of, when the shell marks its commands: how long it runs, or how it ended.
+    /// The command line a shell runs, or ran last. None when nothing was seen to run.
+    pub ran: Option<String>,
+    /// That command, when the shell marks its commands: how long it runs, or how it ended.
     pub run: Option<crate::commands::Command>,
-    /// A shell that waits at its prompt, named by what it ran last.
-    pub was: bool,
-    /// A shell nothing was seen to run in: its name is the shell's own.
-    pub bare: bool,
-    /// The repository's folder name, or the folder's own outside one.
+    /// A shell that waits at its prompt.
+    pub idle: bool,
+    /// The project it works in: its folder (what the roster files it under), and the repository's name. None outside one.
+    pub root: PathBuf,
     pub project: Option<String>,
     pub branch: Option<String>,
     /// The folder, with ~ for home ("~/code").
     pub place: Option<String>,
+    /// The folder within its project ("src/app"); empty at the top.
+    pub within: String,
     /// `claude`, `codex` or `agy` while an agent runs there.
     pub tool: Option<&'static str>,
     /// An agent's colour.
@@ -87,9 +87,6 @@ fn edits_in(edited: &[String], root: &Path, changes: &[Change]) -> Option<Edits>
     Some(Edits { files: of.len(), lines: Some(lines), at: 0 })
 }
 
-/// A repository's name and the branch checked out.
-type Repo = (String, Option<String>);
-
 /// An agent's name: the conversation's title (the agents name their terminal after it), else the tool's name.
 pub(super) fn agent_name(tool: &str, title: &str) -> String {
     let t = super::chrome::tab_title(title).trim();
@@ -101,8 +98,8 @@ pub(super) fn agent_name(tool: &str, title: &str) -> String {
 pub(super) struct Idents {
     pub by_pane: HashMap<PaneId, Ident>,
     hues: HashMap<PaneId, usize>,
-    /// Each folder's repository (its name and branch) and when it was read.
-    repos: HashMap<PathBuf, (Option<Repo>, Instant)>,
+    /// The number each shell has among those that read the same, given once: closing the first renames no other.
+    numbers: HashMap<PaneId, (String, usize)>,
     /// What each agent (by its process group, other windows' too) has changed, and when that was added up.
     pub edits: HashMap<u32, Edits>,
     edits_read: Option<Instant>,
@@ -125,13 +122,34 @@ impl Idents {
         self.hues.insert(id, s);
         s
     }
+
+    /// The name of the shell `id` at `within` its project, told from the others that would read the same by a number it keeps
+    /// while it stays there: the lowest that is free. A shell nothing was run in yet (`fresh`) keeps none: most go somewhere first.
+    fn shell_name(&mut self, id: PaneId, root: &Path, within: &str, fresh: bool) -> String {
+        let name = if within.is_empty() { "Shell" } else { within };
+        let key = format!("{}\n{name}", root.display());
+        let n = match self.numbers.get(&id) {
+            Some((k, n)) if *k == key => *n,
+            _ => {
+                let taken: HashSet<usize> = self.numbers.iter().filter(|(p, (k, _))| **p != id && *k == key).map(|(_, (_, n))| *n).collect();
+                let n = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
+                if fresh {
+                    self.numbers.remove(&id);
+                } else {
+                    self.numbers.insert(id, (key, n));
+                }
+                n
+            }
+        };
+        if n == 1 { name.to_string() } else { format!("{name} {n}") }
+    }
 }
 
 /// A command as a name: of a path in it only the last part, which is what tells it from others ("python3
 /// /home/ana/thesis/train.py" is python3 train.py).
 pub(super) fn brief(line: &str) -> String {
     let word = |w: &str| {
-        let path = (w.matches('/').count() > 1 || w.starts_with('/')) && !w.contains("://") && !w.contains(['\'', '"', '=', '\\', '$', '`', '(', '|', '>', '<', ';']);
+        let path = w.matches('/').count() > 1 && !w.contains("://") && !w.contains(['\'', '"', '=', '\\', '$', '`', '(', '|', '>', '<', ';']);
         path.then(|| w.trim_end_matches('/').rsplit('/').next().unwrap_or(w).to_string()).filter(|w| !w.is_empty()).unwrap_or_else(|| w.to_string())
     };
     line.split(' ').map(word).collect::<Vec<_>>().join(" ")
@@ -147,47 +165,63 @@ impl STerm {
         }
         self.note_focus();
         self.read_edits();
+        // The names the user gave: a tab's, to its one pane (a split tab says its own over its panes), and the launchers'.
+        let mut given: HashMap<PaneId, String> = HashMap::new();
+        let mut order = Vec::new();
+        for t in &self.tabs {
+            let from = order.len();
+            t.root.leaves(&mut order);
+            if let Some(name) = t.custom_title.as_ref().filter(|_| order.len() - from == 1) {
+                given.insert(order[from], name.clone());
+            }
+        }
+        for id in &order {
+            if let Some(name) = self.launched(*id) {
+                given.entry(*id).or_insert_with(|| name.to_string());
+            }
+        }
         let ids = &mut self.idents;
         ids.hues.retain(|id, _| self.panes.contains_key(id));
-        ids.repos.retain(|_, (_, at)| at.elapsed() < BRANCH_FOR * 30);
+        ids.numbers.retain(|id, _| self.panes.contains_key(id));
         let mut by_pane = HashMap::new();
+        let mut places = Vec::new();
         let usage = self.sidebar.usage.snapshot();
-        for (&id, p) in &self.panes {
+        for &id in &order {
+            let Some(p) = self.panes.get(&id) else { continue };
             let live = self.hist.live.get(&id);
             let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id);
-            let tool = agent.map(|a| a.tool);
-            // An agent is named as `track_agents` named it (screenshot mode's samples have their own titles).
             let run = if agent.is_some() { None } else { p.status.log().latest().cloned() };
             let running = live.map(|l| &l.command[..]).filter(|c| !c.is_empty());
             let idle = agent.is_none() && run.as_ref().map_or(running.is_none(), |c| !c.running());
-            // A shell that marks nothing is named by the last program seen in it.
-            let ran = Some(command_line(&p.ran)).filter(|l| !l.is_empty() && *l != shell);
-            let (name, was, bare) = match (agent, run.as_ref().and_then(|c| c.text.clone()), running) {
-                (Some(a), ..) => (a.name.clone(), false, false),
-                (None, Some(text), _) => (brief(&text), idle, false),
-                (None, None, Some(cmd)) => (brief(&command_line(cmd)), false, false),
-                (None, None, None) => ran.map_or_else(|| (shell.clone(), false, true), |l| (brief(&l), idle, false)),
+            // A shell that marks nothing is known by the last program seen in it.
+            let ran = match (agent, run.as_ref().and_then(|c| c.text.clone()), running) {
+                (Some(_), ..) => None,
+                (None, Some(text), _) => Some(brief(&text)),
+                (None, None, Some(cmd)) => Some(brief(&command_line(cmd))),
+                (None, None, None) => Some(command_line(&p.ran)).filter(|l| !l.is_empty() && *l != shell).map(|l| brief(&l)),
             };
             // A pane the History hasn't read yet (it reads every 2 s) is asked once a frame until it has.
             let cwd = live.map_or_else(|| p.cwd(), |l| l.cwd.clone());
-            let repo = cwd.as_ref().and_then(|d| {
-                let (found, at) = ids.repos.entry(d.clone()).or_insert_with(|| (repo_of(d), Instant::now()));
-                if at.elapsed() > BRANCH_FOR {
-                    (*found, *at) = (repo_of(d), Instant::now());
-                }
-                found.clone()
-            });
+            let dir = cwd.clone().or_else(|| home.clone()).unwrap_or_else(|| "/".into());
+            let at = self.projects.place(&dir);
+            let within = dir.strip_prefix(&at.root).map(|d| d.display().to_string()).unwrap_or_default();
+            // An agent is named as `track_agents` named it (screenshot mode's samples have their own titles).
+            let name = match agent {
+                Some(a) => a.name.clone(),
+                None => given.remove(&id).unwrap_or_else(|| ids.shell_name(id, &at.root, &within, ran.is_none())),
+            };
             let hue = agent.map(|a| crate::theme::agent_hue(&self.theme, a.hue.unwrap_or_else(|| ids.slot(id, []))));
-            let folder = cwd.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
             by_pane.insert(id, Ident {
                 name,
+                ran,
                 run,
-                was,
-                bare,
-                project: repo.as_ref().map(|r| r.0.clone()).or(folder),
-                branch: repo.and_then(|r| r.1),
+                idle,
+                root: at.root.clone(),
+                project: at.repo.then(|| at.name.clone()),
+                branch: at.branch.clone(),
                 place: cwd.as_deref().map(|d| tilde(d, home.as_deref())),
-                tool,
+                within,
+                tool: agent.map(|a| a.tool),
                 hue,
                 state: agent.and_then(|a| a.state),
                 since: agent.and_then(|a| a.since),
@@ -198,8 +232,15 @@ impl STerm {
                 }),
                 cost: agent.and_then(|a| self.sidebar.agent_cost(usage.as_deref(), a)),
             });
+            places.push(at);
         }
         ids.by_pane = by_pane;
+        // (The side panel reads its project more often: the roster's count and Review's are the same.)
+        if let Some((s, g)) = self.sidebar.snapshot().as_deref().and_then(|s| Some((s, s.git.as_ref()?))) {
+            let sum = |of: fn(&Change) -> Option<u32>| g.changes.iter().filter_map(of).sum();
+            self.projects.counted(&s.root, g.changes.len(), sum(|c| c.adds), sum(|c| c.dels));
+        }
+        self.projects.set_open(&places);
     }
 
     /// Adds up what each agent has changed: the files its log names (the usage snapshot's) among the uncommitted changes of
@@ -258,29 +299,6 @@ fn tilde(dir: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// The repository `dir` is in: its folder's name, and the branch checked out (a short hash when detached). A
-/// worktree's `.git` is a file naming its own git folder (`<repo>/.git/worktrees/<name>`), whose HEAD is the
-/// worktree's; it is named after the repository it belongs to.
-fn repo_of(dir: &Path) -> Option<(String, Option<String>)> {
-    let root = dir.ancestors().find(|a| a.join(".git").exists())?;
-    let dot = root.join(".git");
-    let git = if dot.is_file() {
-        let s = std::fs::read_to_string(&dot).ok()?;
-        let to = PathBuf::from(s.strip_prefix("gitdir:")?.trim());
-        if to.is_absolute() { to } else { root.join(to) }
-    } else {
-        dot
-    };
-    let main = git.parent().filter(|w| w.file_name().is_some_and(|n| n == "worktrees")).and_then(Path::parent).and_then(Path::parent);
-    let head = std::fs::read_to_string(git.join("HEAD")).ok();
-    let branch = head.as_deref().map(str::trim).and_then(|h| match h.strip_prefix("ref: refs/heads/") {
-        Some(b) => Some(b.to_string()),
-        None => (h.len() >= 7 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h[..7].to_string()),
-    });
-    let name = main.unwrap_or(root).file_name()?.to_string_lossy().into_owned();
-    Some((name, branch))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,7 +310,7 @@ mod tests {
         let b = super::brief;
         assert_eq!(b("python3 /home/ana/thesis/train.py --lr 0.1"), "python3 train.py --lr 0.1");
         assert_eq!((b("/bin/bash /tmp/tick.sh"), b("cd ~/a/b/")), ("bash tick.sh".into(), "cd b".into()));
-        for same in ["cargo test", "vim src/model.py", "curl https://a.org/b/c", "ls /", "grep -r 'a/b/c d' .", "x --out=/a/b/c"] {
+        for same in ["cargo test", "vim src/model.py", "curl https://a.org/b/c", "ls /", "cd /etc", "grep -r 'a/b/c d' .", "x --out=/a/b/c"] {
             assert_eq!(b(same), same);
         }
     }
@@ -325,31 +343,18 @@ mod tests {
         assert_eq!(edits_in(&edited(&["/q/other.rs"]), root, &changes), None);
     }
 
+    /// A shell is called by its place, never by what it runs; the number that tells it from another stays when that one goes.
     #[test]
-    fn a_folder_names_its_repository_and_branch() {
-        let base = std::env::temp_dir().join(format!("s-term-ident-{}", std::process::id()));
-        let repo = base.join("app");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
-        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/fix-meter\n").unwrap();
-        assert_eq!(repo_of(&repo.join("src/deep")), Some(("app".into(), Some("fix-meter".into()))));
-        // Detached.
-        std::fs::write(repo.join(".git/HEAD"), "3f9a46b0c1d2e3f4a5b6c7d8e9f00112233445566\n").unwrap();
-        assert_eq!(repo_of(&repo), Some(("app".into(), Some("3f9a46b".into()))));
-        // A worktree: `.git` is a file naming its git folder, relative or not.
-        let wt = base.join("wt-x");
-        std::fs::create_dir_all(repo.join(".git/worktrees/wt-x")).unwrap();
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(repo.join(".git/worktrees/wt-x/HEAD"), "ref: refs/heads/night-x\n").unwrap();
-        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/wt-x").display())).unwrap();
-        assert_eq!(repo_of(&wt), Some(("app".into(), Some("night-x".into()))));
-        std::fs::write(wt.join(".git"), "gitdir: ../app/.git/worktrees/wt-x\n").unwrap();
-        assert_eq!(repo_of(&wt), Some(("app".into(), Some("night-x".into()))));
-        // Outside any repository.
-        let plain = base.join("notes");
-        std::fs::create_dir_all(&plain).unwrap();
-        assert_eq!(repo_of(&plain), None);
-        let _ = std::fs::remove_dir_all(&base);
+    fn a_shell_keeps_its_name() {
+        let mut ids = Idents::default();
+        let p = Path::new("/p");
+        assert_eq!([ids.shell_name(7, p, "", false), ids.shell_name(3, p, "", false), ids.shell_name(5, p, "src", false)], ["Shell", "Shell 2", "src"]);
+        assert_eq!(ids.shell_name(4, Path::new("/q"), "", false), "Shell", "another project's");
+        ids.numbers.remove(&7);
+        assert_eq!(ids.shell_name(3, p, "", false), "Shell 2");
+        assert_eq!(ids.shell_name(9, p, "", true), "Shell", "the free number");
+        assert_eq!(ids.shell_name(8, p, "", false), "Shell", "a new one that did nothing yet holds no number");
+        assert_eq!([ids.shell_name(3, p, "src", false), ids.shell_name(3, p, "", false)], ["src 2", "Shell 2"]);
     }
 
     #[test]

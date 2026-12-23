@@ -112,21 +112,24 @@ should talk to. Both are optional, and you can change them later in Settings.
 Two surfaces: a darker frame with the **roster** down its left side, and one lighter sheet, the **stage**, that holds
 the panes. There is no title bar, tab strip or status bar.
 
-- **The roster** says who is in each pane and what waits for you, each once.
-  - **Sessions:** a row per pane, in tab order (`Alt+1`…`Alt+9`), under a heading that says where they work (the project
-    and branch). Tabs that work in the same place share a heading; a tab you gave a name has its own, and the panes of
-    a split tab are tied by a line at their left. An agent (Claude Code, Codex, Antigravity) has a tile in its own
-    colour with its tool's glyph (dimmed while it is idle), its name, since when, and a mark for its state (a turning
-    arc while it works, a tick when it's done); under them what it does and **what it changed**: the lines added and
-    removed in the files it edited that aren't committed yet, or how many files, when its project isn't the one in
-    view. Click that figure to see them in Review. What its conversation has cost is in the tooltip. A shell
-    has the command it runs or ran last (also without the prompt script, for what ran half a second or more), else its
-    folder; two that would read the same get a number. The focused pane is raised; a dot marks a pane with something
-    you haven't seen (a bell, a command that ended). Click a row to go to that pane, middle-click a tab's only pane to
-    close the tab, and right-click a row to rename, duplicate, move or close its tab, or close the others. Click a
-    heading to show its (first) tab; when it is of one tab, double-click it to rename the tab. Agents in other S-term
-    windows follow under their own heading: click one and its window comes to the front, at that pane, even from
-    minimised.
+- **The roster** is a map: which projects are open, who is in each, and what they are doing or wait for, each once.
+  - **A section per project**, in the order they were opened, which never changes by itself; worktrees of one repository
+    stand together. Its heading has the branch and how many files aren't committed (click that to review them, whichever
+    project you are in), and a **+** that opens a session there. Every pane is under the project *it* works in, also when a
+    split tab spans two. Folders outside a repository are under *Home*, or their own first folder.
+  - **A row per pane**, with a name that no command changes and, under it, the latest thing that happened. An agent (Claude
+    Code, Codex, Antigravity) has a tile in its own colour with its tool's glyph (dimmed while it is idle), its task, since
+    when, and a mark for its state (a turning arc while it works, a tick when it's done); under them what it is at
+    (*Editing model.py*) and **what it changed**: the lines added and removed in the files it edited that aren't
+    committed yet, or how many files. Click that figure to see them in Review. What its conversation has cost is in the tooltip.
+    A shell is called by its place in the project (*Shell*, *src*, *src 2*), and under that is the command it runs, for
+    how long, or the last one it ran, how long ago, and `exit 2` when that failed.
+  - The focused pane is raised, and the panes of a split tab are tied by a line at their left, in the accent for the tab on
+    the stage. A dot marks a pane with something you haven't seen (a bell, a command that ended). Click a row to go to that
+    pane, double-click it to give it a name of yours, drag it to another place in its project, middle-click a tab's only pane
+    to close it, and right-click for the rest. `Alt+1`…`Alt+9` and `Ctrl+PgUp`/`Ctrl+PgDn` go through the tabs as the roster
+    lists them. Agents in other S-term windows follow under their own heading: click one and its window comes to the
+    front, at that pane, even from minimised.
   - **Who needs you:** the row of an agent that waits on a question (or failed while you weren't looking) turns amber
     (or red) where it stands, with its question and how long it has waited, and opens into a card. When the question
     is on screen in this window, the card has its answers as buttons (*Allow*, *Deny*, *Always for cargo test*…), and
@@ -147,20 +150,19 @@ the panes. There is no title bar, tab strip or status bar.
     or here. Both stay in view under the list.
   - **The foot:** your plan's 5-hour use and when it resets, over a thin bar, and what today has cost at API prices
     (with the focused agent's context, or the week's use). Click it for the AI usage view. The gear opens Settings.
-  - A shell whose last command failed says so in its row (`exit 127`), and one that runs something, for how long.
   - Drag the roster's edge to make it 220 to 480 px wide; double-click it to go back. A long name takes a second line.
   - Under 940 px wide (1180 with the inspector or Review open) the roster becomes a rail: how many need you, a tile per
     agent in its colour, an icon per shell. Rest the pointer on a tile and its row opens beside it, with its question, its
     answers and the field.
-- **The stage's head:** what the focused pane is doing (or the name you gave the tab: double-click to rename) and where, the **island** in the
-  middle (click it, or `Ctrl+Shift+P`, for [the box](#the-box) that goes anywhere; it says when S-term is working
+- **The stage's head:** where you are (the project, its branch, the folder in it), the **island** in the middle, always in
+  the same place (click it, or `Ctrl+Shift+P`, for [the box](#the-box) that goes anywhere; it says when S-term is working
   or waiting for your OK), **Files · Review** (with how many files changed), **⋯** with History, Launchpad, AI usage and Settings (a green dot
   while a launcher runs), and the window buttons (close; minimize and maximize
   are optional). Drag the head's empty space to move the window, and double-click it to maximize. Settings →
   Appearance → *System title bar* uses your desktop's title bar instead.
 - **The inspector:** the side panel's views as a sheet at the stage's right. Drag its left edge to resize it.
-- **A pane's header** (in a tab with several) has its agent's tile, as in the roster, and what it does. It names the place only
-  when that isn't the tab's.
+- **A pane's header** (in a tab with several) has the tile and the name its row has. It names the project only when that
+  isn't the focused pane's.
 
 ## Panes and tabs
 
@@ -192,6 +194,11 @@ the panes. There is no title bar, tab strip or status bar.
   keep it open, and when everything in it ends meanwhile it closes by itself. Idle shells close at once, and so do programs
   that hold nothing (`less`, `man`, `htop`, `tail -f`, `git log`, and `tmux`). Settings → Terminal → *Ask before closing
   something that runs* turns the question off.
+- **Emoji** are in colour, in two cells, with the ones made of several (👩‍💻 👍🏽 🇮🇹 1️⃣) as one picture; copying gives all their
+  characters. They come from the colour emoji font your desktop uses (Noto Color Emoji on most); without one they are outlines
+  in the text's colour. Characters that are text unless a program asks for the emoji (✔ ✳ ▶ ™) stay text.
+- **Ligatures:** `=>` `!=` `===` `->` and the like are drawn as one sign where the font has them, as JetBrains Mono does. Each
+  still takes its own cells, and they come apart under the cursor. Settings → Appearance → *Ligatures* turns them off.
 - **Pictures** show in the panes and scroll with the text: the Kitty graphics protocol (`kitten icat plot.png`, matplotlib's
   kitty backends), iTerm2's inline images (`imgcat`) and Sixel (`img2sixel`, `chafa -f sixel`). Animations show their first
   frame.
@@ -567,7 +574,7 @@ minute or so of signing in there. **Try again** asks once more.
 - **what your panes printed**, scrollback included: it goes to that pane, with the search bar on the match
 - every action, with its shortcut
 - the side panel's views, and actions such as *Files: add folder…* and *Launchpad: new launcher…*
-- themes (*Theme: Ember*, *Switch to the light theme*) and quick toggles (animations, cursor glide, usage in the roster, title bars, the prompt…)
+- themes (*Theme: Ember*, *Switch to the light theme*) and quick toggles (animations, cursor glide, ligatures, usage in the roster, title bars, the prompt…)
 - every setting, which opens Settings at the right section
 - your launchers (*Run: name*)
 
@@ -585,7 +592,7 @@ controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change 
 
 | Section | What's in it |
 |---|---|
-| Appearance | Theme (dark: Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon; light: Daylight, Paper), dark, light or as the desktop has it, glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, what a new pane offers, marking each command, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
+| Appearance | Theme (dark: Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon; light: Daylight, Paper), dark, light or as the desktop has it, glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size, line height and ligatures, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, what a new pane offers, marking each command, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
 | Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, asking before something that runs is closed, what closing the window does with it, remembering closed tabs, reopening the last session at startup, what an agent did meanwhile, desktop notifications |
 | Files | Extra folders, hidden files, git-ignored files, the editor, offering to clean up worktrees, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |
@@ -749,10 +756,11 @@ glibc as new as yours.
 | `src/ctl.rs` | `s-term agents`, `read` and `send`: agents in different panes reading and messaging each other |
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
-| `src/app/roster.rs` | The roster: a row per pane under where it works, which opens into a card with the answers when its agent needs you, and the field to write to it; New session, New task, the foot; the rail when narrow, and its cards |
-| `src/app/stage.rs` | The stage's head (the title, the island, Files and Review, the ⋯ menu, the window buttons), and how Review or a file and the panes share the stage |
+| `src/app/roster.rs` | The roster: a section per project, a row per pane that works there, which opens into a card with the answers when its agent needs you, and the field to write to it; New session, New task, the foot; the rail when narrow, and its cards |
+| `src/app/stage.rs` | The stage's head (the place, the island, Files and Review, the ⋯ menu, the window buttons), and how Review or a file and the panes share the stage |
 | `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the marks, badges, key hints and buttons it draws with |
-| `src/app/ident.rs` | Who is in each pane: a name, project, branch, colour, state and cost, and what each agent has changed |
+| `src/app/ident.rs` | Who is in each pane: a name that stays, its last command, colour, state and cost, and what each agent has changed |
+| `src/projects.rs` | The projects the panes work in, in an order that stays, their branches and how much isn't committed |
 | `src/app/chrome.rs` | What the frame's clicks ask for, tab names, the window's edge and resizing |
 | `src/app/peeks.rs` | The panes with no room beside Review or a file, as live strips under the one that has |
 | `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
@@ -792,6 +800,8 @@ glibc as new as yours.
 | `src/primary.rs` | The primary selection (middle-click, `Shift+Insert`): a `zwp_primary_selection_v1` client on Wayland, xclip or xsel on X11 |
 | `src/syntax.rs` | Lightweight per-line syntax highlighter for the built-in file viewer |
 | `src/render.rs` | Grid painting (italics, bold, undercurls, colored underlines, search & link highlights) |
+| `src/sprites.rs` | What egui can't draw in a pane, made once each on a thread and kept in shared textures: colour emoji, and the font's ligatures |
+| `src/emoji.rs` | Which characters are emoji, and their pictures from the system's colour emoji font |
 | `src/input.rs` | Keybindings, and keys to escape sequences |
 | `src/sidebar.rs` | Side panel: its views, and git and files on a background thread |
 | `src/sidebar/source.rs` | Source control: the changes, by agent, the commit box, push and pull |
@@ -800,6 +810,7 @@ glibc as new as yours.
 | `src/sidebar/review.rs` | Review: every change in one scroll beside the panes, and the remarks for the agents |
 | `src/sidebar/viewer.rs` | The viewer for files, Markdown and images; it reads Review's diffs too |
 | `src/sidebar/parts.rs` | The buttons, switches and clickable paths the two share |
+| `vendor/alacritty_terminal/` | The terminal emulation crate, with emoji made of several characters kept in one cell (its README says why) |
 | `vendor/smithay-clipboard/` | The clipboard crate egui uses on Wayland, with drag and drop added (its README says why) |
 | `src/launchpad.rs` | Launchpad view: the launcher list and editor, and the command lines they type |
 | `src/history.rs` | History: entries and their files, reading what a pane runs (agent conversation ids), the History view |
@@ -825,7 +836,7 @@ glibc as new as yours.
 S-term ships **JetBrains Mono** for the terminal and **Inter** for the interface, both under the SIL Open Font
 License. They're bundled by [s-style](https://github.com/SebParoc/s-style), with their licenses in its `assets/fonts/`. You can pick any installed monospace font in Settings. A character
 that none of these has (symbols, CJK, Nerd Font icons) is drawn with an installed font that does, found through
-fontconfig. The scorpion
+fontconfig, and so are emoji. The scorpion
 "S" app icon is in `assets/icon/`.
 
 ## License

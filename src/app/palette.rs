@@ -113,6 +113,7 @@ pub(super) enum Cmd {
     CycleHeaders,
     ToggleDim,
     ToggleCommandMarks,
+    ToggleLigatures,
     FoldAll(bool),
     ClearScrollback,
     AddFolder,
@@ -235,6 +236,7 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e(&format!("Toggle system title bar ({})", on_off(c.system_titlebar)), "Preferences", "", Icon::Maximize, Cmd::ToggleTitlebar),
         e(&format!("Toggle dim inactive panes ({})", on_off(c.dim_inactive)), "Preferences", "", Icon::SplitRight, Cmd::ToggleDim),
         e(&format!("Toggle marks on commands ({})", on_off(c.command_marks)), "Preferences", "", Icon::Terminal, Cmd::ToggleCommandMarks),
+        Entry { label: format!("Toggle ligatures ({})", on_off(c.ligatures)), group: "Preferences", keys: "", icon: Icon::Text, cmd: Cmd::ToggleLigatures, search: "font join arrows => != ===" },
         e("Fold every command's output in this pane", "Terminal", "", Icon::ChevronRight, Cmd::FoldAll(true)),
         e("Show every folded output in this pane", "Terminal", "", Icon::ChevronDown, Cmd::FoldAll(false)),
         e(&format!("Toggle desktop notifications ({})", on_off(c.desktop_notifications)), "Preferences", "", Icon::Info, Cmd::ToggleNotifications),
@@ -293,6 +295,7 @@ impl STerm {
             Cmd::ToggleCursorBlink => self.config.cursor_blink ^= true,
             Cmd::ToggleDim => self.config.dim_inactive ^= true,
             Cmd::ToggleCommandMarks => self.config.command_marks ^= true,
+            Cmd::ToggleLigatures => self.config.ligatures ^= true,
             Cmd::FoldAll(on) => {
                 if let Some(p) = self.tabs.get(self.active).and_then(|t| self.panes.get_mut(&t.focus)) {
                     p.fold_all(on);
