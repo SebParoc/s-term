@@ -144,7 +144,7 @@ impl Look {
 
     /// What lies over a pane that hasn't the focus, by `k` (0 to 1): it darkens, or on a light theme greys toward the frame.
     pub fn unfocused(&self, k: f32) -> Color32 {
-        if self.light { self.frame.gamma_multiply(0.36 * k.clamp(0.0, 1.0)) } else { Color32::from_black_alpha((k * 70.0) as u8) }
+        if self.light { self.frame.gamma_multiply(0.18 * k.clamp(0.0, 1.0)) } else { Color32::from_black_alpha((k * 26.0) as u8) }
     }
 
     /// An agent's colour (or any made for dark ground) as text, a thin line or an icon.
@@ -402,7 +402,7 @@ mod tests {
             for c in [l.warn, l.bad, l.good, l.accent] {
                 assert_eq!(Look::tint(c), c.gamma_multiply(0.14), "{id}: {c:?}");
             }
-            assert_eq!((l.shade(130), l.unfocused(1.0), l.ink_of(l.accent)), (Color32::from_black_alpha(130), Color32::from_black_alpha(70), l.accent), "{id}");
+            assert_eq!((l.shade(130), l.unfocused(1.0), l.ink_of(l.accent)), (Color32::from_black_alpha(130), Color32::from_black_alpha(26), l.accent), "{id}");
         }
     }
 

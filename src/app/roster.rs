@@ -447,7 +447,7 @@ fn rail_tags(who: &[(&str, &str)]) -> Vec<Option<String>> {
 /// are the ones that leave them air. `tag` is a letter under the glyph.
 fn tile(p: &egui::Painter, look: &Look, a: &Live, c: Pos2, d: f32, tag: Option<&str>) {
     let quiet = a.ask.is_none() && matches!(a.state, None | Some(State::Idle));
-    let (fill, ink) = if quiet { (crate::theme::lerp_color(look.frame, a.hue, 0.28), a.hue) } else { (a.hue, TILE_INK) };
+    let (fill, ink) = if quiet { (crate::theme::lerp_color(look.frame, a.hue, 0.28), look.ink_of(a.hue)) } else { (a.hue, TILE_INK) };
     p.rect_filled(Rect::from_center_size(c, vec2(d, d)), 8.0, fill);
     let r = if a.tool == "codex" { 7.5 } else { 5.0 };
     tool_glyph(a.tool, p, c - vec2(0.0, if tag.is_some() { 5.0 } else { 0.0 }), r, ink, 0.0);
@@ -623,7 +623,7 @@ fn pill(ui: &mut egui::Ui, look: &Look, r: Rect, words: &str, id: Id) -> egui::R
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, words));
     let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
     let p = ui.painter();
-    p.rect_filled(r, PILL_H / 2.0, crate::theme::lerp_color(look.warn, Color32::WHITE, 0.25 * hot));
+    p.rect_filled(r, PILL_H / 2.0, look.lit(look.warn_fill, 0.25 * hot));
     p.text(r.center(), Align2::CENTER_CENTER, words, look::ui(12.0, W::SemiBold), look.on_warn);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1322,7 +1322,7 @@ impl STerm {
         let (mut ink2, mut ink3) = (look.ink2, look.ink3);
         if let Some(c) = ask {
             let tone = if c.failed { look.bad } else { look.warn };
-            let ground = if row.focused { look.raised2 } else if crate::glass::level(&ctx) == crate::glass::Level::Off && !l.float { look.frame } else { look.raised };
+            let ground = if row.focused { look.lifted } else if crate::glass::level(&ctx) == crate::glass::Level::Off && !l.float { look.frame } else { look.raised };
             if ground != look.frame {
                 p.rect_filled(r, 8.0, ground);
             }
@@ -1710,7 +1710,7 @@ impl STerm {
             p.rect_filled(g, 8.0, look.raised.gamma_multiply(ghot));
         }
         icons::draw(&p, Icon::Gear, icons::center_rect(g.center(), 16.0), crate::theme::lerp_color(look.ink2, look.ink1, ghot));
-        let theme_name = self.theme.name();
+        let theme_name = crate::theme::name(&self.theme);
         let keys = self.keys_for("settings").map(|k| format!(" ({k})")).unwrap_or_default();
         if gresp.on_hover_text(format!("Settings{keys}\n{theme_name} · {}px", self.config.font_size)).clicked() {
             acts.push(Act::Settings);
@@ -1782,7 +1782,7 @@ impl STerm {
                                 p.rect_stroke(r.shrink(2.5), 10.0, Stroke::new(1.5_f32, look.warn));
                                 look::wait_disc(&p, &look, corner, 14.0);
                             }
-                            Some(State::Working) => look::arc(&p, r.center(), 39.0, a.hue, turn),
+                            Some(State::Working) => look::arc(&p, r.center(), 39.0, look.ink_of(a.hue), turn),
                             Some(State::Done) => {
                                 p.circle_filled(corner, 5.5, look.frame);
                                 p.circle_filled(corner, 4.0, look.good);

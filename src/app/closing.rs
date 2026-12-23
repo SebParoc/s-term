@@ -283,7 +283,7 @@ impl STerm {
         let can_stay = q.what == What::Window && (self.can_leave() || self.closing.demo);
         egui::Area::new(Id::new("s-term-closing-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), CLICK);
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(130));
+            ui.painter().rect_filled(r, 0.0, self.look.shade(130));
             keep = resp.clicked() && q.since.elapsed() > SETTLE;
         });
         // The last panes there are: the window goes with them.

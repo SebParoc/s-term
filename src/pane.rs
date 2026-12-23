@@ -1037,7 +1037,7 @@ mod tests {
         std::fs::write(&rc, format!("PS1='$ '\nTERM_PROGRAM=s-term\nHISTFILE=\nsource {}/scripts/s-term-prompt.sh\n", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
         let shell = format!("bash --noprofile --rcfile {} -i", rc.display());
-        let mut p = Pane::spawn(77_001, tx, egui::Context::default(), Some(dir.clone()), GridSize { cols: 60, rows: 12 }, egui::vec2(8.0, 16.0), &shell, 1000, Default::default()).unwrap();
+        let mut p = Pane::spawn(77_001, tx, egui::Context::default(), Some(dir.clone()), GridSize { cols: 60, rows: 12 }, egui::vec2(8.0, 16.0), &shell, 1000, Default::default(), false).unwrap();
         let wait = |p: &mut Pane, what: &str, ok: &dyn Fn(&mut Pane) -> bool| {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !ok(p) {
@@ -1081,7 +1081,7 @@ mod tests {
             let (sh, out) = (dir.join(format!("{id}.sh")), dir.join(format!("{id}.out")));
             let on = if asks { "printf '\\033[?1004h'\n" } else { "" };
             std::fs::write(&sh, format!("stty raw -echo\n{on}printf ready\nexec dd bs=1 count=6 of='{}' 2>/dev/null\n", out.display())).unwrap();
-            let p = Pane::spawn(id, tx.clone(), egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), &format!("sh {}", sh.display()), 100, Default::default()).unwrap();
+            let p = Pane::spawn(id, tx.clone(), egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), &format!("sh {}", sh.display()), 100, Default::default(), false).unwrap();
             (p, out)
         };
         let ((asks, asks_out), (quiet, quiet_out)) = (pane(1, true), pane(2, false));
@@ -1114,7 +1114,7 @@ mod tests {
         let desk: Arc<crate::status::Desk> = Default::default();
         desk.set_theme(&theme);
         let (tx, _rx) = std::sync::mpsc::channel();
-        let _p = Pane::spawn(1, tx, egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), &format!("sh {}", sh.display()), 100, desk).unwrap();
+        let _p = Pane::spawn(1, tx, egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), &format!("sh {}", sh.display()), 100, desk, false).unwrap();
         let got = (0..300).find_map(|_| std::fs::read(&out).ok().filter(|b| b.len() == answer.len()).or_else(|| { std::thread::sleep(std::time::Duration::from_millis(10)); None }));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got.map(|b| String::from_utf8_lossy(&b).into_owned()), Some(answer));

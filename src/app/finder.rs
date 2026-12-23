@@ -637,7 +637,7 @@ impl STerm {
         let (mut close, mut run) = (false, None::<Go>);
         egui::Area::new(Id::new("s-term-palette-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), CLICK);
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(90));
+            ui.painter().rect_filled(r, 0.0, self.look.shade(90));
             close = resp.clicked();
         });
         let theme = self.theme.clone();
@@ -783,7 +783,7 @@ impl STerm {
 }
 
 /// The commands offered before anything is typed.
-const FIRST: [&str; 4] = ["New tab", "Split right", "New branch with an agent…", "Open settings"];
+const FIRST: [&str; 4] = ["New tab", "Split right", "New task for an agent…", "Open settings"];
 
 const ROW_H: f32 = 34.0;
 

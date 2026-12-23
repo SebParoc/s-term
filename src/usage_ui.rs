@@ -436,7 +436,7 @@ pub fn model_color(id: &str, theme: &Theme) -> Color32 {
     } else if l.contains("fable") {
         c32(theme.palette[3])
     } else if l.starts_with("gpt") || l.contains("codex") {
-        CODEX_TEAL
+        crate::theme::ink_of(theme, CODEX_TEAL)
     } else if l.contains("gemini") {
         let h = l.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
         [GEMINI_BLUE, GEMINI_PURPLE, c32(theme.palette[6]), GEMINI_PINK][(h % 4) as usize]
@@ -523,7 +523,7 @@ pub fn tool_glyph(tool: &str, p: &Painter, c: Pos2, r: f32, tint: Color32, vivid
     let vivid = vivid.clamp(0.0, 1.0);
     match tool {
         "claude" => clawd(p, c, r, tint, vivid),
-        "codex" => codex_glyph(p, c, r, lerp_color(tint, CODEX_TEAL, vivid)),
+        "codex" => codex_glyph(p, c, r, lerp_color(tint, if p.ctx().style().visuals.dark_mode { CODEX_TEAL } else { Color32::from_rgb(0x0d, 0x86, 0x70) }, vivid)),
         "agy" => agy_logo(p, c, r, tint, vivid),
         _ => return false,
     }

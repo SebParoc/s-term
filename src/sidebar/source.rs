@@ -52,7 +52,7 @@ impl Sidebar {
             let edited: HashSet<&Path> = live.changed.iter().filter_map(|p| Path::new(p).strip_prefix(&snap.root).ok()).collect();
             let files: HashSet<String> = g.changes.iter().filter(|c| edited.contains(Path::new(&c.rel))).map(|c| c.rel.clone()).collect();
             let name = if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() };
-            (!files.is_empty()).then(|| Author { pgid: a.pgid, name, color: crate::theme::agent_hue(theme, a.hue.unwrap_or(0)), files })
+            (!files.is_empty()).then(|| Author { pgid: a.pgid, name, color: crate::theme::agent_ink(theme, a.hue.unwrap_or(0)), files })
         };
         self.agents.iter().filter_map(of).collect()
     }

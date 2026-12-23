@@ -276,13 +276,13 @@ mod tests {
         let look = Look::default();
         let w = Row { tool: None, icon: Icon::PlaySolid, label: "HMI".into(), detail: String::new(), tip: "make".into(), act: StartAct::Launcher(1) };
         let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(370.0, ROW));
-        let mut frame = |events: Vec<Event>, sense: Sense| {
+        let frame = |events: Vec<Event>, sense: Sense| {
             let mut hit = false;
             let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), events, ..Default::default() };
             let _ = ctx.run(input, |ctx| drop(egui::CentralPanel::default().show(ctx, |ui| hit |= row(ui, &look, r, &w, Id::new("row"), sense))));
             hit
         };
-        let mut click = |x: f32, sense: Sense| {
+        let click = |x: f32, sense: Sense| {
             let pos = pos2(x, r.center().y);
             let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
             frame(vec![Event::PointerMoved(pos)], sense);

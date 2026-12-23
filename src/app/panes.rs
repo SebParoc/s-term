@@ -29,7 +29,6 @@ pub(super) const SIDES: f32 = 2.0 * PAD.x;
 const NAME_MIN: f32 = 120.0;
 /// How dark a pane out of focus gets (`dim_inactive`), of 255: told apart, and still easy to read, since watching the
 /// other pane is what a split is for.
-const DIM: f32 = 26.0;
 /// The corners of the panes' area (the panes are flush inside it).
 const ROUND: f32 = 10.0;
 /// Exponential smoothing rates (1/s): higher = snappier.
@@ -597,7 +596,7 @@ impl STerm {
 
             if multi && self.config.dim_inactive {
                 let bottom = if header_h > 0.0 { Rounding { nw: 0.0, ne: 0.0, ..corners } } else { corners };
-                painter.rect_filled(body, bottom, Color32::from_black_alpha(((1.0 - t) * DIM) as u8));
+                painter.rect_filled(body, bottom, self.look.unfocused(1.0 - t));
             }
 
             // ---- scrollbar: a thin floating handle over the right padding, like the side panel's.

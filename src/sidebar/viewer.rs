@@ -666,7 +666,7 @@ impl Sidebar {
         let edited = |a: &crate::usage_ui::AgentPane| data.and_then(|d| d.get(&a.pgid)).and_then(|d| d.live.as_ref()).is_some_and(|l| l.changed.iter().any(|c| Path::new(c) == abs));
         let mut all: Vec<_> = self.agents.iter().filter(|a| a.window.is_none()).filter_map(|a| Some((a, self.agent_dirs.0.get(&a.pgid).filter(|d| root(d).as_ref() == Some(&here))?))).collect();
         all.sort_by_key(|(a, _)| !edited(a));
-        all.into_iter().map(|(a, d)| Reader { pane: a.pane, name: if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() }, color: crate::theme::agent_hue(theme, a.hue.unwrap_or(0)), dir: d.clone() }).collect()
+        all.into_iter().map(|(a, d)| Reader { pane: a.pane, name: if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() }, color: crate::theme::agent_ink(theme, a.hue.unwrap_or(0)), dir: d.clone() }).collect()
     }
 
     pub fn viewer_active(&self) -> bool {

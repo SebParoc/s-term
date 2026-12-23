@@ -3,7 +3,7 @@
 //! other. What a region draws is a method that takes the `Ui` (or the rect) it is given and returns its clicks; the
 //! "Regions" section of CLAUDE.md lists them and says how to move or replace one.
 
-use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, ViewportCommand};
+use egui::{pos2, vec2, Align2, FontId, Id, Rect, ViewportCommand};
 
 use super::stage::HEAD_H;
 use super::{STerm, CLICK, CLICK_DRAG};
@@ -127,7 +127,7 @@ impl STerm {
             let (mut close, mut actions) = (false, Vec::new());
             egui::Area::new(Id::new("s-term-viewer-backdrop")).order(egui::Order::Middle).fixed_pos(terminal.min).show(ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(terminal.size(), CLICK);
-                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(140));
+                ui.painter().rect_filled(r, 0.0, self.look.shade(140));
                 close = resp.clicked();
             });
             let card = terminal.shrink2(vec2((terminal.width() * 0.05).max(16.0), (terminal.height() * 0.05).max(16.0)));
@@ -136,7 +136,7 @@ impl STerm {
                     .fill(c32(self.theme.bg))
                     .rounding(14.0)
                     .stroke(egui::Stroke::new(1.0_f32, self.look.line))
-                    .shadow(egui::epaint::Shadow { offset: vec2(0.0, 10.0), blur: 32.0, spread: 0.0, color: Color32::from_black_alpha(120) })
+                    .shadow(egui::epaint::Shadow { offset: vec2(0.0, 10.0), blur: 32.0, spread: 0.0, color: self.look.shade(120) })
                     .inner_margin(12.0)
                     .show(ui, |ui| {
                         let inner = card.size() - vec2(24.0, 24.0);

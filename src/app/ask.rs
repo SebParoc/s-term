@@ -782,7 +782,7 @@ fn rich_line(ui: &mut egui::Ui, theme: &Theme, text: &str, size: f32, base: egui
                 if part.is_empty() {
                     continue;
                 }
-                let color = if j % 2 == 1 { egui::Color32::WHITE.lerp_to_gamma(theme.text, 0.3) } else { base };
+                let color = if j % 2 == 1 { crate::theme::strong(theme) } else { base };
                 job.append(part, 0.0, TextFormat { font_id: prose.clone(), color, ..Default::default() });
             }
         }

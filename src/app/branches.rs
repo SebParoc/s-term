@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{pos2, vec2, Color32, Id, Rect, RichText, Stroke};
+use egui::{pos2, vec2, Id, Rect, RichText, Stroke};
 
 use s_style::form;
 use s_style::widgets::Kind;
@@ -208,7 +208,7 @@ impl STerm {
         let mut close = false;
         egui::Area::new(Id::new("s-term-new-branch-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), CLICK);
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(130));
+            ui.painter().rect_filled(r, 0.0, self.look.shade(130));
             close = resp.clicked();
         });
         let repo = self.sidebar.repo();

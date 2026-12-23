@@ -117,7 +117,7 @@ impl Sidebar {
     fn agents_in(&self, theme: &Theme, repo: &Repo, t: &Tree) -> Vec<(String, Color32)> {
         let home = |d: &Path| repo.trees.iter().filter(|t| d.starts_with(&t.path)).max_by_key(|t| t.path.as_os_str().len()).map(|t| &t.path);
         let here = self.agents.iter().filter(|a| self.agent_dirs.0.get(&a.pgid).is_some_and(|d| home(d) == Some(&t.path)));
-        here.map(|a| (if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() }, crate::theme::agent_hue(theme, a.hue.unwrap_or(0)))).collect()
+        here.map(|a| (if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() }, crate::theme::agent_ink(theme, a.hue.unwrap_or(0)))).collect()
     }
 
     pub(super) fn branches_page(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, actions: &mut Vec<UiAction>) {
@@ -130,7 +130,7 @@ impl Sidebar {
             return self.clean_page(ui, theme, &repo);
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if button(ui, theme, "New branch with an agent…", "A branch in a folder of its own, with an agent started in it", Tone::Main, true) {
+            if button(ui, theme, "New task for an agent…", "Say what to do: an agent starts on it, on a branch in a folder of its own", Tone::Main, true) {
                 actions.push(UiAction::NewBranch(None));
             }
             ui.add_space(8.0);

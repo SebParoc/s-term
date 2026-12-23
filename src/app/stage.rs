@@ -220,7 +220,7 @@ impl STerm {
             let x0 = ui.ctx().animate_value_with_time(pid.with("x0"), at.min.x, t);
             let x1 = ui.ctx().animate_value_with_time(pid.with("x1"), at.max.x, t);
             if shown > 0.0 {
-                p.rect_filled(Rect::from_min_max(pos2(x0, at.min.y), pos2(x1, at.max.y)), 8.0, look.raised2.gamma_multiply(shown));
+                p.rect_filled(Rect::from_min_max(pos2(x0, at.min.y), pos2(x1, at.max.y)), 8.0, look.lifted.gamma_multiply(shown));
             }
         }
         for (i, (view, name, icon)) in VIEWS.iter().enumerate() {
@@ -319,7 +319,7 @@ impl STerm {
         let round = r.height() / 2.0;
         // What floats over the head band: s-style's float (its shadow, and with glass the band's light through it,
         // the sheen and the rim).
-        crate::glass::float(p, r, round, crate::theme::lerp_color(look.raised2, look.line, 0.35 * hot), &self.theme);
+        crate::glass::float(p, r, round, crate::theme::lerp_color(look.lifted, look.line, 0.35 * hot), &self.theme);
         let (said, ink) = if self.ask.needs_attention() {
             ("S-term is waiting for your OK", look.warn)
         } else if self.ask.busy() {

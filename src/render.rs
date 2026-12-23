@@ -253,8 +253,9 @@ pub fn paint_terminal(
             std::mem::swap(&mut fg, &mut bg);
         }
         if flags.contains(Flags::DIM) {
-            fg = Theme::dim(fg);
+            fg = crate::theme::dim(theme, fg);
         }
+        fg = crate::theme::readable(theme, fg, bg, flags.contains(Flags::DIM), c.c);
         if flags.contains(Flags::HIDDEN) {
             fg = bg;
         }
