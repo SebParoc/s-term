@@ -393,6 +393,7 @@ pub fn typed<T>(term: &Term<T>, p: &Prompt) -> Option<String> {
         }
     }
     let mut s = String::new();
+    let full = c == cols;
     loop {
         for col in c..cols {
             let cell = &grid[Line(l)][Column(col)];
@@ -409,6 +410,8 @@ pub fn typed<T>(term: &Term<T>, p: &Prompt) -> Option<String> {
     // A prompt on the right (zsh's RPROMPT, fish's) isn't part of the line: what stands far from it, at the edge, goes.
     let edge = s.trim_end().chars().count() + 2 >= s.chars().count();
     let s = s.trim();
+    // When only the end of a prompt goes on in the next line, Readline writes all of that once more, without a tag.
+    let s = if full { s.strip_prefix(['❯', '➜', '$', '#', '%', '>']).filter(|r| r.starts_with(' ')).map_or(s, str::trim_start) } else { s };
     let s = s.rfind("        ").filter(|_| edge && l == p.top.max(p.tagged)).map_or(s, |i| s[..i].trim_end());
     let s = clean(s);
     (!s.is_empty()).then(|| if l < p.end && whole(&s) { format!("{s} …") } else { s })
@@ -921,6 +924,12 @@ mod tests {
         let mut r = Reader::new(10, 8, SHELL);
         r.print("\x1b]133;A;s=7\x070123456789ab ❯ \x1b]133;B\x07\ra\r\x1b[5Cls -a\r\n\x1b]133;C;s=7\x07x\r\n");
         assert_eq!(typed(&r.term, &marks(&r).prompts()[0]).as_deref(), Some("ls -a"));
+        // Of a prompt with only its end there, that end (bash 5.3, at 20 and at 21 columns).
+        for (cols, again) in [(20, " ❯ "), (21, "❯ ")] {
+            let mut r = Reader::new(cols, 8, SHELL);
+            r.print(&format!("\x1b]133;A;s=7\x07{} ❯ \x1b]133;B\x07\r{again}\x1b]133;B\x07ls -a\r\n\x1b]133;C;s=7\x07x\r\n", "x".repeat(20)));
+            assert_eq!(typed(&r.term, &marks(&r).prompts()[0]).as_deref(), Some("ls -a"), "{cols}");
+        }
     }
 
     /// Where a click takes the cursor of an unfinished command: the arrow keys it is worth, left when negative.
