@@ -355,7 +355,7 @@ struct Found {
 struct Foot {
     limit: Option<Left>,
     /// What today has cost, as `usage_ui::Spend::today` tells it: the figure and the words after it.
-    today: Option<(String, &'static str)>,
+    today: Option<(String, String)>,
     tip: Vec<String>,
 }
 
@@ -1535,7 +1535,7 @@ impl STerm {
         let now = ui.input(|i| i.time);
         let life = ctx.data(|d| d.get_temp::<Life>(id)).unwrap_or(Life { seen: f64::NEG_INFINITY, y: 0.0, h: 0.0, still: now, full: LIVE_H });
         let full = lay.as_ref().filter(|_| ask.is_some() || writes).map_or(life.full, |l| l.h);
-        let t = ease(ctx.animate_bool_with_time(id.with("open"), open, if self.config.animations && !l.float { OPEN_S } else { 0.0 }));
+        let t = ease(ctx.animate_bool_with_time(id.with(("open", row.raised)), open, if self.config.animations && !l.float { OPEN_S } else { 0.0 }));
         let h = lay.as_ref().map_or(LIVE_H, |l| (l.shut + (full.max(l.shut) - l.shut) * t).round());
         let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + GAP + if row.raised { CARD_GAP } else { 0.0 }), egui::Sense::hover());
         let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(l.w - 2.0 * EDGE, h));
@@ -1616,7 +1616,9 @@ impl STerm {
         let on_x = x.as_ref().is_some_and(|(_, r)| r.hovered());
         let over = resp.hovered() || on_fig || on_x || on_reply;
         let hot = ctx.animate_bool_with_time(id.with("h"), over, 0.1);
-        let reply = reply.filter(|_| over || ended.is_some() || state == Some(State::Done) || self.telling.drafts.contains_key(&key));
+        // (Beside words it would cut it waits for the pointer: what the agent did is read first.)
+        let fits = |rr: &Rect| row.agent.as_ref().is_some_and(|a| p.layout_no_wrap(a.say.clone(), look::ui(12.0, W::Regular), Color32::PLACEHOLDER).size().x <= rr.min.x - 2.0 - r.min.x - NAME_X);
+        let reply = reply.filter(|(_, rr, _)| over || ended.is_some() || state == Some(State::Done) && fits(rr) || self.telling.drafts.contains_key(&key));
 
         // ---- the ground. A card's is solid: with glass its tint lies on a raised surface, never on the frame's light
         // (which would lift the tint, and its ink, past their contrast); matte, on the frame. Its quiet inks keep 4.5:1.
@@ -2223,9 +2225,9 @@ impl STerm {
                     let bar = Rect::from_center_size(r.center() + vec2(0.0, 0.5), vec2(36.0, 3.0));
                     p.rect_filled(bar, 1.5, look.line);
                     p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * l.part(), 3.0)), 1.5, ink.unwrap_or(look.ink2));
-                    if let Some((cost, _)) = &figures.today {
+                    if let Some((cost, words)) = &figures.today {
                         // (With tokens that have no price yet: "$5.62+".)
-                        let short = cost.split_once(" + ").map_or(cost.clone(), |(usd, _)| format!("{usd}+"));
+                        let short = if words.contains("unpriced") { format!("{cost}+") } else { cost.clone() };
                         p.text(r.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, short, look::ui(11.0, W::Medium), look.ink2);
                     }
                     resp.on_hover_text(tip).clicked()

@@ -270,19 +270,22 @@ impl Spend {
         }
     }
 
-    /// The same where there is little room: `$0.02 + 2.7M unpriced`, `5.3M tokens`. None when nothing was used.
+    /// The same where there is little room: `$0.02 + 2.7M tokens`, `5.3M tokens`. None when nothing was used.
     pub fn short(&self) -> Option<String> {
         match self.usd {
-            Some(x) if self.unpriced > 0 => Some(format!("{} + {} unpriced", self.mark(x), tokens(self.unpriced))),
+            Some(x) if self.unpriced > 0 => Some(format!("{} + {} tokens", self.mark(x), tokens(self.unpriced))),
             Some(x) => Some(self.mark(x)),
             None => (self.unpriced > 0).then(|| format!("{} tokens", tokens(self.unpriced))),
         }
     }
 
     /// Today's, for the roster's foot: the figure, and the words after it.
-    pub fn today(&self) -> (String, &'static str) {
-        let words = if self.usd.is_none() && self.unpriced > 0 { "today, no price yet" } else { "today" };
-        (self.short().unwrap_or_else(|| "Nothing used".into()), words)
+    pub fn today(&self) -> (String, String) {
+        match (self.usd, self.unpriced) {
+            (Some(x), n) if n > 0 => (self.mark(x), format!("today, {} tokens unpriced", tokens(n))),
+            (None, n) if n > 0 => (format!("{} tokens", tokens(n)), "today, no price yet".into()),
+            _ => (self.short().unwrap_or_else(|| "Nothing used".into()), "today".into()),
+        }
     }
 
     /// Which price stands in for which model's, and which models have none: a line each, for a tooltip.
@@ -1011,13 +1014,14 @@ mod tests {
             (s.text(), s.short(), s.today().0, s.notes().len())
         };
         assert_eq!(told(&[&opus]), ("$4.12".into(), Some("$4.12".into()), "$4.12".into(), 0));
-        assert_eq!(told(&[&opus, &saga]), ("$4.12 + 2.7M tokens unpriced".into(), Some("$4.12 + 2.7M unpriced".into()), "$4.12 + 2.7M unpriced".into(), 1));
+        assert_eq!(told(&[&opus, &saga]), ("$4.12 + 2.7M tokens unpriced".into(), Some("$4.12 + 2.7M tokens".into()), "$4.12".into(), 1));
         assert_eq!(told(&[&saga]), ("2.7M tokens, no price yet".into(), Some("2.7M tokens".into()), "2.7M tokens".into(), 1));
         // One that stands in marks every sum it is in.
         assert_eq!(told(&[&newer]), ("≈$0.40".into(), Some("≈$0.40".into()), "≈$0.40".into(), 1));
         assert_eq!(told(&[&opus, &newer, &saga]).0, "≈$4.52 + 2.7M tokens unpriced");
         assert_eq!(told(&[]), ("$0.00".into(), None, "Nothing used".into(), 0));
         assert_eq!(Spend::of([&saga]).today().1, "today, no price yet");
+        assert_eq!(Spend::of([&opus, &saga]).today().1, "today, 2.7M tokens unpriced");
         assert_eq!(Spend::of([&newer, &newer]).notes(), ["≈ Opus 5.7 has no price here yet: Opus 5.6's stands in for it"]);
         assert_eq!(Spend::of([&saga]).notes(), ["No price yet for Saga 1 (2.7M tokens)"]);
         // A part of it (what an agent cost while the user was away) is told only when all of it has a price.

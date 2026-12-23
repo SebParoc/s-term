@@ -30,7 +30,7 @@ pub(super) struct Hints {
 const GROUPS: [(&str, &[(&str, &str)]); 6] = [
     ("Go to", &[("palette", "Anything: search or run"), ("go-to-file", "A file")]),
     ("Agents", &[("answer-1", "Answer who waits: 1, 2 or 3"), ("next-waiting", "Go to who waits"), ("write-to-agent", "Write to one"), ("new-branch", "New task")]),
-    ("Panes", &[("new-tab", "New tab"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
+    ("Panes", &[("new-tab", "New session"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
     ("In this pane", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick text by a letter"), ("ask-selection", "Ask about the selection")]),
     ("Beside the panes", &[("toggle-sidebar", "Files"), ("review", "Review"), ("review-next", "Next change"), ("review-prev", "The change before"), ("commit-message", "Commit message"), ("history", "History"), ("usage", "AI usage"), ("launchpad", "Launchpad"), ("file", "The file, away or back")]),
     ("Window", &[("new-window", "New window"), ("quit", "Quit S-term")]),

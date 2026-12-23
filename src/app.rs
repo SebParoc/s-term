@@ -125,6 +125,8 @@ pub struct STerm {
     fonts_changed: bool,
     /// On-screen (animated) pane rects, gliding toward their layout targets.
     anim_rects: HashMap<PaneId, Rect>,
+    /// The size each pane is to have, since when, and whether it came after a rest (`panes_ui`).
+    sizing: HashMap<PaneId, (GridSize, Instant, bool)>,
     /// Freshly split panes and the direction they grow in from.
     spawn_from: HashMap<PaneId, Orientation>,
     last_area: Rect,
@@ -296,6 +298,7 @@ impl STerm {
             fallbacks,
             fonts_changed: false,
             anim_rects: HashMap::new(),
+            sizing: HashMap::new(),
             spawn_from: HashMap::new(),
             last_area: Rect::NOTHING,
             last_active: 0,
@@ -625,6 +628,7 @@ impl STerm {
     /// Closes a pane without keeping it in the History.
     fn drop_pane(&mut self, id: PaneId) {
         let Some(gone) = self.panes.remove(&id) else { return };
+        self.sizing.remove(&id);
         self.unhold(gone.shell_pid());
         self.peers.remove_pane(id);
         let Some(ti) = self.tabs.iter().position(|t| t.root.contains(id)) else { return };
@@ -980,9 +984,9 @@ impl STerm {
                 self.sidebar.back_to(self.focused_cwd());
                 self.new_branch(None);
             }
-            Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
-            Action::ShowLaunchpad => self.sidebar.toggle_view(crate::sidebar::Tab::Launch),
-            Action::ShowUsage if self.config.any_ai_tool() => self.sidebar.toggle_view(crate::sidebar::Tab::Ai),
+            Action::ShowHistory => self.view(crate::sidebar::Tab::History),
+            Action::ShowLaunchpad => self.view(crate::sidebar::Tab::Launch),
+            Action::ShowUsage if self.config.any_ai_tool() => self.view(crate::sidebar::Tab::Ai),
             // (With no AI tool on there is nothing to show but where to turn one on.)
             Action::ShowUsage => {
                 self.settings_section_by_name("ai");
@@ -1016,6 +1020,14 @@ impl STerm {
             format!("Font {}px", c.font_size)
         };
         self.zoom_hud = Some((label, Instant::now()));
+    }
+
+    /// Shows a view beside the panes, or takes it away. From Settings it always shows it, in their place.
+    fn view(&mut self, tab: crate::sidebar::Tab) {
+        if std::mem::take(&mut self.settings_open) {
+            self.sidebar.open = false;
+        }
+        self.sidebar.toggle_view(tab);
     }
 
     /// Ctrl + mouse wheel (or pinch) zooms, one step per notch.
@@ -1243,6 +1255,11 @@ impl STerm {
                             self.palette.open = false;
                             self.settings_open = !self.settings_open;
                         }
+                        // (What is shown beside the panes takes the place of Settings.)
+                        Some(a @ (Action::ToggleSidebar | Action::ShowHistory | Action::ShowLaunchpad | Action::ShowUsage)) if self.settings_open && !self.palette.open && self.branching.is_none() => match a {
+                            Action::ToggleSidebar => self.view(crate::sidebar::Tab::Files),
+                            a => self.do_action(a, ctx),
+                        },
                         Some(Action::Find) if self.search.typing => self.open_search(),
                         Some(Action::GoToFile) if !self.palette.open && !self.settings_open => {
                             self.sidebar.go_to_file();

@@ -1022,7 +1022,7 @@ impl STerm {
 }
 
 /// The commands offered before anything is typed.
-const FIRST: [&str; 4] = ["New tab", "Split right", "New task", "Open settings"];
+const FIRST: [&str; 4] = ["New session", "Split right", "New task", "Open settings"];
 
 const ROW_H: f32 = 34.0;
 
@@ -1159,7 +1159,7 @@ mod tests {
         out.extend(all(Kind::Panes, &[("cargo test", "tuner ⎇ main shell pane"), ("Fix the login redirect", "tesi ⎇ main Claude Code pane")]));
         out.extend(all(Kind::Projects, &[("tuner", "go to project ~/code/tuner ⎇ main"), ("apuntes", "go to project ~/uni/apuntes ⎇ main")]));
         out.extend(all(Kind::Branches, &[("main", "branch"), ("feat/reranker", "branch")]));
-        out.extend(all(Kind::Commands, &[("New tab", "Terminal"), ("Split right", "Terminal"), ("Split down", "Terminal"), ("Open settings", "Preferences"), ("History", "View show closed tabs"), ("Files", "View show explorer tree folder"), ("New task", "Branches agent start")]));
+        out.extend(all(Kind::Commands, &[("New session", "Terminal"), ("Split right", "Terminal"), ("Split down", "Terminal"), ("Open settings", "Preferences"), ("History", "View show closed tabs"), ("Files", "View show explorer tree folder"), ("New task", "Branches agent start")]));
         out.extend(section(Kind::Files, files.collect(), 50));
         out.extend(all(Kind::Lines, &[("cargo test --workspace", ""), ("git checkout main", ""), ("python3 src/model.py", "")]));
         out.extend(all(Kind::Settings, &settings));
@@ -1186,7 +1186,7 @@ mod tests {
             ("font size", "Font size"),
             ("light", "Switch to the light theme"),
             ("split", "Split right"),
-            ("new", "New tab"),
+            ("new", "New session"),
             ("cargo test", "cargo test"),
             ("cargo test --w", "cargo test --workspace"),
             ("fix the login", "Fix the login redirect"),

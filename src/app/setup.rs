@@ -136,6 +136,8 @@ impl STerm {
                 let (label, beside) = [("Start working", "Set it up first"), ("Next", "Back"), ("Finish", "Back")][step.min(STEPS - 1)];
                 // (Enter is the main button's, unless a control has the keyboard.)
                 let mut go = ui.memory(|m| m.focused()).is_none() && ui.input(|i| i.key_pressed(Key::Enter));
+                // (Esc on the welcome is the way to the terminal too.)
+                go |= step == 0 && ui.input(|i| i.key_pressed(Key::Escape));
                 let mut other = false;
                 let buttons = |ui: &mut egui::Ui| {
                     go |= look::main_button(ui, &theme, label, Some("Enter"), true).clicked();

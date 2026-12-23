@@ -188,7 +188,7 @@ fn parse_key(s: &str) -> Option<Key> {
 pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("palette", "Go to or run anything", "Ctrl+Shift+P", Action::OpenPalette),
     ("settings", "Settings", "Ctrl+,", Action::OpenSettings),
-    ("new-tab", "New tab", "Ctrl+Shift+T", Action::NewTab),
+    ("new-tab", "New session", "Ctrl+Shift+T", Action::NewTab),
     ("new-branch", "New task", "Ctrl+Shift+Y", Action::NewBranch),
     ("split-right", "Split right", "Ctrl+Shift+E", Action::SplitSideBySide),
     ("split-down", "Split down", "Ctrl+Shift+O", Action::SplitStacked),

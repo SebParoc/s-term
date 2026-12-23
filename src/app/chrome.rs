@@ -196,7 +196,7 @@ impl STerm {
                         (self.active, self.last_active) = (find(active).unwrap_or(0), find(last).unwrap_or(usize::MAX));
                     }
                 }
-                Act::View(v) => self.sidebar.toggle_view(v),
+                Act::View(v) => self.view(v),
                 Act::Go(window, pane) => {
                     let ctx = self.ctx.clone();
                     self.run_sidebar_actions(&ctx, vec![crate::sidebar::UiAction::FocusPane(window, pane)]);

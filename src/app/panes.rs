@@ -69,6 +69,9 @@ fn pane_parts(r: Rect, header_h: f32) -> (Rect, Rect, Rect) {
     (header, body, body.shrink2(PAD))
 }
 
+/// How long a pane's size must be the same before its program is told, when it changed several times in a row.
+const SETTLED: std::time::Duration = std::time::Duration::from_millis(120);
+
 /// How many cells fit in `inner`.
 fn grid_of(inner: Rect, cell: egui::Vec2) -> GridSize {
     GridSize { cols: ((inner.width() / cell.x).floor() as usize).max(2), rows: ((inner.height() / cell.y).floor() as usize).max(1) }
@@ -263,8 +266,18 @@ impl STerm {
 
             // The PTY is sized from the final layout, so it doesn't reflow on every animation frame.
             let (_, _, target_inner) = pane_parts(target, header_h);
-            let size = grid_of(target_inner, cell);
-            pane.resize(size, cell);
+            // While an edge is dragged the size changes with every frame, and each time a shell would draw its prompt again, over
+            // what is left of a wrapped one: it hears of the first change at once, and then of where it ends.
+            let want = grid_of(target_inner, cell);
+            let was = *self.sizing.get(&id).unwrap_or(&(want, std::time::Instant::now(), true));
+            let (_, at, first) = if was.0 == want { was } else { (want, std::time::Instant::now(), was.1.elapsed() > SETTLED * 2) };
+            self.sizing.insert(id, (want, at, first));
+            if first || at.elapsed() >= SETTLED || pane.size == want {
+                pane.resize(want, cell);
+            } else {
+                ctx.request_repaint_after(SETTLED);
+            }
+            let size = pane.size;
             // Which lines are in which rows: with folded outputs, not simply the last ones.
             let newest = pane.status.log().last();
             pane.marks.read(&pane.term.lock(), pane.output, newest, false);

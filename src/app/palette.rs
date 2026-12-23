@@ -185,7 +185,7 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
     let on_off = |b: bool| if b { "on → off" } else { "off → on" };
     let c = &app.config;
     let mut v = vec![
-        e("New tab", "Terminal", "Ctrl+Shift+T", Icon::Plus, Cmd::Act(Action::NewTab)),
+        Entry { search: "new tab shell", ..e("New session", "Terminal", "Ctrl+Shift+T", Icon::Plus, Cmd::Act(Action::NewTab)) },
         e("New window", "Terminal", "Ctrl+Shift+N", Icon::Plus, Cmd::Act(Action::NewWindow)),
         e("Split right", "Terminal", "Ctrl+Shift+E", Icon::SplitRight, Cmd::Act(Action::SplitSideBySide)),
         e("Split down", "Terminal", "Ctrl+Shift+O", Icon::SplitDown, Cmd::Act(Action::SplitStacked)),

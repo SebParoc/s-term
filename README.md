@@ -143,7 +143,7 @@ the panes. There is no title bar, tab strip or status bar.
   - **An agent whose program ended** keeps its row, its name and its colour until something else runs in that pane, with
     *Start again*, which goes on with the same conversation. One that quit with an error is a card like the others.
   - **Tell an agent from its row:** a question without a menu has a field for your answer in its card, and **Reply** opens
-    one on an agent that has finished (point at an idle one for it). `Enter` sends, `Shift+Enter` begins a line, `Esc` goes
+    one on an agent that has finished (point at an idle one, or one with much to say, for it). `Enter` sends, `Shift+Enter` begins a line, `Esc` goes
     back to the pane. S-term types it into the agent's input box and checks that it stands there before it presses
     `Enter`; what couldn't be sent stays in the field, with why. `Ctrl+Shift+M` opens the field of the agent that most
     needs a word. Agents in other windows need [*agent messages*](#agents-messaging-each-other) on in Settings.
@@ -676,7 +676,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Alt+Shift+←/→/↑/↓` | Move the pane: change places with its neighbour, or go along that edge of the tab |
 | `Ctrl+Shift+X` | Maximize or restore pane |
 | `Alt+A` / `Alt+O` | Start / stop broadcasting typing to every pane in the tab |
-| `Ctrl+Shift+T` | New tab |
+| `Ctrl+Shift+T` | New session, in a tab of its own |
 | `Ctrl+Tab` or `Ctrl+PageDown` | Next tab |
 | `Ctrl+Shift+Tab` or `Ctrl+PageUp` | Previous tab |
 | `Alt+1..9` | Jump to tab 1–9 (held, `Alt` shows the numbers in the roster) |
