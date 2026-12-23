@@ -220,7 +220,7 @@ mod tests {
         // Reads until the last of `what`, and gives what came.
         let mut until = |what: &str| {
             let (mut got, mut buf) = (Vec::new(), [0; 4096]);
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while !String::from_utf8_lossy(&got).contains(what) {
                 assert!(std::time::Instant::now() < end, "no {what:?} in {:?}", String::from_utf8_lossy(&got));
                 match file.read(&mut buf) {

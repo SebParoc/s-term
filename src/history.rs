@@ -548,14 +548,14 @@ impl FileLock {
         let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).ok();
         if let Some(f) = &f {
             use std::os::unix::io::AsRawFd;
-            // Waits for the other windows' changes, but only a second in which nothing changes (each write renames a file into
-            // the folder, which its time shows): this runs on the UI thread, and a window stopped while it holds the lock must
-            // not freeze every other one. Past that, or five seconds in all (and if locking fails), it goes on without the
-            // lock, as it always did.
+            // Waits for the other windows' changes while they get on: each write renames a file into the folder, which its time shows,
+            // and on a busy disk one can take a second or two. This runs on the UI thread, and a window stopped while it holds the
+            // lock must not freeze every other one: after two and a half seconds in which nothing changed, or ten in all (and if
+            // locking fails), it goes on without the lock, as it always did.
             let stamp = || path.parent().and_then(|d| d.metadata().ok()?.modified().ok());
             let (mut seen, mut idle) = (stamp(), 0);
-            for _ in 0..500 {
-                if idle == 100 || unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            for _ in 0..1000 {
+                if idle == 250 || unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
