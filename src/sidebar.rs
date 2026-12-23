@@ -924,7 +924,13 @@ impl Sidebar {
         self.show_review(None);
         let from = self.cwd.as_deref().map(project_of);
         if from.as_ref() == Some(&root) {
-            return self.unpin();
+            self.pin = None;
+            // (Also when it was browsed away from in Files.)
+            if self.watching != self.cwd {
+                self.watching = self.cwd.clone();
+                self.send_watch();
+            }
+            return;
         }
         if self.watching.as_ref() != Some(&root) {
             self.watching = Some(root.clone());
@@ -1032,6 +1038,10 @@ impl Sidebar {
                 // New project: start with a collapsed tree.
                 self.watched_root = Some(s.root.clone());
                 self.fold_all();
+                // (What was looked for was of the other one.)
+                if !self.ex.filter_focus {
+                    self.filter.clear();
+                }
             }
         }
     }

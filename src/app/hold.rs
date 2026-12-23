@@ -43,6 +43,11 @@ struct Kept {
     maximized: bool,
     /// Titles, for one set too long ago to be in what is kept of the output.
     titles: Vec<(u32, String)>,
+    /// What the user called panes of split tabs, the number each shell goes by among those of its place, and the projects in
+    /// the roster's order: a window that takes over looks as the one before did.
+    names: Vec<(u32, String)>,
+    numbers: Vec<(u32, (String, usize))>,
+    projects: Vec<std::path::PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -100,6 +105,12 @@ impl STerm {
                         if let Some((_, t)) = kept.titles.iter().find(|(s, _)| *s == shell) {
                             p.title = t.clone();
                         }
+                        if let Some((_, n)) = kept.names.iter().find(|(s, _)| *s == shell) {
+                            self.idents.given.insert(id, n.clone());
+                        }
+                        if let Some((_, n)) = kept.numbers.iter().find(|(s, _)| *s == shell) {
+                            self.idents.keep_number(id, n.clone());
+                        }
                         hold::moved(p.place(), id);
                         self.add_pane(id, p);
                         ids.insert(shell, id);
@@ -108,6 +119,7 @@ impl STerm {
                     Err(e) => eprintln!("s-term: a pane couldn't be taken over: {e:#}"),
                 }
             }
+            self.projects.begin_with(&kept.projects);
             let first = self.tabs.len();
             for t in &kept.tabs {
                 let mut there = Vec::new();
@@ -161,7 +173,12 @@ impl STerm {
         let (size, maximized) = self.ctx.input(|i| (i.viewport().inner_rect.map(|r| [r.width(), r.height()]).or(Some([i.screen_rect().width(), i.screen_rect().height()])), i.viewport().maximized.unwrap_or(false)));
         let mut titles: Vec<_> = self.panes.values().map(|p| (p.shell_pid(), p.title.clone())).collect();
         titles.sort();
-        Kept { tabs: self.tabs.iter().map(tab).collect(), active: self.active, size, maximized, titles }
+        let mut names: Vec<_> = self.idents.given.iter().map(|(id, n)| (shell(*id), n.clone())).collect();
+        names.sort();
+        let mut numbers: Vec<_> = self.idents.numbered().map(|(id, n)| (shell(id), n.clone())).collect();
+        numbers.sort();
+        let projects = self.projects.list().iter().map(|p| p.root.clone()).collect();
+        Kept { tabs: self.tabs.iter().map(tab).collect(), active: self.active, size, maximized, titles, names, numbers, projects }
     }
 
     fn tell_holder(&mut self) -> bool {

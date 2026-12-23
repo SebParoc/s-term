@@ -179,7 +179,11 @@ impl STerm {
                 Some(Opens::Link(LinkTarget::Url(url))) => return self.run_sidebar_actions(ctx, vec![UiAction::OpenUrl(url)]),
                 Some(Opens::Link(LinkTarget::File { path, line, .. })) => return self.sidebar.open_preview_at(path, line),
                 Some(Opens::Link(LinkTarget::Dir(path))) => return self.sidebar.reveal(&path),
-                Some(Opens::Commit) if self.focused_cwd().is_some_and(|d| crate::git::git(&d, &["cat-file", "-t", &p.text]).is_some_and(|t| t.starts_with(b"commit"))) => return self.sidebar.show_commit(&p.text),
+                Some(Opens::Commit) if self.focused_cwd().is_some_and(|d| crate::git::git(&d, &["cat-file", "-t", &p.text]).is_some_and(|t| t.starts_with(b"commit"))) => {
+                    // (It is one of this pane's project.)
+                    self.sidebar.unpin();
+                    return self.sidebar.show_commit(&p.text);
+                }
                 _ => {}
             }
         }

@@ -38,6 +38,8 @@ impl STerm {
 
         // ---- the roster: the window's left edge, full height; a rail of discs and icons when the window is narrow
         self.ai_view_fallback();
+        // (Set again by the rename field, here or in the stage's head, while it has the keyboard.)
+        self.tab_typing = false;
         let narrow = self.roster_narrow(screen.width());
         let acts = egui::SidePanel::left("s-term-roster")
             .exact_width(self.roster_width(narrow))

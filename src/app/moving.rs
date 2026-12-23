@@ -60,7 +60,12 @@ impl STerm {
             None => ctx.pointer_latest_pos(),
         };
         let to: Option<(PaneId, Rect, Zone)> = pos.and_then(|p| others().find(|(_, r)| r.contains(p)).map(|(id, r)| (id, r, Zone::at(r, p))));
+        // Over a row of the roster: to the tab it is in.
+        let row = pos.filter(|_| to.is_none()).and_then(|p| self.roster_rows.iter().find(|(ti, r)| *ti != self.active && r.contains(p)).copied());
         if m.demo.is_none() && !ctx.input(|i| i.pointer.primary_down()) {
+            if let Some(tab) = row.and_then(|(ti, _)| self.tabs.get(ti)).map(|t| t.id) {
+                self.pane_to_tab(m.id, tab);
+            }
             if let (Some((target, _, zone)), Some(tab)) = (to, self.tabs.get_mut(self.active)) {
                 if tab.root.dock(m.id, target, zone) {
                     tab.focus = m.id;
@@ -91,6 +96,9 @@ impl STerm {
         if let Some((_, _, Zone::Swap)) = to {
             p.rect_stroke(from.shrink(4.0), 8.0, edge(0.6));
         }
+        if let Some((_, r)) = row {
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, Id::new("s-term-moving-row"))).rect(r, 8.0, look.accent.gamma_multiply(0.18), edge(1.0));
+        }
         // Its name goes with the pointer, and says what letting go does.
         if let Some(at) = pos {
             let name = |id: PaneId| self.idents.by_pane.get(&id).map_or("shell", |w| w.name.as_str());
@@ -105,7 +113,10 @@ impl STerm {
                     };
                     format!("{side} {}", super::panes::short(name(t), 28))
                 }
-                None => "let go over another pane".to_string(),
+                None => match row {
+                    Some((ti, _)) => format!("to the tab of {}", super::panes::short(&self.tabs.get(ti).map(|t| name(t.focus).to_string()).unwrap_or_default(), 28)),
+                    None => "let go over another pane, or a row of the list".to_string(),
+                },
             };
             let tip = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("s-term-moving-chip")));
             let title = tip.layout_no_wrap(super::panes::short(name(m.id), 32), look::ui(13.0, W::SemiBold), look.ink1);

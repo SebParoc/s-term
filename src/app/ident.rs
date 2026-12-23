@@ -100,6 +100,8 @@ pub(super) struct Idents {
     hues: HashMap<PaneId, usize>,
     /// The number each shell has among those that read the same, given once: closing the first renames no other.
     numbers: HashMap<PaneId, (String, usize)>,
+    /// The names the user gave to panes of a split tab (a tab's own is `Tab::custom_title`).
+    pub given: HashMap<PaneId, String>,
     /// The numbers the shells that ran nothing yet go by in this frame.
     fresh: Vec<(String, usize)>,
     /// What each agent (by its process group, other windows' too) has changed, and when that was added up.
@@ -123,6 +125,15 @@ impl Idents {
         let s = (0..AGENT_HUES).min_by_key(|&c| (worn[c], c)).unwrap_or(0);
         self.hues.insert(id, s);
         s
+    }
+
+    /// The numbers the shells have, for the window that takes them over; and here they are again.
+    pub(super) fn numbered(&self) -> impl Iterator<Item = (PaneId, &(String, usize))> {
+        self.numbers.iter().map(|(id, n)| (*id, n))
+    }
+
+    pub(super) fn keep_number(&mut self, id: PaneId, number: (String, usize)) {
+        self.numbers.insert(id, number);
     }
 
     /// The name of the shell `id` at `within` its project, told from the others that would read the same by a number it keeps
@@ -175,6 +186,11 @@ impl STerm {
         for t in &self.tabs {
             let from = order.len();
             t.root.leaves(&mut order);
+            for id in &order[from..] {
+                if let Some(name) = self.idents.given.get(id) {
+                    given.insert(*id, name.clone());
+                }
+            }
             if let Some(name) = t.custom_title.as_ref().filter(|_| order.len() - from == 1) {
                 given.insert(order[from], name.clone());
             }
@@ -187,6 +203,7 @@ impl STerm {
         let ids = &mut self.idents;
         ids.hues.retain(|id, _| self.panes.contains_key(id));
         ids.numbers.retain(|id, _| self.panes.contains_key(id));
+        ids.given.retain(|id, _| self.panes.contains_key(id));
         ids.fresh.clear();
         let mut by_pane = HashMap::new();
         let mut places = Vec::new();

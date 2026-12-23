@@ -79,7 +79,9 @@ pub(super) struct Explorer {
     pub(super) drop_dir: Option<PathBuf>,
     /// The folder a drag rests on, since when.
     spring: Option<(PathBuf, Instant)>,
-    filter_focus: bool,
+    pub(super) filter_focus: bool,
+    /// The panel was opened by the key, for this one search: it goes again with the file that is opened.
+    only_search: bool,
     /// Its search is in use, so the files are listed.
     searching: bool,
     /// The matches of `filter`, for that query and those lists of files.
@@ -321,6 +323,8 @@ impl Sidebar {
 
     /// Shows `path` in the tree: opens the folders on the way, scrolls to it and lights it up.
     pub fn reveal(&mut self, path: &Path) {
+        // (Shown from Review of another project, the tree is that project's, and what is selected in it too.)
+        self.pin = None;
         self.show_view(Tab::Files);
         self.filter.clear();
         let known = self.snapshot().is_some_and(|s| path.starts_with(&s.root)) || lock(&self.extra_snaps).iter().any(|s| path.starts_with(&s.root));
@@ -375,6 +379,7 @@ impl Sidebar {
 
     /// Opens the Explorer with the keyboard in its search.
     pub fn go_to_file(&mut self) {
+        self.ex.only_search = !self.open;
         self.show_view(Tab::Files);
         self.ex.filter_focus = true;
     }
@@ -543,10 +548,15 @@ impl Sidebar {
                     want.push(if insert { Want::Act(UiAction::Insert(Self::insert_text(&base, &h.path))) } else { Want::Open(h.path.clone()) });
                     // The keys go to the viewer, or back to the terminal.
                     ui.memory_mut(|m| m.surrender_focus(id));
+                    if self.ex.only_search {
+                        self.filter.clear();
+                        self.open = false;
+                    }
                 }
             }
         }
         let focused = ui.memory(|m| m.has_focus(id));
+        self.ex.only_search &= focused || self.ex.filter_focus;
         let line = if focused { theme.accent.gamma_multiply(0.8) } else { theme.border };
         egui::Frame::none().fill(theme.bar).stroke(egui::Stroke::new(1.0_f32, line)).rounding(8.0).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
             ui.horizontal(|ui| {

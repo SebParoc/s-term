@@ -221,6 +221,10 @@ pub struct STerm {
     toasts: Vec<Toast>,
     /// Inline tab rename state: `(tab_index, draft_text, focus_once)`.
     renaming_tab: Option<(usize, String, bool)>,
+    /// It is this pane of a split tab that gets the name, not the tab.
+    renaming_pane: Option<PaneId>,
+    /// Where the roster's rows are, by their tab: a pane dragged onto one goes there.
+    roster_rows: Vec<(usize, egui::Rect)>,
     /// True while a tab rename text field has keyboard focus.
     tab_typing: bool,
     /// Roster's surfaces, inks and type for the theme in use (`regions` makes it again when the theme changes).
@@ -342,6 +346,8 @@ impl STerm {
             desk: Default::default(),
             toasts: Vec::new(),
             renaming_tab: None,
+            renaming_pane: None,
+            roster_rows: Vec::new(),
             tab_typing: false,
             look: Default::default(),
             foot_demo: None,
@@ -707,6 +713,9 @@ impl STerm {
 
     /// Pastes the primary selection into the focused pane once it arrives (`primary_tick`).
     fn paste_primary(&mut self) {
+        if self.unseen() {
+            return self.say_unseen();
+        }
         if let Some(id) = self.tab().map(|t| t.focus) {
             self.primary.request(id);
         }
@@ -839,9 +848,14 @@ impl STerm {
     }
 
     fn do_action(&mut self, action: Action, ctx: &egui::Context) {
+        // Going to a pane, one means its keys: a file clicked before gives them back.
+        if matches!(action, Action::Focus(_) | Action::NextPane | Action::PrevPane | Action::NextTab | Action::PrevTab | Action::SelectTab(_)) {
+            self.sidebar.viewer_let_go();
+        }
         match action {
             Action::SplitStacked => self.split(Orientation::Stacked),
             Action::SplitSideBySide => self.split(Orientation::SideBySide),
+            Action::ClosePane if self.unseen() => self.say_unseen(),
             Action::ClosePane => {
                 if let Some(id) = self.tab().map(|t| t.focus) {
                     self.ask_close(closing::What::Pane(id));
@@ -926,7 +940,11 @@ impl STerm {
             Action::Review => self.sidebar.toggle_review(),
             Action::ReviewNext => self.sidebar.step_review(1),
             Action::ReviewPrev => self.sidebar.step_review(-1),
-            Action::NewBranch => self.new_branch(None),
+            Action::NewBranch => {
+                // (In the project of the pane, not of the one Review was opened on.)
+                self.sidebar.unpin();
+                self.new_branch(None);
+            }
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
             Action::Find => self.open_search(),
             Action::AskSelection => self.ask_about_selection(),

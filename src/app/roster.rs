@@ -13,6 +13,7 @@
 //! rail of icons, where an agent's whole row floats beside its tile. Its container is in `regions.rs`.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -230,6 +231,8 @@ struct List<'a> {
     w: f32,
     /// One row in the card beside the rail, with all it can open to.
     float: bool,
+    /// While Alt is held: the tabs in the order Alt+1 to Alt+9 go by.
+    keys: Vec<usize>,
 }
 
 /// A project's rows (or the other windows'), and the heading over them.
@@ -999,15 +1002,18 @@ impl STerm {
 
         // ---- the foot: plan, today's cost, the gear (the gear alone when the usage is off); over it, always in view, what
         // starts something new
-        let foot = Rect::from_min_max(pos2(full.min.x, full.max.y - if self.config.status_bar { FOOT_H } else { 56.0 }), full.max);
-        self.roster_foot(ui, &look, foot, &mut acts);
+        let figures = if self.config.status_bar { self.foot() } else { Foot::default() };
+        // (Nothing known to show there, once the logs were read: then it is as low as the gear.)
+        let bare = !self.config.status_bar || self.sidebar.usage.snapshot().is_some() && figures.plan.is_none() && figures.tokens.is_none() && figures.today.is_none();
+        let foot = Rect::from_min_max(pos2(full.min.x, full.max.y - if bare { 56.0 } else { FOOT_H }), full.max);
+        self.roster_foot(ui, &look, foot, figures, &mut acts);
         let new = Rect::from_min_max(pos2(full.min.x + EDGE, foot.min.y - 10.0 - NEW_H), pos2(full.max.x - EDGE, foot.min.y - 10.0));
         self.new_row(ui, &look, new, &mut acts);
 
         // ---- the list, scrolling between them
         let list = Rect::from_min_max(pos2(full.min.x, full.min.y + 60.0), pos2(full.max.x, new.min.y - 8.0));
         let open = self.open_cards(ui, &look, &groups, list, was);
-        let l = List { look: &look, open: &open, turn, w: full.width(), float: false };
+        let l = List { look: &look, open: &open, turn, w: full.width(), float: false, keys: self.alt_keys(ui.ctx()) };
         let mut found = Found::default();
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list).layout(egui::Layout::top_down(egui::Align::Min)));
         lui.set_clip_rect(list);
@@ -1050,6 +1056,7 @@ impl STerm {
             ui.ctx().data_mut(|d| d.insert_temp(Id::new("s-term-roster-open"), open));
             ui.ctx().request_repaint();
         }
+        self.roster_rows = found.rows.iter().map(|(_, ti, r)| (*ti, r.intersect(list))).filter(|(_, r)| r.is_positive()).collect();
         if let Some((pane, pgid)) = found.changes {
             // (The panel shows the project of the pane with the focus.)
             self.focus_pane(pane);
@@ -1166,7 +1173,7 @@ impl STerm {
             let top = ui.cursor().min;
             let from_y = *from.get_or_insert(top.y);
             // (Its name is being changed: the field takes the row's place.)
-            let renaming = self.renaming_tab.as_ref().is_some_and(|(ti, ..)| Some(*ti) == row.tab && row.focused);
+            let renaming = self.renaming_tab.as_ref().is_some_and(|(ti, ..)| Some(*ti) == row.tab && self.renaming_pane.map_or(row.focused, |id| id == row.pane));
             if renaming {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), LIVE_H + GAP), egui::Sense::hover());
                 self.rename_field(ui, look, Rect::from_min_size(pos2(r.min.x + EDGE, r.min.y + 5.0), vec2(l.w - 2.0 * EDGE, LIVE_H - 10.0)));
@@ -1181,6 +1188,38 @@ impl STerm {
                 from = None;
             }
         }
+    }
+
+    /// The number that goes to the row's tab, over its tile, while Alt is held.
+    fn alt_key(&self, p: &egui::Painter, l: &List, row: &Row, tile: Rect) {
+        let first = |ti: usize| self.tabs.get(ti).is_some_and(|t| t.focus == row.pane);
+        if let Some(n) = row.tab.filter(|ti| first(*ti)).and_then(|ti| l.keys.iter().position(|t| *t == ti)) {
+            p.rect_filled(tile, 8.0, l.look.accent);
+            p.text(tile.center(), Align2::CENTER_CENTER, (n + 1).to_string(), look::mono(14.0), l.look.on_accent);
+        }
+    }
+
+    /// The pane of the project at `root` that was used last.
+    pub(super) fn pane_in(&self, root: &Path) -> Option<PaneId> {
+        let there = |id: &&PaneId| self.idents.by_pane.get(*id).is_some_and(|w| w.root == root);
+        self.used.iter().find(there).or_else(|| self.idents.by_pane.keys().filter(there).min()).copied()
+    }
+
+    /// The tabs as Alt+1 to Alt+9 go to them, once Alt alone has been held for a moment: their rows then show the numbers.
+    fn alt_keys(&self, ctx: &egui::Context) -> Vec<usize> {
+        const WAIT: f64 = 0.35;
+        let id = Id::new("s-term-alt-held");
+        let (held, now) = ctx.input(|i| (i.focused && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift && !i.modifiers.command, i.time));
+        if !held {
+            ctx.data_mut(|d| d.remove::<f64>(id));
+            return Vec::new();
+        }
+        let since = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
+        if now - since < WAIT {
+            ctx.request_repaint_after(Duration::from_secs_f64(WAIT - (now - since)));
+            return Vec::new();
+        }
+        self.tab_order().into_iter().take(9).collect()
     }
 
     /// A project over its rows: its name, with `+` for a session there; under it the branch, and how many files aren't
@@ -1237,7 +1276,7 @@ impl STerm {
         let branch = project.branch.as_ref().map(|b| format!("  ·  {b}")).unwrap_or_default();
         let resp = resp.on_hover_text(format!("{}{branch}\n{}", g.name, project.root.display()));
         if resp.clicked() {
-            let last = self.used.iter().find(|id| g.rows.iter().any(|r| r.pane == **id)).copied().or(g.rows.first().map(|r| r.pane));
+            let last = self.pane_in(&project.root).or(g.rows.first().map(|r| r.pane));
             acts.extend(last.map(|id| Act::Go(None, id)));
         }
         resp.context_menu(|ui| {
@@ -1506,6 +1545,7 @@ impl STerm {
             p.rect_filled(tr, 8.0, if row.focused { look.raised2 } else { look.raised });
             let ink = if row.icon == Icon::Broadcast { look.accent } else if row.icon == Icon::Play { look.good } else if row.focused || row.running { look.ink1 } else { look.ink3 };
             icons::draw(&p, row.icon, icons::center_rect(tr.center(), 15.0), ink);
+            self.alt_key(&p, l, row, tr);
             let mut end = r.max.x - 10.0;
             let closing = x.is_some() && hot > 0.0 && (!row.running || on_x);
             if let Some(c) = row.attention.filter(|_| !on_x) {
@@ -1578,23 +1618,25 @@ impl STerm {
             p.rect_filled(r, 8.0, look.frame.gamma_multiply(0.45));
         }
 
-        // (Not over a field: it would lie on what is written.)
+        // (Not over a field: it would lie on what is written. Beside the list, where it covers no other row.)
+        let aside = resp.clone().with_new_rect(Rect::from_min_size(pos2(r.max.x + EDGE + 2.0, r.min.y - 6.0), vec2(1.0, 1.0)));
         let known = row.agent.as_ref().and_then(|_| self.sidebar.agents.iter().find(|a| (a.window, a.pane) == key));
         let resp = match known {
             _ if writes || l.float => resp,
-            Some(a) => resp.on_hover_ui(|ui| {
+            Some(a) => aside.on_hover_ui(|ui| {
                 ui.set_max_width(340.0);
                 ui.label(row.tip());
                 ui.add_space(4.0);
                 let snap = self.sidebar.usage.snapshot();
                 crate::usage_ui::agent_card(ui, &self.theme, a, crate::usage_ui::data_of(snap.as_deref(), &self.sidebar.usage_ui, a), crate::history::now());
             }),
-            None => resp.on_hover_text(row.tip()),
+            None => aside.on_hover_text(row.tip()),
         };
+        let resp = resp.with_new_rect(r);
         match (picked, ask.and_then(|c| c.menu.as_ref())) {
             (Some(i), Some(m)) => acts.push(Act::Answer(row.pane, m.clone(), i)),
             (Some(_), None) => self.telling.write_to(key),
-            _ if resp.double_clicked() && !l.float && row.tab.is_some() => acts.extend(row.tab.map(Act::StartRename)),
+            _ if resp.double_clicked() && !l.float && row.tab.is_some() => acts.extend(row.tab.map(|ti| if row.split { Act::RenamePane(row.pane) } else { Act::StartRename(ti) })),
             _ if resp.clicked() => {
                 // (There, the keyboard writes to it.)
                 if self.telling.open == Some(key) {
@@ -1707,11 +1749,10 @@ impl STerm {
 
     /// The foot in `r`: a hairline; "Plan 41 %" and when it resets, over a 2 px bar; "$1.04 today"; the gear. A
     /// click on the plan or the cost opens the AI view in the inspector.
-    fn roster_foot(&mut self, ui: &mut egui::Ui, look: &Look, r: Rect, acts: &mut Vec<Act>) {
+    fn roster_foot(&mut self, ui: &mut egui::Ui, look: &Look, r: Rect, f: Foot, acts: &mut Vec<Act>) {
         let p = ui.painter().clone();
         let (x0, x1) = (r.min.x + TEXT, r.max.x - TEXT);
         p.hline(x0..=x1, r.min.y + 0.5, Stroke::new(1.0_f32, look.hair));
-        let f = if self.config.status_bar { self.foot() } else { Foot::default() };
         let ai = self.config.any_ai_tool() && self.config.status_bar;
         let area = Rect::from_min_max(pos2(r.min.x + EDGE, r.min.y + 8.0), pos2(r.max.x - 48.0, r.max.y - 12.0));
         let id = Id::new("s-term-foot");
@@ -1737,7 +1778,7 @@ impl STerm {
             p.text(pos2(x0, y), Align2::LEFT_CENTER, tool_name(tool), look::ui(13.0, W::Medium), look.ink1);
             p.text(pos2(x1, y), Align2::RIGHT_CENTER, format!("{} in 5 h", crate::usage_ui::tokens(h5)), look::ui(12.5, W::Regular), look.ink2);
         }
-        let y = if self.config.status_bar { r.min.y + 69.0 } else { r.center().y };
+        let y = if r.height() > 60.0 { r.min.y + 69.0 } else { r.center().y };
         if let Some((cost, words)) = &f.today {
             let cr = p.text(pos2(x0, y), Align2::LEFT_CENTER, cost, look::mono(12.5), look.ink1);
             let tr = p.text(pos2(cr.max.x + 6.0, y + 0.5), Align2::LEFT_CENTER, *words, look::ui(12.5, W::Regular), look.ink2);
@@ -1856,7 +1897,11 @@ impl STerm {
                         }
                     }
                     None => {
-                        icons::draw(&p, row.icon, icons::center_rect(r.center(), 18.0), if row.focused { look.ink1 } else { look.ink3 });
+                        // (Its project's first letters, and its number among the shells there.)
+                        let ink = if row.focused { look.ink1 } else { look.ink3 };
+                        let number = row.name.rsplit(' ').next().filter(|n| n.bytes().all(|b| b.is_ascii_digit())).unwrap_or("");
+                        icons::draw(&p, row.icon, icons::center_rect(r.center() - vec2(0.0, 6.0), 16.0), ink);
+                        p.text(r.center() + vec2(0.0, 10.0), Align2::CENTER_CENTER, format!("{} {number}", g.name.chars().take(3).collect::<String>()).trim(), look::ui(10.5, W::Medium), ink);
                         if let Some(c) = row.exit.map(|_| look.bad).or(row.attention) {
                             p.circle_filled(r.center() + vec2(10.0, -10.0), 4.0, c);
                         }
@@ -1960,7 +2005,7 @@ impl STerm {
             let h = if peek.card.is_positive() { peek.card.height() } else { 130.0 };
             let y = (tile.min.y - 30.0).min(screen.max.y - 10.0 - h).max(screen.min.y + 10.0);
             let mut found = Found::default();
-            let l = List { look, open: &[peek.key], turn, w: CARD_W, float: true };
+            let l = List { look, open: &[peek.key], turn, w: CARD_W, float: true, keys: Vec::new() };
             let out = egui::Area::new(Id::new("s-term-rail-card")).order(egui::Order::Middle).fixed_pos(pos2(screen.min.x + RAIL_W + 2.0, y)).show(ctx, |ui| {
                 crate::glass::frame(ui, &theme, 14.0, look.raised, crate::glass::Lift::High, egui::Margin { left: 0.0, right: 0.0, top: 10.0, bottom: 8.0 }, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);

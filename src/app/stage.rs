@@ -199,14 +199,10 @@ impl STerm {
     pub(super) fn stage_head(&mut self, ui: &mut egui::Ui, head: Rect) -> Vec<Act> {
         let mut acts = Vec::new();
         let look = self.look.clone();
-        // Set again by the rename field while it has the keyboard. A rename of a tab that is no longer the one shown
+        // A rename of a tab that is no longer the one shown
         // keeps what was typed.
-        self.tab_typing = false;
         if let Some((ri, draft, _)) = self.renaming_tab.take_if(|(i, ..)| *i != self.active) {
-            let name = draft.trim().to_string();
-            if let Some(t) = self.tabs.get_mut(ri) {
-                t.custom_title = (!name.is_empty()).then_some(name);
-            }
+            self.give_name(ri, draft.trim());
         }
         let frameless = !self.config.system_titlebar;
         // Empty head space moves and maximizes the window: made first, so the widgets on it win.
@@ -552,10 +548,20 @@ impl STerm {
         });
         if let Some(res) = done {
             self.renaming_tab = None;
-            self.tab_typing = false;
-            if let (Some(name), Some(t)) = (res, self.tabs.get_mut(ri)) {
-                t.custom_title = (!name.is_empty()).then_some(name);
+            if let Some(name) = res {
+                self.give_name(ri, &name);
             }
+        }
+    }
+
+    /// The name from the field: the tab's (which is its pane's, when it has one), or that of the pane it was opened for. An
+    /// empty one gives the own name back.
+    fn give_name(&mut self, tab: usize, name: &str) {
+        match (self.renaming_pane.take(), self.tabs.get_mut(tab)) {
+            (Some(id), _) if name.is_empty() => drop(self.idents.given.remove(&id)),
+            (Some(id), _) => drop(self.idents.given.insert(id, name.to_string())),
+            (None, Some(t)) => t.custom_title = (!name.is_empty()).then(|| name.to_string()),
+            _ => {}
         }
     }
 }

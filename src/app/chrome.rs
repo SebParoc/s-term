@@ -23,6 +23,8 @@ pub(super) enum Act {
     CloseOtherTabs(usize),
     DuplicateTab(usize),
     StartRename(usize),
+    /// One pane of a split tab.
+    RenamePane(crate::pane::PaneId),
     MoveTab(usize, usize),
     View(View),
     /// Show a pane (and its tab): in this window (None) or in another S-term window (its pid).
@@ -155,7 +157,10 @@ impl STerm {
                     }
                 }
                 Act::NewTab => self.new_tab(),
-                Act::NewBranch => self.new_branch(None),
+                Act::NewBranch => {
+                    self.sidebar.unpin();
+                    self.new_branch(None);
+                }
                 Act::Select(i) => self.active = i.min(self.tabs.len().saturating_sub(1)),
                 Act::CloseTab(i) => {
                     let ids = self.tabs.get(i).map(|t| t.id).into_iter().collect();
@@ -172,7 +177,13 @@ impl STerm {
                 Act::StartRename(i) => {
                     // The field starts from the name its row shows.
                     let cur = self.tabs.get(i).and_then(|t| t.custom_title.clone()).unwrap_or_else(|| self.tabs.get(i).and_then(|t| self.idents.by_pane.get(&t.focus)).map(|w| w.name.clone()).unwrap_or_default());
-                    self.renaming_tab = Some((i, cur, true));
+                    (self.renaming_tab, self.renaming_pane) = (Some((i, cur, true)), None);
+                }
+                Act::RenamePane(id) => {
+                    if let Some(i) = self.tabs.iter().position(|t| t.root.contains(id)) {
+                        let cur = self.idents.by_pane.get(&id).map(|w| w.name.clone()).unwrap_or_default();
+                        (self.renaming_tab, self.renaming_pane) = (Some((i, cur, true)), Some(id));
+                    }
                 }
                 Act::MoveTab(from, to) => {
                     if from < self.tabs.len() && to < self.tabs.len() && from != to {

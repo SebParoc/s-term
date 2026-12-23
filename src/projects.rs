@@ -93,6 +93,16 @@ impl Projects {
         p
     }
 
+    /// The order another window had them in, for one that takes its panes over.
+    pub fn begin_with(&mut self, roots: &[PathBuf]) {
+        for root in roots {
+            let p = self.place(root);
+            if p.root == *root {
+                settle(&mut self.order, &p.root, &p.family);
+            }
+        }
+    }
+
     /// Once a frame: the places the panes work in, in the roster's order of panes.
     pub fn set_open(&mut self, places: &[Place]) {
         for p in places {

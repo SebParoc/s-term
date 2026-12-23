@@ -977,6 +977,12 @@ impl STerm {
             Go::Pane(w, id) => self.run_sidebar_actions(ctx, vec![UiAction::FocusPane(w, id)]),
             Go::File(p) => self.run_sidebar_actions(ctx, vec![UiAction::ViewAt(p, None)]),
             Go::Folder(d) => drop(self.open_tab_at(Some(d))),
+            // (To where one worked in it last; a pane of its own only where there is none.)
+            Go::Project(d) if self.pane_in(&d).is_some() => {
+                if let Some(id) = self.pane_in(&d) {
+                    self.focus_pane(id);
+                }
+            }
             Go::Project(d) => match self.tab().map(|t| t.focus).filter(|id| self.panes.get(id).is_some_and(|p| p.untouched())) {
                 Some(id) => self.start_act(id, super::start::StartAct::Run(super::start::cd(&d))),
                 None => drop(self.open_tab_at(Some(d))),

@@ -859,9 +859,9 @@ impl Sidebar {
         }
     }
 
-    /// The keys are all the pane's again.
+    /// The keys are all the pane's again, and what was selected here is let go of: the next Ctrl+C is the program's.
     pub fn viewer_let_go(&mut self) {
-        self.view.held = false;
+        (self.view.held, self.view.copied) = (false, true);
     }
 
     /// Where the app says how sending a comment went.
