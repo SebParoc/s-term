@@ -248,7 +248,8 @@ without focus can be dimmed. Both are in Settings → Appearance.
 
 Click the island at the top of the stage and type a question or a task, like "why did my build fail?", "what's using
 port 8080?" or "open a pane on the right and start the dev server", then pick **Ask S-term**, which
-comes first when it reads like a question: it is [the box](#the-box) that searches everything else too. The conversation opens in its own small window that stays on top and can be
+comes first when it reads like a question: it is [the box](#the-box) that searches everything else too. (The row is there once
+you have given it a key, below; until then `Ctrl+Shift+A` opens where Settings takes one.) The conversation opens in its own small window that stays on top and can be
 moved anywhere, so you can keep using the terminal while the assistant works. Drag its header to move it, and drag an
 edge or corner to resize it. It keeps that size (saved across restarts), and a long conversation scrolls inside it.
 
@@ -547,8 +548,9 @@ minute or so of signing in there. **Try again** asks once more.
 
 `Ctrl+Shift+P`, or a click on the island, opens one search over everything:
 
-- **panes**, in any tab or window, by name, command, folder or branch; those that wait for you come first
-- **files** of the project (they open in the viewer) and **folders** you worked in lately (a new tab there)
+- **panes**, in any tab or window, by name, command, project or branch
+- **files** of every project a pane of the window works in, with its project's name at the right when it isn't the focused pane's
+  (they open in the viewer), and **folders** you worked in lately (a new tab there)
 - **commands you ran**, here or from your shell's history: picking one types it at the prompt, and you press Enter
 - **branches** of the repository, to switch to them, and its last 300 **commits**, to read them in Review
 - **closed tabs**, to reopen them
@@ -558,6 +560,10 @@ minute or so of signing in there. **Try again** asks once more.
 - themes (*Theme: Ember*, *Switch to the light theme*) and quick toggles (animations, cursor glide, usage in the roster, title bars, the prompt…)
 - every setting, which opens Settings at the right section
 - your launchers (*Run: name*)
+
+What you name best comes first, so `Enter` can be trusted: a file by its exact name, with or without its ending (`model` opens
+`model.py`, whichever project has it), then whatever begins with the words or has them as a word of its name. The focused pane's
+project goes before the others. Settings and themes come after files, panes and commands named as well.
 
 Before you type, it shows what is likely next: the agents that wait, the panes you used last (so `Ctrl+Shift+P`,
 `Enter` goes back and forth between two), recent files and commands. `↑`/`↓` move, and the row in the accent's colour says what `Enter` does; *All …* beside a

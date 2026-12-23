@@ -205,7 +205,7 @@ impl STerm {
         let mut started: Option<(crate::pane::PaneId, super::start::StartAct)> = None;
         let mut fresh = false;
         let mut unhide = false;
-        let (box_keys, dialog) = (self.keys_for("palette"), self.hist.offer.is_some());
+        let (box_keys, dialog, asks) = (self.keys_for("palette"), self.hist.offer.is_some(), self.can_ask());
         let modal = self.modal_open();
         let ctrl_held = ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt);
         if !ctrl_held || modal {
@@ -330,7 +330,7 @@ impl STerm {
                         if item(ui, true, "Copy last command output  (Ctrl+Shift+L)") {
                             ctx_action = Some((id, "copy-last"));
                         }
-                        if has_sel && item(ui, true, "Ask S-term about selection  (Ctrl+Shift+A)") {
+                        if has_sel && asks && item(ui, true, "Ask S-term about selection  (Ctrl+Shift+A)") {
                             ctx_action = Some((id, "ask-sel"));
                         }
                         ui.separator();

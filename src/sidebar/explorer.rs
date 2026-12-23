@@ -1329,18 +1329,10 @@ impl Sidebar {
         }
     }
 
-    /// Whether the files it asked for are there.
-    pub fn files_listed(&self) -> bool {
-        self.snapshot().is_some_and(|s| !s.all_files.is_empty())
-    }
-
-    /// The files of the project and of the folders beside it that match, the best first: each with its path from the
-    /// project's folder and the characters that match.
-    pub fn find_files(&self, query: &str) -> Vec<(PathBuf, String, Vec<usize>)> {
-        let snap = self.snapshot();
+    /// The files it has listed of the project and of the folders beside it: each one's folder, and what is in it.
+    pub fn file_lists(&self) -> Vec<(PathBuf, Arc<Vec<PathBuf>>)> {
         let extras = lock(&self.extra_snaps).clone();
-        let lists: Vec<&Snapshot> = snap.iter().chain(&extras).map(|s| &**s).filter(|s| !s.all_files.is_empty()).collect();
-        search(query, &lists).into_iter().map(|h| (h.path, h.rel, h.at)).collect()
+        self.snapshot().iter().chain(&extras).filter(|s| !s.all_files.is_empty()).map(|s| (s.root.clone(), s.all_files.clone())).collect()
     }
 
     /// The files last looked at, then the project's that changed last.
@@ -1367,19 +1359,29 @@ impl Sidebar {
     }
 }
 
-/// The files that match `query`, the best first. Each word of it has to be in the path.
+/// The files of the project at `root` that match `query`, the best first: each with its path from there and the characters
+/// that match.
+pub fn find_files(query: &str, root: &Path, files: &[PathBuf]) -> Vec<(PathBuf, String, Vec<usize>)> {
+    search_in(query, &[(root, files)]).into_iter().map(|h| (h.path, h.rel, h.at)).collect()
+}
+
 pub(super) fn search(query: &str, lists: &[&Snapshot]) -> Vec<Hit> {
+    search_in(query, &lists.iter().map(|s| (s.root.as_path(), s.all_files.as_slice())).collect::<Vec<_>>())
+}
+
+/// The files that match `query`, the best first. Each word of it has to be in the path.
+fn search_in(query: &str, lists: &[(&Path, &[PathBuf])]) -> Vec<Hit> {
     let words: Vec<Vec<char>> = query.split_whitespace().map(|w| w.chars().map(fold).collect()).collect();
     if words.is_empty() {
         return vec![];
     }
     let mut seen = HashSet::new();
     let mut found: Vec<(i32, String, &PathBuf, Vec<usize>)> = vec![];
-    for (k, s) in lists.iter().enumerate() {
-        for p in s.all_files.iter() {
-            let rel = p.strip_prefix(&s.root).unwrap_or(p).to_string_lossy();
+    for (k, &(root, files)) in lists.iter().enumerate() {
+        for p in files {
+            let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy();
             // (Which folder it is in, for those of another one than the project.)
-            let rel = if k == 0 { rel.into_owned() } else { format!("{}/{rel}", file_name(&s.root)) };
+            let rel = if k == 0 { rel.into_owned() } else { format!("{}/{rel}", file_name(root)) };
             if let Some((score, at)) = score(&words, &rel) {
                 // The project's own files come before those of the folders beside it, but for a much better match.
                 let score = if k == 0 { score } else { score - 500 * words.len() as i32 };

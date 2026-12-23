@@ -200,7 +200,6 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e("Broadcast input to all panes", "Terminal", "Alt+A", Icon::Broadcast, Cmd::Act(Action::BroadcastAll)),
         e("Stop broadcasting", "Terminal", "Alt+O", Icon::Broadcast, Cmd::Act(Action::BroadcastOff)),
         e("Find in scrollback", "Terminal", "Ctrl+Shift+F", Icon::Search, Cmd::Act(Action::Find)),
-        e("Ask S-term about selection", "Assistant", "Ctrl+Shift+A", Icon::Sparkle, Cmd::Act(Action::AskSelection)),
         e("Copy last command output", "Terminal", "Ctrl+Shift+L", Icon::Text, Cmd::Act(Action::CopyLastOutput)),
         e("Paste the primary selection", "Terminal", "Shift+Insert", Icon::Text, Cmd::Act(Action::PastePrimary)),
         e("Jump to previous prompt", "Terminal", "Ctrl+Alt+↑", Icon::ArrowUp, Cmd::Act(Action::PrevPrompt)),
@@ -242,6 +241,10 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e("Cycle pane title bars (always / splits / never)", "Preferences", "", Icon::Terminal, Cmd::CycleHeaders),
         e("Quit S-term", "Application", "Ctrl+Shift+Q", Icon::Close, Cmd::Act(Action::Quit)),
     ];
+    // (Without a key there is nobody to ask: Settings has where to put one.)
+    if app.can_ask() {
+        v.push(e("Ask S-term about selection", "Assistant", "Ctrl+Shift+A", Icon::Sparkle, Cmd::Act(Action::AskSelection)));
+    }
     if c.any_ai_tool() {
         v.push(e("Show AI Usage", "View", "", Icon::Sparkle, Cmd::View(View::Ai)));
     }

@@ -349,6 +349,10 @@ or sends on a channel, then calls `ctx.request_repaint()`:
 - **The box** (`finder.rs`): `s-term-find` searches the panes' text, `s-term-shell-history` reads the shells' history files
   (never in screenshot mode), `s-term-box-git` reads branches and commits when it opens; the search bar uses `s-term-find` for the
   other panes. `STerm::find` makes the other groups on the UI thread from what is in memory.
+  `s-term-box-files` lists the files of every open project when the box opens (`box_folders`, `sidebar::project_files`), kept by
+  folder from one time to the next. What Enter opens is settled by one table: `fit` (how the words name a row), `rank` and
+  `worth` (what that is worth for its `Kind`); an exact file name beats everything and settings stay under files. Change it with
+  the queries in its test (`the_first_row_is_what_was_meant`).
 - **Source control's actions** (`Sidebar::work`): one at a time, a thread each; see Git below.
 - **Assistant**: see below.
 
