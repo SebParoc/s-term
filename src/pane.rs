@@ -1231,6 +1231,34 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapped_prompt_survives_a_change_of_width() {
+        // A real bash, whose prompt takes one row at first, then three, then one.
+        let dir = std::env::temp_dir().join(format!("s-term-width-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("rc");
+        std::fs::write(&rc, format!("PS1='{}❯ '\n. '{}/scripts/s-term-prompt.sh'\n", "x".repeat(50), env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let size = |cols| GridSize { cols, rows: 14 };
+        let mut p = Pane::spawn(77_003, tx, egui::Context::default(), Some(dir.clone()), size(90), egui::vec2(8.0, 16.0), &format!("bash --noprofile --rcfile {} -i", rc.display()), 1000, Default::default(), false).unwrap();
+        // What stands on the screen: how many prompts, and whether the output above them is whole.
+        let seen = |p: &Pane| { let t = text_tail_of(&p.term.lock(), 14); (t.matches('❯').count(), t.lines().any(|l| l.trim() == "one") && t.lines().any(|l| l.trim() == "two"), t.trim_end().ends_with("ls -a")) };
+        let wait = |p: &mut Pane, ok: &dyn Fn(&Pane) -> bool| (0..1000).any(|_| ok(p) || { std::thread::sleep(std::time::Duration::from_millis(10)); p.output += 1; p.read_commands(); false });
+        assert!(wait(&mut p, &|p| p.status.log().last() == 1 && p.at_empty_prompt()));
+        p.write(b"printf 'one\\ntwo\\n'\r".to_vec());
+        assert!(wait(&mut p, &|p| p.status.log().last() == 2 && p.at_empty_prompt()));
+        p.write(b"ls -a".to_vec());
+        assert!(wait(&mut p, &|p| seen(p) == (2, true, true)), "{:?}", seen(&p));
+        for cols in [22, 90, 30, 26, 70] {
+            p.resize(size(cols), egui::vec2(8.0, 16.0));
+            // (Bash needs a moment to draw it again; then it stays so.)
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            assert!(wait(&mut p, &|p| seen(p) == (2, true, true)), "{cols} wide: {:?}\n{}", seen(&p), text_tail_of(&p.term.lock(), 14));
+        }
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn focus_reports_reach_only_a_program_that_asked() {
         // Real programs in real PTYs: one turns focus reporting (DECSET 1004) on, the other doesn't; each saves the
         // first six bytes it reads.
