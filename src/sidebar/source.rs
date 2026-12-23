@@ -657,7 +657,7 @@ mod tests {
             let (pgid, pane) = (child.id(), 10 + self.agents.len() as u64);
             self.agents.push(child);
             let changed = files.iter().map(|f| self.repo.root().join(f).to_string_lossy().into_owned()).collect();
-            let live = Live { label: String::new(), model: "m".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts: 0, requests: 1, totals: vec![], here: true, changed, changed_at: vec![] };
+            let live = Live { label: String::new(), model: "m".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts: 0, requests: 1, totals: vec![], here: true, changed, changed_at: vec![], step: None };
             let mut agents = self.sb.agents.clone();
             agents.push(AgentPane { window: None, pane, tool: "claude", pgid, tab: 0, title: name.into(), state: None, wait: None, msg: None, since: None, unseen: false, menu: None, hue: Some(agents.len()), name: name.into() });
             let mut data = self.sb.usage_ui.demo.take().unwrap_or_default();

@@ -96,8 +96,10 @@ Colours are `look::Look`, derived from the theme once per theme (frame 12 % dark
 colours are `theme::agent_hue` (ten, the same in every theme, none near the amber, red and green that say waiting, failed and done; its test holds them apart) of the slot `Idents::slot` picks (free of other windows' too); `look::display` is the one place the display face (Red Hat Display, later) is chosen.
 In the roster each agent is there once: one that needs the user is asked about in its own row (`Live::ask`), which has the
 same height closed, so nothing moves when it begins to wait, and grows into a card when `opened` finds room (never closing
-one while the pointer is over the list). `headings` gives tabs in one place one heading, `shell_labels` keeps two shells
-from reading the same, and `Idents::edits` (`read_edits`, every 500 ms) has what each agent changed: its log's files among the
+one while the pointer is over the list). The list is a `Group` per
+project (`Projects::list`, whose order never changes by itself) with a `Row` per pane that works there; a row's name is `Ident::name`, which
+no command may change (`Idents::shell_name`), and the last command is its second line (`did`). `tab_order` is the order Alt+1 to Alt+9
+go by. `Idents::edits` (`read_edits`, every 500 ms) has what each agent changed: its log's files among the
 uncommitted changes of the one project the sidebar's snapshot covers.
 The chrome's glass is s-style's, never S-term's own: `glass::backdrop` under everything, `s_style::stage::paint` for
 the stage (handed a theme whose `surface.stage` is `Look::stage`), `glass::float` for the island and toasts,
@@ -237,6 +239,21 @@ instead, struck through and linked `s-term-image:<placement>:<row>`. That cell s
 `Pictures::paint` draws the slices, over blank cells only. `links.rs` must skip the tag. Pixels are decoded on the pane's
 `s-term-pictures` thread. `ScanReader::read` may give 0 bytes without being at the end, and nothing may ever wait in it for a next
 read. By hand: `scripts/dev/picture.py`.
+
+### Emoji and ligatures (`src/sprites.rs`, `src/emoji.rs`, `vendor/alacritty_terminal`)
+
+- egui draws one-colour outlines, a character at a time. What needs more is a `Sprite`: `render.rs` asks `GlyphCache::sprites` for it
+  (`emoji`, `run`), the `s-term-glyphs` thread makes each once, and `sprites::paint` draws them after the text, a mesh per
+  texture. `Entry::Waiting` leaves an emoji's cells empty and a run as plain text for a frame or two; `Entry::Nothing`
+  means it stays text for good. A new size or font (`begin`, `set_faces`) makes all of them again.
+- `emoji::is_emoji` decides by Unicode's own table: text by default stays text without U+FE0F (✳ ⏺ ✔ are Claude Code's).
+  `emoji_at` in `render.rs` groups what is in the cells: a cell with its zero-width characters, or a flag's two cells.
+- That a sequence is in one cell at all is `Term::continues_emoji` in the vendored `alacritty_terminal`: its README says what
+  differs. How wide a character is, is decided only there.
+- `emoji::Canvas` paints COLR fonts (Fedora's Noto) with tiny-skia, four times larger and brought down; fonts with PNGs are scaled.
+- `sprites::draw_run` shapes a run of punctuation with rustybuzz and draws the font's glyphs with egui's scale and its coverage
+  curve, so they weigh the same as the letters beside them. A run ends where the colour, the style, the selection or a match
+  changes, and isn't joined under the cursor.
 
 ### Input
 

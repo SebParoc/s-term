@@ -619,10 +619,14 @@ impl STerm {
             let mark = who.tool.map_or(Mark::Icon(Icon::Terminal), Mark::Tool);
             let mut h = Hit::new(who.name.clone(), place.clone(), mark, Go::Pane(None, id));
             h.state = who.state;
+            // (A shell's name is only its place: the row says what it runs or ran last too.)
+            if let Some(ran) = &who.ran {
+                h.detail = format!("{ran}  ·  {place}");
+            }
             if who.state == Some(State::Blocked) {
                 h.detail = who.msg.clone().unwrap_or(place.clone());
             }
-            if let Some((score, at)) = rank(Kind::Panes, query, &who.name, &format!("{place} {tab} {} pane", who.tool.map(super::ident::tool_name).unwrap_or("shell"))) {
+            if let Some((score, at)) = rank(Kind::Panes, query, &who.name, &format!("{place} {tab} {} {} pane", who.ran.as_deref().unwrap_or(""), who.tool.map(super::ident::tool_name).unwrap_or("shell"))) {
                 (h.score, h.at) = (score, at);
                 out.push(h);
             }

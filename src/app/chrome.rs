@@ -30,6 +30,10 @@ pub(super) enum Act {
     /// Answer the question an agent in this window waits on with this option of its menu.
     Answer(crate::pane::PaneId, crate::ctl::Menu, usize),
     ClosePane(crate::pane::PaneId),
+    /// A session in this folder, in a tab of its own.
+    OpenAt(std::path::PathBuf),
+    /// Review of the project there, whichever pane has the keyboard.
+    ReviewOf(std::path::PathBuf),
 }
 
 pub(super) use s_style::brand::{badge as ask_badge, paint_glyph, paint_logo};
@@ -166,9 +170,8 @@ impl STerm {
                     self.open_tab_at(cwd);
                 }
                 Act::StartRename(i) => {
-                    // The field starts from the name the stage and roster show (without the number that tells
-                    // same-named tabs apart), not from the pane's own title.
-                    let cur = self.tabs.get(i).and_then(|t| t.custom_title.clone()).unwrap_or_else(|| self.base_tab_name(i));
+                    // The field starts from the name its row shows.
+                    let cur = self.tabs.get(i).and_then(|t| t.custom_title.clone()).unwrap_or_else(|| self.tabs.get(i).and_then(|t| self.idents.by_pane.get(&t.focus)).map(|w| w.name.clone()).unwrap_or_default());
                     self.renaming_tab = Some((i, cur, true));
                 }
                 Act::MoveTab(from, to) => {
@@ -192,6 +195,17 @@ impl STerm {
                     self.run_sidebar_actions(&ctx, vec![crate::sidebar::UiAction::Answer(pane, menu, pick)]);
                 }
                 Act::ClosePane(pane) => self.ask_close(What::Pane(pane)),
+                Act::OpenAt(dir) => {
+                    self.open_tab_at(Some(dir));
+                }
+                Act::ReviewOf(root) => {
+                    let last = self.used.iter().chain(self.panes.keys()).find(|id| self.idents.by_pane.get(id).is_some_and(|w| w.root == root)).copied();
+                    if let Some(id) = last {
+                        self.focus_pane(id);
+                    }
+                    self.sidebar.open = false;
+                    self.sidebar.toggle_view(View::Changes);
+                }
             }
         }
     }
@@ -256,7 +270,7 @@ impl STerm {
                 Some(b) => format!("{p} · {b}"),
                 None => p,
             },
-            None => self.panes.get(&t.focus).map(|p| tab_title(&p.title).to_string()).unwrap_or_default(),
+            None => who.and_then(|w| w.place.clone()).unwrap_or_default(),
         }
     }
 }

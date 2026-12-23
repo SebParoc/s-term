@@ -30,6 +30,12 @@ libc = "0.2"
 polling = "3"
 # Decode images for the file viewer
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+# Colour emoji and ligatures in the panes (emoji.rs, sprites.rs): rustybuzz finds the glyph a sequence of characters makes and
+# reads the font (ttf-parser, in the tree through egui), tiny-skia paints it.
+rustybuzz = "0.20"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+# Already in the tree through rustybuzz: which characters are emoji.
+unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
 # Already in the tree through image: the zlib data of the Kitty graphics protocol (graphics.rs)
 flate2 = "1"
 ureq = { version = "2", features = ["json"] }
@@ -53,6 +59,8 @@ lto = "thin"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Terminal emulation that keeps an emoji made of several characters in one cell; vendor/alacritty_terminal/README.md says why.
 # egui-winit's clipboard with drag and drop on the same wl_data_device; vendor/smithay-clipboard/README.md says why.
 [patch.crates-io]
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
