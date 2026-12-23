@@ -915,7 +915,8 @@ impl Sidebar {
             // Below the last row: a click picks nothing, the menu is the top folder's.
             let below = Rect::from_min_max(pos2(origin.x, origin.y + h), pos2(origin.x + w, area.max.y));
             if below.height() > 4.0 {
-                let resp = ui.interact(below, ui.id().with("s-term-tree-below"), CLICK);
+                // (Its own id: `ui.id()` is the same in each tree's scroll, and the menu would be the wrong folder's.)
+                let resp = ui.interact(below, Id::new(("s-term-tree-below", main, &snap.root)), CLICK);
                 if resp.clicked() {
                     self.ex.selected.clear();
                 }
@@ -1763,6 +1764,8 @@ mod tests {
         mods: egui::Modifiers,
         hovered: Vec<PathBuf>,
         dropped: Vec<PathBuf>,
+        /// Whether two widgets had one id in any frame.
+        clash: bool,
     }
 
     impl Drop for Rig {
@@ -1788,7 +1791,7 @@ mod tests {
             let mut sb = Sidebar::new(ctx.clone());
             sb.show_view(Tab::Files);
             sb.follow(Some(dir.clone()));
-            let mut r = Rig { ctx, sb, cfg: Default::default(), dir, acts: vec![], mods: Default::default(), hovered: vec![], dropped: vec![] };
+            let mut r = Rig { ctx, sb, cfg: Default::default(), dir, acts: vec![], mods: Default::default(), hovered: vec![], dropped: vec![], clash: false };
             r.until("the first snapshot", |r| r.sb.snapshot().is_some());
             for _ in 0..4 {
                 r.frame(vec![]);
@@ -1807,11 +1810,13 @@ mod tests {
             };
             let theme = Theme::preset("graphite");
             let Rig { ctx, sb, cfg, acts, .. } = self;
-            let _ = ctx.run(input, |ctx| {
+            let out = ctx.run(input, |ctx| {
                 sb.begin(ctx, &theme, cfg);
                 egui::SidePanel::left("s-term-sidebar").default_width(340.0).show(ctx, |ui| sb.panel_ui(ui, &theme, cfg, &Default::default(), &Default::default(), acts));
                 sb.end(ctx, acts);
             });
+            // egui writes it on the window when two widgets have one id.
+            self.clash |= out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("use of widget ID")));
         }
 
         fn until(&mut self, what: &str, f: impl Fn(&Rig) -> bool) {
@@ -2139,5 +2144,18 @@ mod tests {
         assert_eq!(says(&of("", 0, false), false), "web|");
         // Somewhere else, that place comes first.
         assert_eq!(says(&of("", 2, true), true), "web|2 files changed");
+    }
+
+    #[test]
+    fn the_empty_space_under_each_tree_is_its_own() {
+        let mut r = Rig::new("below", &["a.txt", "other/b.txt"]);
+        let (dir, other) = (r.dir.clone(), r.dir.join("other"));
+        r.cfg.explorer_folders.push(other.clone());
+        r.until("the other tree", |r| r.has("other/b.txt"));
+        r.frame(vec![]);
+        let at = |r: &Rig, main: bool, root: &Path| r.ctx.read_response(Id::new(("s-term-tree-below", main, root))).expect("empty space").rect;
+        let (first, second) = (at(&r, true, &dir), at(&r, false, &other));
+        assert!(first.max.y <= second.min.y, "{first:?} {second:?}");
+        assert!(!r.clash);
     }
 }
