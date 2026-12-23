@@ -1467,7 +1467,7 @@ impl AgyQuotaPoll {
     fn tick(&mut self, enabled: bool, in_pane: bool, retry: bool) {
         if let Some(said) = self.run.as_mut().and_then(|r| r.step(Self::TIMEOUT)) {
             self.run = None;
-            self.take(&said, now_secs());
+            self.take(&said);
         }
         let started = in_pane && !self.was_in_pane;
         self.was_in_pane = in_pane;
@@ -1494,8 +1494,8 @@ impl AgyQuotaPoll {
     }
 
     /// Takes in what a run said.
-    fn take(&mut self, said: &str, now: i64) {
-        if let Some(q) = parse_agy_quota(said, now) {
+    fn take(&mut self, said: &str) {
+        if let Some(q) = parse_agy_quota(said) {
             (self.quota, self.login) = (Some(Arc::new(q)), AgyLogin::In);
             return;
         }
@@ -1645,7 +1645,7 @@ fn shut_in(cmd: &mut Command, dir: &Path) -> Option<()> {
 /// Reads `agy -p /usage --output-format json`: `command.data.groups[]`, each with a `description`
 /// listing its models and `buckets` with a `window` ("5h" / "weekly"), `remaining_fraction` and
 /// `reset_time`.
-fn parse_agy_quota(out: &str, now: i64) -> Option<AgyQuota> {
+fn parse_agy_quota(out: &str) -> Option<AgyQuota> {
     let v: Value = serde_json::from_str(out.trim()).ok()?;
     let groups = v["command"]["data"]["groups"].as_array()?;
     let groups: Vec<QuotaGroup> = groups
@@ -2158,7 +2158,7 @@ pub fn report_main() {
         match run.step(AgyQuotaPoll::TIMEOUT) {
             Some(said) => {
                 poll.run = None;
-                poll.take(&said, now);
+                poll.take(&said);
             }
             None => std::thread::sleep(Duration::from_millis(100)),
         }
@@ -2374,8 +2374,7 @@ mod tests {
                 {"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-12-01T21:24:38Z"},
                 {"id":"3p-5h","window":"5h","reset_time":"2026-11-25T02:24:38Z"},
                 {"id":"3p-other","window":"daily","remaining_fraction":0.5,"disabled":true}]}]}}}"#;
-        let now = parse_ts("2026-11-24T21:30:00Z").unwrap();
-        let q = parse_agy_quota(out, now).unwrap();
+        let q = parse_agy_quota(out).unwrap();
         assert_eq!(q.groups.len(), 2);
         let (g, c) = (&q.groups[0], &q.groups[1]);
         assert_eq!(g.short_name(), "Gemini");
@@ -2391,16 +2390,16 @@ mod tests {
         // After its reset time a limit is back to 0%.
         let later = parse_ts("2026-11-24T22:30:00Z").unwrap();
         assert_eq!(g.five_hour.unwrap().at(later).pct, 0.0);
-        assert!(parse_agy_quota("Error: not logged in", now).is_none());
+        assert!(parse_agy_quota("Error: not logged in").is_none());
         // An answer is a login; a later run that fails without a word about signing in is the network.
         let mut p = AgyQuotaPoll::default();
-        p.take(out, now);
+        p.take(out);
         assert!(p.login == AgyLogin::In && p.quota.is_some());
-        p.take("Error: dial tcp: lookup cloudcode-pa.googleapis.com: no such host", now);
+        p.take("Error: dial tcp: lookup cloudcode-pa.googleapis.com: no such host");
         assert_eq!(p.login, AgyLogin::In);
-        p.take("", now);
+        p.take("");
         assert_eq!(p.login, AgyLogin::In);
-        p.take("Error: not logged in", now);
+        p.take("Error: not logged in");
         assert_eq!(p.login, AgyLogin::Out);
     }
 

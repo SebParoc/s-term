@@ -177,7 +177,12 @@ impl STerm {
     pub(super) fn new_branch(&mut self, name: Option<String>) {
         self.palette.open = false;
         let here = name.is_some().then_some(false);
-        self.branching = Some(NewBranch { named: name.is_some(), name: name.unwrap_or_default(), here, found: self.could_turn_on(), ..Default::default() });
+        // (What was written the last time and not started is still there; a branch to go on with is something else.)
+        let was = if name.is_none() { self.unsent.take() } else { None };
+        self.branching = Some(match was {
+            Some(was) => NewBranch { found: self.could_turn_on(), focused: false, error: None, ..was },
+            None => NewBranch { named: name.is_some(), name: name.unwrap_or_default(), here, found: self.could_turn_on(), ..Default::default() },
+        });
         self.sidebar.want_trees = true;
     }
 
@@ -192,7 +197,7 @@ impl STerm {
     pub(super) fn close_new_branch(&mut self) {
         // (What is being made goes on, and shows when it is done.)
         if self.branching.as_ref().is_none_or(|b| b.going.is_none()) {
-            self.branching = None;
+            self.unsent = self.branching.take().filter(|b| !b.task.trim().is_empty());
             self.leave_trees();
         }
     }

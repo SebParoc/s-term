@@ -178,6 +178,11 @@ pub(super) struct Telling {
     /// Those that stand first, in their order, and since when the top one has been there with its question (`answer_top`).
     needing: Vec<Key>,
     top: Option<(Key, String, Instant)>,
+    /// A card is scrolled out of view above, and the head was clicked to see it.
+    above: bool,
+    to_top: bool,
+    /// When something in the list was last clicked, while the pointer has not left it.
+    clicked: Option<Instant>,
 }
 
 impl Telling {
@@ -201,6 +206,23 @@ impl Telling {
     /// Somebody needs the user.
     pub(super) fn needed(&self) -> bool {
         !self.needing.is_empty()
+    }
+
+    /// Whether the list in `r` holds still: while the pointer moves over it and, after a click there, for as long as the pointer
+    /// stays (but not for ever). The next card doesn't come under a finger that is about to click again.
+    fn holds(&mut self, ui: &egui::Ui, r: Rect) -> bool {
+        let (inside, still, pressed) = ui.input(|i| (i.pointer.hover_pos().is_some_and(|p| r.contains(p)), i.pointer.time_since_last_movement(), i.pointer.any_pressed()));
+        self.clicked = if !inside { None } else if pressed { Some(Instant::now()) } else { self.clicked };
+        let clicked = self.clicked.is_some_and(|t| t.elapsed().as_secs_f32() < CLICKED_S);
+        if clicked {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        inside && (still < HELD_S || clicked)
+    }
+
+    /// Whether the one at `key` does.
+    pub(super) fn needs(&self, key: Key) -> bool {
+        self.needing.contains(&key)
     }
 
     /// How many of this window's do.
@@ -431,6 +453,8 @@ fn raise(mut groups: Vec<Group>, first: &[Key]) -> Vec<Group> {
 
 /// How long the pointer has to rest on the list before it counts as gone: then who needs the user may come and go again.
 const HELD_S: f32 = 1.5;
+/// And after a click in it, while the pointer stays.
+const CLICKED_S: f32 = 8.0;
 
 /// Which of the agents that need the user stand open, with the whole question and the answers. `order` is who comes first, and
 /// how much taller than its row each card is: they open in turn while there is `room`, the first whatever the room.
@@ -458,7 +482,7 @@ fn did(who: &super::ident::Ident, shell: &str) -> (String, bool, Option<String>)
     let Some(run) = who.run.as_ref().filter(|_| who.ran.is_some()) else { return (said, false, None) };
     match (run.running(), run.started, run.ended) {
         (true, Some(t), _) if t.elapsed().as_millis() > 900 => (said, true, Some(words::short(t.elapsed().as_secs() as i64))),
-        (false, _, Some(t)) => (said, false, Some(words::short(t.elapsed().as_secs() as i64)).filter(|_| t.elapsed().as_secs() >= 60)),
+        (false, _, Some(t)) => (said, false, Some(words::ago(t.elapsed().as_secs() as i64)).filter(|_| t.elapsed().as_secs() >= 60)),
         _ => (said, false, None),
     }
 }
@@ -489,7 +513,7 @@ fn changed_words(e: &Edits) -> Option<String> {
 /// A project's name on the rail: the word of it that says most ("guitar" of "s-guitar-tabs"), as much as fits.
 fn rail_name(name: &str) -> String {
     let word = name.split(|c: char| !c.is_alphanumeric()).find(|w| w.chars().count() > 2).unwrap_or(name);
-    word.chars().take(7).collect()
+    if word.chars().count() <= 8 { word.to_string() } else { word.chars().take(6).chain(['…']).collect() }
 }
 
 /// What the rail's agents wear beside their colour when several run the same tool: each one's initial, or its number among them
@@ -1071,7 +1095,7 @@ impl STerm {
         self.telling.had = was;
         self.telling.peek = None;
         let head = Rect::from_min_size(full.min, vec2(full.width(), 60.0));
-        let over = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| full.contains(p) && !head.contains(p)) && i.pointer.time_since_last_movement() < HELD_S);
+        let over = self.telling.holds(ui, Rect::from_min_max(pos2(full.min.x, head.max.y), full.max));
         if over {
             ui.ctx().request_repaint_after(Duration::from_secs_f32(HELD_S));
         }
@@ -1094,11 +1118,14 @@ impl STerm {
         let asking = groups.iter().flat_map(|g| &g.rows).filter(|r| r.agent.as_ref().is_some_and(|a| a.ask.is_some())).count();
         let mut next = false;
         if asking > 0 {
-            let words = format!("{asking} need{} you", if asking == 1 { "s" } else { "" });
+            let words = format!("{}{asking} need{} you", if self.telling.above { "↑ " } else { "" }, if asking == 1 { "s" } else { "" });
             let w = pill_w(&p, &words);
             let keys = self.keys_for("next-waiting").map(|k| format!(" ({k})")).unwrap_or_default();
             let r = Rect::from_center_size(pos2(full.max.x - EDGE - 4.0 - w / 2.0, full.min.y + 34.0), vec2(w, PILL_H));
-            next = pill(ui, &look, r, &words, Id::new("s-term-roster-asking")).on_hover_text(format!("Go to the agent that has waited longest, then to the next{keys}")).clicked();
+            let tip = if self.telling.above { "Show them".to_string() } else { format!("Go to the agent that has waited longest, then to the next{keys}") };
+            if pill(ui, &look, r, &words, Id::new("s-term-roster-asking")).on_hover_text(tip).clicked() {
+                (self.telling.to_top, next) = (self.telling.above, !self.telling.above);
+            }
         }
 
         // ---- the foot: plan, today's cost, the gear (the gear alone when the usage is off); over it, always in view, what
@@ -1265,7 +1292,7 @@ impl STerm {
 
     /// The list's edges: where rows are hidden past one, it fades into a hairline, and says how many of the hidden agents
     /// need the user. A click there brings the nearest into view.
-    fn list_edges(&self, ui: &mut egui::Ui, look: &Look, list: Rect, out: egui::scroll_area::ScrollAreaOutput<()>, asking: &[Rect]) {
+    fn list_edges(&mut self, ui: &mut egui::Ui, look: &Look, list: Rect, out: egui::scroll_area::ScrollAreaOutput<()>, asking: &[Rect]) {
         let (y, end) = (out.state.offset.y, (out.content_size.y - list.height()).max(0.0));
         let p = ui.painter().with_clip_rect(list);
         let line = |y: f32| p.hline(list.min.x + TEXT..=list.max.x - TEXT, y, Stroke::new(1.0_f32, look.line));
@@ -1283,19 +1310,25 @@ impl STerm {
             }
             line(list.max.y - 0.5);
         }
-        // Out of view: less than its name's line shows.
-        let above: Vec<&Rect> = asking.iter().filter(|r| r.min.y + 24.0 < list.min.y).collect();
+        // Out of view: less than its name's line shows. Those above are told by the head's own count (an arrow in it), those below by
+        // a mark at the list's end.
+        let above = asking.iter().any(|r| r.min.y + 24.0 < list.min.y);
         let below: Vec<&Rect> = asking.iter().filter(|r| r.min.y + 24.0 > list.max.y).collect();
         let mut to = None;
-        for (hidden, up) in [(&above, true), (&below, false)] {
-            let near = if up { hidden.iter().max_by(|a, b| a.min.y.total_cmp(&b.min.y)) } else { hidden.iter().min_by(|a, b| a.min.y.total_cmp(&b.min.y)) };
-            let Some(near) = near else { continue };
-            let n = hidden.len();
-            let words = format!("{} {n} need{} you", if up { "↑" } else { "↓" }, if n == 1 { "s" } else { "" });
-            let at = pos2(list.center().x, if up { list.min.y + 8.0 + PILL_H / 2.0 } else { list.max.y - 8.0 - PILL_H / 2.0 });
-            if pill(ui, look, Rect::from_center_size(at, vec2(pill_w(&p, &words), PILL_H)), &words, Id::new(("s-term-roster-hidden", up))).on_hover_text("Show it").clicked() {
-                to = Some(if up { y + near.min.y - list.min.y - 40.0 } else { y + near.max.y - list.max.y + 40.0 });
+        if let Some(near) = below.iter().min_by(|a, b| a.min.y.total_cmp(&b.min.y)) {
+            let n = below.len();
+            let words = format!("↓ {n} need{} you", if n == 1 { "s" } else { "" });
+            let at = pos2(list.center().x, list.max.y - 8.0 - PILL_H / 2.0);
+            if pill(ui, look, Rect::from_center_size(at, vec2(pill_w(&p, &words), PILL_H)), &words, Id::new("s-term-roster-below")).on_hover_text("Show it").clicked() {
+                to = Some(y + near.max.y - list.max.y + 40.0);
             }
+        }
+        if std::mem::take(&mut self.telling.to_top) {
+            to = Some(0.0);
+        }
+        if above != self.telling.above {
+            self.telling.above = above;
+            ui.ctx().request_repaint();
         }
         if let Some(to) = to {
             let mut state = out.state;
@@ -1520,7 +1553,10 @@ impl STerm {
                 let fid = Id::new("s-term-roster-focus");
                 if ctx.data(|d| d.get_temp::<PaneId>(fid)) != Some(row.pane) {
                     ctx.data_mut(|d| d.insert_temp(fid, row.pane));
-                    ui.scroll_to_rect(r.expand2(vec2(0.0, 12.0)), None);
+                    // (Not past the cards of those that need the user: the stage says where the focus is, only they say who waits.)
+                    if row.raised || !self.telling.needed() {
+                        ui.scroll_to_rect(r.expand2(vec2(0.0, 12.0)), None);
+                    }
                 }
             }
             if self.telling.take == Some(key) {
@@ -2030,7 +2066,7 @@ impl STerm {
         self.told_back();
         let was = self.telling.typing.take();
         self.telling.had = was;
-        let over = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| full.contains(p)) && i.pointer.time_since_last_movement() < HELD_S);
+        let over = self.telling.holds(ui, full);
         let groups = self.needing_first(self.roster_model(&look), over || self.telling.peek.is_some());
         let turn = self.config.animations.then(|| ui.input(|i| i.time));
         let cx = full.center().x;
@@ -2062,6 +2098,11 @@ impl STerm {
             }
             // Which project the tiles under it are of, in the word that says most of its name; a line where there is none.
             if g.project.is_some() && y + 60.0 < bottom {
+                if gi > 0 && groups[gi - 1].project.is_none() {
+                    // (Those that need the user are of any project: the name under them isn't theirs.)
+                    p.hline(cx - 12.0..=cx + 12.0, y + 3.0, Stroke::new(1.0_f32, look.hair));
+                    y += 10.0;
+                }
                 p.text(pos2(cx, y + 6.0), Align2::CENTER_CENTER, rail_name(&g.name), look::ui(11.0, W::Medium), look.ink2);
                 y += 17.0;
             } else if gi > 0 {

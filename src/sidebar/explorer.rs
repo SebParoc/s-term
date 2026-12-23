@@ -1457,8 +1457,10 @@ fn tree_row(ui: &mut egui::Ui, theme: &Theme, r: Rect, id: Id, lit: Lit, actions
 /// (0 to 1). Returns where it begins.
 fn paint_news(p: &egui::Painter, theme: &Theme, c: &Change, r: Rect, dim: f32) -> f32 {
     let (y, font) = (r.center().y, role::SMALL.font(p.ctx()));
+    // (A letter stands in the middle of its column; "new" ends where the column does.)
     let letter = Rect::from_center_size(pos2(r.max.x - AXIS - 5.0, y), vec2(10.0, 14.0));
-    p.text(letter.center(), Align2::CENTER_CENTER, c.kind.badge(), font.clone(), c.kind.color(theme).gamma_multiply(dim));
+    let (at, align) = if c.kind.badge().len() > 1 { (letter.right_center(), Align2::RIGHT_CENTER) } else { (letter.center(), Align2::CENTER_CENTER) };
+    let letter = letter.union(p.text(at, align, c.kind.badge(), font.clone(), c.kind.color(theme).gamma_multiply(dim)));
     let count = |n: Option<u32>, sign: &str| n.filter(|&n| n > 0).map(|n| format!("{sign}{n}"));
     let lines = [count(c.adds, "+"), count(c.dels, "−")].into_iter().flatten().collect::<Vec<_>>().join(" ");
     if lines.is_empty() {

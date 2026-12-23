@@ -1303,7 +1303,7 @@ impl Viewer {
         icons::draw(ui2.painter(), icon, icons::center_rect(ir.center(), 16.0), ic);
         let font = FontId::new(15.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
         let badge = change.as_ref().map(|(_, k)| *k);
-        let room = left.max.x - ui2.cursor().min.x - if badge.is_some() { 26.0 } else { 4.0 };
+        let room = left.max.x - ui2.cursor().min.x - if badge.is_some() { 40.0 } else { 4.0 };
         let mut job = egui::text::LayoutJob::simple_singleline(v.title.clone(), font, theme.ink.primary);
         job.wrap = egui::text::TextWrapping { max_width: room.max(30.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let name = ui2.painter().layout_job(job);
@@ -1311,7 +1311,7 @@ impl Viewer {
         ui2.painter().galley(nr.min, name, theme.ink.primary);
         resp.on_hover_text(v.abs.to_string_lossy());
         if let Some(k) = badge {
-            let (b, resp) = ui2.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            let (b, resp) = ui2.allocate_exact_size(vec2(if k.badge().len() > 1 { 32.0 } else { 18.0 }, 18.0), Sense::hover());
             ui2.painter().rect_filled(b, 5.0, k.color(theme).gamma_multiply(0.18));
             ui2.painter().text(b.center(), Align2::CENTER_CENTER, k.badge(), FontId::monospace(11.0), k.color(theme));
             resp.on_hover_text(k.word());

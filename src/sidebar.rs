@@ -128,10 +128,10 @@ impl ChangeKind {
     fn badge(self) -> &'static str {
         match self {
             Self::Modified => "M",
-            Self::Added => "A",
+            Self::Added => "new",
             Self::Deleted => "D",
             Self::Renamed => "R",
-            Self::Untracked => "U",
+            Self::Untracked => "new",
             Self::Conflict => "!",
             Self::Other => "•",
         }

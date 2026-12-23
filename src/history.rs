@@ -1053,12 +1053,12 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut HistoryUi, hist: &Histor
     let note = last.map_or(String::new(), |e| about(e, here));
     let mut put_back = false;
     let foot = if gone.is_some() { panels::UNDO_H } else { 0.0 };
-    let out = Panel::new("history", "History").answer(&answer).note(&note).closes(panels::HIDE).show_with_foot(ui, theme, foot, |ui| put_back = panels::undo(ui, theme, gone.as_deref().unwrap_or_default()), |p| {
+    let out = Panel::new("history", "History").answer(if last.is_none() { "Nothing closed yet" } else { &answer }).note(&note).closes(panels::HIDE).show_with_foot(ui, theme, foot, |ui| put_back = panels::undo(ui, theme, gone.as_deref().unwrap_or_default()), |p| {
         if hist.unreadable {
             p.notice(Notice::failed("The history can't be read").text("What you close now is kept only until this window closes. Its file is ~/.local/share/s-term/history.json."));
         }
         let Some(last) = last else {
-            p.empty(Empty::new("Nothing closed yet").icon(Icon::History).hint("What you close waits here: its folders and splits come back, and Claude Code and Codex conversations go on where they were."));
+            p.empty(Empty::new("What you close waits here").icon(Icon::History).hint("Its folders and splits come back, and Claude Code and Codex conversations go on where they were."));
             return;
         };
         reopen_last(p, theme, last, actions);

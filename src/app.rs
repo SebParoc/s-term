@@ -147,6 +147,8 @@ pub struct STerm {
     setup: Option<setup::Setup>,
     /// The dialog for a new task (on a branch of its own, or here).
     branching: Option<branches::NewBranch>,
+    /// A task that was written and not started: New task opens with it again.
+    unsent: Option<branches::NewBranch>,
     /// What the user writes to agents from the roster.
     telling: roster::Telling,
     leftovers: branches::Leftovers,
@@ -309,6 +311,7 @@ impl STerm {
             ask: Default::default(),
             setup: None,
             branching: None,
+            unsent: None,
             telling: Default::default(),
             leftovers: Default::default(),
             task_trees: None,
@@ -1166,7 +1169,8 @@ impl STerm {
         let r = Rect::from_center_size(c, g.size() + vec2(56.0, 22.0));
         p.rect_filled(r, 12.0, theme.elevated.gamma_multiply(0.96 * alpha));
         p.rect_stroke(r.shrink(0.5), 12.0, egui::Stroke::new(1.0_f32, theme.border.gamma_multiply(alpha)));
-        crate::icons::draw(&p, crate::icons::Icon::Search, crate::icons::center_rect(egui::pos2(r.min.x + 22.0, c.y), 16.0), theme.accent.gamma_multiply(alpha));
+        let icon = if label.ends_with('%') { crate::icons::Icon::Search } else { crate::icons::Icon::Check };
+        crate::icons::draw(&p, icon, crate::icons::center_rect(egui::pos2(r.min.x + 22.0, c.y), 16.0), theme.accent.gamma_multiply(alpha));
         p.galley(egui::pos2(r.min.x + 40.0, c.y - g.size().y / 2.0), g, theme.text);
     }
 

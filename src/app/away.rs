@@ -154,6 +154,10 @@ impl STerm {
             if self.search.open && self.search.pane == Some(id) || rect.width() < 320.0 || rect.height() < 220.0 {
                 continue;
             }
+            // (One that needs the user has its card, with the same words and what to do.)
+            if self.telling.needs((None, id)) {
+                continue;
+            }
             let live = crate::usage_ui::live_of(snap.as_deref(), &self.sidebar.usage_ui, a);
             let what = live.map(|l| since(&back.left, l)).filter(|w| w.replies > 0 || !w.files.is_empty());
             let changed_state = matches!(a.state, Some(State::Done | State::Error)) && a.since.is_some_and(|s| s >= back.left.time);
@@ -279,7 +283,7 @@ mod tests {
 
     fn live(requests: u32, dollars: f64, files: &[(&str, i64)]) -> Live {
         let totals = vec![crate::usage::ModelTotal { model: "claude-opus-5-5".into(), input: 1, requests: requests as _, cost: Some(crate::pricing::Cost { input: dollars, ..Default::default() }), ..Default::default() }];
-        Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts: 0, requests, totals, here: false, changed: files.iter().map(|f| f.0.to_string()).collect(), changed_at: files.iter().map(|f| f.1).collect(), step: None }
+        Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts: 0, requests, totals, changed: files.iter().map(|f| f.0.to_string()).collect(), changed_at: files.iter().map(|f| f.1).collect(), step: None }
     }
 
     #[test]

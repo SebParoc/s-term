@@ -2236,7 +2236,7 @@ mod tests {
         r.sh("sed -i 's/^3$/three/' a.txt && echo b > b.txt && git add . && git commit -qm wip && git switch -q main && echo m > main.txt && sed -i 's/^1$/one/' a.txt && git add . && git commit -qm newer && git switch -q wip && echo 11 >> a.txt && echo c > c.txt");
         // Committed, not committed and not known to git; not what the main branch did since.
         let (p, diffs) = range(&r, Range::Branch, &["c.txt"]).unwrap();
-        assert_eq!(said(&diffs), ["M a.txt +2 -1", "A b.txt +1 -0", "U c.txt +1 -0"]);
+        assert_eq!(said(&diffs), ["M a.txt +2 -1", "new b.txt +1 -0", "new c.txt +1 -0"]);
         assert_eq!((line_of(&diffs[0], "+three"), line_of(&diffs[0], "+11"), p.cut), (Some(3), Some(11), false));
         assert!(diffs.iter().all(|d| (0..d.v.lines.len()).all(|i| d.v.side(i).is_none())), "a part of it could be staged");
         let mut own = OwnWork::default();
@@ -2259,7 +2259,7 @@ mod tests {
         let at = |rev: &str| Range::Commit(r.sh(&format!("git rev-parse --short {rev}")));
         // The first of all, against nothing.
         let (p, diffs) = range(&r, at("HEAD"), &[]).unwrap();
-        assert_eq!((said(&diffs), p.name.as_str()), (vec!["A a.txt +10 -0".to_string()], "first"));
+        assert_eq!((said(&diffs), p.name.as_str()), (vec!["new a.txt +10 -0".to_string()], "first"));
         // A renamed file, with a change and without; what is on disk since doesn't count.
         r.sh("git mv a.txt z.txt && git commit -qm moved && mkdir d && git mv z.txt d/y.txt && sed -i 's/^3$/three/' d/y.txt && git commit -qam 'moved again' && echo later >> d/y.txt");
         let (_, diffs) = range(&r, at("HEAD~1"), &[]).unwrap();

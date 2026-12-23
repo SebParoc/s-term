@@ -137,7 +137,7 @@ the panes. There is no title bar, tab strip or status bar.
     answer the top one from any pane**, by the numbers the agent gives its answers, and your pane keeps the keyboard; hold
     `Ctrl+Shift` to see them on the buttons. An agent stopped by an error stays until you press *Try again*, write to it
     or put it away with its ×. The number in the head is that of these cards: click it, or press `Ctrl+Shift+J`, to go to
-    them in turn. Nothing comes, goes or moves while the pointer is on the list, and a card that has just opened takes a click
+    them in turn; with an arrow in it, the cards are scrolled out of view, and a click brings them back. Nothing comes, goes or moves while the pointer is on the list, also after you click an answer, and a card that has just opened takes a click
     only once it stands still. When there isn't room for all of them open, those that have waited longest are; rest the
     pointer on another to open it.
   - **An agent whose program ended** keeps its row, its name and its colour until something else runs in that pane, with
@@ -246,8 +246,8 @@ the panes. There is no title bar, tab strip or status bar.
   failed or finished, in any tab or window; pressed again, to the next, until each has had its turn. A hidden or minimised window still notifies and still answers the
   programs' queries. Programs that don't report their state get S-term's guesses, as before.
 - **While you were away:** back at an agent after a minute and a half or more, in another tab or another program, its
-  pane has a line at its top with what happened meanwhile: what it asks or what it finished, its replies and their cost, and the files
-  it edited. Click a file to see it, or *All … changes* for them in Review. The note goes when you type there.
+  pane has a line at its top with what happened meanwhile: what it finished, its replies and their cost, and the files
+  it edited (one that needs you has its card in the roster instead). Click a file to see it, or *All … changes* for them in Review. The note goes when you type there.
   (Replies and files come from the agents' own logs; Antigravity's don't name files.) Settings → Terminal → *What an agent
   did meanwhile* turns it off.
 - **Background attention & notifications:** when a bell rings, an AI agent (Claude Code, Antigravity or Codex) finishes
@@ -312,8 +312,8 @@ it won't get in the way of git commands an agent is running.
 ### Files
 
 What is new in the focused pane's project, and its tree. The first line says how many files changed; the folders that hold
-them are open from the start (unless that would add more than a dozen rows or so, or you closed them), and each has its git letter and
-its +/− lines at the right. Git-ignored files are dimmed (or hidden, see Settings → Files).
+them are open from the start (unless that would add more than a dozen rows or so, or you closed them), and each says at the right how it
+changed (`new`, or git's `M`, `D`, `R`) and its +/− lines. Git-ignored files are dimmed (or hidden, see Settings → Files).
 
 - **Changed**, beside the search, shows only what changed, deleted files too.
 - **Under the pointer** a file has its change in Review (or your editor, when it has none) and its path for the terminal; a folder
@@ -433,7 +433,7 @@ repository with another branch in it, and S-term makes them, shows them and clea
 - **New task:** `Ctrl+Shift+Y`, or **New task** in the roster. Its title says which project it is for, and leads to the others that
   are open. Write what is to be done and press `Enter`: the agent starts with those words. A line under them says what is decided
   already: who does it, on which branch, from where. *Change* opens that, and who and where are remembered. The branch is named after
-  the task until you type another name; *Here* makes none, and with no task the agent (or only a terminal) just opens there. The folder is made beside the project (`shop` gets `shop-fix-login`), so paths like `../other-project` still
+  the task until you type another name. Closed without starting, it opens again with what you had written; *Here* makes none, and with no task the agent (or only a terminal) just opens there. The folder is made beside the project (`shop` gets `shop-fix-login`), so paths like `../other-project` still
   work. Your `.env` files and Claude Code's local settings are copied there, or what a `.worktreeinclude` file lists.
 - **Source control → Branches** lists every worktree and branch: what isn't committed, which commits aren't in the main branch,
   the size on disk and which agent works there. Click one to go to it, merge it, switch to it or remove it.

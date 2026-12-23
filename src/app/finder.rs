@@ -1034,6 +1034,9 @@ fn chosen(look: &Look) -> Color32 {
 
 /// A row, chosen by `t`; `hover` when the pointer is on it, which shows far less.
 #[allow(clippy::too_many_arguments)]
+/// How many characters show before what matched in a line that is cut at its beginning.
+const BEFORE: usize = 14;
+
 fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, hover: bool, logo: egui::TextureId, turn: Option<f64>) {
     let fill = r.shrink2(vec2(2.0, 1.0));
     if hover && t < 1.0 {
@@ -1084,7 +1087,13 @@ fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, hover: bo
     let mut at = h.at.iter().peekable();
     let mut run = String::new();
     let mut lit = false;
-    for (i, ch) in h.label.chars().enumerate() {
+    // (A long line begins shortly before what matched, when that would be cut off its end.)
+    let shown = |to: usize| p.layout_no_wrap(h.label.chars().take(to).collect(), font.clone(), ink).size().x;
+    let from = h.at.first().filter(|_| h.at.last().is_some_and(|&last| shown(last + 1) > right - x - 12.0)).map_or(0, |&first| first.saturating_sub(BEFORE));
+    if from > 0 {
+        run.push('…');
+    }
+    for (i, ch) in h.label.chars().enumerate().skip(from) {
         let on = at.next_if(|&&a| a == i).is_some();
         if on != lit && !run.is_empty() {
             job.append(&std::mem::take(&mut run), 0.0, egui::TextFormat::simple(font.clone(), if lit { hit } else { ink }));

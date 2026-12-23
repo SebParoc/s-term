@@ -270,10 +270,10 @@ impl Spend {
         }
     }
 
-    /// The same where there is little room: `$0.02 + 2.7M tokens`, `5.3M tokens`. None when nothing was used.
+    /// The same where there is little room: `$0.02 + 2.7M unpriced`, `5.3M tokens`. None when nothing was used.
     pub fn short(&self) -> Option<String> {
         match self.usd {
-            Some(x) if self.unpriced > 0 => Some(format!("{} + {} tokens", self.mark(x), tokens(self.unpriced))),
+            Some(x) if self.unpriced > 0 => Some(format!("{} + {} unpriced", self.mark(x), tokens(self.unpriced))),
             Some(x) => Some(self.mark(x)),
             None => (self.unpriced > 0).then(|| format!("{} tokens", tokens(self.unpriced))),
         }
@@ -598,6 +598,8 @@ pub struct Left {
     resets: Option<(i64, String)>,
     /// When it is gone at the pace so far.
     gone: Option<String>,
+    /// How many minutes that is before it resets, by the two times as they are written.
+    early: Option<i64>,
 }
 
 impl Left {
@@ -607,9 +609,17 @@ impl Left {
         let used = (l.pct / 100.0).clamp(0.0, 1.0);
         let gone = l.resets_at.filter(|_| used > 0.0).map(|t| {
             let been = (hours * 3600.0) as i64 - (t - now);
-            words::when(now + (been.max(0) as f32 * (1.0 - used) / used) as i64, now)
+            now + (been.max(0) as f32 * (1.0 - used) / used) as i64
         });
-        Self { label, who: who.to_owned(), used, hours, resets: l.resets_at.map(|t| (t - now, words::when(t, now))), gone }
+        let early = gone.zip(l.resets_at).map(|(g, t)| t.div_euclid(60) - g.div_euclid(60));
+        let gone = gone.map(|g| words::when(g, now));
+        Self { label, who: who.to_owned(), used, hours, resets: l.resets_at.map(|t| (t - now, words::when(t, now))), gone, early }
+    }
+
+    /// By how much it won't last, when it won't: "Runs out 27 min before it resets, 14:04".
+    fn short_by(&self) -> Option<String> {
+        let (early, (_, t)) = (self.early.filter(|m| *m > 0)?, self.resets.as_ref()?);
+        matches!(self.standing(), Standing::Short(_)).then(|| format!("Runs out {} before it resets, {t}", words::span(early * 60)))
     }
 
     fn elapsed(&self) -> Option<f32> {
@@ -796,7 +806,9 @@ pub fn tab(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mu
         for l in &left {
             let m = Meter::new(&l.label, l.used).hours(l.hours);
             let m = l.elapsed().map_or(m, |e| m.elapsed(e));
+            let short = l.short_by();
             p.meter(match &l.resets {
+                Some(_) if short.is_some() => m.line(short.as_deref().unwrap_or("")),
                 Some((_, t)) => m.resets(t),
                 None => m.line("Starts with the next message"),
             });
@@ -999,7 +1011,7 @@ mod tests {
             (s.text(), s.short(), s.today().0, s.notes().len())
         };
         assert_eq!(told(&[&opus]), ("$4.12".into(), Some("$4.12".into()), "$4.12".into(), 0));
-        assert_eq!(told(&[&opus, &saga]), ("$4.12 + 2.7M tokens unpriced".into(), Some("$4.12 + 2.7M tokens".into()), "$4.12 + 2.7M tokens".into(), 1));
+        assert_eq!(told(&[&opus, &saga]), ("$4.12 + 2.7M tokens unpriced".into(), Some("$4.12 + 2.7M unpriced".into()), "$4.12 + 2.7M unpriced".into(), 1));
         assert_eq!(told(&[&saga]), ("2.7M tokens, no price yet".into(), Some("2.7M tokens".into()), "2.7M tokens".into(), 1));
         // One that stands in marks every sum it is in.
         assert_eq!(told(&[&newer]), ("≈$0.40".into(), Some("≈$0.40".into()), "≈$0.40".into(), 1));
