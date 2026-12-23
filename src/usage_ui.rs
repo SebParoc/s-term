@@ -1,9 +1,8 @@
 //! Drawing for the AI usage tab and the status-bar meter.
 
 use std::collections::HashMap;
-use std::f32::consts::PI;
 
-use egui::{pos2, vec2, Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke};
+use egui::{pos2, vec2, Align2, Color32, FontId, Id, Painter, Pos2, Rect, RichText, Sense, Stroke};
 
 use crate::theme::{c32, lerp_color, Theme};
 use s_style::tokens::text_size;
@@ -488,11 +487,6 @@ fn pixel_art(p: &Painter, c: Pos2, height: f32, (w, h): (usize, usize), px: impl
     }
 }
 
-/// Clawd. He's wider than tall: about 3.5r × 2.2r.
-pub fn claude_icon(p: &Painter, c: Pos2, r: f32) {
-    clawd(p, c, r, Color32::TRANSPARENT, 1.0);
-}
-
 /// Clawd, blended from `tint` (eyes left open) at `vivid` 0 to his own colors at 1.
 fn clawd(p: &Painter, c: Pos2, r: f32, tint: Color32, vivid: f32) {
     let px = CLAWD.iter().enumerate().flat_map(|(y, row)| {
@@ -534,43 +528,6 @@ fn codex_glyph(p: &Painter, c: Pos2, r: f32, color: Color32) {
     p.line_segment([a, pos2(c.x - r * 0.15, c.y)], s);
     p.line_segment([pos2(c.x - r * 0.15, c.y), pos2(c.x - r * 0.55, c.y + r * 0.35)], s);
     p.line_segment([pos2(c.x + r * 0.05, c.y + r * 0.4), pos2(c.x + r * 0.55, c.y + r * 0.4)], s);
-}
-
-/// Four-point sparkle with a blue → purple → pink gradient.
-pub fn gemini_icon(p: &Painter, c: Pos2, r: f32) {
-    let mut mesh = Mesh::default();
-    let color_at = |pt: Pos2| {
-        let t = ((pt.x - c.x) + (pt.y - c.y) + 2.0 * r) / (4.0 * r);
-        if t < 0.5 {
-            lerp_color(GEMINI_BLUE, GEMINI_PURPLE, t * 2.0)
-        } else {
-            lerp_color(GEMINI_PURPLE, GEMINI_PINK, (t - 0.5) * 2.0)
-        }
-    };
-    mesh.colored_vertex(c, color_at(c));
-    let steps = 14;
-    let mut ring = Vec::new();
-    for k in 0..4 {
-        let a0 = k as f32 * PI / 2.0 - PI / 2.0;
-        let a1 = a0 + PI / 2.0;
-        let tip0 = c + vec2(a0.cos(), a0.sin()) * r;
-        let tip1 = c + vec2(a1.cos(), a1.sin()) * r;
-        let am = (a0 + a1) / 2.0;
-        let ctrl = c + vec2(am.cos(), am.sin()) * r * 0.08;
-        for s in 0..steps {
-            let t = s as f32 / steps as f32;
-            let q = tip0.to_vec2() * (1.0 - t) * (1.0 - t) + ctrl.to_vec2() * 2.0 * t * (1.0 - t) + tip1.to_vec2() * t * t;
-            ring.push(q.to_pos2());
-        }
-    }
-    for pt in &ring {
-        mesh.colored_vertex(*pt, color_at(*pt));
-    }
-    let n = ring.len() as u32;
-    for i in 0..n {
-        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
-    }
-    p.add(Shape::mesh(mesh));
 }
 
 // ------------------------------------------------------------------------------------------ pieces

@@ -460,7 +460,7 @@ pub const AGENT_HUES: usize = 10;
 /// lavender, slate. They are the same in every theme (its own palette has only three free ones), none is near the amber, red or green
 /// that say something waits, failed or is done, and dark ink reads on each, so a tile can wear it whole (`roster::tile`).
 /// A theme with a grey accent (Full Moon) gets them softer. On a light theme the palest are a little deeper, so that a tile
-/// shows on the frame; as text or a line a hue wants `ink_of` there (`agent_ink`).
+/// shows on the frame; as text or a line a hue wants `ink_of` there.
 pub fn agent_hue(theme: &Theme, slot: usize) -> Color32 {
     // Lightness, chroma, hue.
     const HUES: [(f32, f32, f32); AGENT_HUES] = [(0.80, 0.125, 228.0), (0.67, 0.18, 295.0), (0.87, 0.09, 342.0), (0.63, 0.10, 194.0), (0.74, 0.19, 325.0), (0.94, 0.01, 260.0), (0.63, 0.16, 257.0), (0.62, 0.17, 345.0), (0.80, 0.10, 288.0), (0.63, 0.03, 265.0)];
@@ -469,11 +469,6 @@ pub fn agent_hue(theme: &Theme, slot: usize) -> Color32 {
     let (l, c, h) = hues[slot % AGENT_HUES];
     let soft = if Oklch::from_color(theme.accent).c < 0.02 { 0.8 } else { 1.0 };
     Oklch { l, c: c * soft, h }.to_color()
-}
-
-/// `agent_hue` as text, a thin line or an icon.
-pub fn agent_ink(theme: &Theme, slot: usize) -> Color32 {
-    ink_of(theme, agent_hue(theme, slot))
 }
 
 /// Terminal colour lookups on a [`Theme`].
@@ -619,7 +614,7 @@ mod tests {
                     assert!(d > 0.07, "{id}: slots {o} and {s} look the same ({d})");
                 }
                 // A pale tile on a light frame is told by its glyph and its colour; as a line it is darkened.
-                let (shown, least) = if is_light(&t) { (rgb_of(agent_ink(&t, s)), 4.5) } else { (h, 3.0) };
+                let (shown, least) = if is_light(&t) { (rgb_of(ink_of(&t, agent_hue(&t, s))), 4.5) } else { (h, 3.0) };
                 assert!(contrast(shown, rgb_of(t.panel)) >= least && contrast(shown, rgb_of(t.surface.raised)) >= least.min(4.0), "{id}: slot {s} on a panel");
                 assert!(contrast(h, rgb(0x101218)) >= 4.5, "{id}: dark ink on slot {s}");
             }

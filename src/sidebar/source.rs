@@ -511,7 +511,7 @@ impl Sidebar {
         let mut go = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
         let stroke = egui::Stroke::new(1.0_f32, if focused { theme.accent } else { theme.line.strong });
         let mut write = false;
-        egui::Frame::none().fill(theme.bar).stroke(stroke).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
+        egui::Frame::none().fill(theme.bar).stroke(stroke).rounding(8.0).inner_margin(egui::Margin::symmetric(9.0, 7.0)).outer_margin(1.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let top = ui.cursor().min;
             egui::ScrollArea::vertical().id_salt("s-term-commit-scroll").max_height(150.0).show(ui, |ui| {
@@ -989,8 +989,9 @@ mod tests {
         let y = |t: &str, k: usize| r.words.iter().filter(|w| w.0 == t).map(|w| w.1.min.y).nth(k);
         let head = y("Read", 0).unwrap();
         assert!(y("a.txt", 0) < y("b.rs", 0) && y("long.txt", 0) < Some(head), "{:?}", r.words);
-        r.click("b.rs", 0);
-        r.until("it is at the top", |r| r.sb.review.at.as_deref() == Some("src/b.rs"));
+        // (The last one that is long enough to come to the top.)
+        r.click("long.txt", 0);
+        r.until("it is at the top", |r| r.sb.review.at.as_deref() == Some("long.txt"));
     }
 
     #[test]
