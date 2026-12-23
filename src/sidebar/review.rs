@@ -2269,7 +2269,7 @@ mod tests {
         // A merge, against the branch it went into; and files that aren't text.
         r.sh("git commit -qam later && git switch -q -c side HEAD~1 && printf '\\0\\1' > b.bin && echo s > s.txt && git add . && git commit -qm side && git switch -q main && git merge -q --no-ff -m 'Merge side' side");
         let (p, diffs) = range(&r, at("HEAD"), &[]).unwrap();
-        assert_eq!((said(&diffs), p.name.as_str()), (vec!["A b.bin +0 -0".to_string(), "A s.txt +1 -0".into()], "Merge side"));
+        assert_eq!((said(&diffs), p.name.as_str()), (vec!["new b.bin +0 -0".to_string(), "new s.txt +1 -0".into()], "Merge side"));
         assert!(diffs[0].v.is_binary() && !diffs[1].v.is_binary());
         assert!(range(&r, Range::Commit("0123456789".into()), &[]).is_none(), "there is no such commit");
     }

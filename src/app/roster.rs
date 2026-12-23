@@ -2189,7 +2189,7 @@ impl STerm {
         if resp.on_hover_text(tip).clicked() {
             acts.push(Act::NewTab);
         }
-        // The foot: the AI view and the gear.
+        // The foot: the AI view and the gear; and under New session, New task.
         let foot_btn = |icon: Icon, at: Pos2, tip: String, on: bool, idn: &str| {
             let r = Rect::from_center_size(at, vec2(40.0, 40.0));
             let id = Id::new(idn);
@@ -2201,6 +2201,13 @@ impl STerm {
             icons::draw(&p, icon, icons::center_rect(r.center(), 18.0), crate::theme::lerp_color(look.ink2, look.ink1, hot));
             resp.on_hover_text(tip).clicked()
         };
+        let task = r.translate(vec2(0.0, 42.0));
+        if task.max.y <= bottom {
+            let keys = self.keys_for("new-branch").map(|k| format!(" ({k})")).unwrap_or_default();
+            if foot_btn(Icon::Sparkle, task.center(), format!("New task{keys}"), false, "s-term-rail-task") {
+                acts.push(Act::NewBranch);
+            }
+        }
         if self.config.any_ai_tool() {
             let on = self.sidebar.open && self.sidebar.view() == View::Ai;
             let tip = figures.tip.iter().cloned().chain(figures.today.iter().map(|(cost, words)| format!("{cost} {words}, at API prices"))).chain(["Click for AI usage".into()]).collect::<Vec<_>>().join("\n");
@@ -2223,7 +2230,7 @@ impl STerm {
                     }
                     resp.on_hover_text(tip).clicked()
                 }
-                None => foot_btn(Icon::Sparkle, pos2(cx, full.max.y - 82.0), tip, on, "s-term-rail-ai"),
+                None => foot_btn(Icon::Pulse, pos2(cx, full.max.y - 82.0), tip, on, "s-term-rail-ai"),
             };
             if clicked {
                 acts.push(Act::View(View::Ai));
@@ -2354,7 +2361,7 @@ mod tests {
 
     #[test]
     fn a_project_on_the_rail_is_the_word_that_says_most() {
-        assert_eq!(["s-guitar-tabs", "clasificador-de-señales", "s-term", "ab"].map(rail_name), ["guitar", "clasifi", "term", "ab"]);
+        assert_eq!(["s-guitar-tabs", "clasificador-de-señales", "s-term", "ab"].map(rail_name), ["guitar", "clasif…", "term", "ab"]);
     }
 
     #[test]
@@ -2463,7 +2470,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(did(&who(None, None, None), "zsh"), ("zsh".into(), false, None));
-        assert_eq!(did(&who(Some("ls"), back(200), back(190)), "zsh"), ("ls".into(), false, Some("3 min".into())));
+        assert_eq!(did(&who(Some("ls"), back(200), back(190)), "zsh"), ("ls".into(), false, Some("3 min ago".into())));
         assert_eq!(did(&who(Some("cargo test"), back(80), None), "zsh"), ("cargo test".into(), true, Some("1 min".into())));
         assert_eq!(did(&who(Some("ls"), back(0), None), "zsh"), ("ls".into(), false, None), "nothing blinks for a quick one");
         assert_eq!(did(&who(Some("ls"), back(20), back(19)), "zsh"), ("ls".into(), false, None), "just now needs no time");

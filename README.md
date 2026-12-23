@@ -157,7 +157,7 @@ the panes. There is no title bar, tab strip or status bar.
     [AI usage](#ai-usage), which tells the same figures in the same words. The gear opens Settings.
   - Drag the roster's edge to make it 220 to 480 px wide; double-click it to go back. A long name takes a second line.
   - Under 940 px wide (1180 with the inspector or Review open) the roster becomes a rail: how many need you, a tile per
-    agent in its colour, an icon per shell under their project's name, what is left of the plan and today's cost. Rest the pointer on a tile and its row opens beside it, with its question, its
+    agent in its colour, an icon per shell under their project's name, New session and New task, what is left of the plan and today's cost. Rest the pointer on a tile and its row opens beside it, with its question, its
     answers and the field.
 - **The stage's head:** what the focused pane is about (an agent's task, a name you gave) and the folder it is in, when that isn't
   the project's own; the project and its branch are in the roster, and here only beside the rail. The **island** in the middle, always in
