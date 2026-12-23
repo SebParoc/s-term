@@ -460,7 +460,7 @@ impl Row {
 
 impl STerm {
     /// An agent as its row says it.
-    fn live_row(&self, look: &Look, a: &AgentPane, hue: Color32, usage: Option<&crate::usage::Snapshot>, now: i64) -> Live {
+    fn live_row(&self, look: &Look, a: &AgentPane, hue: Color32, now: i64) -> Live {
         let (say, time, ink) = caption(look, a.tool, a.state, a.msg.as_deref(), a.since, now);
         let edits = self.idents.edits.get(&a.pgid).copied().filter(|e| e.files > 0);
         Live { tool: a.tool, pgid: a.pgid, hue, state: a.state, say, time, ink, edits, ask: asks(a) }
@@ -469,7 +469,6 @@ impl STerm {
     /// What the roster shows this frame: a group per tab, then the agents of other windows.
     fn roster_model(&self, look: &Look) -> Vec<Group> {
         let now = crate::history::now();
-        let usage = self.sidebar.usage.snapshot();
         let works: Vec<Works> = self.tabs.iter().map(|t| {
             let who = self.idents.by_pane.get(&t.focus);
             let (project, branch, folder) = who.map_or((None, None, None), |w| (w.project.as_deref(), w.branch.as_deref(), w.place.as_deref()));
@@ -506,7 +505,7 @@ impl STerm {
                 .filter_map(|id| {
                     let p = self.panes.get(&id)?;
                     let who = self.idents.by_pane.get(&id)?;
-                    let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id).map(|a| self.live_row(look, a, who.hue.unwrap_or(look.accent), usage.as_deref(), now));
+                    let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id).map(|a| self.live_row(look, a, who.hue.unwrap_or(look.accent), now));
                     let focused = ti == self.active && t.focus == id;
                     let icon = if t.broadcast {
                         Icon::Broadcast
@@ -549,7 +548,7 @@ impl STerm {
                 pane: a.pane,
                 name,
                 place: Some(format!("other window · tab {}", a.tab + 1)),
-                agent: Some(self.live_row(look, a, hue, usage.as_deref(), now)),
+                agent: Some(self.live_row(look, a, hue, now)),
                 aside: None,
                 icon: Icon::Terminal,
                 running: false,

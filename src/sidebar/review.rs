@@ -92,6 +92,16 @@ struct Draft {
     of: Option<u64>,
 }
 
+/// What is kept of a project while another one shows: the pane with the focus decides which one that is.
+#[derive(Default)]
+struct Kept {
+    read: HashMap<String, u64>,
+    folds: HashMap<String, bool>,
+    notes: Vec<Note>,
+    draft: Option<Draft>,
+    offset: f32,
+}
+
 /// Lines `a.0..=b.0` of a file, from character `a.1` to `b.1`.
 #[derive(Clone, PartialEq)]
 struct Picked {
@@ -114,6 +124,7 @@ pub(super) struct Review {
     root: PathBuf,
     files: Vec<Arc<Diff>>,
     loaded: bool,
+    kept: HashMap<PathBuf, Kept>,
     /// The list it asked for last.
     asked: Option<Arc<Snapshot>>,
     /// Files that were read, by the state they were read in.
@@ -131,6 +142,8 @@ pub(super) struct Review {
     copied: Option<Instant>,
     /// The file at the top of the view, and where to go once it is there.
     pub(super) at: Option<String>,
+    /// How far that file's heading is above the view's top.
+    past: f32,
     go: Option<Go>,
     offset: f32,
     page: f32,
@@ -144,6 +157,9 @@ enum Go {
     File(String),
     /// The change after (1) or before (-1) the one at the top.
     Change(i32),
+    Y(f32),
+    /// This far below the top of a file.
+    Near(String, f32),
 }
 
 /// A strip of the scroll.
@@ -341,11 +357,21 @@ fn worker(rx: std::sync::mpsc::Receiver<Want>, out: Arc<Mutex<Option<Ready>>>, c
             hands.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
         have.retain(|p, _| w.files.iter().any(|f| Path::new(&f.0) == p));
+        let mut news = first_time || last.1 != names;
         for (k, d) in read {
-            // (Staging what was read, or a commit elsewhere, reads it again to find the same.)
-            have.insert(k.rel.clone().into(), (k, d));
+            // (Any git command may touch the index, and most find the same after it: that one stays, and so does what is
+            // selected in it.)
+            let p = PathBuf::from(&k.rel);
+            let d = have.get(&p).map(|h| h.1.clone()).filter(|old| old.hash == d.hash && old.v.same(&d.v)).unwrap_or_else(|| {
+                news = true;
+                d
+            });
+            have.insert(p, (k, d));
         }
         last = (w.root.clone(), names);
+        if !news {
+            continue;
+        }
         let files = w.files.iter().filter_map(|f| have.get(Path::new(&f.0)).map(|h| h.1.clone())).collect();
         *lock(&out) = Some(Ready { root: w.root, files });
         ctx.request_repaint();
@@ -361,8 +387,8 @@ impl Review {
         let out = ready.clone();
         std::thread::Builder::new().name("s-term-review".into()).spawn(move || worker(rx, out, ctx)).expect("spawn review thread");
         Self {
-            open: true, tx, ready, root: PathBuf::new(), files: vec![], loaded: false, asked: None, read: HashMap::new(), folds: HashMap::new(), notes: vec![], next_note: 1, draft: None,
-            sending: vec![], clearing: false, picked: None, copied: None, at: None, go: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
+            open: true, tx, ready, root: PathBuf::new(), files: vec![], loaded: false, kept: HashMap::new(), asked: None, read: HashMap::new(), folds: HashMap::new(), notes: vec![], next_note: 1, draft: None,
+            sending: vec![], clearing: false, picked: None, copied: None, at: None, past: 0.0, go: None, offset: 0.0, page: 0.0, heights: HashMap::new(), pictures: HashMap::new(),
         }
     }
 
@@ -376,13 +402,28 @@ impl Review {
                 let _ = self.tx.send(Want { root: snap.root.clone(), head, files });
             }
             if self.root != snap.root {
+                let was = Kept { read: std::mem::take(&mut self.read), folds: std::mem::take(&mut self.folds), notes: std::mem::take(&mut self.notes), draft: self.draft.take(), offset: self.offset };
+                self.kept.insert(std::mem::replace(&mut self.root, snap.root.clone()), was);
+                let now = self.kept.remove(&snap.root).unwrap_or_default();
+                (self.read, self.folds, self.notes, self.draft) = (now.read, now.folds, now.notes, now.draft);
+                if self.go.is_none() {
+                    self.go = Some(Go::Y(now.offset));
+                }
                 self.files.clear();
-                self.loaded = false;
+                (self.loaded, self.picked, self.clearing) = (false, None, false);
             }
         }
         let Some(r) = lock(&self.ready).take().filter(|r| r.root == snap.root) else { return };
-        (self.root, self.files, self.loaded) = (r.root, r.files, true);
-        self.picked = None;
+        let picked = |fs: &[Arc<Diff>], p: &Picked| fs.iter().find(|d| d.rel == p.rel).cloned();
+        let same = self.picked.as_ref().is_some_and(|p| matches!((picked(&self.files, p), picked(&r.files, p)), (Some(a), Some(b)) if Arc::ptr_eq(&a, &b)));
+        if !same {
+            self.picked = None;
+        }
+        // (What agents change above it doesn't move what is being read.)
+        if let (None, Some(at), true) = (&self.go, &self.at, self.loaded) {
+            self.go = Some(Go::Near(at.clone(), self.past));
+        }
+        (self.files, self.loaded) = (r.files, true);
         let files = &self.files;
         // Remarks stay with their lines, wherever those are now.
         for n in &mut self.notes {
@@ -573,7 +614,9 @@ impl Sidebar {
     pub(super) fn remarks_told(&mut self, ok: bool) {
         let sent = std::mem::take(&mut self.review.sending);
         if ok {
-            self.review.notes.retain(|n| !sent.contains(&n.id));
+            // (Another project may show by now.)
+            let all = self.review.kept.values_mut().map(|k| &mut k.notes).chain([&mut self.review.notes]);
+            all.for_each(|notes| notes.retain(|n| !sent.contains(&n.id)));
         }
     }
 
@@ -659,12 +702,18 @@ impl Sidebar {
         self.carry_out(&snap, todo, actions);
     }
 
+    /// The changes as Review has them: each agent's together, by name. (By time, they would trade places while an agent works
+    /// and the user reads.)
+    fn in_order<'a>(&self, g: &'a GitInfo, authors: &[Author]) -> Vec<&'a Change> {
+        let mut all = self.shown_changes(g, authors);
+        all.sort_by(|a, b| (author_of(authors, &a.rel), &a.rel).cmp(&(author_of(authors, &b.rel), &b.rel)));
+        all
+    }
+
     #[allow(clippy::type_complexity)]
     fn in_groups(&self, g: &GitInfo, authors: &[Author]) -> (Vec<usize>, Vec<(usize, usize)>, Vec<Group>) {
-        let shown = self.shown_changes(g, authors);
-        let of = |rel: &str| authors.iter().position(|a| a.files.contains(rel)).unwrap_or(authors.len());
-        let mut order: Vec<(usize, usize)> = shown.iter().filter_map(|c| Some((of(&c.rel), self.review.files.iter().position(|d| d.rel == c.rel)?))).collect();
-        order.sort_by_key(|o| o.0);
+        let shown = self.in_order(g, authors);
+        let order: Vec<(usize, usize)> = shown.iter().filter_map(|c| Some((author_of(authors, &c.rel), self.review.files.iter().position(|d| d.rel == c.rel)?))).collect();
         let (mut starts, mut groups) = (vec![], vec![]);
         if !authors.is_empty() {
             for (k, &(a, f)) in order.iter().enumerate() {
@@ -742,7 +791,7 @@ impl Sidebar {
         });
         egui::ScrollArea::vertical().id_salt("s-term-review-list").auto_shrink(false).show(ui, |ui| {
             self.author_chips(ui, theme, g, authors);
-            let shown = self.shown_changes(g, authors);
+            let shown = self.in_order(g, authors);
             self.change_list(ui, theme, snap, g, &shown, authors, actions);
             if !g.commits.is_empty() {
                 Self::section(ui, theme, "RECENT COMMITS");
@@ -827,6 +876,8 @@ impl Sidebar {
         let head = |rel: &str| strips.iter().find(|s| matches!(s.part, Part::File(f) if self.review.files[f].rel == rel)).map(|s| s.y);
         let to = match &self.review.go {
             Some(Go::File(rel)) => head(rel),
+            Some(Go::Y(y)) => Some(*y),
+            Some(Go::Near(rel, by)) => head(rel).map(|y| y + by),
             Some(Go::Change(by)) => {
                 // (The line the heading of the file leaves free.)
                 let line = self.review.offset + FILE_H;
@@ -850,7 +901,7 @@ impl Sidebar {
         let review = &mut self.review;
         let mut heights: Vec<(u64, f32)> = vec![];
         let mut typing = false;
-        let mut at = None;
+        let (mut at, mut past) = (None, 0.0);
         let mut picked = review.picked.clone();
         let mut draft = review.draft.take();
         let out = scroll.show_viewport(ui, |ui, vp| {
@@ -917,7 +968,9 @@ impl Sidebar {
 
             // ---- the file at the top keeps its heading there
             let top = strips.iter().take_while(|s| s.y <= vp.min.y + 0.5).filter(|s| matches!(s.part, Part::File(_) | Part::Group(_))).last().and_then(|s| if let Part::File(f) = s.part { Some(f) } else { None });
-            at = top.or_else(|| strips.iter().find_map(|s| if let Part::File(f) = s.part { Some(f) } else { None })).map(|f| review.files[f].rel.clone());
+            let first_file = top.or_else(|| strips.iter().find_map(|s| if let Part::File(f) = s.part { Some(f) } else { None }));
+            at = first_file.map(|f| review.files[f].rel.clone());
+            past = first_file.and_then(|f| strips.iter().find(|s| s.part == Part::File(f))).map_or(0.0, |s| vp.min.y - s.y);
             let first = strips.partition_point(|s| s.y + s.h <= vp.min.y);
             let last = strips.partition_point(|s| s.y < vp.max.y);
             let (green, red) = (c32(theme.palette[2]), c32(theme.palette[1]));
@@ -1114,7 +1167,7 @@ impl Sidebar {
             }
         });
         (review.offset, review.page) = (out.state.offset.y, out.inner_rect.height());
-        review.at = at;
+        (review.at, review.past) = (at, past);
         review.picked = picked;
         // (A draft whose file isn't there any more, or is folded, is kept.)
         review.draft = draft;
@@ -1203,6 +1256,11 @@ impl Review {
             self.go = Some(Go::File(rel.into()));
         }
     }
+}
+
+/// The first agent that edited a file; past the last one for none.
+fn author_of(authors: &[Author], rel: &str) -> usize {
+    authors.iter().position(|a| a.files.contains(rel)).unwrap_or(authors.len())
 }
 
 fn who_name(who: Option<u32>, authors: &[Author]) -> String {

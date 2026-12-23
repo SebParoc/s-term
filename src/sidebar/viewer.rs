@@ -241,6 +241,11 @@ pub(super) fn load_preview(abs: &Path) -> FileView {
 }
 
 impl FileView {
+    /// Says the same as `o`, part for part.
+    pub(super) fn same(&self, o: &Self) -> bool {
+        self.lines == o.lines && self.nums == o.nums && self.hunks == o.hunks && self.note == o.note && self.binary == o.binary
+    }
+
     /// Nothing of it can be read as text.
     pub(super) fn is_binary(&self) -> bool {
         self.binary

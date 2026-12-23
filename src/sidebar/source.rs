@@ -822,6 +822,34 @@ mod tests {
     }
 
     #[test]
+    fn remarks_wait_in_their_own_project() {
+        let mut r = Rig::new("ui-two", "sed -i 's/^3$/three/' a.txt; git worktree add -q -b wip ../wip; echo other >> ../wip/a.txt");
+        r.sb.toggle_review();
+        r.until("the diff", |r| r.sees("three"));
+        assert!(r.sb.remark_demo("a.txt", 0, "why three?", false));
+        r.until("the remark", |r| r.sees("why three?"));
+        // The pane with the focus is in another worktree now.
+        let (here, there) = (r.repo.root(), r.repo.0.join("wip"));
+        r.sb.follow(Some(there));
+        r.until("the other project", |r| r.sees("other"));
+        assert!(!r.sees("why three?") && !r.sees("1 remark"));
+        r.sb.follow(Some(here));
+        r.until("the first one again", |r| r.sees("three") && r.sees("why three?"));
+        // What git touches without changing anything leaves the selection alone.
+        let at = r.words.iter().find(|w| w.0 == "three").unwrap().1;
+        for (i, pos) in [at.left_center(), at.right_center() + vec2(30.0, 0.0)].into_iter().enumerate() {
+            r.frame(vec![egui::Event::PointerMoved(pos)], Default::default());
+            r.frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: i == 0, modifiers: Default::default() }], Default::default());
+        }
+        r.repo.sh("touch .git/index");
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            r.frame(vec![], Default::default());
+        }
+        assert_eq!(r.sb.review_selection().as_deref(), Some("three"));
+    }
+
+    #[test]
     fn review_puts_each_agents_files_together_and_folds_what_was_read() {
         let mut r = Rig::new("ui-review", "echo 11 >> a.txt; echo login > login.rs; echo cart > cart.rs");
         r.agent("Build the cart", &["cart.rs"]);
