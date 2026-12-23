@@ -90,8 +90,9 @@ pub fn link_at<T>(term: &Term<T>, point: Point, cwd: Option<&Path>) -> Option<Li
         return None;
     }
 
-    // 1. Explicit OSC 8 hyperlink on the hovered cell. (Those round prompts are S-term's own marks.)
-    if let Some(hl) = grid[point].hyperlink().filter(|h| !h.uri().starts_with(crate::commands::TAG)) {
+    // 1. Explicit OSC 8 hyperlink on the hovered cell. (Those round prompts and in pictures' cells are S-term's own marks.)
+    let own = |uri: &str| uri.starts_with(crate::commands::TAG) || uri.starts_with(crate::graphics::TAG);
+    if let Some(hl) = grid[point].hyperlink().filter(|h| !own(h.uri())) {
         let uri = hl.uri().to_string();
         if let Some((start, end)) = osc8_span(grid, history, screen, cols, point, &uri) {
             let (target, display) = parse_uri(&uri)?;

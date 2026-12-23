@@ -30,6 +30,7 @@ mod files;
 mod fonts;
 mod git;
 mod glass;
+mod graphics;
 mod history;
 mod icons;
 mod input;

@@ -53,6 +53,10 @@ pub enum Found {
     Reset,
     /// OSC 4, 10, 11, 12, 104, 110, 111 or 112: a program sets, resets or asks for a colour (the OSC's body).
     Colors(Vec<u8>),
+    /// A picture, a piece of one or a command about one (see `graphics.rs`). These bytes are cut from the output.
+    Picture(crate::graphics::Kind, Vec<u8>),
+    /// `CSI ? 1049 h` or `l`: a program goes to the alternate screen or leaves it.
+    Alternate(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -63,6 +67,15 @@ enum St {
     Esc,
     /// In an OSC whose start may still be `7501;` or `133;`: its bytes are kept.
     Osc,
+    /// After `ESC [`, and after a `?` that follows: a private mode, whose numbers are kept.
+    Csi,
+    Private,
+    /// After `ESC _`: a `G` begins one of Kitty's pictures.
+    Apc,
+    /// After `ESC P`: numbers and a `q` begin a Sixel picture.
+    Dcs,
+    /// In a picture: its bytes are kept, and cut from the output.
+    Picture { kind: crate::graphics::Kind, bel_ends: bool },
     /// In an OSC we don't want, or a DCS, SOS, PM or APC string: skipped to its end.
     Skip { bel_ends: bool },
     SkipEsc,
@@ -73,6 +86,11 @@ enum St {
 pub struct Scanner {
     st: St,
     buf: Vec<u8>,
+    /// The parts of the last piece fed that are a picture's bytes, in order. alacritty has no use for them: it is left
+    /// with an empty sequence.
+    cut: Vec<(usize, usize)>,
+    /// The picture is longer than what is taken: the rest of it is only cut.
+    over: bool,
     /// In a prompt: between its `A` and its `B` (or, when the shell never says `B`, the end of its first line with
     /// something on it).
     prompt: bool,
@@ -86,6 +104,7 @@ impl Scanner {
     /// `out` have their place; the last ones' may be in the next piece, so leave them in `out` for it.
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<(usize, Found)>) -> usize {
         let (mut i, mut placed) = (0, 0);
+        self.cut.clear();
         loop {
             if self.st == St::Ground {
                 for f in &mut out[placed..] {
@@ -121,16 +140,43 @@ impl Scanner {
                 }
                 continue;
             }
+            if let St::Picture { kind, bel_ends } = self.st {
+                // Megabytes, mostly: taken a run at a time.
+                let n = bytes[i..].iter().position(|&b| matches!(b, 0x1b | 0x18 | 0x1a) || b == 0x07 && bel_ends).unwrap_or(bytes.len() - i);
+                if n > 0 {
+                    self.cut.push((i, i + n));
+                    self.over |= self.buf.len() + n > MAX_PICTURE;
+                    if !self.over {
+                        self.buf.extend_from_slice(&bytes[i..i + n]);
+                    }
+                    i += n;
+                    continue;
+                }
+                let (body, over) = (std::mem::take(&mut self.buf), std::mem::take(&mut self.over));
+                let b = bytes[i];
+                i += 1;
+                if !over && matches!(b, 0x07 | 0x1b) {
+                    out.push((0, Found::Picture(kind, body)));
+                }
+                self.st = if b == 0x1b { St::Esc } else { St::Ground };
+                continue;
+            }
             let b = bytes[i];
             i += 1;
             self.st = match self.st {
-                St::Ground => unreachable!(),
+                St::Ground | St::Picture { .. } => unreachable!(),
                 St::Esc => match b {
                     b']' => {
                         self.buf.clear();
                         St::Osc
                     }
-                    b'P' | b'X' | b'^' | b'_' => St::Skip { bel_ends: false },
+                    b'[' => St::Csi,
+                    b'_' => St::Apc,
+                    b'P' => {
+                        self.buf.clear();
+                        St::Dcs
+                    }
+                    b'X' | b'^' => St::Skip { bel_ends: false },
                     b'c' => {
                         out.push((i, Found::Reset));
                         St::Ground
@@ -153,7 +199,11 @@ impl Scanner {
                     0x18 | 0x1a => St::Ground,
                     _ => {
                         self.buf.push(b);
-                        if self.wanted() {
+                        if ITERM_PICTURES.contains(&&self.buf[..]) {
+                            // (From after `1337;` on.)
+                            self.buf.drain(..5);
+                            St::Picture { kind: crate::graphics::Kind::Iterm, bel_ends: true }
+                        } else if self.wanted() {
                             St::Osc
                         } else {
                             self.buf.clear();
@@ -161,6 +211,41 @@ impl Scanner {
                         }
                     }
                 },
+                St::Csi if b == b'?' => {
+                    self.buf.clear();
+                    St::Private
+                }
+                St::Private if matches!(b, b'0'..=b'9' | b';') && self.buf.len() < 32 => {
+                    self.buf.push(b);
+                    St::Private
+                }
+                St::Private if matches!(b, b'h' | b'l') => {
+                    if self.buf.split(|&c| c == b';').any(|m| m == b"1049") {
+                        out.push((i, Found::Alternate(b == b'h')));
+                    }
+                    St::Ground
+                }
+                // Another sequence: nothing in it is looked for.
+                St::Csi | St::Private => {
+                    i -= 1;
+                    St::Ground
+                }
+                St::Apc if b == b'G' => {
+                    self.buf.clear();
+                    St::Picture { kind: crate::graphics::Kind::Kitty, bel_ends: false }
+                }
+                St::Dcs if matches!(b, b'0'..=b'9' | b';') && self.buf.len() < 32 => {
+                    self.buf.push(b);
+                    St::Dcs
+                }
+                St::Dcs if b == b'q' => {
+                    self.buf.push(b);
+                    St::Picture { kind: crate::graphics::Kind::Sixel, bel_ends: false }
+                }
+                St::Apc | St::Dcs => {
+                    i -= 1;
+                    St::Skip { bel_ends: false }
+                }
                 St::Skip { bel_ends } => match b {
                     0x07 if bel_ends => St::Ground,
                     0x1b => St::SkipEsc,
@@ -187,7 +272,7 @@ impl Scanner {
             return false;
         }
         let prefix = |p: &[u8]| b.len() <= p.len() && p.starts_with(b) || b.starts_with(p);
-        prefix(b"7501;") || prefix(b"133;") || COLOR_OSCS.iter().any(|c| prefix(c))
+        prefix(b"7501;") || prefix(b"133;") || prefix(ITERM_PICTURE_END) || ITERM_PICTURES.iter().any(|p| prefix(p)) || COLOR_OSCS.iter().any(|c| prefix(c))
     }
 
     fn finish(&mut self, list: &mut Vec<(usize, Found)>) {
@@ -210,12 +295,21 @@ impl Scanner {
                 _ => self.prompt = false,
             }
             out.push(Found::Mark(mark, pid));
+        } else if body == ITERM_PICTURE_END {
+            out.push(Found::Picture(crate::graphics::Kind::Iterm, body[5..].to_vec()));
         } else if matches!(body.split(|&b| b == b';').next(), Some(b"4" | b"10" | b"11" | b"12" | b"104" | b"110" | b"111" | b"112")) {
             out.push(Found::Colors(body));
         }
         list.extend(found.into_iter().map(|f| (0, f)));
     }
 }
+
+/// The starts of iTerm2's OSCs with a picture's bytes in them, whole or in parts, and the one after the last part.
+const ITERM_PICTURES: [&[u8]; 3] = [b"1337;File=", b"1337;MultipartFile=", b"1337;FilePart="];
+const ITERM_PICTURE_END: &[u8] = b"1337;FileEnd";
+
+/// The most bytes of one sequence with a picture that are taken.
+const MAX_PICTURE: usize = 64 << 20;
 
 // ------------------------------------------------------------------------------------------ colours
 
@@ -655,6 +749,17 @@ pub struct Shared {
     size: Mutex<Option<WindowSize>>,
     /// The commands run in the pane.
     log: Mutex<crate::commands::Log>,
+    /// The pictures programs showed in it.
+    pictures: crate::graphics::Pictures,
+}
+
+/// What to slip into the output after something found in it.
+enum Slip {
+    Nothing,
+    /// The link round a prompt opens or closes.
+    Tag(crate::commands::Tag),
+    /// The cells of a picture.
+    Cells(Vec<u8>),
 }
 
 /// The most notifications the I/O thread sends for a pane the user hasn't looked at since: a program can
@@ -677,7 +782,12 @@ impl Shared {
             colors: Mutex::default(),
             size: Mutex::default(),
             log: Mutex::default(),
+            pictures: Default::default(),
         })
+    }
+
+    pub fn pictures(&self) -> &crate::graphics::Pictures {
+        &self.pictures
     }
 
     /// The commands run in the pane.
@@ -793,10 +903,10 @@ impl Shared {
         }
     }
 
-    /// Takes what the scanner found: whether the records changed, and what to slip in after it (round a prompt).
-    fn handle(&self, found: Found) -> (bool, Option<crate::commands::Tag>) {
+    /// Takes what the scanner found: whether the records changed, and what to slip in after it.
+    fn handle(&self, found: Found) -> (bool, Slip) {
         use crate::commands::{Mark, Tag};
-        let mut tag = None;
+        let mut slip = Slip::Nothing;
         let changed = match found {
             Found::Probe => {
                 if let Some(s) = self.reply.get() {
@@ -807,7 +917,7 @@ impl Shared {
             Found::Report(body) => self.with(|r| r.apply(&body)),
             Found::Mark(mark, pid) => {
                 let prompt = mark == Mark::Prompt { more: false };
-                tag = self.log().mark(mark, pid, self.shell.get().copied(), Instant::now());
+                slip = self.log().mark(mark, pid, self.shell.get().copied(), Instant::now()).map_or(Slip::Nothing, Slip::Tag);
                 self.ctx.request_repaint();
                 prompt && self.with(|r| {
                     // The next program must report again before its state is trusted.
@@ -816,12 +926,13 @@ impl Shared {
                 })
             }
             Found::PromptShown => {
-                tag = Some(Tag::Close);
+                slip = Slip::Tag(Tag::Close);
                 false
             }
             Found::Reset => {
                 // A full reset gives back the theme's colours, in alacritty too.
                 self.colors.lock().unwrap_or_else(|e| e.into_inner()).set.clear();
+                self.pictures.clear();
                 self.with(Records::reset)
             }
             Found::Colors(body) => {
@@ -829,19 +940,38 @@ impl Shared {
                 self.colors.lock().unwrap_or_else(|e| e.into_inner()).apply(&body, &|i| desk.theme_color(i));
                 false
             }
+            Found::Picture(kind, body) => {
+                let taken = self.pictures.take(kind, body, self.size(), &self.ctx);
+                // Before alacritty parses what follows: programs ask for a picture's answer and then for DA1's, and take the
+                // second alone for a no.
+                if let Some(answer) = taken.answer {
+                    self.write(&answer);
+                }
+                if !taken.place.is_empty() {
+                    slip = Slip::Cells(taken.place);
+                }
+                false
+            }
+            Found::Alternate(on) => {
+                self.pictures.alternate(on);
+                false
+            }
         };
         if changed {
             self.ctx.request_repaint();
         }
-        (changed, tag)
+        (changed, slip)
     }
 }
 
-/// The most that is slipped into one read (a link round each prompt: some 60 bytes).
-const TAGS_ROOM: usize = 4096;
+/// Bytes of pictures read in a row before alacritty's loop is sent round once, which gives the terminal's lock back.
+const PICTURE_RUN: usize = 64 << 10;
 
-/// Reads what a pane's program prints and hands every byte on, after the scanner has seen it, with a link round each
-/// prompt so that its place in the grid is known (`commands.rs`).
+/// Reads what a pane's program prints and hands it on, after the scanner has seen it: with a link round each prompt so that
+/// its place in the grid is known (`commands.rs`), and with cells in place of the bytes of pictures (`graphics.rs`).
+///
+/// A read that gives 0 bytes isn't the end: all there was belonged to a picture. alacritty's loop then goes back to waiting,
+/// and the PTY wakes it at once when there is more.
 pub struct ScanReader<R> {
     inner: R,
     scanner: Scanner,
@@ -849,35 +979,63 @@ pub struct ScanReader<R> {
     shared: Arc<Shared>,
     /// A link round a prompt is open.
     tagged: bool,
+    /// The longest buffer seen: the loop's own when nothing in it waits to be parsed.
+    whole: usize,
+    /// Bytes of pictures since the loop last went round.
+    pictures: usize,
 }
 
 impl<R> ScanReader<R> {
     fn new(inner: R, shared: Arc<Shared>) -> Self {
-        Self { inner, scanner: Scanner::default(), found: Vec::new(), shared, tagged: false }
+        Self { inner, scanner: Scanner::default(), found: Vec::new(), shared, tagged: false, whole: 0, pictures: 0 }
     }
+}
+
+/// `bytes` without the parts in `cut`, and with each of `put` at its place (all in order, no place inside a cut).
+fn splice(bytes: &[u8], cut: &[(usize, usize)], put: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + put.iter().map(|(_, b)| b.len()).sum::<usize>());
+    let (mut at, mut put) = (0, put.iter().peekable());
+    for &(from, to) in cut.iter().chain(&[(bytes.len(), bytes.len())]) {
+        while let Some((place, b)) = put.next_if(|p| p.0 <= from) {
+            out.extend_from_slice(&bytes[at..*place]);
+            out.extend_from_slice(b);
+            at = *place;
+        }
+        out.extend_from_slice(&bytes[at..from]);
+        at = to;
+    }
+    out
 }
 
 impl<R: Read> Read for ScanReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use crate::commands::Tag;
-        // Room is kept for the links, so that none waits here for a next read that may not come.
-        let room = (buf.len() / 2).min(TAGS_ROOM);
+        self.whole = self.whole.max(buf.len());
+        // With much waiting to be parsed there may be no room for a picture's cells: the loop parses it first. And it holds
+        // the terminal's lock for as long as it reads, which the cut bytes don't count for: the window would stand still
+        // while a big picture comes in.
+        if buf.len() * 4 < self.whole || self.pictures > PICTURE_RUN {
+            self.pictures = 0;
+            return Ok(0);
+        }
+        // Room is kept for what is slipped in, so that none of it waits here for a next read that may not come.
+        let room = buf.len() / 2;
         let cap = buf.len() - room;
         let mut n = self.inner.read(&mut buf[..cap])?;
         let placed = self.scanner.feed(&buf[..n], &mut self.found);
-        // A mark whose sequence ends in the next bytes waits for them; the rest is known now (a colour query has to be,
-        // before alacritty asks).
+        // What goes right after a sequence that ends in the next bytes waits for them; the rest is known now (a colour query
+        // has to be, before alacritty asks).
         let mut early = self.found.split_off(placed);
-        let wait = early.iter().position(|(_, f)| matches!(f, Found::Mark(..))).unwrap_or(early.len());
+        let wait = early.iter().position(|(_, f)| matches!(f, Found::Mark(..) | Found::Picture(..))).unwrap_or(early.len());
         let late = early.split_off(wait);
         let mut changed = false;
         let (mut put, mut extra): (Vec<(usize, Vec<u8>)>, usize) = (Vec::new(), 0);
         for (at, f) in std::mem::replace(&mut self.found, late).into_iter().chain(early) {
-            let (c, tag) = self.shared.handle(f);
+            let (c, slip) = self.shared.handle(f);
             changed |= c;
             let close = Tag::Close.bytes().len();
-            match tag {
-                Some(t @ Tag::Open(_)) => {
+            match slip {
+                Slip::Tag(t @ Tag::Open(_)) => {
                     let b = t.bytes();
                     if extra + b.len() + close <= room {
                         extra += b.len();
@@ -885,18 +1043,24 @@ impl<R: Read> Read for ScanReader<R> {
                         self.tagged = true;
                     }
                 }
-                Some(Tag::Close) if self.tagged && extra + close <= room => {
+                Slip::Tag(Tag::Close) if self.tagged && extra + close <= room => {
                     extra += close;
                     put.push((at, Tag::Close.bytes()));
                     self.tagged = false;
                 }
+                Slip::Cells(b) if extra + b.len() + close <= room => {
+                    extra += b.len();
+                    put.push((at, b));
+                }
                 _ => {}
             }
         }
-        for (at, b) in put.into_iter().rev() {
-            buf.copy_within(at..n, at + b.len());
-            buf[at..at + b.len()].copy_from_slice(&b);
-            n += b.len();
+        let cut = &self.scanner.cut;
+        if !cut.is_empty() || !put.is_empty() {
+            self.pictures += cut.iter().map(|(from, to)| to - from).sum::<usize>();
+            let out = splice(&buf[..n], cut, &put);
+            n = out.len();
+            buf[..n].copy_from_slice(&out);
         }
         if changed {
             Shared::watch(&self.shared);
@@ -997,6 +1161,20 @@ pub mod tests {
             self.print_in(s, 8192);
         }
 
+        /// Prints `s` as it comes over a PTY: `piece` bytes a read at most, into a buffer with room for much more.
+        pub fn trickle(&mut self, s: &str, piece: usize) {
+            let mut buf = vec![0; 65536];
+            for c in s.as_bytes().chunks(piece) {
+                self.reader.inner.extend(c);
+                while !self.reader.inner.is_empty() {
+                    let n = self.reader.read(&mut buf).unwrap();
+                    for &b in &buf[..n] {
+                        self.parser.advance(&mut self.term, b);
+                    }
+                }
+            }
+        }
+
         pub fn resize(&mut self, cols: usize, rows: usize) {
             self.term.resize(crate::pane::GridSize { cols, rows });
         }
@@ -1081,6 +1259,35 @@ pub mod tests {
         r.print("\x1b]133;A\x07$ ls\r\nx\r\n");
         assert_eq!(grid(&r)[0].iter().map(|c| c.1).collect::<Vec<_>>()[..5], [Some(1), Some(1), Some(1), Some(1), None]);
         assert!(grid(&r)[1].iter().all(|c| c.1.is_none()));
+    }
+
+    #[test]
+    fn pictures_are_taken_out_in_any_pieces() {
+        use crate::graphics::Kind;
+        // Kitty's, a Sixel, iTerm2's whole and its last part; a DCS that asks for a setting isn't one.
+        let stream = b"a\x1b[?1049h\x1b_Gi=1;AA\x1b\\\x1b[1mb\x1bP0;1q~\x1b\\\x1b]1337;File=x:y\x07\x1b]1337;FileEnd\x07\x1bP$qm\x1b\\\x1b[?25;1049lc";
+        let picture = |k, b: &[u8]| Found::Picture(k, b.to_vec());
+        let want = vec![Found::Alternate(true), picture(Kind::Kitty, b"i=1;AA"), picture(Kind::Sixel, b"0;1q~"), picture(Kind::Iterm, b"File=x:y"), picture(Kind::Iterm, b"FileEnd"), Found::Alternate(false)];
+        for i in 0..stream.len() {
+            assert_eq!(scan(&[&stream[..i], &stream[i..]]), want, "split at {i}");
+        }
+        // The bytes cut are the pictures' own.
+        let mut s = Scanner::default();
+        s.feed(stream, &mut Vec::new());
+        assert_eq!(s.cut.iter().map(|&(a, b)| &stream[a..b]).collect::<Vec<_>>(), [&b"i=1;AA"[..], b"~", b"x:y"]);
+        assert_eq!(splice(b"0123456789", &[(2, 4), (6, 10)], &[(1, b"a".to_vec()), (5, b"b".to_vec()), (10, b"c".to_vec())]), b"0a14b5c");
+    }
+
+    /// With much of alacritty's buffer still to be parsed, nothing more is read: there might be no room for a picture.
+    #[test]
+    fn a_nearly_full_buffer_is_parsed_first() {
+        let shared = Shared::new(egui::Context::default(), 1, Arc::default());
+        let mut r = ScanReader::new(io::Cursor::new(vec![b'x'; 900]), shared);
+        let mut buf = [0u8; 1000];
+        assert_eq!(r.read(&mut buf).unwrap(), 500);
+        assert_eq!(r.read(&mut buf[800..]).unwrap(), 0);
+        assert_eq!(r.read(&mut buf[500..]).unwrap(), 250);
+        assert_eq!(r.read(&mut buf).unwrap(), 150);
     }
 
     #[test]
