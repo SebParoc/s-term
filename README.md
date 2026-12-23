@@ -395,7 +395,7 @@ for example `npm install` and then `npm run dev`. Press its play button and S-te
 waits for the prompt, and types `npm install && npm run dev`, so each command runs only if the one before it
 succeeded. The output stays in a normal terminal tab, where you can watch it, type into it or press `Ctrl+C`.
 
-- **Make one** with the **+** in the Launchpad header, from the command palette, or by right-clicking a folder in
+- **Make one** with the **+** in the Launchpad header, from [the box](#the-box), or by right-clicking a folder in
   Files or an entry in History. The editor fills in the name and folder from the focused pane's folder, and you
   type the commands, one per line. Blank lines and `#` comments are skipped. Leave the folder empty to run in whatever
   folder the focused pane is in. `Ctrl+Enter` saves and `Esc` cancels.
@@ -406,7 +406,7 @@ succeeded. The output stays in a normal terminal tab, where you can watch it, ty
   in the same tab if that tab is back at its prompt.
 - **Right-click** a launcher to restart it, go to its tab, close its pane, edit, duplicate, reorder or delete it, or
   copy the exact command line it types.
-- Every launcher is also in the command palette as **Run: *name***.
+- Every launcher is also in the box as **Run: *name***.
 
 Launchers are saved with your settings, in `~/.config/s-term/config.json`.
 

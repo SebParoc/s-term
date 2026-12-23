@@ -108,6 +108,8 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
 /// Where a tile on the About page leads.
 #[derive(Clone, Copy)]
 enum Go {
+    Task,
+    Review,
     View(View),
     Ask,
     Palette,
@@ -115,19 +117,21 @@ enum Go {
 }
 
 /// One line on the About page's hero card.
-const TAGLINE: &str = "A modern terminal: splits and tabs, your repo at a glance, one-click launchers and a history of \
-                       everything you closed. AI usage and an assistant are there if you want them.";
+const TAGLINE: &str = "A terminal for work with several agents: who needs you, what each one changed, and a new task in a few words. \
+                       What runs in it goes on when the window closes.";
 
 /// The About page's feature tiles: icon (None = the S-term glyph), name, what it does, shortcut, where a click goes.
-const TOUR: [(Option<Icon>, &str, &str, &str, Go); 8] = [
+const TOUR: [(Option<Icon>, &str, &str, &str, Go); 10] = [
+    (Some(Icon::Sparkle), "New task", "Say what is to be done: an agent starts on it, on a branch in a folder of its own.", "Ctrl+Shift+Y", Go::Task),
+    (Some(Icon::Git), "Review", "What your agents changed, in one scroll. Leave remarks for them, stage and commit.", "Ctrl+Shift+D", Go::Review),
+    (Some(Icon::Search), "Go to or run anything", "Panes, files, branches, commits, commands and settings, in one search.", "Ctrl+Shift+P", Go::Palette),
     (Some(Icon::SplitRight), "Splits and tabs", "Split any pane, maximize one, or type into every pane of a tab at once.", "Ctrl+Shift+E", Go::Section(Section::Keys)),
-    (Some(Icon::Search), "Command palette", "Every action, view, theme and setting, a few keystrokes away.", "Ctrl+Shift+P", Go::Palette),
-    (Some(Icon::Files), "Files", "The focused pane's project tree, with a file, Markdown and image viewer.", "", Go::View(View::Files)),
-    (Some(Icon::Git), "Source control", "Changed files with their diffs, and the branch's recent commits.", "", Go::View(View::Changes)),
-    (Some(Icon::Play), "Launchpad", "Save the commands that start a project, then run them in one click.", "", Go::View(View::Launch)),
+    (Some(Icon::Sync), "It goes on without a window", "Close the window, or lose it: open S-term again and your panes are as they were.", "", Go::Section(Section::Terminal)),
     (Some(Icon::History), "History", "Reopen closed tabs and your last session, with their folders and splits.", "Ctrl+Shift+H", Go::View(View::History)),
+    (Some(Icon::Files), "Files", "The focused pane's project tree, with a file, Markdown and image viewer.", "Ctrl+Shift+B", Go::View(View::Files)),
+    (Some(Icon::Play), "Launchpad", "Save the commands that start a project, then run them in one click.", "", Go::View(View::Launch)),
     (None, "Ask S-term", "Optional: an assistant that reads your panes and runs commands once you say OK.", "", Go::Ask),
-    (Some(Icon::Sparkle), "AI usage", "Optional: context, plan limits and tokens for Claude Code, Codex and Antigravity.", "", Go::View(View::Ai)),
+    (Some(Icon::Pulse), "AI usage", "Optional: context, plan limits and tokens for Claude Code, Codex and Antigravity.", "", Go::View(View::Ai)),
 ];
 
 const CREDITS: &[(&str, &str)] = &[
@@ -945,7 +949,8 @@ impl STerm {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (&(icon, title, _, keys, to), desc) in chunk.iter().zip(descs) {
                     let tip = match to {
-                        Go::Section(_) => "See all keybindings".to_string(),
+                        Go::Section(Section::Keys) => "See all keybindings".to_string(),
+                        Go::Section(_) => "See its settings".to_string(),
                         Go::View(View::Ai) if !cfg.any_ai_tool() => "Pick the AI tools to track".to_string(),
                         _ => format!("Open {title}"),
                     };
@@ -958,6 +963,14 @@ impl STerm {
         }
         match go {
             Some(Go::View(View::Ai)) if !cfg.any_ai_tool() => self.settings.section = Section::Ai,
+            Some(Go::Task) => {
+                self.settings_open = false;
+                self.new_branch(None);
+            }
+            Some(Go::Review) => {
+                self.settings_open = false;
+                self.sidebar.show_review(None);
+            }
             Some(Go::View(v)) => {
                 self.sidebar.show_view(v);
                 self.settings_open = false;

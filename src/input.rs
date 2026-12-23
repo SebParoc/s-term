@@ -171,7 +171,7 @@ fn parse_key(s: &str) -> Option<Key> {
 
 /// Customizable actions shown in Settings → Keybindings: `(config_id, label, default_shortcut, action)`.
 pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
-    ("palette", "Command palette", "Ctrl+Shift+P", Action::OpenPalette),
+    ("palette", "Go to or run anything", "Ctrl+Shift+P", Action::OpenPalette),
     ("settings", "Settings", "Ctrl+,", Action::OpenSettings),
     ("new-tab", "New tab", "Ctrl+Shift+T", Action::NewTab),
     ("new-branch", "New task for an agent", "Ctrl+Shift+Y", Action::NewBranch),
