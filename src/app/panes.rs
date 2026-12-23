@@ -272,7 +272,9 @@ impl STerm {
             let was = *self.sizing.get(&id).unwrap_or(&(want, std::time::Instant::now(), true));
             let (_, at, first) = if was.0 == want { was } else { (want, std::time::Instant::now(), was.1.elapsed() > SETTLED * 2) };
             self.sizing.insert(id, (want, at, first));
-            if first || at.elapsed() >= SETTLED || pane.size == want {
+            // (Before its first prompt it hears of each at once: nothing is drawn yet that would be drawn again.)
+            let starting = pane.status.log().last() == 0;
+            if first || starting || at.elapsed() >= SETTLED || pane.size == want {
                 pane.resize(want, cell);
             } else {
                 ctx.request_repaint_after(SETTLED);

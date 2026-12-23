@@ -1030,8 +1030,8 @@ impl STerm {
         // ---- the question, up to three lines
         let q = a.ask.as_ref().map(|c| cut(&c.said, look::ui(13.0, W::Regular), look.ink1, span, 3));
         let mut y = q.as_ref().map_or(SAID_H, |q| Q_TOP + FROM_H + q.size().y) + more;
-        // ---- the answers: the first (allow) and the last (deny) side by side, the others after them, flowing onto more lines
-        // when they don't fit. One that failed is told to try again, or something else; one whose program ended starts again.
+        // ---- the answers, in the menu's order, so that `Ctrl+Shift+2` is the second one seen, flowing onto more lines when
+        // they don't fit. One that failed is told to try again, or something else; one whose program ended starts again.
         let hint = row.hint(self.config.agent_messages);
         let asked = float || self.telling.open == Some(key) || a.ask.as_ref().is_some_and(|c| c.free);
         let writes = has_field(hint.is_some(), self.telling.sent(key), asked, self.telling.had == Some(key));
@@ -1047,10 +1047,9 @@ impl STerm {
         // (A failure's × stands at the end of its buttons' line.)
         let x_w = if a.ask.as_ref().is_some_and(|c| c.failed) { 30.0 } else { 0.0 };
         let n = labels.len();
-        let order: Vec<usize> = if n > 2 { [0, n - 1].into_iter().chain(1..n - 1).collect() } else { (0..n).collect() };
         let mut lines: Vec<Vec<usize>> = Vec::new();
         let mut used = f32::INFINITY;
-        for &i in &order {
+        for i in 0..n {
             if used + 6.0 + widths[i] > span - x_w {
                 lines.push(Vec::new());
                 used = -6.0;
@@ -2030,7 +2029,11 @@ impl STerm {
         let y = if r.height() > 60.0 { r.min.y + 69.0 } else { r.center().y };
         if let Some((cost, words)) = &f.today {
             let cr = p.text(pos2(x0, y), Align2::LEFT_CENTER, cost, look::ui(13.0, W::Medium), look.ink1);
-            look::text_cut(&p, pos2(cr.max.x + 5.0, y), words, look::ui(12.5, W::Regular), look.ink2, r.max.x - 48.0 - cr.max.x - 5.0);
+            // (Never cut: with a long sum it says less; the tooltip and the panel have how much.)
+            let (font, room) = (look::ui(12.5, W::Regular), r.max.x - 48.0 - cr.max.x - 5.0);
+            let long = p.layout_no_wrap(words.clone(), font.clone(), look.ink2).size().x > room;
+            let words = if long && words.contains("unpriced") { "today, part unpriced" } else { words.as_str() };
+            look::text_cut(&p, pos2(cr.max.x + 5.0, y), words, font, look.ink2, room);
             tip.push("Today's use, at API prices".into());
         } else if !self.config.any_ai_tool() && self.config.status_bar {
             p.text(pos2(x0, y), Align2::LEFT_CENTER, "AI tools off", look::ui(12.5, W::Regular), look.ink3);
