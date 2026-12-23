@@ -1,14 +1,13 @@
 //! The commands the box finds (`finder.rs`): every action, view, theme, toggle and setting, and what each does. And the
 //! Ask S-term popup, in the window or as one of its own.
 
-use egui::{pos2, vec2, Color32, Id, Key, Rect, Sense};
+use egui::{pos2, vec2, Id, Key, Rect, Sense};
 
 use super::STerm;
 use crate::config::{PaneHeaders, PromptPrefix};
 use crate::icons::Icon;
 use crate::input::{Action, Dir};
 use crate::sidebar::Tab as View;
-use crate::theme::PRESETS;
 
 /// The Ask panel's default and smallest sizes (the glass, without its shadow margin).
 const ASK_DEFAULT: egui::Vec2 = vec2(760.0, 500.0);
@@ -102,6 +101,8 @@ pub(super) enum Cmd {
     /// Open settings at a section (see `SETTINGS_INDEX`).
     SettingsAt(&'static str),
     Theme(&'static str),
+    /// From dark to light, or back.
+    FlipTheme,
     ToggleAnimations,
     ToggleStatusBar,
     ToggleTitlebar,
@@ -222,6 +223,7 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e("Font: smaller", "Preferences", "Ctrl+-", Icon::Text, Cmd::Act(Action::FontSmaller)),
         e("Font: reset size", "Preferences", "Ctrl+0", Icon::Text, Cmd::Act(Action::FontReset)),
         e(&format!("Toggle animations ({})", on_off(c.animations)), "Preferences", "", Icon::Sparkle, Cmd::ToggleAnimations),
+        Entry { label: if crate::theme::is_light(&app.theme) { "Switch to the dark theme" } else { "Switch to the light theme" }.into(), group: "Theme", keys: "", icon: Icon::Sun, cmd: Cmd::FlipTheme, search: "light and dark mode bright daylight lecture sun night" },
         e(&format!("Toggle cursor glide ({})", on_off(c.cursor_glide)), "Preferences", "", Icon::Text, Cmd::ToggleCursorGlide),
         e(&format!("Toggle cursor blink ({})", on_off(c.cursor_blink)), "Preferences", "", Icon::Text, Cmd::ToggleCursorBlink),
         Entry { label: format!("Toggle usage in the roster ({})", on_off(c.status_bar)), group: "Preferences", keys: "", icon: Icon::Panel, cmd: Cmd::ToggleStatusBar, search: "status bar plan cost foot" },
@@ -242,8 +244,8 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
     for l in &c.launchers {
         v.push(Entry { label: format!("Run: {}", l.name), group: "Launchpad", keys: "", icon: Icon::PlaySolid, cmd: Cmd::Launch(l.id), search: "launcher start" });
     }
-    for (id, name) in PRESETS {
-        let cur = if *id == app.config.theme { "  ✓" } else { "" };
+    for (id, name) in crate::theme::presets() {
+        let cur = if *id == app.theme.id { "  ✓" } else { "" };
         v.push(e(&format!("Theme: {name}{cur}"), "Theme", "", Icon::Palette, Cmd::Theme(id)));
     }
     for &(id, section, title, words) in super::settings::SETTINGS_INDEX {
@@ -276,7 +278,8 @@ impl STerm {
                 self.settings_section_by_name(id);
                 self.settings_open = true;
             }
-            Cmd::Theme(t) => self.config.theme = t.to_string(),
+            Cmd::Theme(t) => self.config.wear_theme(t),
+            Cmd::FlipTheme => self.config.flip_theme(crate::theme::is_light(&self.theme)),
             Cmd::ToggleAnimations => self.config.animations ^= true,
             Cmd::ToggleStatusBar => self.config.status_bar ^= true,
             Cmd::ToggleTitlebar => self.config.system_titlebar ^= true,
@@ -404,7 +407,7 @@ impl STerm {
             ctx.request_repaint();
             return;
         }
-        let theme = crate::theme::Theme::preset(&self.config.theme);
+        let theme = self.theme.clone();
         let main = ctx.input(|i| i.viewport().outer_rect);
         if !self.palette.ask_shown {
             // Opening: the user's size (or the default), fitted to the monitor.
@@ -457,7 +460,7 @@ impl STerm {
 
     /// The popup in Ask mode, drawn inside the main window.
     fn ask_popup(&mut self, ctx: &egui::Context) {
-        let theme = crate::theme::Theme::preset(&self.config.theme);
+        let theme = self.theme.clone();
         let screen = ctx.screen_rect();
         let room = vec2(screen.width() - 40.0, screen.height() - 80.0);
         let size = self.ask_panel_size(room);
@@ -470,7 +473,7 @@ impl STerm {
         egui::Area::new(Id::new("s-term-palette-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             // Lighter than the command list's backdrop: the panes behind stay readable.
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(45));
+            ui.painter().rect_filled(r, 0.0, self.look.shade(45));
             if resp.clicked() && !self.ask.needs_attention() {
                 close = true;
             }

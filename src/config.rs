@@ -34,6 +34,16 @@ impl Glass {
     }
 }
 
+/// Which of the two themes kept in the settings is worn: the dark one, the light one, or whichever the desktop asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    Desktop,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub enum PaneHeaders {
@@ -166,7 +176,10 @@ pub struct Launcher {
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Config {
+    /// The dark theme (the only one there was: old files have just this).
     pub theme: String,
+    pub theme_light: String,
+    pub theme_mode: ThemeMode,
     /// Empty = pick the best installed coding font.
     pub font_family: String,
     pub font_size: f32,
@@ -259,6 +272,38 @@ pub struct Config {
 }
 
 impl Config {
+    /// The id of the theme to wear, on a desktop that wants light windows or not.
+    pub fn theme_id(&self, desktop_light: bool) -> &str {
+        match self.theme_mode {
+            ThemeMode::Light => &self.theme_light,
+            ThemeMode::Desktop if desktop_light => &self.theme_light,
+            _ => &self.theme,
+        }
+    }
+
+    /// Keeps theme `id` as the light or the dark one, whichever it is. Worn when its turn comes.
+    pub fn keep_theme(&mut self, id: &str) {
+        if crate::theme::is_light_id(id) {
+            self.theme_light = id.to_string();
+        } else {
+            self.theme = id.to_string();
+        }
+    }
+
+    /// Keeps theme `id` and wears it at once, whatever the desktop asks for.
+    pub fn wear_theme(&mut self, id: &str) {
+        self.keep_theme(id);
+        self.theme_mode = if crate::theme::is_light_id(id) { ThemeMode::Light } else { ThemeMode::Dark };
+    }
+
+    /// From the light theme to the dark one, or back. `light`: what is worn. (A file may name a light theme as the dark one.)
+    pub fn flip_theme(&mut self, light: bool) {
+        self.theme_mode = if light { ThemeMode::Dark } else { ThemeMode::Light };
+        if light && crate::theme::is_light_id(&self.theme) {
+            self.theme = Self::default().theme;
+        }
+    }
+
     /// Whether any AI tool's usage is tracked (Claude, Antigravity or Codex).
     pub fn any_ai_tool(&self) -> bool {
         self.show_claude || self.show_antigravity || self.show_codex
@@ -269,6 +314,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: "neon".into(),
+            theme_light: "daylight".into(),
+            theme_mode: ThemeMode::Dark,
             font_family: String::new(),
             font_size: 14.0,
             line_height: 1.08,
@@ -755,6 +802,29 @@ mod tests {
         assert!(!c.agent_messages);
         assert!(!c.show_claude && !c.show_codex && !c.show_antigravity);
         assert!(c.explorer_folders.is_empty());
+    }
+
+    /// An old file has one theme, and goes on wearing it; a light one is kept beside it, and each side's comes back.
+    #[test]
+    fn the_light_theme_is_kept_beside_the_dark_one() {
+        let mut c = Config::from_json(serde_json::json!({ "theme": "ember" }));
+        assert_eq!((c.theme_mode, c.theme_id(true), c.theme_id(false)), (ThemeMode::Dark, "ember", "ember"));
+        c.flip_theme(false);
+        assert_eq!((c.theme_id(false), c.theme.as_str()), ("daylight", "ember"));
+        c.flip_theme(true);
+        assert_eq!(c.theme_id(true), "ember");
+        c.wear_theme("paper");
+        assert_eq!((c.theme_mode, c.theme_id(false), c.theme.as_str()), (ThemeMode::Light, "paper", "ember"));
+        // Following the desktop, a theme picked is kept for its side.
+        c.theme_mode = ThemeMode::Desktop;
+        c.keep_theme("aurora");
+        assert_eq!((c.theme_id(true), c.theme_id(false)), ("paper", "aurora"));
+        assert_eq!(Config::from_json(serde_json::to_value(&c).unwrap()), c);
+        // A file that names a light theme as the only one still has a dark side to go to.
+        let mut c = Config::from_json(serde_json::json!({ "theme": "daylight", "theme_mode": "sepia" }));
+        assert_eq!(c.theme_id(false), "daylight");
+        c.flip_theme(true);
+        assert_eq!(c.theme_id(false), "neon");
     }
 
     #[test]

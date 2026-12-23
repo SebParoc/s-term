@@ -388,7 +388,7 @@ impl STerm {
                     s if s.starts_with("viewfind=") => self.sidebar.viewer_find(&s[9..]),
                     s if s.starts_with("filter=") || s.starts_with("reveal=") || s == "filenotice" => self.sidebar.explorer_demo(s),
                     s if s.starts_with("folder=") => crate::sidebar::Sidebar::add_folder(&mut self.config, PathBuf::from(&s[7..])),
-                    s if s.starts_with("theme=") => self.config.theme = s[6..].to_string(),
+                    s if s.starts_with("theme=") => self.config.wear_theme(&s[6..]),
                     s if s.starts_with("glass=") => {
                         let level = s_style::glass::Level::from_id(&s[6..]).unwrap_or_default();
                         self.config.glass = crate::config::Glass::ALL.into_iter().find(|g| g.level() == level).unwrap_or_default();

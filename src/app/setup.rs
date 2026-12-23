@@ -1,13 +1,12 @@
 //! First-run setup: which AI tools to track, and the provider for "Ask S-term".
 //! Shown once (until `setup_done`), and again from Settings → About → Run setup.
 
-use egui::{pos2, vec2, Color32, Id, RichText, Sense};
+use egui::{pos2, vec2, Id, RichText, Sense};
 
 use super::settings::row;
 use s_style::form;
 use super::STerm;
 use crate::config::Config;
-use crate::theme::Theme;
 
 #[derive(Default)]
 pub struct Setup {
@@ -53,11 +52,11 @@ impl STerm {
     pub(super) fn setup_ui(&mut self, ctx: &egui::Context) {
         let Some(mut st) = self.setup.take() else { return };
         let (has_claude, has_codex, has_agy) = installed();
-        let theme = Theme::preset(&self.config.theme);
+        let theme = self.theme.clone();
         let screen = ctx.screen_rect();
         egui::Area::new(Id::new("s-term-setup-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(150));
+            ui.painter().rect_filled(r, 0.0, self.look.shade(150));
         });
         let width = (screen.width() - 40.0).min(600.0);
         let pos = pos2(screen.center().x - width / 2.0, (screen.center().y - 270.0).max(screen.min.y + 20.0));
@@ -180,9 +179,9 @@ mod tests {
 
     #[test]
     fn the_main_button_reads_in_every_theme() {
-        let rgb = |c: Color32| s_style::Rgb { r: c.r(), g: c.g(), b: c.b() };
-        for (id, _) in s_style::PRESETS {
-            let t = Theme::preset(id).tone.accent;
+        let rgb = |c: egui::Color32| s_style::Rgb { r: c.r(), g: c.g(), b: c.b() };
+        for (id, _) in crate::theme::presets() {
+            let t = crate::theme::preset(id).tone.accent;
             assert!(s_style::color::contrast(rgb(t.on), rgb(t.fill)) >= 4.5, "{id}");
         }
     }

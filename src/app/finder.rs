@@ -757,8 +757,8 @@ mod tests {
     #[test]
     fn the_chosen_row_shows_in_every_theme() {
         let rgb = |c: Color32| s_style::Rgb { r: c.r(), g: c.g(), b: c.b() };
-        for (id, _) in s_style::PRESETS {
-            let theme = crate::theme::Theme::preset(id);
+        for (id, _) in crate::theme::presets() {
+            let theme = crate::theme::preset(id);
             let look = Look::of(&theme);
             let fill = chosen(&look);
             let (off, ink) = (s_style::color::contrast(rgb(fill), rgb(theme.elevated)), s_style::color::contrast(rgb(look.ink1), rgb(fill)));
