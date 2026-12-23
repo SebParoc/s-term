@@ -109,7 +109,7 @@ impl STerm {
         if ctx.input(|i| i.focused) || self.devshot.is_some() {
             if let Some(t) = self.tab() {
                 match t.zoomed {
-                    _ if self.stage.review => out.extend(self.stage.beside),
+                    _ if self.stage.review && !self.stage.whole => out.extend(self.stage.beside),
                     Some(z) => out.push(z),
                     None => t.root.leaves(&mut out),
                 }

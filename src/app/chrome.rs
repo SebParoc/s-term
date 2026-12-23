@@ -198,14 +198,7 @@ impl STerm {
                 Act::OpenAt(dir) => {
                     self.open_tab_at(Some(dir));
                 }
-                Act::ReviewOf(root) => {
-                    let last = self.used.iter().chain(self.panes.keys()).find(|id| self.idents.by_pane.get(id).is_some_and(|w| w.root == root)).copied();
-                    if let Some(id) = last {
-                        self.focus_pane(id);
-                    }
-                    self.sidebar.open = false;
-                    self.sidebar.toggle_view(View::Changes);
-                }
+                Act::ReviewOf(root) => self.review_project(root),
             }
         }
     }

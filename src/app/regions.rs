@@ -6,19 +6,24 @@
 use egui::{pos2, vec2, Align2, FontId, Id, Rect, ViewportCommand};
 
 use super::stage::HEAD_H;
-use super::{STerm, CLICK, CLICK_DRAG};
+use super::{STerm, CLICK_DRAG};
 use crate::theme::c32;
 
 /// The stage's distance from the window's edges (its left edge is the roster's), and the panes' from the stage's.
 const INSET: f32 = 8.0;
 /// The inspector: its width at first and the range it can be dragged to (egui keeps it under the panel's id).
-const INSPECTOR_W: f32 = 360.0;
+pub(super) const INSPECTOR_W: f32 = 360.0;
+
+/// The panel egui keeps the inspector's width under.
+pub(super) fn inspector_id() -> Id {
+    Id::new("s-term-sidebar")
+}
 
 impl STerm {
     /// Lays the window out and draws it, after the keyboard (`handle_keyboard`) and before the focus rules at the end of
     /// `update`. The window is the frame colour; the roster takes its left edge (a rail when the window is narrow), and
     /// the stage, one lighter sheet inset from the window, takes the rest: its head across the top, the inspector at
-    /// its right when open, the panes in what is left; or Review, with one pane at its left. What floats over the panes
+    /// its right when open, the panes in what is left; or Review or a file, with one pane at its left. What floats over the panes
     /// follows; its egui `Order` decides what is on top. Returns false once the last tab has closed: the window is closing, and nothing more is drawn.
     pub(super) fn regions(&mut self, ctx: &egui::Context) -> bool {
         self.idents();
@@ -49,6 +54,7 @@ impl STerm {
         }
 
         // ---- the stage: the rest of the window, inset; its head, then the inspector and the panes inside it
+        self.sidebar.projects = self.projects.list();
         self.sidebar.begin(ctx, &self.theme, &self.config);
         let mut actions = Vec::new();
         let acts = egui::CentralPanel::default()
@@ -63,32 +69,32 @@ impl STerm {
                 s_style::stage::paint(ui.painter(), &sheet, stage);
                 let head = Rect::from_min_size(stage.min, vec2(stage.width(), HEAD_H));
                 let body = Rect::from_min_max(pos2(stage.min.x + INSET, head.max.y + INSET), stage.max - vec2(INSET, INSET));
-                // Review is a state of the stage: it shares it with one pane, and the tab's others keep their size out of view.
-                let (review, beside) = self.share_stage(body.width(), INSET);
+                // Review, or a file, is a state of the stage: it shares it with one pane, and the tab's others keep their size out
+                // of view.
+                let shares = self.share_stage(body.width(), INSET);
                 self.stage.body = Some(body);
                 let acts = self.stage_head(ui, head);
                 let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body));
                 // The inspector: the side panel's views as a sheet at the stage's right, its width dragged by its
-                // left edge (in the gap before the panes) and kept by egui.
+                // left edge (in the gap before the panes) and kept by egui. A file goes between it and the panes, or in its place.
                 let look = self.look.clone();
-                let rest = match (review, beside) {
-                    (true, Some(w)) => Some(Rect::from_min_size(body.min, vec2(w, body.height()))),
-                    (true, None) => None,
-                    _ => {
-                        let sheet = egui::Frame::none().fill(look.raised).rounding(10.0).inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 10.0 }).outer_margin(egui::Margin { left: INSET, ..Default::default() });
-                        egui::SidePanel::right("s-term-sidebar")
-                            .resizable(true)
-                            .default_width(INSPECTOR_W)
-                            .width_range(280.0..=900.0_f32.min(body.width() * 0.7).max(280.0))
-                            .show_separator_line(false)
-                            .frame(sheet)
-                            .show_animated_inside(&mut body_ui, self.sidebar.open, |ui| {
-                                self.sidebar.panel_ui(ui, &self.theme, &mut self.config, &self.launch_status, &self.hist.store, &mut actions);
-                            });
-                        Some(Rect::from_min_max(body.min, pos2(body_ui.available_rect_before_wrap().max.x, body.max.y)))
-                    }
-                };
-                // ---- panes: what the inspector or Review leaves (`panes_ui` keeps the rect as `self.central`)
+                if shares.inspector.is_some() || !(shares.review || shares.file) {
+                    let most = shares.inspector.unwrap_or(f32::INFINITY).min(900.0).min(body.width() * 0.7).max(280.0);
+                    let sheet = egui::Frame::none().fill(look.raised).rounding(10.0).inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 10.0 }).outer_margin(egui::Margin { left: INSET, ..Default::default() });
+                    egui::SidePanel::right(inspector_id())
+                        .resizable(true)
+                        .default_width(INSPECTOR_W)
+                        .width_range(280.0..=most)
+                        .show_separator_line(false)
+                        .frame(sheet)
+                        .show_animated_inside(&mut body_ui, self.sidebar.open, |ui| {
+                            self.sidebar.panel_ui(ui, &self.theme, &mut self.config, &self.launch_status, &self.hist.store, &mut actions);
+                        });
+                }
+                let left = Rect::from_min_max(body.min, pos2(body_ui.available_rect_before_wrap().max.x, body.max.y));
+                let shared = shares.review || shares.file;
+                let rest = if shared { shares.pane.map(|w| Rect::from_min_size(left.min, vec2(w, left.height()))) } else { Some(left) };
+                // ---- panes: what the inspector, Review or the file leaves (`panes_ui` keeps the rect as `self.central`)
                 match rest {
                     Some(rest) => {
                         let mut panes_ui = ui.new_child(egui::UiBuilder::new().max_rect(rest));
@@ -96,17 +102,33 @@ impl STerm {
                     }
                     None => self.no_panes(body),
                 }
-                // ---- Review, after the panes: the one that stays glides to its place from under it. It reads like a pane, on
-                // the panes' own ground, and leaves the pane beside it the keyboard.
-                if review {
-                    let r = Rect::from_min_max(pos2(rest.map_or(body.min.x, |p| p.max.x + INSET), body.min.y), body.max);
+                // ---- Review or the file, after the panes: the one that stays glides to its place from under it. It reads like a
+                // pane, on the panes' own ground, and leaves the pane beside it the keyboard.
+                self.stage.file = None;
+                if shared {
+                    let r = Rect::from_min_max(pos2(rest.map_or(left.min.x, |p| p.max.x + INSET), left.min.y), left.max);
                     ui.painter().rect_filled(r, 10.0, c32(self.theme.bg));
                     let inner = Rect::from_min_max(r.min + vec2(14.0, 12.0), r.max - vec2(14.0, 10.0));
-                    let mut review_ui = ui.new_child(egui::UiBuilder::new().id_salt("s-term-review-2").max_rect(inner));
-                    review_ui.set_clip_rect(r.intersect(ui.clip_rect()));
-                    self.sidebar.review_ui(&mut review_ui, &self.theme, &mut actions);
+                    let mut dock = ui.new_child(egui::UiBuilder::new().id_salt(if shares.file { "s-term-file" } else { "s-term-review-2" }).max_rect(inner));
+                    dock.set_clip_rect(r.intersect(ui.clip_rect()));
+                    if shares.file {
+                        self.stage.file = Some(r);
+                        let keys = self.keys_for("file").unwrap_or_default();
+                        self.sidebar.set_close_keys(keys);
+                        if self.sidebar.viewer_ui(&mut dock, &self.theme, &mut actions) {
+                            self.sidebar.undock();
+                        }
+                        // Files dragged over it: letting go shows them here.
+                        let dragged = self.sidebar.dragging().is_some() || ui.input(|i| !i.raw.hovered_files.is_empty());
+                        if dragged && ui.ctx().pointer_latest_pos().is_some_and(|p| r.contains(p)) {
+                            ui.painter().rect(r, 10.0, c32(self.theme.bg).gamma_multiply(0.8), egui::Stroke::new(2.0_f32, self.theme.accent));
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop to view it here", FontId::proportional(18.0), self.theme.ink.primary);
+                        }
+                    } else {
+                        self.sidebar.review_ui(&mut dock, &self.theme, &mut actions);
+                    }
                     if let Some(rest) = rest {
-                        self.review_edge(ui, body, rest);
+                        self.review_edge(ui, left, rest);
                     }
                 }
                 acts
@@ -119,44 +141,6 @@ impl STerm {
 
         // ---- over the panes. The search bar follows its pane (`self.rects`); settings and setup are centred on the window.
         self.search_bar_ui(ctx);
-        // The file and diff viewer: a card over the terminal area, which dims; a click beside the card closes it.
-        self.sidebar.take_loaded();
-        if self.sidebar.viewer_active() {
-            // (A file opened from Review takes Review's room too.)
-            let terminal = self.stage.body.filter(|_| self.stage.review).unwrap_or(terminal);
-            let (mut close, mut actions) = (false, Vec::new());
-            egui::Area::new(Id::new("s-term-viewer-backdrop")).order(egui::Order::Middle).fixed_pos(terminal.min).show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(terminal.size(), CLICK);
-                ui.painter().rect_filled(r, 0.0, self.look.shade(140));
-                close = resp.clicked();
-            });
-            let card = terminal.shrink2(vec2((terminal.width() * 0.05).max(16.0), (terminal.height() * 0.05).max(16.0)));
-            egui::Area::new(Id::new("s-term-viewer")).order(egui::Order::Foreground).fixed_pos(card.min).show(ctx, |ui| {
-                egui::Frame::none()
-                    .fill(c32(self.theme.bg))
-                    .rounding(14.0)
-                    .stroke(egui::Stroke::new(1.0_f32, self.look.line))
-                    .shadow(egui::epaint::Shadow { offset: vec2(0.0, 10.0), blur: 32.0, spread: 0.0, color: self.look.shade(120) })
-                    .inner_margin(12.0)
-                    .show(ui, |ui| {
-                        let inner = card.size() - vec2(24.0, 24.0);
-                        ui.set_min_size(inner);
-                        ui.set_max_size(inner);
-                        close |= self.sidebar.viewer_ui(ui, &self.theme, &mut actions);
-                    });
-            });
-            // Files dragged over it: letting go shows them here.
-            let dragged = self.sidebar.dragging().is_some() || ctx.input(|i| !i.raw.hovered_files.is_empty());
-            if dragged && ctx.pointer_latest_pos().is_some_and(|p| terminal.contains(p)) {
-                let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("s-term-viewer-drop")));
-                p.rect(card, 14.0, c32(self.theme.bg).gamma_multiply(0.75), egui::Stroke::new(2.0_f32, self.theme.accent));
-                p.text(card.center(), Align2::CENTER_CENTER, "Drop to view it here", FontId::proportional(18.0), self.theme.ink.primary);
-            }
-            if close {
-                self.sidebar.close_viewer();
-            }
-            self.run_sidebar_actions(ctx, actions);
-        }
         // Not regions, but their place in the order counts: they act on this frame's pane rects, and the popups below
         // show what they did in the same frame.
         self.os_file_drops(ctx);
@@ -195,7 +179,7 @@ impl STerm {
         true
     }
 
-    /// The edge between Review and the pane beside it, in the gap between the two: dragged, it gives the pane more columns or
+    /// The edge between Review (or a file) and the pane beside it, in the gap between the two: dragged, it gives the pane more columns or
     /// fewer (kept in the settings once it is let go); a double click goes back to the size it had at first.
     fn review_edge(&mut self, ui: &mut egui::Ui, body: Rect, pane: Rect) {
         let gap = Rect::from_min_max(pos2(pane.max.x, body.min.y), pos2(pane.max.x + INSET, body.max.y));

@@ -322,16 +322,22 @@ see Settings → Files).
 
 ### The viewer
 
-A card over the panes for files, Markdown and images. It reads the file again whenever it changes.
+Files, Markdown and images show at the stage's right, beside the pane you are in, which stays live and keeps the keyboard: you
+go on writing to an agent while you read. It reads the file again whenever it changes. Files stays open at its right when there
+is room for the three (the tab's other panes are strips, as beside [Review](#review)); else, and over Review, the file takes that place, with the way back (*← Review*) at its left. In a narrow
+window it has the stage to itself, and `Esc` goes back.
 
-- **Open folder** shows the file in your file manager, selected there. **Open** uses the desktop's program for it, and
-  **Edit** your editor: the one in Settings → Files, or else `$VISUAL` or `$EDITOR`. One that runs in a terminal gets a
-  pane beside the focused one. For Markdown the first button hands the file to the program you use for it, by name (*Open in
-  S-docs*).
+- `Ctrl+Shift+K` closes it, and shows the last file again. The arrows under the name go through the files you read. Drag the
+  edge between it and the pane to share the room out.
+- The button is for working on it: **Edit** opens your editor (the one in Settings → Files, or else `$VISUAL` or `$EDITOR`; one
+  that runs in a terminal gets a pane beside the focused one), and for Markdown it is the program your desktop uses for it, by
+  name (*Open in S-docs*). The rest is in **⋯**: its folder, its path, a copy, the folder's previous and next file.
 - Click a folder of the path under the name to see it in Files.
 - The switch changes between the file (Markdown: formatted or source) and *Changes*, which shows what changed in it in [Review](#review).
-- `Ctrl+F` finds in the file, `Alt+Z` wraps long lines, `Alt+↑` and `Alt+↓` go to the folder's previous and next file, and `Alt+←` and `Alt+→` go back and forward. `Esc` closes it.
-- Select text as in a pane, and `Ctrl+C` copies it. `Ctrl+Click` follows an address or a path in the text.
+- Click in it, and `PageUp` and `PageDown` scroll it and `Ctrl+Shift+F` finds in it, until you type in the pane again. With the
+  stage to itself it also has the arrows, `Space`, `Home` and `End`, `Ctrl+F`, `Alt+Z` (wrap long lines), `Alt+↑/↓` (the folder's
+  previous and next file) and `Alt+←/→` (back and forward).
+- Select text as in a pane, and `Ctrl+C` copies it; once you typed, `Ctrl+C` is the pane's. `Ctrl+Click` follows an address or a path in the text.
 - **Write to the agent:** select lines, and a field under them sends your comment, with the file and the lines, to the agent
   in this window that works on the project. The one that edited the file comes first; click its name for another. It is typed
   into the agent's input box and sent.
@@ -341,11 +347,17 @@ A card over the panes for files, Markdown and images. It reads the file again wh
 
 `Ctrl+Shift+D`, or **Review** in the stage's head: every change since the last commit in one scroll. It shares the
 stage with one pane, the focused one or the agent's you filter it to, which keeps at least 80 columns, stays live and keeps
-the keyboard, so you can answer an agent while you read what it did. The tab's other panes wait as they are (**Show all 3 panes** in
-its header, or closing Review, brings them back); the roster still goes to any of them. Drag the edge between the two to
+the keyboard, so you can answer an agent while you read what it did. When the tab's
+other panes have no room for 80 columns each, they stay in sight as strips under that one: who is there, how it goes, and the last
+lines on its screen, live. Click one (or `Alt+↓`) and it is the big one; the two swap places. Closing Review, or the **+2** on the
+last strip when there are more, shows them all as they were. Drag the edge between the two to
 share the room out, and double-click it to reset. In a narrow window Review has the stage to itself, and `Esc` goes back.
 
-- **What was committed too:** an agent that commits as it goes leaves nothing uncommitted to read. The pill at Review's title
+- **Another project:** the first pill at Review's title is the project, the focused pane's. It lists the others open in this
+  window, with their branch and what isn't committed there: choose one to review it while your pane stays where it is, and send
+  its agents your remarks. Closing Review, or going to a pane of another project, ends that. With nothing to review here, the
+  projects that have something are a click away.
+- **What was committed too:** an agent that commits as it goes leaves nothing uncommitted to read. The pill after it
   goes from *Not committed* to **This branch** (all it has that the main branch hasn't, with what isn't committed) or to one of
   the last commits. When nothing is uncommitted, a button offers it. These are read and remarked on like the rest, but not staged,
   discarded or committed.
@@ -651,6 +663,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+,` | Settings |
 | `Ctrl+Shift+B` | Files, or close what is open at the stage's right |
 | `Ctrl+Shift+D` | Review: every change, beside the pane that made it. Again to close it |
+| `Ctrl+Shift+K` | Close the file on show, or show the last one again |
 | `Ctrl+Shift+PageDown/PageUp` | In Review: the next / previous change |
 | `Ctrl+Shift+H` | Show or hide History |
 | `Ctrl+Shift+G` | Go to file: search the project's files |
@@ -663,11 +676,12 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+L` | Copy last completed command's output |
 | `Ctrl+Alt+↑/↓` | Jump to previous / next shell prompt |
 | `Ctrl+Click` | Open an address in the browser, a file (`path:line`) in the viewer, or a folder in Files |
-| `Ctrl+F`, `Alt+Z`, `Alt+↑/↓`, `Alt+←/→` | In the viewer: find, wrap long lines, previous / next file, back / forward |
+| `PageUp/PageDown`, `F3`, `Ctrl+Shift+F` | In a file you clicked last: scroll, next match, find |
+| `Ctrl+F`, `Alt+Z`, `Alt+↑/↓`, `Alt+←/→` | In a file that has the stage to itself: find, wrap long lines, previous / next file, back / forward |
 | `Shift+PageUp/PageDown/Home/End` | Scroll back |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl` + wheel | Zoom in / out / reset (terminal text, or the whole interface: Settings → Appearance) |
 | `Shift+Enter` or `Alt+Enter` | Newline without submitting (sends `ESC CR`, which Claude Code understands) |
-| `Esc` | Close the viewer, the box or Settings, or let go of a drag |
+| `Esc` | Close the box, Settings or a file with the stage to itself, or let go of a drag |
 | `Ctrl+Shift+Q` | Close the window (what runs can go on without it) |
 
 **Mouse:** click a pane to focus it, drag to select, double-click to select a word and triple-click to select a line.
@@ -754,11 +768,12 @@ glibc as new as yours.
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
 | `src/app/roster.rs` | The roster: a section per project, a row per pane that works there, which opens into a card with the answers when its agent needs you, and the field to write to it; New session, New task, the foot; the rail when narrow, and its cards |
-| `src/app/stage.rs` | The stage's head (the place, the island, Files and Review, the ⋯ menu, the window buttons), and how Review and a pane share the stage |
+| `src/app/stage.rs` | The stage's head (the place, the island, Files and Review, the ⋯ menu, the window buttons), and how Review or a file and the panes share the stage |
 | `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the marks, badges, key hints and buttons it draws with |
 | `src/app/ident.rs` | Who is in each pane: a name that stays, its last command, colour, state and cost, and what each agent has changed |
 | `src/projects.rs` | The projects the panes work in, in an order that stays, their branches and how much isn't committed |
 | `src/app/chrome.rs` | What the frame's clicks ask for, tab names, the window's edge and resizing |
+| `src/app/peeks.rs` | The panes with no room beside Review or a file, as live strips under the one that has |
 | `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
 | `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`), and the other panes that have what this one hasn't |
 | `src/app/finder.rs` | The box (`Ctrl+Shift+P`): one search over panes, files, folders, commands, history and what panes printed |

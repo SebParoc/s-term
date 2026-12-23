@@ -783,7 +783,7 @@ impl STerm {
 
     /// Whether a window `width` wide has the rail in place of the roster: an open inspector or Review needs the room sooner.
     pub(super) fn roster_narrow(&self, width: f32) -> bool {
-        width < if self.sidebar.open || self.sidebar.reviewing() { NARROW_BESIDE } else { NARROW }
+        width < if self.sidebar.open || self.sidebar.viewer_active() { NARROW_BESIDE } else { NARROW }
     }
 
     /// The roster's width, as it was dragged (never most of the window), or the rail's.

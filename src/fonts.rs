@@ -53,16 +53,24 @@ fn covers(data: &[u8], index: u32, c: char) -> bool {
     id.0 != 0 && (c.is_whitespace() || font.outline(id).is_some())
 }
 
-/// The best installed font that can draw `c`: its file contents and face index. Monospace ones come first.
-fn system_font_for(c: char) -> Option<(Vec<u8>, u32)> {
+/// A font of emoji drawn as outlines. It has ⏺, ✳ and ✔ too, too large for a cell: for text it is the last resort.
+fn of_emoji(file: &str) -> bool {
+    file.rsplit('/').next().is_some_and(|f| f.to_lowercase().contains("emoji"))
+}
+
+/// The best installed font that can draw `c`: its file contents and face index, and whether it is one of emoji. Monospace ones
+/// come first.
+fn system_font_for(c: char) -> Option<(Vec<u8>, u32, bool)> {
     let pattern = format!("monospace:charset={:x}", c as u32);
     let out = Command::new("fc-match").args(["-s", "-f", "%{file}\t%{index}\n", &pattern]).output().ok()?;
     // fontconfig sorts fonts that have the character first, so if the first few don't, none does.
-    String::from_utf8_lossy(&out.stdout).lines().take(8).find_map(|l| {
+    let out = String::from_utf8_lossy(&out.stdout);
+    let (emoji, text): (Vec<&str>, Vec<&str>) = out.lines().take(8).partition(|l| of_emoji(l.split('\t').next().unwrap_or("")));
+    text.into_iter().chain(emoji).find_map(|l| {
         let (file, index) = l.split_once('\t')?;
         let index = index.parse::<u32>().ok()? & 0xFFFF;
         let bytes = std::fs::read(file).ok()?;
-        covers(&bytes, index, c).then_some((bytes, index))
+        covers(&bytes, index, c).then(|| (bytes, index, of_emoji(file)))
     })
 }
 
@@ -72,8 +80,9 @@ fn system_font_for(c: char) -> Option<(Vec<u8>, u32)> {
 pub struct Fallbacks {
     asked: HashSet<char>,
     tx: Sender<char>,
-    rx: Receiver<FontData>,
-    loaded: Vec<FontData>,
+    rx: Receiver<(FontData, bool)>,
+    /// Those of emoji come last.
+    loaded: Vec<(FontData, bool)>,
 }
 
 impl Fallbacks {
@@ -82,20 +91,23 @@ impl Fallbacks {
         let (fonts, rx) = channel();
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("s-term-fonts".into()).spawn(move || {
-            let mut sent: Vec<(&'static [u8], u32)> = Vec::new();
+            let mut sent: Vec<(&'static [u8], u32, bool)> = Vec::new();
             while let Ok(c) = chars.recv() {
                 // A font found for an earlier character often has this one too (the UI asks before it's applied).
-                if sent.iter().any(|&(data, index)| covers(data, index, c)) {
+                if sent.iter().any(|&(data, index, emoji)| !emoji && covers(data, index, c)) {
                     continue;
                 }
-                let Some((bytes, index)) = system_font_for(c) else { continue };
+                let Some((bytes, index, emoji)) = system_font_for(c) else { continue };
+                if emoji && sent.iter().any(|&(data, index, _)| covers(data, index, c)) {
+                    continue;
+                }
                 // Fallbacks stay for the life of the app, and a static slice saves egui from copying
                 // the whole file (tens of MB for CJK) every time the font list changes.
                 let data: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-                sent.push((data, index));
+                sent.push((data, index, emoji));
                 let mut font = FontData::from_static(data);
                 font.index = index;
-                if fonts.send(font).is_err() {
+                if fonts.send((font, emoji)).is_err() {
                     return;
                 }
                 ctx.request_repaint();
@@ -125,6 +137,7 @@ impl Fallbacks {
     pub fn poll(&mut self) -> bool {
         let before = self.loaded.len();
         self.loaded.extend(self.rx.try_iter());
+        self.loaded.sort_by_key(|f| f.1);
         self.loaded.len() > before
     }
 }
@@ -199,7 +212,7 @@ pub fn install(ctx: &egui::Context, preferred: &str, fallbacks: &Fallbacks) -> I
     // System fonts go ahead of egui's emoji fonts, so that a symbol the emoji font also has (✳) comes
     // out the same size as its neighbours that it lacks (✢ ✶ ✻ ✽).
     let emoji = mono.iter().position(|name| name.to_lowercase().contains("emoji")).unwrap_or(mono.len());
-    for (i, data) in fallbacks.loaded.iter().enumerate() {
+    for (i, (data, _)) in fallbacks.loaded.iter().enumerate() {
         defs.font_data.insert(format!("st-system-{i}"), data.clone());
         mono.insert(emoji + i, format!("st-system-{i}"));
     }

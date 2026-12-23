@@ -1,8 +1,8 @@
 //! The stage's head: where the focused pane works (what it does, the roster says); the island (the command field that opens
 //! the palette and Ask S-term) in the middle of the stage whatever runs, Files and Review, the menu of the
 //! other views, and the window buttons. Its empty space moves the frameless window and a double click maximizes it. Its
-//! container is in `regions.rs`. And how the stage is shared (`Staging`): all of the tab's panes, or Review with the one it
-//! is about.
+//! container is in `regions.rs`. And how the stage is shared (`Staging`): all of the tab's panes, or Review or a file with the
+//! one it is about.
 
 use std::time::Instant;
 
@@ -29,7 +29,7 @@ const VIEWS: [(View, &str, Icon); 2] = [(View::Files, "Files", Icon::Files), (Vi
 /// The More button.
 const MORE_W: f32 = 32.0;
 
-/// The columns the pane beside Review never goes under, and those it has at most until the user drags the edge.
+/// The columns the pane beside Review (or a file) never goes under, and those it has at most until the user drags the edge.
 const COLS_MIN: f32 = 80.0;
 const COLS_MOST: f32 = 100.0;
 /// Its part of the stage between those two, and what Review needs to be of use.
@@ -46,14 +46,22 @@ pub(super) fn more_id() -> Id {
 pub(super) struct Staging {
     /// The full roster shows, not the rail: what it says of each agent needs no saying in the panes' headers.
     pub roster: bool,
-    /// Review is on the stage, with at most one pane beside it. The tab's other panes are out of view and keep their size.
+    /// Review, or a file, is on the stage, with the tab's panes beside it if they fit (`whole`), or else one of them: the others
+    /// keep their size, and show as strips (`peeks`).
     pub review: bool,
-    /// Review came or went this frame: the panes glide to their places.
+    /// It came or went this frame: the panes glide to their places.
     pub turned: bool,
-    /// Review has the stage to itself, for want of room, since this pane had the focus.
+    /// It has the stage to itself, for want of room, since this pane had the focus.
     pub alone: Option<PaneId>,
-    /// The pane beside Review in the last frame.
+    /// The pane beside it in the last frame.
     pub beside: Option<PaneId>,
+    /// There is room beside it for all of the tab's panes, in their own layout.
+    pub whole: bool,
+    /// The panes with no room beside it that show as strips under the one that has, and where; and all of them, in their order.
+    pub peeks: Vec<(PaneId, Rect)>,
+    pub slots: Vec<PaneId>,
+    /// Where a file is on show, for what is dropped on it.
+    pub file: Option<Rect>,
     /// The pane of the agent Review was last filtered to.
     only: Option<PaneId>,
     /// The columns of the pane beside Review while its edge is dragged.
@@ -62,6 +70,16 @@ pub(super) struct Staging {
     pub header: f32,
     /// Under the head: the room for the panes, and for the inspector or Review.
     pub body: Option<Rect>,
+}
+
+/// What `share_stage` decided: which of the two is on the stage, how wide the pane beside it is (None: no room for one), and
+/// whether the inspector is at its right, and up to what width.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Shares {
+    pub review: bool,
+    pub file: bool,
+    pub pane: Option<f32>,
+    pub inspector: Option<f32>,
 }
 
 /// The width of the pane beside Review in `room` (the stage's body), with cells `cell` wide, `gap` between the two, and `cols`
@@ -82,10 +100,12 @@ pub(super) fn review_cols(width: f32, room: f32, cell: f32, gap: f32) -> f32 {
 }
 
 impl STerm {
-    /// Decides, before anything of the stage is drawn, whether Review shares it and the width of the pane beside it (None: no
-    /// room for one). That pane is the focused one, so the keyboard is always where one looks; Review filtered to an agent
-    /// moves the focus to that agent's pane, and a focus that moves on takes the filter along.
-    pub(super) fn share_stage(&mut self, room: f32, gap: f32) -> (bool, Option<f32>) {
+    /// Decides, before anything of the stage is drawn, whether Review or a file shares it and the width of the pane beside it.
+    /// That pane is the focused one, so the keyboard is always where one looks; Review filtered to an agent
+    /// moves the focus to that agent's pane, and a focus that moves on takes the filter along. A file is in Review's place while
+    /// both are open, and leaves the inspector its own while there is room for the three (else it is in that one's place, unless
+    /// the inspector was asked for last).
+    pub(super) fn share_stage(&mut self, room: f32, gap: f32) -> Shares {
         let mut review = self.sidebar.reviewing();
         let mut only = if review { self.sidebar.review_of() } else { None };
         let was = self.tab().map(|t| t.focus);
@@ -100,26 +120,65 @@ impl STerm {
         }
         self.stage.only = only;
         let here = self.tab().map(|t| t.focus);
-        let beside = if review { review_split(room, self.cell.x, gap, self.stage.cols.unwrap_or(self.config.review_cols)) } else { None };
-        let mut alone = review && beside.is_none();
+        let mut file = self.sidebar.viewer_active();
+        if file && review && !self.sidebar.file_last() {
+            self.sidebar.close_viewer();
+            file = false;
+        }
+        let split = |room: f32| review_split(room, self.cell.x, gap, self.stage.cols.unwrap_or(self.config.review_cols));
+        let mut inspector = (self.sidebar.open && !review).then_some(room);
+        let mut beside = None;
+        let mut shared_room = room;
+        if let (true, Some(_)) = (file, inspector) {
+            let wide = egui::containers::panel::PanelState::load(&self.ctx, super::regions::inspector_id()).map_or(super::regions::INSPECTOR_W, |s| s.rect.width());
+            beside = split(room - wide);
+            if beside.is_some() {
+                shared_room = room - wide;
+            }
+            // (As wide as it can be dragged with the other two still there.)
+            inspector = beside.map(|_| room - gap - REVIEW_MIN - (COLS_MIN * self.cell.x + super::panes::SIDES + 0.5).ceil());
+            if beside.is_none() && !self.sidebar.file_last() {
+                self.sidebar.close_viewer();
+                (file, inspector) = (false, Some(room));
+            }
+        }
+        if beside.is_none() && (review || file) {
+            beside = split(room);
+        }
+        // All of the tab's panes, if each has its columns in the layout as it is.
+        let one = (COLS_MIN * self.cell.x + super::panes::SIDES + 0.5).ceil();
+        let all = self.tab().filter(|t| t.zoomed.is_none() && !matches!(t.root, crate::layout::Node::Leaf(_))).map(|t| super::peeks::need(&t.root, one));
+        let all = all.filter(|w| beside.is_some() && *w <= shared_room - gap - REVIEW_MIN);
+        self.stage.whole = all.is_some();
+        beside = beside.map(|w| w.max(all.unwrap_or(0.0)));
+        let mut alone = (review || file) && beside.is_none();
         if alone && self.stage.alone.is_some() && self.stage.alone != here {
             // Going to another pane is asking to see it.
-            self.sidebar.open = false;
-            (review, alone) = (false, false);
+            self.sidebar.undock();
+            (review, file, alone, inspector) = (false, false, false, self.sidebar.open.then_some(room));
         }
         self.stage.alone = if alone { self.stage.alone.or(here) } else { None };
         self.sidebar.review_alone(alone);
-        self.stage.turned = review != self.stage.review;
-        self.stage.review = review;
+        let quiet = self.modal_open() || self.search.typing || self.tab_typing || self.telling.typing();
+        self.sidebar.viewer_place(alone && file, file && self.sidebar.open && inspector.is_none(), quiet);
+        let shared = review || file;
+        self.stage.whole &= shared;
+        self.stage.turned = shared != self.stage.review;
+        self.stage.review = shared;
         if beside.is_none() {
             self.stage.beside = None;
         }
-        (review, beside)
+        Shares { review: review && !file, file, pane: beside, inspector }
     }
 
-    /// No pane is in sight: Review has the whole stage.
+    /// Review of the project at `root`, whatever pane has the focus: that one stays where it is.
+    pub(super) fn review_project(&mut self, root: std::path::PathBuf) {
+        self.sidebar.pin_review(root);
+    }
+
+    /// No pane is in sight: Review or a file has the whole stage.
     pub(super) fn unseen(&self) -> bool {
-        self.stage.alone.is_some() && self.sidebar.reviewing()
+        self.stage.alone.is_some() && (self.sidebar.reviewing() || self.sidebar.viewer_active())
     }
 
     /// Something was typed with no pane in sight. It goes nowhere, and that is said.
@@ -277,8 +336,8 @@ impl STerm {
         if self.stage.alone.is_some() && !self.settings_open {
             let label = "Back to the panes";
             let r = Rect::from_min_size(pos2(left - 8.0, cy - 16.0), vec2(look::button_w(&p, label, 32.0).min(room), 32.0));
-            if look::button(ui, &look, r, label, look::Kind::Secondary, Id::new("s-term-back")).on_hover_text("Review has the stage to itself in a window this narrow (Esc)").clicked() {
-                self.sidebar.open = false;
+            if look::button(ui, &look, r, label, look::Kind::Secondary, Id::new("s-term-back")).on_hover_text("There is no room for a pane beside this in a window this narrow (Esc)").clicked() {
+                self.sidebar.undock();
             }
         } else if renaming {
             self.rename_field(ui, &look, Rect::from_min_max(pos2(left - 4.0, cy - 16.0), pos2(left + room.min(360.0), cy + 16.0)));

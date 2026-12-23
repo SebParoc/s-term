@@ -993,7 +993,11 @@ impl STerm {
                 self.sidebar.show_branches(false, None);
                 self.sidebar.branch_job(crate::worktrees::Job::Switch { root, branch });
             }
-            Go::Commit(hash) => self.sidebar.show_commit(&hash),
+            Go::Commit(hash) => {
+                // (It is one of the focused pane's project.)
+                self.sidebar.unpin();
+                self.sidebar.show_commit(&hash);
+            }
         }
     }
 }

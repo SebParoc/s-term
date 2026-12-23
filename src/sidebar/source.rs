@@ -22,6 +22,7 @@ pub(super) struct Source {
 impl Sidebar {
     /// Opens Review on the changes of this agent (its process group).
     pub fn show_changes_of(&mut self, pgid: u32) {
+        self.unpin();
         self.source.only = Some(Some(pgid));
         self.show_review(None);
     }
@@ -195,6 +196,8 @@ impl Sidebar {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn change_list(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, shown: &[&Change], authors: &[Author], actions: &mut Vec<UiAction>) {
         let mut job = None;
+        // (Paths are typed as they are from the pane's folder, whatever project shows.)
+        let base = self.cwd.clone().unwrap_or_else(|| snap.dir.clone());
         for &c in shown {
             let resp = self.change_row(ui, theme, c, authors);
             let abs = snap.root.join(&c.rel);
@@ -202,7 +205,7 @@ impl Sidebar {
                 self.show_review(Some(c.rel.clone()));
             }
             if resp.middle_clicked() {
-                actions.push(UiAction::Insert(Self::insert_text(&snap.dir, &abs)));
+                actions.push(UiAction::Insert(Self::insert_text(&base, &abs)));
             }
             self.drag_source(&resp, &abs);
             job = job.or(self.change_tools(ui, theme, &resp, c));
@@ -218,7 +221,7 @@ impl Sidebar {
                 item(ui, c.kind == ChangeKind::Untracked, "Move to the trash", Click::Trash);
                 item(ui, c.can_discard(), "Throw away its changes", Click::Discard);
                 ui.separator();
-                Self::path_menu(ui, &snap.dir, None, &abs, false, actions);
+                Self::path_menu(ui, &base, None, &abs, false, actions);
             });
         }
         if let Some((rel, what)) = job {
@@ -705,7 +708,8 @@ mod tests {
         fn until(&mut self, what: &str, f: impl Fn(&Rig) -> bool) {
             let t0 = std::time::Instant::now();
             while !f(self) {
-                assert!(t0.elapsed() < std::time::Duration::from_secs(10), "never: {what}\n{:?}", self.words.iter().map(|w| &w.0).collect::<Vec<_>>());
+                // (Long: with the PC full of builds, git alone can take seconds.)
+                assert!(t0.elapsed() < std::time::Duration::from_secs(30), "never: {what}\n{:?}", self.words.iter().map(|w| &w.0).collect::<Vec<_>>());
                 std::thread::sleep(std::time::Duration::from_millis(15));
                 self.frame(vec![], Default::default());
             }
@@ -856,6 +860,33 @@ mod tests {
         }
         r.click_at(pos2(left - 12.0, at.center().y));
         assert!(r.sees("What should be different here?") && r.sb.typing(), "{:?}", r.words);
+    }
+
+    #[test]
+    fn review_looks_at_another_project_while_the_pane_stays() {
+        let mut r = Rig::new("ui-pin", "sed -i 's/^3$/three/' a.txt; git worktree add -q -b wip ../wip; echo other >> ../wip/a.txt");
+        let (here, there) = (r.repo.root(), r.repo.0.join("wip"));
+        r.sb.toggle_review();
+        r.until("the diff", |r| r.sees("three"));
+        r.sb.pin_review(there.clone());
+        r.until("the other project", |r| r.sees("other") && !r.sees("three"));
+        // The pane is where it was, which is said twice a second.
+        r.sb.follow(Some(here.clone()));
+        r.settle();
+        assert!(r.sees("other") && r.sb.pin.is_some());
+        // Closing Review ends it.
+        r.sb.toggle_review();
+        r.settle();
+        r.sb.toggle_review();
+        r.until("the pane's own", |r| r.sees("three"));
+        // So does going to a pane of another project, and one of the pane's own needs no pin.
+        r.sb.pin_review(there.clone());
+        r.sb.follow(Some(there));
+        assert!(r.sb.pin.is_none());
+        r.sb.follow(Some(here.clone()));
+        r.sb.pin_review(here);
+        assert!(r.sb.pin.is_none());
+        r.until("the pane's again", |r| r.sees("three"));
     }
 
     #[test]

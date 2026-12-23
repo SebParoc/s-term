@@ -81,8 +81,11 @@ impl STerm {
     pub(super) fn open_search(&mut self) {
         let Some(id) = self.tab().map(|t| t.focus) else { return };
         // (What is looked for has to be in sight.)
+        if self.sidebar.viewer_search() {
+            return;
+        }
         if self.unseen() {
-            self.sidebar.open = false;
+            self.sidebar.undock();
         }
         // Seed from a short single-line selection when available.
         if let Some(sel) = self.panes.get(&id).and_then(|p| p.term.lock().selection_to_string()) {

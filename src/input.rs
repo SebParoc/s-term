@@ -46,6 +46,8 @@ pub enum Action {
     ShowHistory,
     /// The Explorer, with the keyboard in its search.
     GoToFile,
+    /// Closes the file on show, or shows the last one again.
+    ToggleFile,
     /// The dialog for a new task: an agent that starts with it, on a branch in a worktree of its own or here.
     NewBranch,
     /// Opens the field of the agent that most needs a word, in the roster.
@@ -181,6 +183,7 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("reopen-closed", "Reopen closed tab", "Ctrl+Shift+R", Action::ReopenClosed),
     ("history", "History", "Ctrl+Shift+H", Action::ShowHistory),
     ("go-to-file", "Go to file", "Ctrl+Shift+G", Action::GoToFile),
+    ("file", "Close the file on show, or show it again", "Ctrl+Shift+K", Action::ToggleFile),
     ("review", "Review changes", "Ctrl+Shift+D", Action::Review),
     ("review-next", "Review: next change", "Ctrl+Shift+PageDown", Action::ReviewNext),
     ("review-prev", "Review: previous change", "Ctrl+Shift+PageUp", Action::ReviewPrev),
@@ -270,6 +273,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::PageDown => Some(ReviewNext),
             Key::PageUp => Some(ReviewPrev),
             Key::G => Some(GoToFile),
+            Key::K => Some(ToggleFile),
             Key::Y => Some(NewBranch),
             Key::F => Some(Find),
             Key::A => Some(AskSelection),

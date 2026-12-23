@@ -47,7 +47,7 @@ conversation waiting for approval) `setup` `setup=<n>` `split` `splitdown` `tab`
 `view=<file>:<line>`) `viewfind=<text>` (find in it) `filter=<text>` (the Files view's search) `reveal=<path>` (its row in the
 tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches page) `cleanup` (its clean-up list)
 `removetree=<path>` (the question before that worktree goes) `newtask=<text>`, `newbranch` or `newbranch=<name>` (the New task dialog)
-`review` (Review; `changes` is the narrow list) `range=branch` or `range=commit` (after `review`: all the branch has of its own, or the last commit) `diff=<file>` (Review at a changed file, its path from the project's folder) `remark=<file>:<n>:<text>` (a remark on its nth added line; `remarking=` still being written) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
+`review` (Review; `changes` is the narrow list) `range=branch` or `range=commit` (after `review`: all the branch has of its own, or the last commit) `diff=<file>` (Review at a changed file, its path from the project's folder) `reviewproject=<dir>` (Review of another project than the pane's) `remark=<file>:<n>:<text>` (a remark on its nth added line; `remarking=` still being written) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `activity` (the AI view's Activity part, open; with `ai`) `agents` (six sample agents, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `reply=<text>` (after `agents`: written in a row's field) `reviewof=<n>` (after `agents`: Review of the nth one) `more` (the head's ⋯ menu) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
@@ -125,7 +125,7 @@ paints floats on light itself (s-style's cast a black shadow) and veils the back
 | Review | beside the panes, in the inspector's place, while `Sidebar::reviewing()`, on the panes' ground. `share_stage` (`stage.rs`) decides before the head is drawn whether it shares the stage and how wide the one pane beside it is (always `tab.focus`, 80 columns or more); `review_edge` drags the edge (`Config::review_cols`); with no room for both, `no_panes` | `Sidebar::review_ui(ui, …)` (`sidebar/review.rs`) | the snapshot, its own diffs, the agents' logs | `UiAction`s; `typing` while a remark or the commit message is written |
 | Panes | a child `Ui` over what the inspector leaves of the stage's body (inset 8 from the stage, under its head) | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
 | Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
-| Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)` (`sidebar/viewer.rs`), after `take_loaded` | the loaded file, the snapshot for its change and Insert path | `UiAction`s, and true to close |
+| Viewer | in Review's place on the stage, while `viewer_active()`; between the inspector and the panes when the three have room, else in the inspector's place (`Sidebar::covered`), whichever was asked for last (`file_last`). `share_stage` says which (`Shares`), `Staging::file` where | `Sidebar::viewer_ui(ui, theme, actions)` (`sidebar/viewer.rs`) | the loaded file, the snapshot for its change and Insert path | `UiAction`s, and true to give the stage back to the panes (`Sidebar::undock`) |
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
 | New build offer | bottom centre of the terminal area, when no other offer is there | `build_offer(ctx, area)` (`app/hold.rs`) | whether the program's file was replaced | `STerm::restart` |
 | Leftover offer | bottom centre of the terminal area, when the restore offer isn't there | `leftover_offer(ctx, area)` (`branches.rs`) | `leftovers` | opens the Branches page on that worktree |
@@ -137,9 +137,11 @@ paints floats on light itself (s-style's cast a black shadow) and veils the back
 | Toasts, zoom HUD | bottom right and centre of the terminal area | `toasts_ui(ctx, area)`, `zoom_hud(ctx, area)` (`app.rs`) | `toasts`, `zoom_hud` | |
 | Window edge | the whole window, `Order::Foreground` | `window_border(ctx)`: a hairline, no rim light | | |
 
-`STerm::stage` (`Staging`) holds how Review and the panes share the stage. While it is shared, the tab's other panes are neither laid
-out nor resized, and `rects` has only the one that shows: `spread()` gives the others' places to the focus keys. `unseen()` says no
-pane is in sight, so no key may reach a shell. `stage.header` is the pane headers' height (0: none); state and cost show in
+`STerm::stage` (`Staging`) holds how Review, or a file, and the panes share the stage. When every pane of the
+tab has 80 columns beside it in the layout as it is (`whole`, by `peeks::need`), nothing else changes. If not, one pane shows, and
+the others are neither laid out nor resized: they are strips under it (`stage.peeks`, painted by `peeks.rs` in their own size, at
+most three; `slots` keeps their order), `rects` ends with those strips, and `spread()` gives their places in the layout to the focus
+keys. `unseen()` says no pane is in sight, so no key may reach a shell. `stage.header` is the pane headers' height (0: none); state and cost show in
 them only when the roster is a rail.
 
 To move or replace one:
@@ -161,7 +163,7 @@ To move or replace one:
   `panes_ui` sets `central` and `rects` from the rect it is given. The search bar, file drops and the keys that
   move the focus between panes read `rects`.
 - Within one egui `Order`, Areas stack by when they first showed and which was clicked last, not by the order they
-  are made in. The dialogs and the viewer's card are `Foreground`, their backdrops `Middle`, toasts and the zoom HUD
+  are made in. The dialogs are `Foreground`, their backdrops `Middle`, toasts and the zoom HUD
   `Tooltip`.
 - `os_file_drops`, `drag_out`, `launch_tick`, `type_tick`, `history_tick`, `ask_tick` and `ask_keep_size` sit among the overlays but draw
   nothing: they act on this frame's pane rects, and the popups after them show what they did in the same frame.
@@ -169,7 +171,9 @@ To move or replace one:
 - Keyboard: a text field in a region must set a flag that `handle_keyboard` checks (`Sidebar::typing()`,
   `tab_typing`, `search.typing`, `telling.typing()` for the roster's fields), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
   id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`, `"s-term-new-branch"`, `"s-term-closing"`), and `modal_open` lists what takes the keyboard. The
-  viewer is in that list: docked beside the panes instead of over them, it would still take every key from the shell.
+  viewer isn't in it: the pane beside it has the keyboard, Esc too (it stops an agent). `Viewer::takes` is the one list of the
+  keys it has of its own (few, and only while it was clicked last, `held`; more with the stage to itself, `alone`), and
+  `Sidebar::viewer_keys` keeps those from the pane.
   Everything clickable in the roster and the stage head uses `CLICK` (`look::button` too), never a focusable sense.
 - With a frameless window, the empty space of the stage's head and of the roster's head moves and maximizes it
   (`shell::title_drag`, made before their widgets so they win). A layout without them needs another drag surface.
@@ -259,7 +263,7 @@ read. By hand: `scripts/dev/picture.py`.
 
 `input::action_for` maps keys to an `Action`, and `STerm::do_action` carries it out. Keys with no action go through
 `input::key_to_bytes` to `send_input`, which writes to every pane in the tab when broadcast is on. While
-`modal_open()` is true (palette, settings, setup or viewer), overlays take all keyboard input and nothing reaches the
+`modal_open()` is true (palette, settings or setup), overlays take all keyboard input and nothing reaches the
 shell. A frame can last a second on a busy PC and hold a shortcut with all that was typed after it: `keys_moved` cuts the
 frame there when the shortcut opened something that takes the keyboard, and `feed_keys` (from `raw_input_hook`) gives the rest
 to the field once it has the focus. A new action that opens a text field beside the panes goes in `keys_moved`. `box_cut` does
@@ -313,7 +317,9 @@ or sends on a channel, then calls `ctx.request_repaint()`:
 - **Review** (`sidebar/review.rs`, thread `s-term-review`): each new snapshot asks for the diffs of its changes; only files
   whose time, size, index or HEAD changed are read again (six at a time). The scroll is a flat list of strips (`Part`) made
   each frame, and only those in view are painted. It never takes the keyboard except in its text fields: the panes keep it.
-  Remarks (`Note`) find their lines again by what they say when the file changes. What it shows is a `Range`: `Open` (not committed),
+  Remarks (`Note`) find their lines again by what they say when the file changes. It shows the
+  project of the followed folder, unless `Sidebar::pin` holds it at another one (`pin_review`, `STerm::review_project`): `watching` is
+  that project then and `cwd` stays the pane's, until Review closes or a pane of another project gets the focus. What it shows is a `Range`: `Open` (not committed),
   `Branch` or `Commit`. `Sidebar::show_range` sets `Review::next`, which `follow` takes; the worker's `find_range` lists the files and
   `viewer::load_between` reads a diff between two commits, or a commit and the disk (`load_diff` stays for what isn't committed).
   `worktrees::OwnWork` says what a branch has of its own. Marks and remarks are kept by project and range (`Kept`). Only

@@ -7,6 +7,7 @@
 //! - `look`     : Roster's surfaces, inks and type, derived from the theme
 //! - `chrome`   : what the frame's clicks ask for (`Act`), tab names, the window's edge and resizing
 //! - `panes`    : the terminal panes (layout animation, mouse, painting)
+//! - `peeks`    : the panes that have no room beside Review or a file, as strips under the one that has
 //! - `palette`  : the command palette (Ctrl+Shift+P)
 //! - `settings` : the settings page (Ctrl+,)
 //! - `launch`   : runs the Launchpad's launchers in their panes
@@ -29,6 +30,7 @@ mod launch;
 mod look;
 mod palette;
 mod panes;
+mod peeks;
 mod regions;
 mod roster;
 mod search;
@@ -633,7 +635,7 @@ impl STerm {
     /// Nearest pane in a direction, among those overlapping on the perpendicular axis.
     fn neighbor(&self, dir: Dir) -> Option<PaneId> {
         let focus = self.tab()?.focus;
-        // (Beside Review only one shows: the others are where they will be again.)
+        // (Beside Review only one shows whole: the others are where they will be again.)
         let rects = self.spread();
         let cur = rects.iter().find(|(id, _)| *id == focus)?.1;
         let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
@@ -651,6 +653,15 @@ impl STerm {
             })
             .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)))
             .map(|(id, _, _)| id)
+            // (Nothing there in the layout, but the strips are under the big pane: down goes to the first, up to the last.)
+            .or_else(|| {
+                let slots: &[PaneId] = if self.stage.peeks.is_empty() { &[] } else { &self.stage.slots };
+                match dir {
+                    Dir::Down => slots.first().copied(),
+                    Dir::Up => slots.last().copied(),
+                    _ => None,
+                }
+            })
     }
 
     // ---------------------------------------------------------------- input
@@ -718,7 +729,7 @@ impl STerm {
     }
 
     fn copy_selection(&self, ctx: &egui::Context) {
-        if let Some(s) = self.sidebar.review_selection().or_else(|| self.focused().and_then(|p| p.term.lock().selection_to_string())) {
+        if let Some(s) = self.sidebar.selection().or_else(|| self.focused().and_then(|p| p.term.lock().selection_to_string())) {
             ctx.output_mut(|o| o.copied_text = s);
         }
     }
@@ -851,16 +862,16 @@ impl STerm {
                     Dir::Up => (Orientation::Stacked, -0.05),
                     Dir::Down => (Orientation::Stacked, 0.05),
                 };
-                // (Not the splits nobody sees, behind Review.)
-                if let Some(tab) = self.tabs.get_mut(self.active).filter(|_| !self.stage.review) {
+                // (Not the splits nobody sees, while Review or a file is on the stage.)
+                if let Some(tab) = self.tabs.get_mut(self.active).filter(|_| !self.stage.review || self.stage.whole) {
                     tab.root.adjust(tab.focus, o, delta);
                 }
             }
             Action::ToggleZoom => {
-                // Over Review it is the pane beside it that takes the stage.
-                let review = self.sidebar.reviewing();
+                // Beside Review or a file it is the pane there that takes the stage.
+                let review = self.stage.review;
                 if review {
-                    self.sidebar.open = false;
+                    self.sidebar.undock();
                 }
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.zoomed = if tab.zoomed.is_some() && !review { None } else { Some(tab.focus) };
@@ -887,6 +898,11 @@ impl STerm {
             Action::NextWaiting => self.next_waiting(),
             Action::WriteToAgent => self.write_to_agent(),
             Action::GoToFile => self.sidebar.go_to_file(),
+            Action::ToggleFile => {
+                if !self.sidebar.toggle_file() {
+                    self.sidebar.go_to_file();
+                }
+            }
             Action::Review => self.sidebar.toggle_review(),
             Action::ReviewNext => self.sidebar.step_review(1),
             Action::ReviewPrev => self.sidebar.step_review(-1),
@@ -924,7 +940,8 @@ impl STerm {
 
     /// Ctrl + mouse wheel (or pinch) zooms, one step per notch.
     fn wheel_zoom(&mut self, ctx: &egui::Context) {
-        if self.modal_open() {
+        // (Over a file it is for the picture there.)
+        if self.modal_open() || self.stage.file.is_some_and(|r| ctx.pointer_latest_pos().is_some_and(|p| r.contains(p))) {
             return;
         }
         let z = ctx.input(|i| i.zoom_delta());
@@ -1096,11 +1113,12 @@ impl STerm {
     fn modal_open(&self) -> bool {
         // The Ask popup in its own window leaves the terminal usable.
         let ask_floating = self.palette.mode == palette::Mode::Ask && self.palette.ask_windowed;
-        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.branching.is_some() || self.closing.open() || self.sidebar.viewer_active()
+        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.branching.is_some() || self.closing.open()
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        self.sidebar.viewer_copied(ctx);
         let image_ctrl_v = std::mem::take(&mut self.image_v);
         if menu_takes_keys(ctx, &events) {
             return;
@@ -1147,8 +1165,6 @@ impl STerm {
                                 self.palette.open = false;
                             } else if self.sidebar.typing() || self.telling.typing() {
                                 // (The field takes it.)
-                            } else if self.sidebar.viewer_active() {
-                                self.sidebar.viewer_escape();
                             } else if self.settings_open {
                                 self.settings_open = false;
                             } else if self.search.open {
@@ -1168,12 +1184,18 @@ impl STerm {
                 ctx.memory_mut(|m| m.close_popup());
                 return;
             }
-            // With the whole stage for Review, it goes back to the panes.
+            // With the whole stage for a file, it goes back to what the file was opened from; for Review, to the panes.
+            if self.sidebar.viewer_has_esc() {
+                self.sidebar.viewer_escape();
+                return;
+            }
             if self.unseen() {
-                self.sidebar.open = false;
+                self.sidebar.undock();
                 return;
             }
         }
+        // The few keys the file on show has of its own.
+        let events = self.sidebar.viewer_keys(events);
         if image_ctrl_v && !self.unseen() {
             self.send_input(vec![0x16]);
         }
@@ -1187,13 +1209,17 @@ impl STerm {
                         break;
                     }
                 }
-                // Text just selected in Review is what Ctrl+C is about; anything typed lets go of it, so that the next one
-                // interrupts the program again.
-                input::KeyOut::Bytes(b) => match self.sidebar.take_review_selection().filter(|_| b == [3]) {
-                    Some(t) => ctx.output_mut(|o| o.copied_text = t),
-                    None if self.unseen() => self.say_unseen(),
-                    None => self.send_input(b),
-                },
+                // Text just selected in Review or in a file is what Ctrl+C is about; anything typed lets go of it, so that the
+                // next one interrupts the program again.
+                input::KeyOut::Bytes(b) if b == [3] && self.sidebar.viewer_copies(ctx) => {}
+                input::KeyOut::Bytes(b) => {
+                    self.sidebar.viewer_let_go();
+                    match self.sidebar.take_selection().filter(|_| b == [3]) {
+                        Some(t) => ctx.output_mut(|o| o.copied_text = t),
+                        None if self.unseen() => self.say_unseen(),
+                        None => self.send_input(b),
+                    }
+                }
                 input::KeyOut::CopySelection => self.copy_selection(ctx),
                 input::KeyOut::Paste(_) if self.unseen() => self.say_unseen(),
                 input::KeyOut::Paste(s) => self.paste(&s),
@@ -1207,7 +1233,7 @@ impl STerm {
     /// fields get it as typed. A page or a question gets none of it, since nobody has seen it yet.
     fn keys_moved(&mut self, ctx: &egui::Context, next: usize, a: Action) -> bool {
         let the_box = self.palette.open && self.palette.mode == palette::Mode::Commands;
-        if the_box || self.branching.is_some() || self.telling.opening() || a == Action::GoToFile || (a == Action::Find && self.search.open) {
+        if the_box || self.branching.is_some() || self.telling.opening() || a == Action::GoToFile || (a == Action::Find && (self.search.open || self.sidebar.viewer_finding())) {
             self.hold_keys(ctx, next, true);
             return true;
         }
@@ -1481,7 +1507,7 @@ impl STerm {
     /// Files dragged out of the panel and past the window's edge go to the compositor, which other programs take them
     /// from; and a drag from another program learns whether it can be let go where it is.
     fn drag_out(&mut self, ctx: &egui::Context) {
-        let can = |app: &Self, p: egui::Pos2| app.sidebar.drop_dir().is_some() || app.pane_at(p).is_some() || app.plus_rect.expand(4.0).contains(p);
+        let can = |app: &Self, p: egui::Pos2| app.sidebar.drop_dir().is_some() || app.pane_at(p).is_some() || app.stage.file.is_some_and(|r| r.contains(p)) || app.plus_rect.expand(4.0).contains(p);
         let over = self.dnd.as_ref().and_then(|d| d.over()).map(|p| can(self, p));
         let Some(dnd) = &mut self.dnd else { return };
         if let Some(yes) = over {
@@ -1497,7 +1523,7 @@ impl STerm {
     }
 
     /// Paths dropped somewhere in the window.
-    /// - On the viewer: it shows the file.
+    /// - On the file on show: it shows this one.
     /// - On the tab bar's "+": one new tab per folder (a file opens its parent folder).
     /// - On a pane at an empty shell prompt, a single folder: `cd` into it. With something
     ///   typed already (say `cp -r `), the path is pasted instead.
@@ -1511,8 +1537,7 @@ impl STerm {
             }
             return;
         }
-        let Some(id) = self.pane_at(pos) else { return };
-        if self.sidebar.viewer_active() {
+        if self.stage.file.is_some_and(|r| r.contains(pos)) {
             match paths.first() {
                 Some(p) if p.is_dir() => self.sidebar.reveal(p),
                 Some(p) => self.sidebar.open_preview(p.clone()),
@@ -1520,6 +1545,7 @@ impl STerm {
             }
             return;
         }
+        let Some(id) = self.pane_at(pos) else { return };
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.focus = id;
         }

@@ -20,7 +20,7 @@ use crate::theme::{lerp_color, lerp_rect};
 /// A pane's header: who is there, where it works, what it does.
 const HEADER_H: f32 = 34.0;
 /// Panes meet at a hairline: the gap between them shows the line colour under them.
-const GAP: f32 = 1.0;
+pub(super) const GAP: f32 = 1.0;
 /// The text's distance from a pane's sides, and from its header and bottom.
 const PAD: Vec2 = vec2(12.0, 8.0);
 /// What a pane needs beside its columns.
@@ -70,10 +70,10 @@ fn pane_parts(r: Rect, header_h: f32) -> (Rect, Rect, Rect) {
 }
 
 impl STerm {
-    /// Where the tab's panes are, for the keys that go from one to the next. Beside Review only one shows: the others keep
-    /// their places in the layout.
+    /// Where the tab's panes are, for the keys that go from one to the next. Beside Review, with no room for them all, the
+    /// others keep their places in the layout.
     pub(super) fn spread(&self) -> Vec<(crate::pane::PaneId, Rect)> {
-        let Some(tab) = self.tab().filter(|_| self.stage.review) else { return self.rects.clone() };
+        let Some(tab) = self.tab().filter(|_| self.stage.review && !self.stage.whole) else { return self.rects.clone() };
         let mut out = Vec::new();
         tab.root.layout(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)), GAP, &mut out, &mut Vec::new(), &mut Vec::new());
         out
@@ -83,6 +83,7 @@ impl STerm {
     pub(super) fn no_panes(&mut self, body: Rect) {
         self.central = body;
         self.rects.clear();
+        self.stage.peeks.clear();
         self.dragging_divider = false;
         self.hover_link = None;
     }
@@ -110,24 +111,30 @@ impl STerm {
 
         let mut targets = Vec::new();
         let mut dividers: Vec<Divider> = Vec::new();
-        let review = self.stage.review;
+        // Beside Review or a file, without the room for the layout as it is.
+        let review = self.stage.review && !self.stage.whole;
+        let mut all = Vec::new();
+        tab.root.leaves(&mut all);
+        self.stage.peeks.clear();
         match tab.zoomed {
-            // Beside Review, the pane it is about: the split tree stays as it is, and only what shows is resized.
-            _ if review => targets.push((tab.focus, area)),
+            // The pane it is about, and the others as strips under it (`peeks.rs`): the split tree stays as it is, and only
+            // that one is resized.
+            _ if review => {
+                super::peeks::settle(&mut self.stage.slots, self.stage.beside, tab.focus, &all);
+                let others = if tab.zoomed.is_none() { all.len().saturating_sub(1) } else { 0 };
+                let (n, lines) = super::peeks::share(area.height(), others, self.cell.y);
+                let (big, strips) = super::peeks::places(area, n, lines, self.cell.y);
+                self.stage.peeks = self.stage.slots.iter().copied().zip(strips).collect();
+                targets.push((tab.focus, big));
+            }
             Some(z) if self.panes.contains_key(&z) => targets.push((z, area)),
             _ => tab.root.layout(area, GAP, &mut targets, &mut dividers, &mut Vec::new()),
         }
         let focus = tab.focus;
         let broadcast = tab.broadcast;
-        let multi = targets.len() > 1;
-        // The panes Review hides, which its neighbour's header counts.
-        let hidden = if review && tab.zoomed.is_none() {
-            let mut all = Vec::new();
-            tab.root.leaves(&mut all);
-            all.len().saturating_sub(1)
-        } else {
-            0
-        };
+        let multi = targets.len() > 1 || !self.stage.peeks.is_empty();
+        // The panes that are out of view, which the header counts (with strips, the last one's does).
+        let hidden = if review && tab.zoomed.is_none() && self.stage.peeks.is_empty() { all.len().saturating_sub(1) } else { 0 };
         let header_h = match self.config.pane_headers {
             PaneHeaders::Always => HEADER_H,
             PaneHeaders::Splits if multi || hidden > 0 => HEADER_H,
@@ -552,7 +559,7 @@ impl STerm {
                     next_frame = next_frame.min(0.05);
                 }
                 if let Some(m) = more {
-                    unhide |= super::blocks::word(ui, &self.look, pos2(header.max.x - 12.0, header.center().y), &m, "Review shows one pane. Click to close it and see them all", Id::new("s-term-hidden-panes")).1;
+                    unhide |= super::blocks::word(ui, &self.look, pos2(header.max.x - 12.0, header.center().y), &m, "There is room for one here. Click to close what is beside it and see them all", Id::new("s-term-hidden-panes")).1;
                 }
             }
 
@@ -743,8 +750,9 @@ impl STerm {
             self.paste_primary();
         }
         self.rects = targets;
+        self.peeks_ui(ui, area);
         if unhide {
-            self.sidebar.open = false;
+            self.sidebar.undock();
         }
         self.run_sidebar_actions(&ctx, link_acts);
         if let Some((pid, act)) = started {
@@ -817,7 +825,7 @@ fn link_menu(ui: &mut egui::Ui, link: &crate::links::LinkTarget, acts: &mut Vec<
 }
 
 /// A pane's corners: rounded only where it meets a corner of the panes' area.
-fn corners_of(r: Rect, area: Rect) -> Rounding {
+pub(super) fn corners_of(r: Rect, area: Rect) -> Rounding {
     let near = |a: f32, b: f32| (a - b).abs() < 1.0;
     let (l, t, rt, b) = (near(r.min.x, area.min.x), near(r.min.y, area.min.y), near(r.max.x, area.max.x), near(r.max.y, area.max.y));
     let c = |on: bool| if on { ROUND } else { 0.0 };
