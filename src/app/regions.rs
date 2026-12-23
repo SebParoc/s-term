@@ -40,6 +40,8 @@ impl STerm {
         self.ai_view_fallback();
         // (Set again by the rename field, here or in the stage's head, while it has the keyboard.)
         self.tab_typing = false;
+        // (The rail has none.)
+        self.roster_rows.clear();
         let narrow = self.roster_narrow(screen.width());
         let acts = egui::SidePanel::left("s-term-roster")
             .exact_width(self.roster_width(narrow))

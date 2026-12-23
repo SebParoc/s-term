@@ -20,8 +20,8 @@ const EDITS_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Ident {
-    /// What the pane is called, which no command changes: an agent's conversation (its title), the name its tab was given or
-    /// its launcher's, else a shell's place in its project ("Shell", "src", "src 2").
+    /// What the pane is called, which no command changes: the name the user gave it, an agent's conversation (its title), its
+    /// launcher's, else a shell's place in its project ("Shell", "src", "src 2").
     pub name: String,
     /// The command line a shell runs, or ran last. None when nothing was seen to run.
     pub ran: Option<String>,
@@ -127,6 +127,12 @@ impl Idents {
         s
     }
 
+    /// What the user called the pane `id` of `tab`: the tab's name is that of its one pane.
+    pub(super) fn given_name(&self, tab: &super::Tab, id: PaneId) -> Option<String> {
+        let alone = matches!(tab.root, crate::layout::Node::Leaf(_));
+        tab.custom_title.as_ref().filter(|_| alone).or_else(|| self.given.get(&id)).cloned()
+    }
+
     /// The numbers the shells have, for the window that takes them over; and here they are again.
     pub(super) fn numbered(&self) -> impl Iterator<Item = (PaneId, &(String, usize))> {
         self.numbers.iter().map(|(id, n)| (*id, n))
@@ -186,15 +192,9 @@ impl STerm {
         for t in &self.tabs {
             let from = order.len();
             t.root.leaves(&mut order);
-            for id in &order[from..] {
-                if let Some(name) = self.idents.given.get(id) {
-                    given.insert(*id, name.clone());
-                }
-            }
-            if let Some(name) = t.custom_title.as_ref().filter(|_| order.len() - from == 1) {
-                given.insert(order[from], name.clone());
-            }
+            given.extend(order[from..].iter().filter_map(|id| Some((*id, self.idents.given_name(t, *id)?))));
         }
+        let own = given.clone();
         for id in &order {
             if let Some(name) = self.launched(*id) {
                 given.entry(*id).or_insert_with(|| name.to_string());
@@ -229,7 +229,7 @@ impl STerm {
             let within = dir.strip_prefix(&at.root).map(|d| d.display().to_string()).unwrap_or_default();
             // An agent is named as `track_agents` named it (screenshot mode's samples have their own titles).
             let name = match agent {
-                Some(a) => a.name.clone(),
+                Some(a) => own.get(&id).cloned().unwrap_or_else(|| a.name.clone()),
                 None => given.remove(&id).unwrap_or_else(|| ids.shell_name(id, &at.root, &within, ran.is_none())),
             };
             let hue = agent.map(|a| crate::theme::agent_hue(&self.theme, a.hue.unwrap_or_else(|| ids.slot(id, []))));

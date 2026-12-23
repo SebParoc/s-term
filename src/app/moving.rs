@@ -202,8 +202,10 @@ impl STerm {
             return;
         }
         if !self.leave_tab(from, id) {
-            // It was the only one: nothing is left of its tab.
-            self.tabs.remove(from);
+            // It was the only one: nothing is left of its tab, but the name it had there.
+            if let Some(name) = self.tabs.remove(from).custom_title {
+                self.idents.given.insert(id, name);
+            }
         }
         let Some(ti) = self.tabs.iter().position(|t| t.id == to) else { return };
         let tab = &mut self.tabs[ti];

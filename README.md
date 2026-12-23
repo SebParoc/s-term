@@ -461,7 +461,7 @@ a new tab, or press `Ctrl+Shift+R` to reopen the newest. A closed shell can't co
 new shells from what was saved:
 
 - **The layout, folders and scrollback:** a tab with splits comes back with the same splits, each pane in its old
-  folder, with what it printed last, in its colours, above the fresh prompt.
+  folder and with the name you gave it, and with what it printed last, in its colours, above the fresh prompt.
 - **Claude Code, Codex and Antigravity conversations resume:** S-term types `claude --resume <id>` (keeping `--model`,
   `--permission-mode` and `--dangerously-skip-permissions`), `codex resume <id>`, or `agy --resume <id>` (keeping
   `--model`, `--mode`, `--effort` and `--dangerously-skip-permissions`). It finds the id while the agent runs, from

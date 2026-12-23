@@ -560,7 +560,13 @@ impl STerm {
         match (self.renaming_pane.take(), self.tabs.get_mut(tab)) {
             (Some(id), _) if name.is_empty() => drop(self.idents.given.remove(&id)),
             (Some(id), _) => drop(self.idents.given.insert(id, name.to_string())),
-            (None, Some(t)) => t.custom_title = (!name.is_empty()).then(|| name.to_string()),
+            (None, Some(t)) => {
+                t.custom_title = (!name.is_empty()).then(|| name.to_string());
+                // (Left alone in its tab, a pane goes by the tab's name: its own from before gives way.)
+                if let crate::layout::Node::Leaf(id) = t.root {
+                    self.idents.given.remove(&id);
+                }
+            }
             _ => {}
         }
     }

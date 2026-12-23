@@ -504,6 +504,7 @@ impl STerm {
             let mut leaves = Vec::new();
             tab.root.leaves(&mut leaves);
             for id in leaves {
+                let given = self.idents.given_name(tab, id);
                 let Some(p) = self.panes.get_mut(&id) else { continue };
                 let (Some(tool), Some(pgid)) = (p.ai_tool(), p.foreground_pgid()) else { continue };
                 let since = p.agent_since().and_then(unix);
@@ -514,7 +515,7 @@ impl STerm {
                 let menu = (state == Some(crate::status::State::Blocked)).then(|| crate::ctl::menu(&crate::pane::lines_from(&p.term.lock(), 0))).flatten();
                 // Its colour: one no agent here or in another window wears yet, when there is one.
                 let others = self.peers.others();
-                let (hue, name) = (Some(self.idents.slot(id, others.iter().filter_map(|a| a.hue))), ident::agent_name(tool, &p.title));
+                let (hue, name) = (Some(self.idents.slot(id, others.iter().filter_map(|a| a.hue))), given.unwrap_or_else(|| ident::agent_name(tool, &p.title)));
                 list.push(crate::usage_ui::AgentPane { window: None, pane: id, tool, pgid, tab: ti, title: p.title.clone(), state, wait, msg, since, unseen, menu, hue, name });
             }
         }
