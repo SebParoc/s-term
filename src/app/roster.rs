@@ -62,7 +62,7 @@ const TIE_H: f32 = 18.0;
 /// "New session" and "New task", under the list.
 const NEW_H: f32 = 34.0;
 const FOOT_H: f32 = 112.0;
-/// The line of a card that says which project its agent works in.
+/// The line of a card that says which project its agent works in and how long it has waited.
 const FROM_H: f32 = 17.0;
 /// An agent's tile, its middle from the row's left edge, and where the rows' text begins.
 const TILE: f32 = 28.0;
@@ -133,7 +133,6 @@ struct Live {
     state: Option<State>,
     /// What it does, for how long, and in which ink.
     say: String,
-    time: Option<String>,
     ink: Color32,
     edits: Option<Edits>,
     ask: Option<Ask>,
@@ -197,6 +196,11 @@ impl Telling {
             self.said.remove(&key);
         }
         (self.open, self.take) = (Some(key), Some(key));
+    }
+
+    /// Somebody needs the user.
+    pub(super) fn needed(&self) -> bool {
+        !self.needing.is_empty()
     }
 
     /// The failure of the agent at `key`, which happened at `since`, was put away.
@@ -328,17 +332,37 @@ struct Foot {
     tip: Vec<String>,
 }
 
-/// What an agent's row says it does (what it says itself, or its state in a word), since when, and in which ink.
-fn caption(look: &Look, tool: &str, state: Option<State>, msg: Option<&str>, since: Option<i64>, now: i64) -> (String, Option<String>, Color32) {
+/// What an agent's row says it does (what it says itself, or its state in a word) and since when, and in which ink. The time is in
+/// the words, once it has been a minute: beside the name it took the room the name needs, and said of what it was the time to nobody.
+fn caption(look: &Look, tool: &str, state: Option<State>, msg: Option<&str>, since: Option<i64>, now: i64) -> (String, Color32) {
     let msg = msg.map(str::trim).filter(|m| !m.is_empty());
-    let held = since.map(|t| words::short(now - t));
-    let with = |head: &str| msg.map_or(head.to_string(), |m| format!("{head} · {m}"));
+    let held = since.map(|t| now - t).filter(|s| *s >= 60).map(words::short);
+    let with = |head: String| msg.map_or(head.clone(), |m| format!("{head} · {m}"));
+    let ago = |head: &str| held.as_ref().map_or(head.to_string(), |t| format!("{head} {t} ago"));
     match state {
-        Some(State::Blocked) => (msg.unwrap_or("Waits for you").to_string(), held, look.warn),
-        Some(State::Working) => (msg.unwrap_or("Working").to_string(), held, look.ink2),
-        Some(State::Done) => (with("Done"), held, look.ink2),
-        Some(State::Error) => (with("Failed"), held, look.ink2),
-        _ => (if held.is_some() { "Idle" } else { tool_name(tool) }.to_string(), held, look.ink2),
+        Some(State::Blocked) => (msg.map_or_else(|| waits(false, held.as_deref()), |m| held.as_ref().map_or(m.to_string(), |t| format!("{t} · {m}"))), look.warn),
+        Some(State::Working) => (match (&held, msg) {
+            (Some(t), Some(m)) => format!("{t} · {m}"),
+            (Some(t), None) => format!("Working {t}"),
+            (None, m) => m.unwrap_or("Working").to_string(),
+        }, look.ink2),
+        // (Its mark is a tick: with the time that is enough.)
+        Some(State::Done) => (match (&held, msg) {
+            (Some(t), Some(m)) => format!("{t} ago · {m}"),
+            _ => with(ago("Done")),
+        }, look.ink2),
+        Some(State::Error) => (with(ago("Failed")), look.ink2),
+        _ => (held.map_or_else(|| if since.is_some() { "Idle" } else { tool_name(tool) }.to_string(), |t| format!("Idle {t}")), look.ink2),
+    }
+}
+
+/// How long a card has been there, as its second line says it.
+fn waits(failed: bool, held: Option<&str>) -> String {
+    match (failed, held) {
+        (false, Some(t)) => format!("Waiting {t}"),
+        (false, None) => "Waiting for you".into(),
+        (true, Some(t)) => format!("Failed {t} ago"),
+        (true, None) => "Failed just now".into(),
     }
 }
 
@@ -494,11 +518,6 @@ fn tile(p: &egui::Painter, look: &Look, a: &Live, c: Pos2, d: f32, tag: Option<&
 
 /// What starts an agent whose program ended again.
 const AGAIN: &str = "Start again";
-
-/// The room of the line that says which project a card's agent works in.
-fn from_h(row: &Row) -> f32 {
-    if row.from.is_some() { FROM_H } else { 0.0 }
-}
 
 /// An agent's row laid out: its name, and what it opens to, from the top: the question, the answers and the lines they flow
 /// into, the field, and what is said under it.
@@ -704,8 +723,7 @@ impl Row {
             tip.push_str(&format!("\nIt failed: exit {code}"));
         }
         if let Some(a) = &self.agent {
-            let time = a.time.as_ref().map(|t| format!("  ·  {t}")).unwrap_or_default();
-            tip.push_str(&format!("\n{}{time}", a.ask.as_ref().map_or(&a.say, |c| &c.said)));
+            tip.push_str(&format!("\n{}", a.ask.as_ref().map_or(&a.say, |c| &c.said)));
             if let Some(c) = a.edits.as_ref().and_then(changed_words) {
                 tip.push_str(&format!("\n{c}"));
             }
@@ -722,10 +740,10 @@ impl STerm {
         let snap = self.sidebar.usage.snapshot();
         let step = crate::usage_ui::live_of(snap.as_deref(), &self.sidebar.usage_ui, a).and_then(|l| l.step.as_ref()).filter(|(_, at)| a.state == Some(State::Working) && a.since.is_none_or(|t| *at >= t - 2));
         let msg = a.msg.as_deref().filter(|m| !m.trim().is_empty()).or(step.map(|s| s.0.as_str()));
-        let (say, time, ink) = caption(look, a.tool, a.state, msg, a.since, now);
+        let (say, ink) = caption(look, a.tool, a.state, msg, a.since, now);
         let edits = self.idents.edits.get(&a.pgid).copied().filter(|e| e.files > 0);
         let away = self.telling.put_away((a.window, a.pane), a.since);
-        Live { tool: a.tool, pgid: a.pgid, hue, state: a.state, say, time, ink, edits, ask: asks(a, away), ended: None }
+        Live { tool: a.tool, pgid: a.pgid, hue, state: a.state, say, ink, edits, ask: asks(a, away), ended: None }
     }
 
     /// An agent whose program ended, in the pane it ran in: its row stays as it was called and coloured. One that quit with an
@@ -734,7 +752,7 @@ impl STerm {
         let bad = e.code.filter(|c| *c != 0 && *c != 130 && !self.telling.put_away((None, pane), Some(e.at)));
         let ask = bad.map(|c| Ask { said: format!("Its program ended with exit {c}"), failed: true, menu: None, free: false, since: Some(e.at) });
         let state = if ask.is_some() { Some(State::Error) } else { Some(State::Idle) };
-        Live { tool: e.tool, pgid: 0, hue: e.hue, state, say: "Ended".into(), time: Some(words::short(now - e.at)), ink: look.ink3, edits: None, ask, ended: Some(e.again.clone()) }
+        Live { tool: e.tool, pgid: 0, hue: e.hue, state, say: format!("Ended {}", words::ago(now - e.at)).replace("Ended now", "Ended"), ink: look.ink3, edits: None, ask, ended: Some(e.again.clone()) }
     }
 
     /// The tabs in the order the roster lists them, which is what Alt+1 to Alt+9 and the next and previous tab go by: by the
@@ -972,18 +990,17 @@ impl STerm {
         let span = w - NAME_X - 10.0;
         let quiet = a.ask.is_none() && matches!(a.state, None | Some(State::Idle));
         let mark = if !quiet { 30.0 } else if row.attention.is_some() { 27.0 } else { 10.0 };
-        let time = a.time.as_ref().map_or(0.0, |t| p.layout_no_wrap(t.clone(), look::ui(12.0, W::Regular), look.ink3).size().x + 6.0);
         let cut = |s: &str, font, ink, w: f32, rows| {
             let mut job = egui::text::LayoutJob::simple(s.to_string(), font, ink, w.max(24.0));
             (job.wrap.max_rows, job.wrap.overflow_character) = (rows, Some('…'));
             p.layout_job(job)
         };
-        let name = cut(&row.name, look::ui(13.0, W::SemiBold), look.ink1, w - NAME_X - mark - time, 2);
+        let name = cut(&row.name, look::ui(13.0, W::SemiBold), look.ink1, w - NAME_X - mark, 2);
         let more = if name.rows.len() > 1 { (name.size().y - name.rows[0].height()).round() } else { 0.0 };
         let shut = LIVE_H + more;
         // ---- the question, up to three lines
         let q = a.ask.as_ref().map(|c| cut(&c.said, look::ui(13.0, W::Regular), look.ink1, span, 3));
-        let mut y = q.as_ref().map_or(SAID_H, |q| Q_TOP + from_h(row) + q.size().y) + more;
+        let mut y = q.as_ref().map_or(SAID_H, |q| Q_TOP + FROM_H + q.size().y) + more;
         // ---- the answers: the first (allow) and the last (deny) side by side, the others after them, flowing onto more lines
         // when they don't fit. One that failed is told to try again, or something else; one whose program ended starts again.
         let hint = row.hint(self.config.agent_messages);
@@ -1565,7 +1582,7 @@ impl STerm {
         let (mut ink2, mut ink3) = (look.ink2, look.ink3);
         if let Some(c) = ask {
             let tone = if c.failed { look.bad } else { look.warn };
-            let ground = if row.focused { look.lifted } else if crate::glass::level(&ctx) == crate::glass::Level::Off && !l.float { look.frame } else { look.raised };
+            let ground = if row.focused { look.lifted } else if crate::glass::level(&ctx) == crate::glass::Level::Off && !l.float { look.frame } else { look.stage };
             if ground != look.frame {
                 p.rect_filled(r, 8.0, ground);
             }
@@ -1589,27 +1606,17 @@ impl STerm {
         let nx = r.min.x + NAME_X;
         let mut picked = None;
         if let (Some(a), Some(lay)) = (&row.agent, &lay) {
-            // ---- an agent: its tile, its name, since when, its state; under them what it does (or asks) and what it changed
+            // ---- an agent: its tile, its name, its state; under them since when, what it does (or asks) and what it changed
             tile(&p, look, a, pos2(r.min.x + TILE_X, r.min.y + LIVE_H / 2.0), TILE, None);
             let idle = a.state.is_none() || a.state == Some(State::Idle);
-            let mut end = r.max.x - 10.0;
-            // (A failure that was put away is told in words only.)
-            let away = ask.is_none() && a.state == Some(State::Error);
-            if away {
-            } else if ask.is_some_and(|c| !c.failed) {
+            if ask.is_some_and(|c| !c.failed) {
                 look::wait_disc(&p, look, mark, 16.0);
-                end = mark.x - 13.0;
+            } else if ask.is_none() && a.state == Some(State::Error) {
+                // (A failure that was put away is told in words only.)
             } else if !idle {
                 look::state_mark(&p, look, mark, a.state, a.hue, turn);
-                end = mark.x - 13.0;
             } else if let Some(c) = row.attention {
                 p.circle_filled(mark, 4.0, c);
-            }
-            if let Some(t) = &a.time {
-                if idle && row.attention.is_some() {
-                    end = mark.x - 10.0;
-                }
-                p.text(pos2(end, r.min.y + 14.5), Align2::RIGHT_CENTER, t, small.clone(), ink3);
             }
             let line = lay.name.rows.first().map_or(16.0, |r| r.height());
             p.galley(pos2(nx, r.min.y + 14.0 - line / 2.0), lay.name.clone(), look.ink1);
@@ -1626,10 +1633,13 @@ impl STerm {
                         look::text_cut(&p, pos2(nx, says_y), &if sent { "Sent".to_string() } else { c.said.replace('\n', " ") }, look::ui(12.0, W::Medium), tone, span);
                     } else {
                         ui.set_clip_rect(clip.intersect(r));
-                        if let Some(from) = &row.from {
-                            look::text_cut(ui.painter(), pos2(nx, says_y), from, look::ui(12.0, W::Regular), ink3, span);
-                        }
-                        let q_top = r.min.y + Q_TOP + from_h(row) + more;
+                        let held = c.since.map(|t| crate::history::now() - t).filter(|s| *s >= 60).map(words::short);
+                        let line = match (&row.from, waits(c.failed, held.as_deref())) {
+                            (Some(from), w) => format!("{from} · {}", w.to_lowercase()),
+                            (None, w) => w,
+                        };
+                        look::text_cut(ui.painter(), pos2(nx, says_y), &line, look::ui(12.0, W::Regular), ink3, span);
+                        let q_top = r.min.y + Q_TOP + FROM_H + more;
                         ui.painter().galley(pos2(nx, q_top), q.clone(), look.ink1);
                         let mut by = q_top + q.size().y + 8.0;
                         // The number that `Ctrl+Shift` takes to each answer of the first card, shown while they are held.
@@ -1937,7 +1947,7 @@ impl STerm {
         let (x0, x1) = (r.min.x + TEXT, r.max.x - TEXT);
         p.hline(x0..=x1, r.min.y + 0.5, Stroke::new(1.0_f32, look.hair));
         let ai = self.config.any_ai_tool() && self.config.status_bar;
-        let area = Rect::from_min_max(pos2(r.min.x + EDGE, r.min.y + 8.0), pos2(r.max.x - 48.0, r.max.y - 12.0));
+        let area = Rect::from_min_max(pos2(r.min.x + EDGE, r.min.y + 8.0), pos2(r.max.x - EDGE, r.max.y - 12.0));
         let id = Id::new("s-term-foot");
         let resp = ui.interact(area, id, CLICK);
         let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered() && ai, 0.1);
@@ -2047,7 +2057,7 @@ impl STerm {
             }
             // Which project the tiles under it are of, in the word that says most of its name; a line where there is none.
             if g.project.is_some() && y + 60.0 < bottom {
-                look::text_cut(&p, pos2(cx - 24.0, y + 6.0), &rail_name(&g.name), look::ui(11.0, W::Medium), look.ink2, 50.0);
+                p.text(pos2(cx, y + 6.0), Align2::CENTER_CENTER, rail_name(&g.name), look::ui(11.0, W::Medium), look.ink2);
                 y += 17.0;
             } else if gi > 0 {
                 p.hline(cx - 12.0..=cx + 12.0, y + 4.0, Stroke::new(1.0_f32, look.hair));
@@ -2228,8 +2238,11 @@ impl STerm {
                 crate::glass::frame(ui, &theme, 14.0, look.raised, crate::glass::Lift::High, egui::Margin { left: 0.0, right: 0.0, top: 10.0, bottom: 8.0 }, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.set_width(CARD_W);
-                    let (r, _) = ui.allocate_exact_size(vec2(CARD_W, HEAD_H - 4.0), egui::Sense::hover());
-                    look::overline(ui.painter(), pos2(r.min.x + TEXT, r.center().y - 2.0), row.place.as_deref().unwrap_or(&g.name).replace(" ⎇ ", " · ").as_str(), look.ink3, CARD_W - 2.0 * TEXT);
+                    // (A card of one that needs the user says where it works itself.)
+                    if !row.raised {
+                        let (r, _) = ui.allocate_exact_size(vec2(CARD_W, HEAD_H - 4.0), egui::Sense::hover());
+                        look::text_cut(ui.painter(), pos2(r.min.x + TEXT, r.center().y - 2.0), row.place.as_deref().unwrap_or(&g.name).replace(" ⎇ ", " · ").as_str(), look::ui(12.0, W::Medium), look.ink2, CARD_W - 2.0 * TEXT);
+                    }
                     self.row(ui, &l, row, &mut found, acts);
                 });
             });
@@ -2310,12 +2323,15 @@ mod tests {
     fn a_row_says_what_its_agent_does_and_since_when() {
         let look = Look::default();
         let c = |state, msg, since| caption(&look, "claude", state, msg, since, 1000);
-        assert_eq!(c(Some(State::Blocked), Some("Allow Bash(ls)?"), Some(920)), ("Allow Bash(ls)?".into(), Some("1 min".into()), look.warn));
-        assert_eq!(c(Some(State::Working), Some("Editing src/tokens.rs"), Some(748)), ("Editing src/tokens.rs".into(), Some("4 min".into()), look.ink2));
-        assert_eq!(c(Some(State::Working), Some(" "), None), ("Working".into(), None, look.ink2));
-        assert_eq!(c(Some(State::Done), Some("All 41 tests pass"), Some(640)), ("Done · All 41 tests pass".into(), Some("6 min".into()), look.ink2));
-        assert_eq!(c(Some(State::Error), Some("Model overloaded"), None), ("Failed · Model overloaded".into(), None, look.ink2));
-        assert_eq!((c(None, None, None).0, c(Some(State::Idle), None, Some(0)).0), ("Claude Code".into(), "Idle".into()));
+        assert_eq!(c(Some(State::Blocked), Some("Allow Bash(ls)?"), Some(920)), ("1 min · Allow Bash(ls)?".into(), look.warn));
+        assert_eq!(c(Some(State::Working), Some("Editing src/tokens.rs"), Some(748)), ("4 min · Editing src/tokens.rs".into(), look.ink2));
+        assert_eq!(c(Some(State::Working), Some("Editing src/tokens.rs"), Some(960)).0, "Editing src/tokens.rs", "nothing ticks in the first minute");
+        assert_eq!((c(Some(State::Working), Some(" "), None).0, c(Some(State::Working), None, Some(400)).0), ("Working".into(), "Working 10 min".into()));
+        assert_eq!(c(Some(State::Done), Some("All 41 tests pass"), Some(640)), ("6 min ago · All 41 tests pass".into(), look.ink2));
+        assert_eq!((c(Some(State::Done), Some("All pass"), Some(990)).0, c(Some(State::Done), None, Some(640)).0), ("Done · All pass".into(), "Done 6 min ago".into()));
+        assert_eq!(c(Some(State::Error), Some("Model overloaded"), Some(640)), ("Failed 6 min ago · Model overloaded".into(), look.ink2));
+        assert_eq!((c(None, None, None).0, c(Some(State::Idle), None, Some(0)).0, c(Some(State::Idle), None, Some(990)).0), ("Claude Code".into(), "Idle 16 min".into(), "Idle".into()));
+        assert_eq!([waits(false, None), waits(false, Some("3 min")), waits(true, None), waits(true, Some("2 h"))], ["Waiting for you", "Waiting 3 min", "Failed just now", "Failed 2 h ago"]);
     }
 
     /// The shortcut writes to who asks first, then to who finished or failed, by how long; the focused pane's agent only when there is no
@@ -2336,7 +2352,7 @@ mod tests {
         let row = |window, state, wait, menu: bool| {
             let mut a = agent(window, state, wait, None, true);
             a.menu = menu.then(|| crate::ctl::Menu { options: vec!["Yes".into(), "No".into()], selected: 0, question: Vec::new() });
-            let agent = Some(Live { tool: "claude", pgid: 1, hue: Color32::WHITE, state, say: String::new(), time: None, ink: Color32::WHITE, edits: None, ask: asks(&a, false), ended: None });
+            let agent = Some(Live { tool: "claude", pgid: 1, hue: Color32::WHITE, state, say: String::new(), ink: Color32::WHITE, edits: None, ask: asks(&a, false), ended: None });
             Row { window, agent, ..blank() }
         };
         let (blocked, done) = (Some(State::Blocked), Some(State::Done));

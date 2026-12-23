@@ -27,11 +27,12 @@ pub(super) struct Hints {
 }
 
 /// What they do, in the words of the card. The actions left out here come last, under their names in Settings.
-const GROUPS: [(&str, &[(&str, &str)]); 5] = [
-    ("Go to", &[("palette", "Anything: search or run"), ("next-waiting", "The agent that waits"), ("write-to-agent", "Write to an agent"), ("go-to-file", "A file")]),
-    ("Panes", &[("new-tab", "New tab"), ("new-branch", "New task"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
+const GROUPS: [(&str, &[(&str, &str)]); 6] = [
+    ("Go to", &[("palette", "Anything: search or run"), ("go-to-file", "A file")]),
+    ("Agents", &[("answer-1", "Answer who waits: 1, 2 or 3"), ("next-waiting", "Go to who waits"), ("write-to-agent", "Write to one"), ("new-branch", "New task")]),
+    ("Panes", &[("new-tab", "New tab"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
     ("In this pane", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick text by a letter"), ("ask-selection", "Ask about the selection")]),
-    ("Beside the panes", &[("toggle-sidebar", "Files"), ("review", "Review"), ("review-next", "Review: the next change"), ("review-prev", "Review: the one before"), ("history", "History"), ("usage", "AI usage"), ("launchpad", "Launchpad"), ("file", "The file, away or back")]),
+    ("Beside the panes", &[("toggle-sidebar", "Files"), ("review", "Review"), ("review-next", "Review: the next change"), ("review-prev", "Review: the one before"), ("commit-message", "Review: write the message"), ("history", "History"), ("usage", "AI usage"), ("launchpad", "Launchpad"), ("file", "The file, away or back")]),
     ("Window", &[("new-window", "New window"), ("quit", "Quit S-term")]),
 ];
 
@@ -48,8 +49,8 @@ fn cap(config: &Config, id: &str) -> Option<String> {
 /// The groups as they are bound now: what is on other keys isn't here. `skip` says what can't be done at the moment.
 fn groups(config: &Config, skip: impl Fn(&str) -> bool) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
     let mut out: Vec<(&'static str, Vec<(String, &'static str)>)> = GROUPS.iter().map(|(name, rows)| (*name, rows.iter().filter(|r| !skip(r.0)).filter_map(|r| Some((cap(config, r.0)?, r.1))).collect())).collect();
-    out[1].1.push(("Arrows".to_string(), "Resize the pane"));
-    let here = &mut out[2].1;
+    out[2].1.push(("Arrows".to_string(), "Resize the pane"));
+    let here = &mut out[3].1;
     here.extend([("C".to_string(), "Copy the selection"), ("V".to_string(), "Paste")]);
     let known = |id: &str| GROUPS.iter().any(|g| g.1.iter().any(|r| r.0 == id));
     here.extend(BINDABLE_ACTIONS.iter().filter(|b| !known(b.0) && !skip(b.0)).filter_map(|b| Some((cap(config, b.0)?, b.1))));
@@ -95,6 +96,9 @@ impl STerm {
         let gs = groups(&self.config, |id| match id {
             "new-branch" => !repo && !self.config.any_ai_tool(),
             "ask-selection" => !asks || !picked,
+            // (One row tells the three keys.)
+            "answer-1" => !self.telling.needed(),
+            "answer-2" | "answer-3" => true,
             _ => false,
         });
         card(ctx, &self.look, &self.theme, area, &gs, t);

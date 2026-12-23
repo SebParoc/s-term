@@ -304,7 +304,8 @@ pub fn model_name(id: &str) -> String {
         let mut parts = rest.split('-').filter(|p| !(p.len() == 8 && p.chars().all(|c| c.is_ascii_digit())));
         let family = parts.next().unwrap_or("");
         let (version, words): (Vec<&str>, Vec<&str>) = parts.partition(|p| p.bytes().all(|c| c.is_ascii_digit()));
-        return format!("{}{} {} {}", family[..1.min(family.len())].to_uppercase(), family.get(1..).unwrap_or(""), version.join("."), words.join(" ")).trim().to_string();
+        let family = format!("{}{}", family[..1.min(family.len())].to_uppercase(), family.get(1..).unwrap_or(""));
+        return [vec![&*family], vec![&*version.join(".")], words].concat().into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     }
     if id == "gemini" || id.starts_with("gemini-") {
         let tiers = ["low", "medium", "high", "xhigh", "max"];

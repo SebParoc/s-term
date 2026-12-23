@@ -240,17 +240,6 @@ pub(super) fn path_fit(p: &Painter, s: &str, font: &FontId, max_w: f32) -> Strin
     }
 }
 
-/// A section's overline: 11 SemiBold capitals, tracked, in the quiet ink. Returns its rect.
-pub(super) fn overline(p: &Painter, at: Pos2, s: &str, color: Color32, max_w: f32) -> Rect {
-    let mut job = egui::text::LayoutJob::default();
-    job.append(&s.to_uppercase(), 0.0, egui::TextFormat { font_id: ui(11.0, W::SemiBold), color, extra_letter_spacing: 0.6, ..Default::default() });
-    job.wrap = egui::text::TextWrapping { max_width: max_w.max(8.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    let g = p.layout_job(job);
-    let r = Align2::LEFT_CENTER.anchor_size(at, g.size());
-    p.galley(r.min, g, color);
-    r
-}
-
 // ---------------------------------------------------------------------------------------------------- marks
 
 /// A key hint ("Ctrl+Shift+P"): sunk, a hairline, mono. Placed with its right end at `right` (vertically centred).
