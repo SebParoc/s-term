@@ -44,7 +44,8 @@ pub(super) fn more_id() -> Id {
 pub(super) struct Staging {
     /// The full roster shows, not the rail: what it says of each agent needs no saying in the panes' headers.
     pub roster: bool,
-    /// Review, or a file, is on the stage, with at most one pane beside it. The tab's other panes are out of view and keep their size.
+    /// Review, or a file, is on the stage, with the tab's panes beside it if they fit (`whole`), or else one of them: the others
+    /// keep their size, and show as strips (`peeks`).
     pub review: bool,
     /// It came or went this frame: the panes glide to their places.
     pub turned: bool,
@@ -52,6 +53,11 @@ pub(super) struct Staging {
     pub alone: Option<PaneId>,
     /// The pane beside it in the last frame.
     pub beside: Option<PaneId>,
+    /// There is room beside it for all of the tab's panes, in their own layout.
+    pub whole: bool,
+    /// The panes with no room beside it that show as strips under the one that has, and where; and all of them, in their order.
+    pub peeks: Vec<(PaneId, Rect)>,
+    pub slots: Vec<PaneId>,
     /// Where a file is on show, for what is dropped on it.
     pub file: Option<Rect>,
     /// The pane of the agent Review was last filtered to.
@@ -120,9 +126,13 @@ impl STerm {
         let split = |room: f32| review_split(room, self.cell.x, gap, self.stage.cols.unwrap_or(self.config.review_cols));
         let mut inspector = (self.sidebar.open && !review).then_some(room);
         let mut beside = None;
+        let mut shared_room = room;
         if let (true, Some(_)) = (file, inspector) {
             let wide = egui::containers::panel::PanelState::load(&self.ctx, super::regions::inspector_id()).map_or(super::regions::INSPECTOR_W, |s| s.rect.width());
             beside = split(room - wide);
+            if beside.is_some() {
+                shared_room = room - wide;
+            }
             // (As wide as it can be dragged with the other two still there.)
             inspector = beside.map(|_| room - gap - REVIEW_MIN - (COLS_MIN * self.cell.x + super::panes::SIDES + 0.5).ceil());
             if beside.is_none() && !self.sidebar.file_last() {
@@ -133,6 +143,12 @@ impl STerm {
         if beside.is_none() && (review || file) {
             beside = split(room);
         }
+        // All of the tab's panes, if each has its columns in the layout as it is.
+        let one = (COLS_MIN * self.cell.x + super::panes::SIDES + 0.5).ceil();
+        let all = self.tab().filter(|t| t.zoomed.is_none() && !matches!(t.root, crate::layout::Node::Leaf(_))).map(|t| super::peeks::need(&t.root, one));
+        let all = all.filter(|w| beside.is_some() && *w <= shared_room - gap - REVIEW_MIN);
+        self.stage.whole = all.is_some();
+        beside = beside.map(|w| w.max(all.unwrap_or(0.0)));
         let mut alone = (review || file) && beside.is_none();
         if alone && self.stage.alone.is_some() && self.stage.alone != here {
             // Going to another pane is asking to see it.
@@ -144,6 +160,7 @@ impl STerm {
         let quiet = self.modal_open() || self.search.typing || self.tab_typing || self.telling.typing();
         self.sidebar.viewer_place(alone && file, file && self.sidebar.open && inspector.is_none(), quiet);
         let shared = review || file;
+        self.stage.whole &= shared;
         self.stage.turned = shared != self.stage.review;
         self.stage.review = shared;
         if beside.is_none() {

@@ -312,7 +312,7 @@ see Settings → Files).
 
 Files, Markdown and images show at the stage's right, beside the pane you are in, which stays live and keeps the keyboard: you
 go on writing to an agent while you read. It reads the file again whenever it changes. Files stays open at its right when there
-is room for the three; else, and over Review, the file takes that place, with the way back (*← Review*) at its left. In a narrow
+is room for the three (the tab's other panes are strips, as beside [Review](#review)); else, and over Review, the file takes that place, with the way back (*← Review*) at its left. In a narrow
 window it has the stage to itself, and `Esc` goes back.
 
 - `Ctrl+Shift+K` closes it, and shows the last file again. The arrows under the name go through the files you read. Drag the
@@ -335,8 +335,10 @@ window it has the stage to itself, and `Esc` goes back.
 
 `Ctrl+Shift+D`, or **Review** in the stage's head: every change since the last commit in one scroll. It shares the
 stage with one pane, the focused one or the agent's you filter it to, which keeps at least 80 columns, stays live and keeps
-the keyboard, so you can answer an agent while you read what it did. The tab's other panes wait as they are (**Show all 3 panes** in
-its header, or closing Review, brings them back); the roster still goes to any of them. Drag the edge between the two to
+the keyboard, so you can answer an agent while you read what it did. When the tab's
+other panes have no room for 80 columns each, they stay in sight as strips under that one: who is there, how it goes, and the last
+lines on its screen, live. Click one (or `Alt+↓`) and it is the big one; the two swap places. Closing Review, or the **+2** on the
+last strip when there are more, shows them all as they were. Drag the edge between the two to
 share the room out, and double-click it to reset. In a narrow window Review has the stage to itself, and `Esc` goes back.
 
 - **What was committed too:** an agent that commits as it goes leaves nothing uncommitted to read. The pill at Review's title
@@ -744,10 +746,11 @@ glibc as new as yours.
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
 | `src/app/roster.rs` | The roster: a row per pane under where it works, which opens into a card with the answers when its agent needs you, and the field to write to it; New session, New task, the foot; the rail when narrow, and its cards |
-| `src/app/stage.rs` | The stage's head (the title, the island, Files and Review, the ⋯ menu, the window buttons), and how Review and a pane share the stage |
+| `src/app/stage.rs` | The stage's head (the title, the island, Files and Review, the ⋯ menu, the window buttons), and how Review or a file and the panes share the stage |
 | `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the marks, badges, key hints and buttons it draws with |
 | `src/app/ident.rs` | Who is in each pane: a name, project, branch, colour, state and cost, and what each agent has changed |
 | `src/app/chrome.rs` | What the frame's clicks ask for, tab names, the window's edge and resizing |
+| `src/app/peeks.rs` | The panes with no room beside Review or a file, as live strips under the one that has |
 | `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
 | `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`), and the other panes that have what this one hasn't |
 | `src/app/finder.rs` | The box (`Ctrl+Shift+P`): one search over panes, files, folders, commands, history and what panes printed |

@@ -134,9 +134,11 @@ paints floats on light itself (s-style's cast a black shadow) and veils the back
 | Toasts, zoom HUD | bottom right and centre of the terminal area | `toasts_ui(ctx, area)`, `zoom_hud(ctx, area)` (`app.rs`) | `toasts`, `zoom_hud` | |
 | Window edge | the whole window, `Order::Foreground` | `window_border(ctx)`: a hairline, no rim light | | |
 
-`STerm::stage` (`Staging`) holds how Review, or a file, and the panes share the stage. While it is shared, the tab's other panes are neither laid
-out nor resized, and `rects` has only the one that shows: `spread()` gives the others' places to the focus keys. `unseen()` says no
-pane is in sight, so no key may reach a shell. `stage.header` is the pane headers' height (0: none); state and cost show in
+`STerm::stage` (`Staging`) holds how Review, or a file, and the panes share the stage. When every pane of the
+tab has 80 columns beside it in the layout as it is (`whole`, by `peeks::need`), nothing else changes. If not, one pane shows, and
+the others are neither laid out nor resized: they are strips under it (`stage.peeks`, painted by `peeks.rs` in their own size, at
+most three; `slots` keeps their order), `rects` ends with those strips, and `spread()` gives their places in the layout to the focus
+keys. `unseen()` says no pane is in sight, so no key may reach a shell. `stage.header` is the pane headers' height (0: none); state and cost show in
 them only when the roster is a rail.
 
 To move or replace one:

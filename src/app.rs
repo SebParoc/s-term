@@ -7,6 +7,7 @@
 //! - `look`     : Roster's surfaces, inks and type, derived from the theme
 //! - `chrome`   : what the frame's clicks ask for (`Act`), tab names, the window's edge and resizing
 //! - `panes`    : the terminal panes (layout animation, mouse, painting)
+//! - `peeks`    : the panes that have no room beside Review or a file, as strips under the one that has
 //! - `palette`  : the command palette (Ctrl+Shift+P)
 //! - `settings` : the settings page (Ctrl+,)
 //! - `launch`   : runs the Launchpad's launchers in their panes
@@ -29,6 +30,7 @@ mod launch;
 mod look;
 mod palette;
 mod panes;
+mod peeks;
 mod regions;
 mod roster;
 mod search;
@@ -631,7 +633,7 @@ impl STerm {
     /// Nearest pane in a direction, among those overlapping on the perpendicular axis.
     fn neighbor(&self, dir: Dir) -> Option<PaneId> {
         let focus = self.tab()?.focus;
-        // (Beside Review only one shows: the others are where they will be again.)
+        // (Beside Review only one shows whole: the others are where they will be again.)
         let rects = self.spread();
         let cur = rects.iter().find(|(id, _)| *id == focus)?.1;
         let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
@@ -649,6 +651,15 @@ impl STerm {
             })
             .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)))
             .map(|(id, _, _)| id)
+            // (Nothing there in the layout, but the strips are under the big pane: down goes to the first, up to the last.)
+            .or_else(|| {
+                let slots: &[PaneId] = if self.stage.peeks.is_empty() { &[] } else { &self.stage.slots };
+                match dir {
+                    Dir::Down => slots.first().copied(),
+                    Dir::Up => slots.last().copied(),
+                    _ => None,
+                }
+            })
     }
 
     // ---------------------------------------------------------------- input
@@ -841,7 +852,7 @@ impl STerm {
                     Dir::Down => (Orientation::Stacked, 0.05),
                 };
                 // (Not the splits nobody sees, while Review or a file is on the stage.)
-                if let Some(tab) = self.tabs.get_mut(self.active).filter(|_| !self.stage.review) {
+                if let Some(tab) = self.tabs.get_mut(self.active).filter(|_| !self.stage.review || self.stage.whole) {
                     tab.root.adjust(tab.focus, o, delta);
                 }
             }
