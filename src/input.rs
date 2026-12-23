@@ -25,6 +25,10 @@ pub enum Action {
     PrevPane,
     Focus(Dir),
     Resize(Dir),
+    /// The pane changes places with its neighbour that way, or goes along that edge of the tab.
+    MovePane(Dir),
+    /// The pane gets a tab of its own.
+    PaneToTab,
     ToggleZoom,
     FontBigger,
     FontSmaller,
@@ -36,6 +40,8 @@ pub enum Action {
     PrevPrompt,
     NextPrompt,
     CopyLastOutput,
+    /// Puts a letter on each path, address, hash and the like in the pane, to copy, open or type it.
+    PickText,
     /// Paste the primary selection (the text last selected in any program), as middle-click does.
     PastePrimary,
     BroadcastAll,
@@ -190,6 +196,7 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("find", "Find in scrollback", "Ctrl+Shift+F", Action::Find),
     ("ask-selection", "Ask S-term about selection", "Ctrl+Shift+A", Action::AskSelection),
     ("copy-last-output", "Copy last command output", "Ctrl+Shift+L", Action::CopyLastOutput),
+    ("pick-text", "Pick text by its letter", "Ctrl+Shift+Space", Action::PickText),
     ("next-waiting", "Go to the agent that waits for you", "Ctrl+Shift+J", Action::NextWaiting),
     ("write-to-agent", "Write to an agent from here", "Ctrl+Shift+M", Action::WriteToAgent),
     ("prev-prompt", "Jump to previous prompt", "Ctrl+Alt+Up", Action::PrevPrompt),
@@ -278,6 +285,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::F => Some(Find),
             Key::A => Some(AskSelection),
             Key::L => Some(CopyLastOutput),
+            Key::Space => Some(PickText),
             Key::N => Some(NewWindow),
             Key::P => Some(OpenPalette),
             Key::J => Some(NextWaiting),
@@ -317,6 +325,9 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::O => Some(BroadcastOff),
             _ => None,
         };
+    }
+    if alt && shift && !ctrl {
+        return arrow(key).map(MovePane);
     }
     if shift && !ctrl && !alt {
         return match key {
@@ -714,6 +725,8 @@ mod tests {
         assert_eq!(action_for(Key::E, cs), Some(Action::SplitSideBySide));
         let alt = Modifiers { alt: true, ..Default::default() };
         assert_eq!(action_for(Key::ArrowLeft, alt), Some(Action::Focus(Dir::Left)));
+        assert_eq!(action_for(Key::ArrowUp, Modifiers { shift: true, ..alt }), Some(Action::MovePane(Dir::Up)));
+        assert_eq!(action_for(Key::Space, Modifiers { ctrl: true, shift: true, ..Default::default() }), Some(Action::PickText));
         assert_eq!(action_for(Key::Num3, alt), Some(Action::SelectTab(2)));
     }
 

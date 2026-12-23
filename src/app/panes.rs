@@ -79,6 +79,12 @@ impl STerm {
         out
     }
 
+    /// Where pane `id`'s text is on screen: what it has under its header, and where the first cell begins.
+    pub(super) fn text_place(&self, id: crate::pane::PaneId, ppp: f32) -> Option<(Rect, Pos2)> {
+        let (_, body, inner) = pane_parts(*self.anim_rects.get(&id)?, self.stage.header);
+        Some((body, pos2((inner.min.x * ppp).round() / ppp, (inner.min.y * ppp).round() / ppp)))
+    }
+
     /// No pane shows: something else has the stage's `body`. They keep their size, and nothing finds them under the pointer.
     pub(super) fn no_panes(&mut self, body: Rect) {
         self.central = body;
@@ -91,6 +97,9 @@ impl STerm {
     pub(super) fn panes_ui(&mut self, ui: &mut egui::Ui) {
         let full = ui.max_rect();
         self.central = full;
+        if ui.input(|i| i.pointer.secondary_clicked()) {
+            self.menu_tabs = self.other_tabs();
+        }
         let area = full;
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
@@ -132,6 +141,7 @@ impl STerm {
         }
         let focus = tab.focus;
         let broadcast = tab.broadcast;
+        let splits = !matches!(tab.root, crate::layout::Node::Leaf(_));
         let multi = targets.len() > 1 || !self.stage.peeks.is_empty();
         // The panes that are out of view, which the header counts (with strips, the last one's does).
         let hidden = if review && tab.zoomed.is_none() && self.stage.peeks.is_empty() { all.len().saturating_sub(1) } else { 0 };
@@ -210,6 +220,9 @@ impl STerm {
         let mut link_acts: Vec<crate::sidebar::UiAction> = vec![];
         let mut block: Option<(crate::pane::PaneId, BlockAct)> = None;
         let mut started: Option<(crate::pane::PaneId, super::start::StartAct)> = None;
+        // A header that was dragged, and a pane sent to a tab: another one, or (None) one of its own.
+        let mut grabbed = None;
+        let mut to_tab: Option<(crate::pane::PaneId, Option<crate::pane::PaneId>)> = None;
         // The panes nothing was typed in yet, which show what one could do there.
         let mut fresh: Vec<crate::pane::PaneId> = vec![];
         let mut unhide = false;
@@ -263,8 +276,15 @@ impl STerm {
                     };
                 }
             }
+            // The header is what a pane is moved by (`moving.rs`), when there is another one to move it to.
+            let on_header = |p: Pos2| header_h > 0.0 && header.contains(p);
+            let movable = multi && !review;
             if resp.hovered() {
-                ctx.set_cursor_icon(if hovered_link.is_some() { CursorIcon::PointingHand } else { CursorIcon::Text });
+                let over = resp.hover_pos().is_some_and(on_header);
+                ctx.set_cursor_icon(if hovered_link.is_some() { CursorIcon::PointingHand } else if !over { CursorIcon::Text } else if movable { CursorIcon::Grab } else { CursorIcon::Default });
+            }
+            if movable && resp.drag_started_by(egui::PointerButton::Primary) && press_origin.is_some_and(on_header) {
+                grabbed = Some(id);
             }
             if let Some(l) = &hovered_link {
                 let verb = match l.target {
@@ -338,6 +358,9 @@ impl STerm {
                         if item(ui, true, "Copy last command output  (Ctrl+Shift+L)") {
                             ctx_action = Some((id, "copy-last"));
                         }
+                        if item(ui, true, "Pick text by its letter  (Ctrl+Shift+Space)") {
+                            ctx_action = Some((id, "pick"));
+                        }
                         if has_sel && asks && item(ui, true, "Ask S-term about selection  (Ctrl+Shift+A)") {
                             ctx_action = Some((id, "ask-sel"));
                         }
@@ -354,6 +377,18 @@ impl STerm {
                         if item(ui, true, "Clear scrollback") {
                             ctx_action = Some((id, "clear"));
                         }
+                        if splits && item(ui, true, "Move to a new tab") {
+                            to_tab = Some((id, None));
+                        }
+                        if !self.menu_tabs.is_empty() {
+                            ui.menu_button("Move to another tab", |ui| {
+                                for (tab, name) in &self.menu_tabs {
+                                    if item(ui, true, &short(name, 40)) {
+                                        to_tab = Some((id, Some(*tab)));
+                                    }
+                                }
+                            });
+                        }
                         ui.separator();
                         if item(ui, true, "Close pane  (Ctrl+Shift+W)") {
                             ctx_action = Some((id, "close"));
@@ -367,7 +402,7 @@ impl STerm {
                 // for S-term's selection, which is anchored now so scrolling before the drag can't move it.
                 if down && pane.press.is_none() {
                     let pos = press_origin.or(resp.interact_pointer_pos()).unwrap_or(origin);
-                    // Presses on the header only focus the pane.
+                    // Presses on the header only focus the pane, and move it: they select nothing.
                     pane.press = Some(if ctrl_held && hovered_link.is_some() && ui.input(|i| i.pointer.primary_down()) && body.contains(pos) {
                         Press::Link
                     } else if app_mouse && !mods.shift && body.contains(pos) {
@@ -377,7 +412,7 @@ impl STerm {
                         pane.mouse_cell = Some((col, row));
                         term.selection = None;
                         Press::App { button }
-                    } else if ui.input(|i| i.pointer.primary_down()) {
+                    } else if ui.input(|i| i.pointer.primary_down()) && !on_header(pos) {
                         let (anchor, side) = at(pos);
                         Press::Select { anchor, side, started: false }
                     } else {
@@ -417,7 +452,14 @@ impl STerm {
                             } else if resp.double_clicked() {
                                 term.selection = Some(Selection::new(SelectionType::Semantic, pt, side));
                             } else if resp.clicked() && !started {
-                                term.selection = None;
+                                // In a command being typed, the shell's cursor goes to the click (`commands::click_keys`). Not when
+                                // the click only let go of a selection or gave the pane the keyboard, nor where one is typed in
+                                // several panes at once. A cursor that is a bar goes to the nearest side of the letter.
+                                let selected = term.selection.take().is_some_and(|s| !s.is_empty());
+                                if !selected && focused && !broadcast && !modal && mods.is_none() && pane.foreground().1 {
+                                    let bar = cursor_shape.unwrap_or(term.cursor_style().shape) == CursorShape::Beam;
+                                    out.extend(commands::click_keys(&term, &pane.status.log(), pt, bar && side == Side::Right).unwrap_or_default());
+                                }
                             }
                         }
                         if resp.drag_started() && !started {
@@ -767,6 +809,14 @@ impl STerm {
         if let Some((pid, act)) = block {
             self.block_act(&ctx, pid, act);
         }
+        if let Some(id) = grabbed {
+            self.begin_moving(id);
+        }
+        match to_tab {
+            Some((id, Some(tab))) => self.pane_to_tab(id, tab),
+            Some((id, None)) => self.pane_to_new_tab(id),
+            None => {}
+        }
         if let Some((pid, act)) = ctx_action {
             if let Some(tab) = self.tabs.get_mut(self.active) {
                 tab.focus = pid;
@@ -775,6 +825,7 @@ impl STerm {
                 "copy" => self.copy_selection(&ctx),
                 "paste" => self.paste_from_clipboard(),
                 "copy-last" => self.copy_last_output(&ctx),
+                "pick" => self.pick_text(),
                 "ask-sel" => self.ask_about_selection(),
                 "split-r" => self.do_action(input::Action::SplitSideBySide, &ctx),
                 "split-d" => self.do_action(input::Action::SplitStacked, &ctx),

@@ -30,7 +30,7 @@ pub(super) struct Hints {
 const GROUPS: [(&str, &[(&str, &str)]); 3] = [
     ("Go to", &[("palette", "Anything: search or run"), ("next-waiting", "The agent that waits"), ("write-to-agent", "Write to an agent"), ("go-to-file", "A file"), ("history", "Closed tabs"), ("toggle-sidebar", "Side panel"), ("ask-selection", "Ask about the selection")]),
     ("Panes", &[("new-tab", "New tab"), ("new-branch", "New task for an agent"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
-    ("Here", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output")]),
+    ("Here", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick a path, link, hash…")]),
 ];
 
 /// The key `id` has with Ctrl+Shift, if that is how it is bound now.

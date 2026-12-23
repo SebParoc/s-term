@@ -141,6 +141,8 @@ impl STerm {
 
         // ---- over the panes. The search bar follows its pane (`self.rects`); settings and setup are centred on the window.
         self.search_bar_ui(ctx);
+        self.pick_ui(ctx);
+        self.moving_ui(ctx);
         // Not regions, but their place in the order counts: they act on this frame's pane rects, and the popups below
         // show what they did in the same frame.
         self.os_file_drops(ctx);

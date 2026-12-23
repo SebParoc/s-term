@@ -347,6 +347,8 @@ impl STerm {
                         let tab = self.tab().map(|t| t.id).into_iter().collect();
                         self.ask_close(if s == "closing" { What::Tabs(tab) } else { What::Window });
                     }
+                    // The focused pane dragged onto the next one (after `split`), to that side of it or its `middle`.
+                    s if s.starts_with("moving=") => self.moving_demo(&s[7..]),
                     // The card of shortcuts, as if Ctrl+Shift were held.
                     "keyhints" => self.hints.demo = true,
                     "launchdemo" => {

@@ -10,6 +10,8 @@
 //! - `peeks`    : the panes that have no room beside Review or a file, as strips under the one that has
 //! - `palette`  : the command palette (Ctrl+Shift+P)
 //! - `settings` : the settings page (Ctrl+,)
+//! - `moving`   : moving panes, by their header or the keyboard, within a tab and to another
+//! - `pick`     : letters on what can be picked in a pane (Ctrl+Shift+Space)
 //! - `launch`   : runs the Launchpad's launchers in their panes
 //! - `history`  : records closed tabs and the session, reopens them
 //! - `closing`  : asks before closing what still runs
@@ -28,9 +30,11 @@ mod history;
 mod ident;
 mod launch;
 mod look;
+mod moving;
 mod palette;
 mod panes;
 mod peeks;
+mod pick;
 mod regions;
 mod roster;
 mod search;
@@ -149,6 +153,10 @@ pub struct STerm {
     zoom_accum: f32,
     /// "Font 15px" / "Zoom 110%" indicator and when it was triggered.
     zoom_hud: Option<(String, Instant)>,
+    /// The letters on what can be picked in a pane, while they are there.
+    picking: Option<pick::Picking>,
+    /// The pane that is being dragged by its header.
+    moving: Option<moving::Moving>,
     /// Launchpad launchers that have a pane, by launcher id.
     launches: HashMap<u64, launch::Run>,
     /// What those panes are doing, refreshed a few times a second.
@@ -190,6 +198,8 @@ pub struct STerm {
     to_type: Vec<(PaneId, String, Instant)>,
     /// The link a pane's right-click menu was opened on.
     menu_link: Option<(PaneId, crate::links::LinkTarget)>,
+    /// The other tabs, as the menu offers them for a pane to go to.
+    menu_tabs: Vec<(PaneId, String)>,
     /// The command the right-click menu of a pane was opened on, and whether its output is folded.
     menu_command: Option<(PaneId, crate::commands::Command, bool)>,
     /// The box, and the panes in the order they were last used.
@@ -294,6 +304,8 @@ impl STerm {
             ),
             zoom_accum: 1.0,
             zoom_hud: None,
+            picking: None,
+            moving: None,
             launches: HashMap::new(),
             launch_status: Default::default(),
             launch_checked: None,
@@ -315,6 +327,7 @@ impl STerm {
             dnd,
             to_type: Vec::new(),
             menu_link: None,
+            menu_tabs: Vec::new(),
             menu_command: None,
             finder: Default::default(),
             start: Default::default(),
@@ -867,6 +880,12 @@ impl STerm {
                     tab.root.adjust(tab.focus, o, delta);
                 }
             }
+            Action::MovePane(d) => self.move_pane(d),
+            Action::PaneToTab => {
+                if let Some(id) = self.tab().map(|t| t.focus) {
+                    self.pane_to_new_tab(id);
+                }
+            }
             Action::ToggleZoom => {
                 // Beside Review or a file it is the pane there that takes the stage.
                 let review = self.stage.review;
@@ -887,6 +906,7 @@ impl STerm {
             Action::PrevPrompt => self.jump_prompt(-1),
             Action::NextPrompt => self.jump_prompt(1),
             Action::CopyLastOutput => self.copy_last_output(ctx),
+            Action::PickText => self.pick_text(),
             Action::PastePrimary => self.paste_primary(),
             Action::BroadcastAll | Action::BroadcastOff => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -1113,7 +1133,7 @@ impl STerm {
     fn modal_open(&self) -> bool {
         // The Ask popup in its own window leaves the terminal usable.
         let ask_floating = self.palette.mode == palette::Mode::Ask && self.palette.ask_windowed;
-        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.branching.is_some() || self.closing.open()
+        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.branching.is_some() || self.closing.open() || self.picking.is_some()
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
@@ -1122,6 +1142,12 @@ impl STerm {
         let image_ctrl_v = std::mem::take(&mut self.image_v);
         if menu_takes_keys(ctx, &events) {
             return;
+        }
+        if self.picking.is_some() {
+            return self.pick_keys(ctx, &events);
+        }
+        if self.moving.is_some() {
+            return self.moving_keys(&events);
         }
         // So does a text field in the side panel, search bar, or tab rename (they report this from the last frame).
         // And while files are dragged, Esc lets go of them.

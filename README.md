@@ -178,6 +178,10 @@ the panes. There is no title bar, tab strip or status bar.
   now. Any key puts it away. Settings → Keybindings → *Show the shortcuts* turns it off.
 - `Ctrl+Shift+E` splits side by side and `Ctrl+Shift+O` splits top and bottom. The new pane opens in the focused
   pane's folder. Drag a divider or press `Ctrl+Shift+Arrows` to resize, and press `Alt+Arrows` to move focus.
+- **Move a pane** by dragging its title bar onto another pane: near a side it takes that half of the other's place, in the middle
+  the two change places, and what letting go would do shows as you go. `Esc` leaves it where it was. `Alt+Shift+Arrows` do it from
+  the keyboard: the pane changes places with its neighbour that way, or goes along that whole edge when there is none. The
+  right-click menu and [the box](#the-box) also send a pane to a new tab or to another one. What runs in it goes on.
 - `Ctrl+Shift+X` maximizes the focused pane, and pressing it again restores the layout.
 - `Alt+A` sends what you type to every pane in the tab, and `Alt+O` stops.
 - `Ctrl+Shift+T` opens a tab in the focused pane's folder (or your home folder: Settings → Terminal → *New tabs open
@@ -198,6 +202,9 @@ the panes. There is no title bar, tab strip or status bar.
   keep it open, and when everything in it ends meanwhile it closes by itself. Idle shells close at once, and so do programs
   that hold nothing (`less`, `man`, `htop`, `tail -f`, `git log`, and `tmux`). Settings → Terminal → *Ask before closing
   something that runs* turns the question off.
+- **Click in the command you are typing** and the cursor goes there, on wrapped lines too, in bash, zsh and fish. A click past
+  its end goes to the end, and one on the prompt to the beginning. It never types into a program that runs, and the click that
+  gives a pane the keyboard or lets go of a selection does only that.
 - **Emoji** are in colour, in two cells, with the ones made of several (👩‍💻 👍🏽 🇮🇹 1️⃣) as one picture; copying gives all their
   characters. They come from the colour emoji font your desktop uses (Noto Color Emoji on most); without one they are outlines
   in the text's colour. Characters that are text unless a program asks for the emoji (✔ ✳ ▶ ™) stay text.
@@ -212,6 +219,10 @@ the panes. There is no title bar, tab strip or status bar.
 - **Copy and paste:** `Ctrl+Shift+C` and `Ctrl+Shift+V`. Plain `Ctrl+C` interrupts as usual, and plain `Ctrl+V` goes
   to the program, so Claude Code can paste an image from the clipboard. Turn on Settings → Terminal → *Copy on
   select* to copy as soon as you select.
+- **Pick text without the mouse:** `Ctrl+Shift+Space` puts a letter on every path (with its line), address, git hash, uuid,
+  branch, number and quoted piece in the pane, the lowest first. Type the letter to copy it, with `Shift` to open it (a file in
+  the viewer, an address in the browser, a commit in Review), or with `Alt` to type it where the cursor is. `Esc` or any
+  other key leaves; nothing you press meanwhile reaches the shell.
 - **Find in scrollback:** `Ctrl+Shift+F` opens a floating search bar on the focused pane (prefilled from your
   selection if you have one). Matches highlight across wrapped lines; press `Enter` / `Shift+Enter` to step through
   them, toggle `Aa` for case sensitivity, and press `Esc` to close. When it isn't in this pane, the bar names one that has it,
@@ -645,6 +656,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+J` | Go to the next agent that waits for you (then to one that failed or finished), in any tab or window |
 | `Alt+←/→/↑/↓` | Focus the neighboring pane |
 | `Ctrl+Shift+←/→/↑/↓` | Resize pane |
+| `Alt+Shift+←/→/↑/↓` | Move the pane: change places with its neighbour, or go along that edge of the tab |
 | `Ctrl+Shift+X` | Maximize or restore pane |
 | `Alt+A` / `Alt+O` | Start / stop broadcasting typing to every pane in the tab |
 | `Ctrl+Shift+T` | New tab |
@@ -672,6 +684,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Shift+Insert` / middle-click | Paste the primary selection (the text last selected, in S-term or any other program; selecting in a pane sets it) |
 | `Ctrl+Shift+F` | Find in scrollback (`Enter` / `Shift+Enter` for next / previous match, or on to the pane that has it) |
+| `Ctrl+Shift+Space` | Pick a path, link, hash or the like by its letter: the letter copies it, with `Shift` opens it, with `Alt` types it |
 | `Ctrl+Shift+A` | Ask S-term about the current terminal selection |
 | `Ctrl+Shift+L` | Copy last completed command's output |
 | `Ctrl+Alt+↑/↓` | Jump to previous / next shell prompt |
@@ -684,12 +697,12 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Esc` | Close the box, Settings or a file with the stage to itself, or let go of a drag |
 | `Ctrl+Shift+Q` | Close the window (what runs can go on without it) |
 
-**Mouse:** click a pane to focus it, drag to select, double-click to select a word and triple-click to select a line.
+**Mouse:** click a pane to focus it, click in the command you are typing to put the cursor there, drag to select, double-click to select a word and triple-click to select a line.
 Scroll for scrollback; scroll with the button still held, or drag past the top or bottom of the text, to stretch the
 selection through it (the further out, the faster it scrolls). Programs that ask for
 mouse input (Claude Code's fullscreen view, vim with `mouse=a`, htop) get the clicks, drags and wheel and select text
-themselves, so hold `Shift` to use S-term's selection (and scrollback) in them anyway. Drag a divider to resize panes,
-and middle-click a tab to close it.
+themselves, so hold `Shift` to use S-term's selection (and scrollback) in them anyway. Drag a divider to resize panes and a
+pane's title bar to move it, and middle-click a tab to close it.
 
 ## Files and privacy
 
@@ -780,6 +793,8 @@ glibc as new as yours.
 | `src/app/palette.rs` | The list of commands the box searches, and the Ask S-term popup |
 | `src/app/blocks.rs` | What a pane shows of each command (its line, mark, time, buttons, the command kept at the top) |
 | `src/app/start.rs` | What a new pane offers until something is typed |
+| `src/app/moving.rs` | Moving a pane by its title bar or the keyboard, and to another tab |
+| `src/app/pick.rs` | Letters on what can be picked in a pane (`Ctrl+Shift+Space`) |
 | `src/app/away.rs` | The note of what an agent did while its pane was out of sight |
 | `src/app/hints.rs` | The shortcuts shown while `Ctrl+Shift` is held |
 | `src/app/ask.rs` | The conversation view, and the assistant's tools (reading panes, running commands, approvals) |
@@ -796,12 +811,12 @@ glibc as new as yours.
 | `src/hold.rs` | The small process beside each window that keeps its panes when it goes (`s-term hold`), what they printed, and handing them on |
 | `src/graphics.rs` | Pictures in the panes: the three protocols, decoding, painting |
 | `src/shell.rs` | How bash, zsh and fish are started so that they read S-term's prompt script after your own files |
-| `src/commands.rs` | The commands run in a pane (OSC 133): their text, output, result and time, folding, and the shells' history files |
+| `src/commands.rs` | The commands run in a pane (OSC 133): their text, output, result and time, folding, what a click in the command line sends, and the shells' history files |
 | `src/status.rs` | The Program Status Protocol (OSC 7501): reads each pane's output on its I/O thread, answers the probe, keeps what each program says it is doing, and notifies while the window isn't drawn |
 | `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows. Its socket also answers `s-term read` and `send` |
 | `src/layout.rs` | The split tree |
 | `src/search.rs` | Scrollback search across wrapped lines |
-| `src/links.rs` | Finding the web address, OSC 8 hyperlink, file (`path:line` and the like) or folder at a place in the text |
+| `src/links.rs` | Finding the web address, OSC 8 hyperlink, file (`path:line` and the like) or folder at a place in the text, and all that is worth picking on a screen |
 | `src/notify.rs` | Click-to-focus desktop notifications (with Wayland `xdg_activation_v1`), the token that lets a program S-term opens come to the front, and synthesized sound presets |
 | `src/dnd.rs` | Files dragged to and from other programs on Wayland, through `vendor/smithay-clipboard` |
 | `src/files.rs` | What is done to files (new, rename, move, copy, trash, undo), opening them in other programs, and the editor |
