@@ -4,6 +4,7 @@
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Stroke};
 
+use super::closing::What;
 use super::STerm;
 use crate::icons::{self, Icon};
 use crate::sidebar::Tab as View;
@@ -152,13 +153,13 @@ impl STerm {
                 Act::NewTab => self.new_tab(),
                 Act::NewBranch => self.new_branch(None),
                 Act::Select(i) => self.active = i.min(self.tabs.len().saturating_sub(1)),
-                Act::CloseTab(i) => self.close_tab(i),
+                Act::CloseTab(i) => {
+                    let ids = self.tabs.get(i).map(|t| t.id).into_iter().collect();
+                    self.ask_close(What::Tabs(ids));
+                }
                 Act::CloseOtherTabs(keep) => {
-                    for j in (0..self.tabs.len()).rev() {
-                        if j != keep {
-                            self.close_tab(j);
-                        }
-                    }
+                    let ids = self.tabs.iter().enumerate().rev().filter(|(j, _)| *j != keep).map(|(_, t)| t.id).collect();
+                    self.ask_close(What::Tabs(ids));
                 }
                 Act::DuplicateTab(i) => {
                     let cwd = self.tabs.get(i).and_then(|t| self.panes.get(&t.focus)).and_then(|p| p.cwd());
@@ -190,7 +191,7 @@ impl STerm {
                     let ctx = self.ctx.clone();
                     self.run_sidebar_actions(&ctx, vec![crate::sidebar::UiAction::Answer(pane, menu, pick)]);
                 }
-                Act::ClosePane(pane) => self.close_pane(pane),
+                Act::ClosePane(pane) => self.ask_close(What::Pane(pane)),
             }
         }
     }

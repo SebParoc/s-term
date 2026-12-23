@@ -714,7 +714,7 @@ impl STerm {
                 "split-d" => self.do_action(input::Action::SplitStacked, &ctx),
                 "find" => self.open_search(),
                 "clear" => self.clear_scrollback(),
-                "close" => self.close_pane(pid),
+                "close" => self.ask_close(super::closing::What::Pane(pid)),
                 _ => {}
             }
         }

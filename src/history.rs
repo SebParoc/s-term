@@ -8,13 +8,16 @@
 //! Files, in `~/.local/share/s-term/` and shared by every S-term window:
 //! - `history.json`: the entries, newest first. Each change re-reads the file first, so windows
 //!   don't drop each other's entries.
-//! - `sessions/<pid>.json`: each open window's tabs, rewritten as they change. At startup the files
-//!   of windows that are gone (a crash, a logout) become session entries, like a normal quit.
+//! - `sessions/<pid>.json`: each open window's tabs, rewritten as they change, and their panes' text as
+//!   it was at most `TEXTS_EVERY` ago. At startup the files of windows that are gone (a crash, a logout)
+//!   become session entries, like a normal quit.
 //!
 //! This file holds the data, the files and the panel. The app (`app/history.rs`) records panes as
 //! they close, keeps the session file, and restores entries.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense};
@@ -33,6 +36,8 @@ const MAX_ENTRIES: usize = 60;
 const RELOAD_EVERY: Duration = Duration::from_secs(2);
 /// A change of titles alone (Claude Code animates its own) is written at most this often.
 const TITLES_EVERY: Duration = Duration::from_secs(30);
+/// How often the open panes' text is read again for the session file.
+const TEXTS_EVERY: Duration = Duration::from_secs(20);
 /// Longer command lines aren't typed again.
 const MAX_COMMAND: usize = 400;
 const ROW_H: f32 = 46.0;
@@ -358,7 +363,7 @@ pub fn probe(pgid: u32) -> (Vec<String>, Option<Agent>) {
 }
 
 /// A process's command line, split into arguments.
-fn cmdline(pid: u32) -> Vec<String> {
+pub fn cmdline(pid: u32) -> Vec<String> {
     let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return Vec::new() };
     let argv: Vec<String> = raw.split(|&b| b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
     retitled(argv)
@@ -580,6 +585,97 @@ fn s_term_alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end() == "s-term")
 }
 
+/// Reads the end of a pane's text, as its entry keeps it, from any thread.
+pub type Reader = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// This window's open tabs, as the session file is to have them.
+#[derive(Default)]
+struct Open {
+    tabs: Vec<TabRec>,
+    active: usize,
+    /// Each pane, tab by tab in layout order.
+    panes: Vec<(PaneId, Reader)>,
+    /// The tabs changed since they were last written.
+    fresh: bool,
+}
+
+/// What the window shares with the thread that writes its session file. The thread reads the panes' text itself, so that a
+/// window that isn't drawn (which runs no `update()`) keeps what its panes print too.
+struct Keeper {
+    open: Mutex<Open>,
+    wake: Condvar,
+    /// The file is gone for good: the window is closing, or its tabs aren't to be kept. Held during each write.
+    over: Mutex<bool>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Keeper {
+    fn start(file: PathBuf) -> Arc<Self> {
+        let keeper = Arc::new(Keeper { open: Default::default(), wake: Condvar::new(), over: Mutex::new(false) });
+        let me = keeper.clone();
+        if let Err(e) = std::thread::Builder::new().name("s-term-session".into()).spawn(move || me.run(&file)) {
+            eprintln!("s-term: history: the session file isn't kept: {e}");
+        }
+        keeper
+    }
+
+    /// Writes the file when the tabs change, and every `TEXTS_EVERY` when a pane's text did.
+    fn run(&self, file: &Path) {
+        let mut texts: HashMap<PaneId, String> = HashMap::new();
+        let mut read: Option<Instant> = None;
+        let mut written: Option<(Vec<TabRec>, usize)> = None;
+        loop {
+            let left = read.map_or(TEXTS_EVERY, |t| TEXTS_EVERY.saturating_sub(t.elapsed()));
+            let (mut tabs, active, panes) = {
+                let (mut open, _) = self.wake.wait_timeout_while(lock(&self.open), left, |o| !o.fresh).unwrap_or_else(|e| e.into_inner());
+                open.fresh = false;
+                (open.tabs.clone(), open.active, open.panes.clone())
+            };
+            if *lock(&self.over) {
+                return;
+            }
+            if read.is_none_or(|t| t.elapsed() >= TEXTS_EVERY) {
+                texts = panes.iter().map(|(id, text)| (*id, text())).collect();
+                read = Some(Instant::now());
+            }
+            let mut order = panes.iter();
+            for t in &mut tabs {
+                t.layout.each_mut(&mut |p| {
+                    let text = order.next().and_then(|(id, _)| texts.get(id));
+                    // (An agent's conversation comes back itself, as when its pane is closed.)
+                    if p.agent.is_none() {
+                        p.scrollback = text.cloned().unwrap_or_default();
+                    }
+                });
+            }
+            let now_open = (tabs, active);
+            if now_open.0.is_empty() || written.as_ref() == Some(&now_open) {
+                continue;
+            }
+            let over = lock(&self.over);
+            if *over {
+                return;
+            }
+            let json = serde_json::to_vec(&SessionFile { pid: std::process::id(), updated: now(), active, tabs: now_open.0.clone() }).unwrap_or_default();
+            if let Err(e) = write_private(file, &json) {
+                eprintln!("s-term: history: {}: {e}", file.display());
+            }
+            drop(over);
+            written = Some(now_open);
+        }
+    }
+
+    /// Nothing is written any more once this returns.
+    fn stop(&self) {
+        *lock(&self.over) = true;
+        lock(&self.open).fresh = true;
+        self.wake.notify_all();
+    }
+}
+
 fn new_id(v: &[Entry]) -> u64 {
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
     ms.max(v.iter().map(|e| e.id).max().unwrap_or(0) + 1)
@@ -600,7 +696,9 @@ pub struct History {
     /// `history.json`'s modification time when last read or written.
     seen: Option<SystemTime>,
     checked: Option<Instant>,
-    /// The session as last written: in full, without titles, and when.
+    /// Writes this window's session file.
+    keeper: Option<Arc<Keeper>>,
+    /// The session as last handed to it: in full, without titles, and when.
     session_full: String,
     session_key: String,
     session_at: Option<Instant>,
@@ -620,6 +718,11 @@ impl History {
 
     fn sessions_dir(&self) -> Option<PathBuf> {
         Some(self.dir.as_ref()?.join("sessions"))
+    }
+
+    /// This window's session file.
+    fn session_file(&self) -> Option<PathBuf> {
+        Some(self.sessions_dir()?.join(format!("{}.json", std::process::id())))
     }
 
     /// Reads the file. Each entry is read on its own, so one this version can't read costs only itself
@@ -779,35 +882,45 @@ impl History {
         rd.flatten().filter_map(|e| e.path().file_stem()?.to_str()?.parse::<u32>().ok()).any(|pid| pid != me && s_term_alive(pid))
     }
 
-    /// Keeps this window's session file up to date. Cheap to call often: it writes only on change.
-    pub fn write_session(&mut self, tabs: &[TabRec], active: usize) {
-        let pid = std::process::id();
-        let Some(p) = self.sessions_dir().map(|d| d.join(format!("{pid}.json"))) else { return };
-        let full = serde_json::to_string(&(tabs, active)).unwrap_or_default();
-        if full == self.session_full {
-            return;
+    /// Keeps this window's session file up to date, with the text of its `panes` (each one, tab by tab in layout order).
+    /// Cheap to call often: the file is written on a thread of its own, and only on change.
+    pub fn keep_session(&mut self, tabs: Vec<TabRec>, active: usize, panes: Vec<(PaneId, Reader)>) {
+        let Some(file) = self.session_file() else { return };
+        let full = serde_json::to_string(&(&tabs, active)).unwrap_or_default();
+        let fresh = full != self.session_full && {
+            let mut untitled = tabs.clone();
+            for t in &mut untitled {
+                t.layout.each_mut(&mut |p| p.title.clear());
+            }
+            let key = serde_json::to_string(&(&untitled, active)).unwrap_or_default();
+            let due = key != self.session_key || self.session_at.is_none_or(|t| t.elapsed() >= TITLES_EVERY);
+            self.session_key = key;
+            due
+        };
+        let keeper = self.keeper.get_or_insert_with(|| Keeper::start(file));
+        let mut open = lock(&keeper.open);
+        open.panes = panes;
+        if fresh {
+            (open.tabs, open.active, open.fresh) = (tabs, active, true);
+            keeper.wake.notify_one();
+            (self.session_full, self.session_at) = (full, Some(Instant::now()));
         }
-        let mut untitled = tabs.to_vec();
-        for t in &mut untitled {
-            t.layout.each_mut(&mut |p| p.title.clear());
+    }
+
+    /// This window's session file goes, until `keep_session` is called again.
+    pub fn drop_session(&mut self) {
+        let Some(keeper) = self.keeper.take() else { return };
+        keeper.stop();
+        (self.session_full, self.session_key, self.session_at) = (String::new(), String::new(), None);
+        if let Some(p) = self.session_file() {
+            let _ = std::fs::remove_file(p);
         }
-        let key = serde_json::to_string(&(&untitled, active)).unwrap_or_default();
-        if key == self.session_key && self.session_at.is_some_and(|t| t.elapsed() < TITLES_EVERY) {
-            return;
-        }
-        let json = serde_json::to_vec(&SessionFile { pid, updated: now(), active, tabs: tabs.to_vec() }).unwrap_or_default();
-        if let Err(e) = write_private(&p, &json) {
-            eprintln!("s-term: history: {}: {e}", p.display());
-        }
-        (self.session_full, self.session_key, self.session_at) = (full, key, Some(Instant::now()));
     }
 
     /// The window is closing: its session file goes, and its open tabs become a session entry.
     pub fn end_session(&mut self, tabs: Vec<TabRec>, active: usize) {
         self.push(Entry { kind: Kind::Session, closed: now(), tabs, active, ..Default::default() });
-        if let Some(p) = self.sessions_dir().map(|d| d.join(format!("{}.json", std::process::id()))) {
-            let _ = std::fs::remove_file(p);
-        }
+        self.drop_session();
     }
 }
 
@@ -1252,11 +1365,51 @@ mod tests {
 
         // This window's own session file comes and goes with it.
         let mine = dir.join(format!("sessions/{}.json", std::process::id()));
-        h.write_session(&e.tabs, 0);
-        assert!(mine.exists());
+        h.keep_session(e.tabs.clone(), 0, Vec::new());
+        assert!(soon(|| mine.exists()));
         h.end_session(e.tabs.clone(), 0);
         assert!(!mine.exists());
         assert_eq!(h.offer().map(|x| x.tabs.len()), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The thread that writes the session file has got to it.
+    fn soon(ok: impl Fn() -> bool) -> bool {
+        (0..500).any(|_| {
+            ok() || {
+                std::thread::sleep(Duration::from_millis(10));
+                false
+            }
+        })
+    }
+
+    /// Killed, not closed: a window's session file has what its panes showed, so its session comes back with it. An agent's
+    /// screen isn't kept, since its conversation is. And a file from before there was any text still loads.
+    #[test]
+    fn a_killed_window_comes_back_with_its_text() {
+        let says = |s: &'static str| -> Reader { Arc::new(move || s.to_string()) };
+        let dir = temp_dir("text");
+        let mut h = History::open(Some(dir.clone()));
+        let mut claude = pane("/srv/web", &["claude"]);
+        claude.agent = Some(Agent { kind: AgentKind::Claude, session: "08dbf0dd-5f37-4bb8-b4ed-dc8ec1731037".into() });
+        let split = Layout::Split { side_by_side: true, ratio: 0.5, a: Box::new(Layout::Pane(claude)), b: Box::new(Layout::Pane(pane("/srv/api", &["npm", "run", "dev"]))) };
+        let tabs = vec![TabRec { layout: split, focus: 1 }, TabRec { layout: Layout::Pane(pane("/srv/notes", &[])), focus: 0 }];
+        h.keep_session(tabs, 1, vec![(7, says("an agent's screen")), (3, says("ready on :3000")), (9, says("$ make\nok"))]);
+        let mine = dir.join(format!("sessions/{}.json", std::process::id()));
+        assert!(soon(|| mine.exists()));
+        // The same file, left behind by a process that is gone.
+        std::fs::copy(&mine, dir.join("sessions/999999999.json")).unwrap();
+        let mut next = History::open(Some(dir.clone()));
+        next.adopt_orphans();
+        let e = next.offer().expect("offered").clone();
+        let texts: Vec<&str> = e.panes().iter().map(|p| p.scrollback.as_str()).collect();
+        assert_eq!((texts, e.active, e.tabs[0].focus), (vec!["", "ready on :3000", "$ make\nok"], 1, 1));
+        // Not to be kept any more (Settings): the file goes, and nothing writes it again.
+        h.drop_session();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!mine.exists());
+        let old: SessionFile = serde_json::from_str(r#"{"pid":5,"updated":9,"tabs":[{"layout":{"pane":{"cwd":"/srv"}}}]}"#).unwrap();
+        assert_eq!(old.tabs[0].layout.panes()[0].scrollback, "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

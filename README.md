@@ -150,6 +150,12 @@ the panes. There is no title bar, tab strip or status bar.
   in*). `Ctrl+Shift+N` opens a new window in that folder.
 - `Ctrl+Shift+W` closes the pane, and `Ctrl+Shift+R` brings it back (see [History](#history)). Closing the last pane
   closes the window.
+- **Closing something that still runs** asks first, however you close it (a pane, a tab, the window): a dialog names what
+  would end, such as an agent, a server, a training run, an editor or a job in the background, with what it is doing and
+  for how long. `Enter` closes it all the same, `Esc` keeps it open, and when everything in it ends meanwhile it closes by
+  itself. Idle shells close at once, and so do programs that hold nothing (`less`, `man`, `htop`, `tail -f`, `git log`, and
+  `tmux`, whose sessions go on without the window). Settings → Terminal → *Ask before closing something that runs* turns
+  the question off.
 - **Drag and drop:** drop files from another program or from the [Explorer](#explorer) on a pane to paste their quoted paths. Claude Code turns a pasted image path into an
   attachment. Drop a single folder on a pane that's at an empty prompt to `cd` into it. Drop folders on the **+** to
   open a tab in each one.
@@ -357,15 +363,16 @@ new shells from what was saved:
   at the prompt, so you decide whether to press `Enter`.
 - **The last session:** when a window closes with tabs open, they become one *Session* entry. Next time S-term starts,
   a popup at the bottom offers to reopen them until you start typing. Turn on Settings → Terminal → *Reopen last
-  session at startup* to reopen them without asking. Windows that crashed or were killed at logout are caught too,
-  because each window keeps its open tabs in `~/.local/share/s-term/sessions/<pid>.json`.
+  session at startup* to reopen them without asking. Windows that crashed or were killed at logout are caught too, with
+  their panes' text as it was at most 20 seconds before, because each window keeps its open tabs in
+  `~/.local/share/s-term/sessions/<pid>.json`.
 
 Right-click an entry to reopen a single pane as a split, copy its folder, make a launcher for it, or delete it. The
 trash button in the header clears everything. A lone idle shell in your home folder isn't kept, and the list holds
 the newest 60 entries.
 
-History is saved in `~/.local/share/s-term/history.json`, readable only by you, since it holds folder names and
-command lines. Turn it off in Settings → Terminal → *Remember closed tabs*.
+History is saved in `~/.local/share/s-term/history.json`, readable only by you, since it holds folder names, command
+lines and the last 200 lines or so of each pane. Turn it off in Settings → Terminal → *Remember closed tabs*.
 
 ### Agents messaging each other
 
@@ -486,7 +493,7 @@ controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change 
 | Section | What's in it |
 |---|---|
 | Appearance | Theme (Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon), glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, what a new pane offers, marking each command, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
-| Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, remembering closed tabs, reopening the last session at startup, what an agent did meanwhile, desktop notifications |
+| Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, asking before something that runs is closed, remembering closed tabs, reopening the last session at startup, what an agent did meanwhile, desktop notifications |
 | Explorer | Extra folders, hidden files, git-ignored files, the editor, offering to clean up worktrees, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |
 | AI tools | Which tools to track, what the activity heatmap measures, letting agents message each other, the Claude Code status-line hook |
@@ -516,7 +523,7 @@ that use the new one.
 |---|---|
 | `Ctrl+Shift+E` | Split side by side |
 | `Ctrl+Shift+O` | Split top and bottom |
-| `Ctrl+Shift+W` | Close pane |
+| `Ctrl+Shift+W` | Close pane (asks when something runs there) |
 | `Ctrl+Shift+R` | Reopen the last closed tab, pane or session |
 | `Ctrl+Shift+J` | Go to the next agent that waits for you (then to one that failed or finished), in any tab or window |
 | `Alt+←/→/↑/↓` | Focus the neighboring pane |
@@ -570,7 +577,7 @@ and middle-click a tab to close it.
 | `~/.config/s-term/keys.json` | API keys, readable only by you |
 | `~/.config/s-term/prompt-dir`, `prompt-user` | Flags the [prompt script](#shell-prompt) checks |
 | `~/.local/share/s-term/history.json` | [History](#history), readable only by you |
-| `~/.local/share/s-term/sessions/<pid>.json` | Each open window's tabs, so a crashed window's session isn't lost |
+| `~/.local/share/s-term/sessions/<pid>.json` | Each open window's tabs and the end of their panes' text, so a crashed window's session isn't lost. Readable only by you |
 | `~/.local/share/s-term/usage-daily.json` | Daily token totals |
 | `~/.local/share/s-term/s-term-prompt.sh` | The prompt script, when you don't have `~/.bashrc.d` |
 | `~/.cache/s-term/claude-status/` | What Claude Code's status line last reported |
@@ -651,6 +658,7 @@ glibc as new as yours.
 | `src/app/ask.rs` | The conversation view, and the assistant's tools (reading panes, running commands, approvals) |
 | `src/app/launch.rs` | Runs launchers: opens their pane, types the commands at the prompt, tracks what they're doing |
 | `src/app/history.rs` | Records tabs as they close and the window's session, the startup popup, reopening entries |
+| `src/app/closing.rs` | What still runs in a pane, tab or window that is to be closed, and the question before it ends |
 | `src/app/branches.rs` | The dialog for a new branch, going to a worktree's pane, closing the panes of one that goes, and the question when its last pane closes |
 | `src/app/settings.rs` | Settings page, including About |
 | `src/app/setup.rs` | First-run setup screen |

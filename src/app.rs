@@ -11,12 +11,14 @@
 //! - `settings` : the settings page (Ctrl+,)
 //! - `launch`   : runs the Launchpad's launchers in their panes
 //! - `history`  : records closed tabs and the session, reopens them
+//! - `closing`  : asks before closing what still runs
 
 mod ask;
 mod away;
 mod blocks;
 mod branches;
 mod chrome;
+mod closing;
 mod devshot;
 mod finder;
 mod hints;
@@ -148,6 +150,8 @@ pub struct STerm {
     launch_checked: Option<Instant>,
     /// Closed tabs and the last session (the History view).
     hist: history::HistState,
+    /// The question before something that runs is closed.
+    closing: closing::Closing,
     /// Who is in each pane (name, project, branch, colour, state), made once a frame for the roster and pane headers.
     idents: ident::Idents,
     /// The other S-term windows: their agents, and requests to show one of this window's panes.
@@ -275,6 +279,7 @@ impl STerm {
             launch_status: Default::default(),
             launch_checked: None,
             hist: Default::default(),
+            closing: Default::default(),
             idents: Default::default(),
             v_seen: false,
             search: Default::default(),
@@ -756,7 +761,7 @@ impl STerm {
             Action::SplitSideBySide => self.split(Orientation::SideBySide),
             Action::ClosePane => {
                 if let Some(id) = self.tab().map(|t| t.focus) {
-                    self.close_pane(id);
+                    self.ask_close(closing::What::Pane(id));
                 }
             }
             Action::NewTab => self.new_tab(),
@@ -1002,7 +1007,9 @@ impl STerm {
     /// The layer of the dialog Tab goes round in, while Settings (not while it waits for a shortcut's key)
     /// or the setup dialog is open.
     fn dialog_layer(&self) -> Option<egui::LayerId> {
-        let id = if self.setup.is_some() {
+        let id = if self.closing.open() {
+            "s-term-closing"
+        } else if self.setup.is_some() {
             "s-term-setup"
         } else if self.branching.is_some() {
             "s-term-new-branch"
@@ -1017,7 +1024,7 @@ impl STerm {
     fn modal_open(&self) -> bool {
         // The Ask popup in its own window leaves the terminal usable.
         let ask_floating = self.palette.mode == palette::Mode::Ask && self.palette.ask_windowed;
-        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.branching.is_some() || self.sidebar.viewer_active()
+        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.branching.is_some() || self.closing.open() || self.sidebar.viewer_active()
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
@@ -1040,6 +1047,12 @@ impl STerm {
             // Overlays own the keyboard: Esc closes the top one, nothing reaches the shell.
             for ev in events {
                 if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+                    if self.closing.open() {
+                        if key == Key::Escape {
+                            self.closing.keep();
+                        }
+                        continue;
+                    }
                     if self.setup.is_some() || self.settings.capturing_key.is_some() {
                         continue;
                     }
@@ -1545,6 +1558,7 @@ impl eframe::App for STerm {
         self.process_term_events(ctx);
         self.peer_requests(ctx);
         self.handle_keyboard(ctx);
+        self.close_requested(ctx);
         self.wheel_zoom(ctx);
         if self.tabs.is_empty() {
             ctx.send_viewport_cmd(ViewportCommand::Close);

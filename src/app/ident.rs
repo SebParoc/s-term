@@ -162,7 +162,7 @@ pub(super) fn tool_name(tool: &str) -> &'static str {
 }
 
 /// A program's command line as it would be typed: its name without its folder, then its arguments.
-fn command_line(cmd: &[String]) -> String {
+pub(super) fn command_line(cmd: &[String]) -> String {
     let name = cmd.first().map(|c| Path::new(c).file_name().map_or_else(|| c.clone(), |n| n.to_string_lossy().into_owned())).unwrap_or_default();
     let line = std::iter::once(name.as_str()).chain(cmd[1.min(cmd.len())..].iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
     line.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect::<String>().trim_end().to_string()

@@ -52,7 +52,8 @@ tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches 
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries)
-`away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card) `scriptsoffer` (the
+`closing` (the question before the active tab closes, as if each of its panes ran something: the sample agents after
+`agents`, else sample programs; `closing=window` for the window) `away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card) `scriptsoffer` (the
 offer to update the prompt script) `fold=<n>` (fold the output of command n) `scroll=<n>` (scroll back n lines) `find=<query>` (the
 box with this typed), those three after the `S_TERM_RUN` lines; `point=<x>x<y>` (the pointer rests there) `until=<file>` (prints
 `s-term: ready`, then shoots once that file exists, for a script that drives real input) `restoreoffer` (the startup
@@ -110,6 +111,7 @@ before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
 | Leftover offer | bottom centre of the terminal area, when the restore offer isn't there | `leftover_offer(ctx, area)` (`branches.rs`) | `leftovers` | opens the Branches page on that worktree |
 | Settings, setup, new branch | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)`, `new_branch_ui(ctx)` (`branches.rs`) | `config`; `Sidebar::repo` | |
+| Closing question | centred on the window, over a dimmed backdrop | `closing_ui(ctx)` (`closing.rs`) | what runs in the panes to be closed, read from /proc twice a second | closes them (`close_now`), or keeps them |
 | Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`), which shows the box (`finder_ui`, `finder.rs`) or the Ask (`ask.rs`) | everything the box searches | a `Go`, carried out by `STerm::go` |
 | Script offer | bottom centre of the terminal area, when no other offer is there | `scripts_offer(ctx, area)` (`blocks.rs`) | the installed prompt scripts, read once at the start | |
 | Away notes | top right of each pane on screen | `away_ui(ctx)` (`away.rs`) | `sidebar.agents`, the usage snapshot | `ViewAt`, or Source control filtered to the agent |
@@ -143,7 +145,7 @@ To move or replace one:
   Keep them after the `CentralPanel` and in that order.
 - Keyboard: a text field in a region must set a flag that `handle_keyboard` checks (`Sidebar::typing()`,
   `tab_typing`, `search.typing`), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
-  id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`, `"s-term-new-branch"`), and `modal_open` lists what takes the keyboard. The
+  id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`, `"s-term-new-branch"`, `"s-term-closing"`), and `modal_open` lists what takes the keyboard. The
   viewer is in that list: docked beside the panes instead of over them, it would still take every key from the shell.
   Everything clickable in the roster and the stage head uses `CLICK` (`look::button` too), never a focusable sense.
 - With a frameless window, the empty space of the stage's head and of the roster's head moves and maximizes it
@@ -316,6 +318,16 @@ frame counts).
 - All of it has to go through the one `wl_data_device` egui-winit's clipboard makes: `vendor/smithay-clipboard/README.md`
   says why. That crate is patched in with `[patch.crates-io]`; a change there can break copy and paste, so try both.
 
+### Closing (`src/app/closing.rs`)
+
+What the user closes goes through `STerm::ask_close(What)`, never `close_pane` or `close_tab` (those are for a pane whose
+program ended, and for what was asked about already: a worktree's removal, the assistant's `close_pane`). The window's ×,
+`Ctrl+Shift+Q` and the compositor all arrive as `close_requested`, which `STerm::close_requested` cancels (`CancelClose`)
+while something runs. `jobs` says what runs: one read of /proc, and the shell's jobs by process group, in front or in the
+background; `harmless` is the list of programs that hold nothing and never ask, so add only what loses nothing. Set
+`closing.sure` before a `ViewportCommand::Close` that nobody is there to confirm (screenshot mode does). A SIGTERM or the
+compositor going away asks nothing.
+
 ### History (`src/history.rs` + `src/app/history.rs`)
 
 `close_pane` records the pane (or its whole tab, when it's the last pane there) before `drop_pane` removes it;
@@ -328,7 +340,9 @@ agent's resume command, but only types other programs' command lines without Ent
 and lines with control characters are dropped, because all of it is typed into a shell.
 
 `~/.local/share/s-term/history.json` is shared by every window: each change re-reads it, edits and writes it back.
-Each window also rewrites `sessions/<pid>.json` with its open tabs; `on_exit` turns those into a session entry, and at
+Each window also keeps `sessions/<pid>.json` with its open tabs (`History::keep_session`), written by a thread of its own
+(`s-term-session`), which reads the panes' text itself every 20 s through a `Reader` each: that way a killed window comes
+back with its text, also one that was hidden; `on_exit` turns the tabs into a session entry, and at
 startup `adopt_orphans` does the same for windows that died without `on_exit`. Screenshot mode keeps the history in
 memory and never touches these files.
 
