@@ -181,7 +181,8 @@ the panes. There is no title bar, tab strip or status bar.
 - **Closing the window ends nothing.** When something runs in it, S-term asks: **Keep them running** (`Enter`), end them, or
   cancel; *Do this every time* settles it (also in Settings → Terminal → *When the window closes while something runs*). What
   you keep runs on without a window: open S-term again and it is back, the same tabs, splits and scrollback, the same
-  processes. It is the same after a crash or a `kill` of the window. While no window is open, the desktop still tells you
+  processes. Started in another folder (from a file manager, or with `cd`), it opens a tab there too. It is the same after a
+  crash or a `kill` of the window. While no window is open, the desktop still tells you
   when an agent waits or a command ends, and a click opens S-term. Logging out ends it all (then the
   [session](#history) can be reopened).
 - **Restart into a new build:** when S-term's program is replaced while it runs, a card offers to restart, and *Restart
@@ -328,8 +329,8 @@ A card over the panes for files, Markdown and images. It reads the file again wh
 
 `Ctrl+Shift+D`, or **Review** in the stage's head: every change since the last commit in one scroll. It shares the
 stage with one pane, the focused one or the agent's you filter it to, which keeps at least 80 columns, stays live and keeps
-the keyboard, so you can answer an agent while you read what it did. The tab's other panes wait as they are (**+2 panes** in
-the header, or closing Review, brings them back); the roster still goes to any of them. Drag the edge between the two to
+the keyboard, so you can answer an agent while you read what it did. The tab's other panes wait as they are (**Show all 3 panes** in
+its header, or closing Review, brings them back); the roster still goes to any of them. Drag the edge between the two to
 share the room out, and double-click it to reset. In a narrow window Review has the stage to itself, and `Esc` goes back.
 
 - **What was committed too:** an agent that commits as it goes leaves nothing uncommitted to read. The pill at Review's title

@@ -200,7 +200,8 @@ To move or replace one:
   `Folds` and `View` map screen rows to grid lines. Painting, the mouse, the wheel, the scrollbar and the search all go
   through the pane's view: never compute a line from `display_offset` yourself. `blocks.rs` draws it.
 - `Pane::write` is for what the user (or S-term for them) types: it counts (`typed`, `untouched`), and the new pane's
-  offers and the away note go by that. What a program asked for (focus reports, `PtyWrite`) goes through `Pane::answer`.
+  offers and the away note go by that. At a `\r` it notes the line at the prompt (`note_entered`; it locks the `Term`, so don't call
+  `write` with the lock held), which names a command whose output pushed its prompt out of the scrollback. What a program asked for (focus reports, `PtyWrite`) goes through `Pane::answer`.
 - **Shell integration** (`shell.rs`): `Pane::spawn` starts bash, zsh and fish through `shell::start`, which has them read
   `scripts/s-term-prompt.*` (built in, written to `$XDG_RUNTIME_DIR/s-term/shell/<hash>/`) after the user's own files:
   `--rcfile` for bash, `--posix` with `ENV` for a login bash, `ZDOTDIR` for zsh, `--init-command` for fish. The files in
@@ -246,6 +247,8 @@ frame there when the shortcut opened something that takes the keyboard, and `fee
 to the field once it has the focus. A new action that opens a text field beside the panes goes in `keys_moved`. `box_cut` does
 the same inside the box, so Enter always answers for the words before it.
 
+- An open right-click menu takes every key (`menu_takes_keys`, first thing in `handle_keyboard`): none may reach the program behind
+  it.
 - To add an action: add the `Action` variant, its binding in `action_for`, its handling in `do_action`, an entry in
   the palette's command list (`app/palette.rs`), and a row in the README shortcut table.
 - Clickable widgets use `app::CLICK`, `CLICK_DRAG` and `DRAG` (and an equivalent `CLICK` in sidebar/usage_ui).
