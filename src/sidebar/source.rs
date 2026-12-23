@@ -921,6 +921,21 @@ mod tests {
     }
 
     #[test]
+    fn escape_drops_a_remark_with_nothing_in_it_and_keeps_one_with_words() {
+        let mut r = Rig::new("ui-esc", "sed -i 's/^3$/three/' a.txt");
+        r.sb.toggle_review();
+        r.until("the diff", |r| r.sees("three"));
+        for (text, kept) in [("", false), ("why three?", true)] {
+            assert!(r.sb.remark_demo("a.txt", 0, text, true));
+            r.settle();
+            assert!(r.sb.typing());
+            r.key(egui::Key::Escape, Default::default());
+            r.settle();
+            assert_eq!((r.sb.typing(), r.sees("Add remark")), (false, kept), "{text}");
+        }
+    }
+
+    #[test]
     fn a_filter_whose_agent_is_gone_does_not_change_what_a_commit_takes() {
         let mut r = Rig::new("ui-stale", "echo 11 >> a.txt; echo b > b.txt; git add a.txt");
         r.wide = 800.0;
