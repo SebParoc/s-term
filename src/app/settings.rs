@@ -7,10 +7,10 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, Strok
 
 use super::STerm;
 use s_style::form;
-use crate::config::{Config, CursorStyle, Glass, HeatMetric, PaneHeaders, PromptPrefix, WindowClose};
+use crate::config::{Config, CursorStyle, Glass, HeatMetric, PaneHeaders, PromptPrefix, ThemeMode, WindowClose};
 use crate::icons::{self, Icon};
 use crate::sidebar::Tab as View;
-use crate::theme::{c32, lerp_color, Theme, PRESETS};
+use crate::theme::{c32, lerp_color, Theme};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Section {
@@ -49,7 +49,8 @@ const SECTIONS: [(Section, Icon, &str); 7] = [
 /// Every setting, for the command palette: (section id for `settings_section_by_name`, section
 /// title, setting title, extra search words).
 pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
-    ("appearance", "Appearance", "Theme", "color scheme dark light"),
+    ("appearance", "Appearance", "Theme", "color scheme colour palette"),
+    ("appearance", "Appearance", "Light and dark", "match the desktop gnome system style follow bright daylight paper mode"),
     ("appearance", "Appearance", "Glass", "acrylic translucent transparency blur light"),
     ("appearance", "Appearance", "Font family", "typeface monospace"),
     ("appearance", "Appearance", "Font size", "text zoom"),
@@ -234,33 +235,94 @@ fn group(ui: &mut egui::Ui, theme: &Theme, title: &str) {
     ui.painter().rect_filled(r, 0.0, theme.border);
 }
 
-/// A clickable theme preview card.
-fn theme_card(ui: &mut egui::Ui, current: &Theme, id: &'static str, name: &str, selected: bool) -> bool {
-    let t = Theme::preset(id);
-    let (r, resp) = ui.allocate_exact_size(vec2(158.0, 108.0), Sense::click());
-    let hv = ui.ctx().animate_bool_with_time(Id::new(("s-term-themecard", id)), resp.hovered() || selected, 0.12);
+/// How a theme's card stands: not picked, kept for when its side's turn comes, or worn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    No,
+    Kept,
+    Worn,
+}
+
+/// A clickable card with a small window in the theme's own colours: the roster on the frame, a pane on the stage.
+fn theme_card(ui: &mut egui::Ui, current: &Theme, id: &'static str, name: &str, pick: Pick) -> bool {
+    let t = crate::theme::preset(id);
+    let (r, resp) = ui.allocate_exact_size(vec2(158.0, 112.0), Sense::click());
+    let picked = pick != Pick::No;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, name));
+    let hv = ui.ctx().animate_bool_with_time(Id::new(("s-term-themecard", id)), resp.hovered() || picked, 0.12);
     let p = ui.painter();
-    let preview = Rect::from_min_size(r.min, vec2(r.width(), 78.0));
-    p.rect_filled(preview, 10.0, c32(t.bg));
-    // Fake title bar + panes.
-    p.rect_filled(Rect::from_min_size(preview.min, vec2(preview.width(), 16.0)), egui::Rounding { nw: 10.0, ne: 10.0, sw: 0.0, se: 0.0 }, t.bar);
-    p.rect_filled(Rect::from_min_size(preview.min + vec2(24.0, 4.0), vec2(40.0, 8.0)), 3.0, t.elevated);
-    p.rect_filled(Rect::from_min_size(preview.min + vec2(28.0, 10.0), vec2(32.0, 1.5)), 1.0, t.accent);
-    for (i, c) in t.palette[1..7].iter().enumerate() {
-        p.circle_filled(preview.min + vec2(14.0 + i as f32 * 12.0, 30.0), 4.0, c32(*c));
+    let window = Rect::from_min_size(r.min, vec2(r.width(), 82.0));
+    p.rect_filled(window, 10.0, t.bar);
+    // The roster: three agents, the first one in front.
+    let bar = |at: egui::Pos2, w: f32, h: f32, c: Color32| p.rect_filled(Rect::from_min_size(at, vec2(w, h)), h / 2.0, c);
+    p.rect_filled(Rect::from_min_size(window.min + vec2(5.0, 9.0), vec2(36.0, 14.0)), 4.0, t.pick);
+    for (i, w) in [17.0, 12.0, 15.0].into_iter().enumerate() {
+        let y = window.min.y + 16.0 + i as f32 * 17.0;
+        p.rect_filled(Rect::from_center_size(pos2(window.min.x + 12.5, y), vec2(8.0, 8.0)), 2.5, crate::theme::agent_hue(&t, i));
+        bar(pos2(window.min.x + 20.0, y - 1.25), w, 2.5, if i == 0 { t.ink.primary } else { t.ink.tertiary });
     }
-    for (j, w) in [70.0, 100.0, 54.0].iter().enumerate() {
-        p.rect_filled(Rect::from_min_size(preview.min + vec2(10.0, 44.0 + j as f32 * 9.0), vec2(*w, 4.0)), 2.0, c32(t.fg).gamma_multiply(0.5));
+    // The stage: its title and the island, and a pane where a program printed in the terminal's colours.
+    let stage = Rect::from_min_max(window.min + vec2(46.0, 5.0), window.max - vec2(5.0, 5.0));
+    p.rect_filled(stage, 6.0, t.surface.stage);
+    bar(stage.min + vec2(6.0, 5.0), 20.0, 3.0, t.ink.primary);
+    bar(stage.min + vec2(42.0, 4.0), 34.0, 5.0, t.surface.overlay);
+    let pane = Rect::from_min_max(stage.min + vec2(4.0, 13.0), stage.max - vec2(4.0, 4.0));
+    p.rect_filled(pane, 4.0, c32(t.bg));
+    let ink = c32(t.fg).gamma_multiply(0.75);
+    let col = |i: usize| c32(t.palette[i]);
+    let lines: [&[(f32, Color32)]; 4] = [&[(5.0, col(2)), (26.0, ink)], &[(14.0, col(4)), (9.0, col(3)), (32.0, ink)], &[(22.0, col(5)), (18.0, col(6))], &[(5.0, col(2)), (12.0, col(1))]];
+    for (j, words) in lines.iter().enumerate() {
+        let (mut x, y) = (pane.min.x + 6.0, pane.min.y + 7.0 + j as f32 * 10.0);
+        for (w, c) in words.iter() {
+            bar(pos2(x, y), *w, 3.0, *c);
+            x += w + 4.0;
+        }
+        if j + 1 == lines.len() {
+            p.rect_filled(Rect::from_min_size(pos2(x, y - 2.5), vec2(4.0, 8.0)), 1.0, c32(t.cursor));
+        }
     }
-    p.rect_filled(Rect::from_min_size(preview.min + vec2(10.0 + 54.0 + 3.0, 62.0), vec2(6.0, 8.0)), 1.0, c32(t.cursor));
-    let border = if selected { current.accent } else { lerp_color(current.border, current.accent.gamma_multiply(0.5), hv) };
-    p.rect_stroke(preview.shrink(0.5), 10.0, Stroke::new(if selected { 2.0_f32 } else { 1.0 }, border));
+    let edge = if picked { current.accent } else { lerp_color(current.border, current.accent.gamma_multiply(0.5), hv) };
+    p.rect_stroke(window.shrink(0.5), 10.0, Stroke::new(if picked { 2.0_f32 } else { 1.0 }, edge));
     p.text(pos2(r.min.x + 4.0, r.max.y - 14.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), current.text);
-    if selected {
-        p.circle_filled(pos2(r.max.x - 12.0, r.max.y - 14.0), 8.0, current.accent);
-        p.text(pos2(r.max.x - 12.0, r.max.y - 14.0), Align2::CENTER_CENTER, "✓", FontId::proportional(11.0), current.bar);
+    // The one worn has the full mark; the other side's, kept for later, its outline.
+    let mark = pos2(r.max.x - 12.0, r.max.y - 14.0);
+    if pick == Pick::Worn {
+        p.circle_filled(mark, 8.0, current.accent);
+    } else if pick == Pick::Kept {
+        p.circle_stroke(mark, 7.5, Stroke::new(1.0_f32, current.accent));
     }
-    resp.clicked()
+    if picked {
+        p.text(mark, Align2::CENTER_CENTER, "✓", FontId::proportional(11.0), if pick == Pick::Worn { current.bar } else { current.accent });
+    }
+    let clicked = resp.clicked();
+    if pick == Pick::Kept {
+        resp.on_hover_text("Worn when its turn comes");
+    }
+    clicked
+}
+
+/// The themes, dark and light apart, each with the one picked for that side; and which side is worn, or whether the desktop
+/// says. A click on a card wears it, or while the desktop says, keeps it for its side.
+fn theme_choice(ui: &mut egui::Ui, theme: &Theme, cfg: &mut Config) {
+    row(ui, theme, "Light and dark", "Light is made for a bright room. With the desktop, S-term turns when GNOME's Dark Style does.", |ui| {
+        form::segmented(ui, theme, "Light and dark", &mut cfg.theme_mode, &[(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light"), (ThemeMode::Desktop, "Match the desktop")]);
+    });
+    for (side, themes) in [("Light", crate::theme::LIGHT), ("Dark", crate::theme::PRESETS)] {
+        ui.add_space(14.0);
+        ui.label(s_style::tokens::role::BODY.rich(ui.ctx(), side).color(theme.ink.secondary));
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
+            for (id, name) in themes {
+                let kept = if side == "Light" { cfg.theme_light == *id } else { cfg.theme == *id };
+                let pick = if theme.id == *id { Pick::Worn } else if kept { Pick::Kept } else { Pick::No };
+                if theme_card(ui, theme, id, name, pick) {
+                    if cfg.theme_mode == ThemeMode::Desktop { cfg.keep_theme(id) } else { cfg.wear_theme(id) }
+                }
+            }
+        });
+    }
+    ui.add_space(6.0);
 }
 
 /// Under a setting that needs S-term's prompt script: why the shell in use doesn't get it, when it doesn't.
@@ -300,7 +362,7 @@ impl STerm {
         egui::Area::new(Id::new("s-term-settings-backdrop")).order(egui::Order::Middle).fixed_pos(area.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(area.size(), Sense::click());
             if !page {
-                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(130));
+                ui.painter().rect_filled(r, 0.0, self.look.shade(130));
             }
             if resp.clicked() {
                 close = true;
@@ -310,9 +372,9 @@ impl STerm {
         let size = if page { self.central.size() } else { vec2((area.width() - 48.0).min(980.0), (area.height() - 48.0).min(760.0)) };
         let rect = if page { self.central } else { Rect::from_center_size(screen.center(), size) };
         let (round, lift) = if page { (10.0, crate::glass::Lift::Flat) } else { (22.0, crate::glass::Lift::High) };
-        let fill = if page { self.look.stage } else { Theme::preset(&self.config.theme).panel };
-        let nav_fill = if page { self.look.raised } else { Theme::preset(&self.config.theme).bar };
-        let theme = Theme::preset(&self.config.theme);
+        let theme = self.theme.clone();
+        let fill = if page { self.look.stage } else { theme.panel };
+        let nav_fill = if page { self.look.raised } else { theme.bar };
         let mut cfg = self.config.clone();
         let mut reset = false;
 
@@ -398,15 +460,7 @@ impl STerm {
             Section::Appearance => {
                 heading(ui, theme, "Appearance", "Theme, glass, font and motion. Changes apply instantly.");
                 group(ui, theme, "Theme");
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
-                    for (id, name) in PRESETS {
-                        if theme_card(ui, theme, id, name, cfg.theme == *id) {
-                            cfg.theme = id.to_string();
-                        }
-                    }
-                });
+                theme_choice(ui, theme, cfg);
                 row(ui, theme, "Glass", "Light and depth on the frame, the island and what floats. Terminal text stays on solid ground.", |ui| {
                     let opts: Vec<(Glass, &str)> = Glass::ALL.iter().map(|g| (*g, g.level().name())).collect();
                     form::segmented(ui, theme, "Glass", &mut cfg.glass, &opts);
@@ -450,7 +504,7 @@ impl STerm {
                 row(ui, theme, "Pane title bars", "Show a title bar on each pane.", |ui| {
                     form::segmented(ui, theme, "Pane title bars", &mut cfg.pane_headers, &[(PaneHeaders::Always, "Always"), (PaneHeaders::Splits, "With splits"), (PaneHeaders::Never, "Never")]);
                 });
-                row(ui, theme, "Dim inactive panes", "Darken panes that don't have focus.", |ui| {
+                row(ui, theme, "Dim inactive panes", "Panes that don't have the focus step back.", |ui| {
                     form::switch(ui, theme, "Dim inactive panes", &mut cfg.dim_inactive);
                 });
                 row(ui, theme, "Offers in a new pane", "Agents, conversations, folders and launchers, until you type.", |ui| {

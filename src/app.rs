@@ -56,7 +56,7 @@ use crate::layout::{Node, Orientation};
 use crate::pane::{GridSize, Pane, PaneId};
 use crate::render::GlyphCache;
 use crate::sidebar::{Sidebar, UiAction};
-use crate::theme::{TermColors, Theme};
+use crate::theme::{Desktop, TermColors, Theme};
 
 /// Clickable but never keyboard-focusable, so Tab/Space/Enter always go to the shell.
 pub(crate) use s_style::chrome::{CLICK, CLICK_DRAG, DRAG};
@@ -85,6 +85,8 @@ struct Toast {
 pub struct STerm {
     ctx: egui::Context,
     theme: Theme,
+    /// What the desktop says of light and dark, while the settings follow it.
+    desktop: Option<Desktop>,
     /// Settings as edited (the UI writes here)…
     config: Config,
     /// …and as last applied/saved.
@@ -213,11 +215,14 @@ pub struct STerm {
 impl STerm {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config, config_file: crate::config::ConfigFile) -> Self {
         let ctx = cc.egui_ctx.clone();
-        let theme = Theme::preset(&config.theme);
+        // (Screenshots ask nothing of the desktop.)
+        let desktop = (config.theme_mode == crate::config::ThemeMode::Desktop && std::env::var_os("S_TERM_SCREENSHOT").is_none()).then(|| Desktop::follow(&ctx));
+        let desktop_light = desktop.as_ref().and_then(|d| d.first(Duration::from_millis(250))).unwrap_or(false);
+        let theme = crate::theme::preset(config.theme_id(desktop_light));
         crate::glass::set_level(&ctx, config.glass.level());
         // The frame holds terminals darker than the stage: its light and grain stay no lighter than them.
         crate::glass::set_framing(&ctx, Some(theme.surface.content));
-        theme.apply_visuals(&ctx);
+        crate::theme::apply(&theme, &ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.style_mut(|s| {
             s.animation_time = if config.animations { 1.0 / 10.0 } else { 0.0 };
@@ -233,6 +238,7 @@ impl STerm {
         let mut app = Self {
             ctx: ctx.clone(),
             theme,
+            desktop,
             applied: config.clone(),
             config_file,
             config_checked: Instant::now(),
@@ -339,8 +345,31 @@ impl STerm {
 
     // ---------------------------------------------------------------- settings
 
+    /// Puts on the theme the settings ask for, or the desktop when they follow it, if it isn't the one worn.
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let follow = self.config.theme_mode == crate::config::ThemeMode::Desktop && self.devshot.is_none();
+        if follow != self.desktop.is_some() {
+            self.desktop = follow.then(|| Desktop::follow(ctx));
+        }
+        // Until the desktop has said, what is worn stays.
+        let light = match &self.desktop {
+            Some(d) => d.light().unwrap_or_else(|| crate::theme::is_light(&self.theme)),
+            None => false,
+        };
+        let id = crate::theme::known(self.config.theme_id(light));
+        if id == self.theme.id {
+            return;
+        }
+        self.theme = crate::theme::preset(id);
+        crate::glass::set_framing(ctx, Some(self.theme.surface.content));
+        crate::theme::apply(&self.theme, ctx);
+        // Programs that ask for the colours (OSC 10, 11) get these from here on.
+        self.desk.set_theme(&self.theme);
+    }
+
     /// Applies whatever changed in `config` since the last frame, and saves it.
     fn apply_config(&mut self, ctx: &egui::Context) {
+        self.apply_theme(ctx);
         if self.config == self.applied {
             return;
         }
@@ -350,14 +379,9 @@ impl STerm {
             self.config_file.save(&mut self.config);
         }
         let (new, old) = (&self.config, &self.applied);
-        if new.theme != old.theme {
-            self.theme = Theme::preset(&new.theme);
-            crate::glass::set_framing(ctx, Some(self.theme.surface.content));
-            self.theme.apply_visuals(ctx);
-        }
         if new.glass != old.glass {
             crate::glass::set_level(ctx, new.glass.level());
-            self.theme.apply_visuals(ctx);
+            crate::theme::apply(&self.theme, ctx);
         }
         if new.font_family != old.font_family {
             self.faux_bold = fonts::install(ctx, &new.font_family, &self.fallbacks).faux_bold;

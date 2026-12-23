@@ -10,7 +10,8 @@ use crate::icons::{self, Icon};
 
 /// The window's surfaces and inks, in steps from the theme's terminal ground: the frame (window and roster) 12 %
 /// darker, the stage 4.5 % toward the ink, raised 8.5 %, raised 2 13 %, sunk 30 % darker. The quiet ink is made
-/// to read at 4.5:1 on the stage and on raised cards.
+/// to read at 4.5:1 on the stage and on raised cards. A light theme (`crate::theme::LIGHT`) names its own steps, the other way
+/// round: the panes are the lightest, raised nearly so, and raised 2 (a chip, a hover, a quiet button) is a step darker.
 #[derive(Clone, Debug)]
 pub(super) struct Look {
     /// The theme it was made from.
@@ -19,6 +20,8 @@ pub(super) struct Look {
     pub stage: Color32,
     pub raised: Color32,
     pub raised2: Color32,
+    /// What lies on a sunk track or floats over the head: the open view's thumb, the island. Raised 2 on dark, white on light.
+    pub lifted: Color32,
     pub sunk: Color32,
     pub ink1: Color32,
     pub ink2: Color32,
@@ -30,8 +33,16 @@ pub(super) struct Look {
     pub good: Color32,
     pub warn: Color32,
     pub bad: Color32,
-    /// Dark ink on the warning fill (the waiting badge and disc).
+    /// Ink on a disc of `bad`.
+    pub on_bad: Color32,
+    /// The waiting badge, disc and pill, seen from across the room (`warn` itself on dark; there `warn` is text too, which
+    /// a full amber can't be on white), and the dark ink on it.
+    pub warn_fill: Color32,
     pub on_warn: Color32,
+    /// A light theme: dark ink on a light ground.
+    pub light: bool,
+    /// The panes' ground, for `ink_of` and `unfocused`.
+    theme: Theme,
 }
 
 fn rgb_of(c: Color32) -> Rgb {
@@ -45,6 +56,9 @@ fn scale(c: Rgb, f: f32) -> Color32 {
 
 impl Look {
     pub fn of(theme: &Theme) -> Self {
+        if crate::theme::is_light(theme) {
+            return Self::on_light(theme);
+        }
         let bg = theme.bg;
         let ink = rgb_of(theme.ink.primary);
         let toward = |t: f32| s_style::mix(bg, ink, t);
@@ -59,6 +73,7 @@ impl Look {
             stage,
             raised,
             raised2,
+            lifted: raised2,
             sunk: scale(bg, 0.70),
             ink1: theme.ink.primary,
             ink2,
@@ -70,7 +85,41 @@ impl Look {
             good: theme.tone.good.fg,
             warn: theme.tone.warning.fg,
             bad: theme.tone.bad.fg,
+            on_bad: Color32::from_rgb(0x1A, 0x05, 0x06),
+            warn_fill: theme.tone.warning.fg,
             on_warn: Color32::from_rgb(0x1A, 0x13, 0x00),
+            light: false,
+            theme: theme.clone(),
+        }
+    }
+
+    /// A light theme's surfaces are its tokens (`theme.rs` makes and tests them): mixing its ground toward the ink would
+    /// make each step up darker, the frame a mid grey and the wells nearly black.
+    fn on_light(theme: &Theme) -> Self {
+        let (s, ink) = (&theme.surface, &theme.ink);
+        Self {
+            id: theme.id,
+            frame: s.window,
+            stage: s.stage,
+            raised: s.panel,
+            raised2: s.hover,
+            lifted: s.overlay,
+            sunk: s.sunk,
+            ink1: ink.primary,
+            ink2: ink.secondary,
+            ink3: ink.tertiary,
+            hair: theme.line.subtle,
+            line: crate::theme::lerp_color(theme.line.subtle, theme.line.strong, 0.30),
+            accent: theme.tone.accent.fill,
+            on_accent: theme.tone.accent.on,
+            good: theme.tone.good.fg,
+            warn: theme.tone.warning.fg,
+            bad: theme.tone.bad.fg,
+            on_bad: theme.tone.bad.on,
+            warn_fill: theme.tone.warning.fill,
+            on_warn: theme.tone.warning.on,
+            light: true,
+            theme: theme.clone(),
         }
     }
 
@@ -78,12 +127,34 @@ impl Look {
     /// `ground`.
     pub fn on_tint(ink: Color32, tone: Color32, ground: Color32) -> Color32 {
         let on = |k: f32| s_style::color::over(Self::tint(tone).gamma_multiply(k), rgb_of(ground));
-        c32(reach(rgb_of(ink), &[on(1.0), on(1.4)], 4.5, true))
+        let dark = s_style::color::luminance(rgb_of(ground)) < 0.2;
+        c32(reach(rgb_of(ink), &[on(1.0), on(1.4)], 4.5, dark))
     }
 
-    /// A tone as a tint over the surface under it (14 %).
+    /// A tone as a tint over the surface under it (14 %). One dark enough to be text on a light theme (no dark theme has
+    /// any) tints with its lighter relative.
     pub fn tint(c: Color32) -> Color32 {
-        c.gamma_multiply(0.14)
+        if s_style::color::Oklch::from_color(c).l < 0.6 { crate::theme::bright(c).gamma_multiply(crate::theme::SOFT) } else { c.gamma_multiply(0.14) }
+    }
+
+    /// Black at `a` for a shadow or behind a dialog; much less, in the ink's colour, on a light theme.
+    pub fn shade(&self, a: u8) -> Color32 {
+        crate::theme::shade(&self.theme, a)
+    }
+
+    /// What lies over a pane that hasn't the focus, by `k` (0 to 1): it darkens, or on a light theme greys toward the frame.
+    pub fn unfocused(&self, k: f32) -> Color32 {
+        if self.light { self.frame.gamma_multiply(0.36 * k.clamp(0.0, 1.0)) } else { Color32::from_black_alpha((k * 70.0) as u8) }
+    }
+
+    /// An agent's colour (or any made for dark ground) as text, a thin line or an icon.
+    pub fn ink_of(&self, c: Color32) -> Color32 {
+        crate::theme::ink_of(&self.theme, c)
+    }
+
+    /// `c` a little brighter, for a filled button or pill under the pointer; darker where its ink is white.
+    pub fn lit(&self, c: Color32, k: f32) -> Color32 {
+        crate::theme::lerp_color(c, if self.light { Color32::BLACK } else { Color32::WHITE }, k)
     }
 }
 
@@ -195,7 +266,7 @@ pub(super) fn key_hint(p: &Painter, look: &Look, right: Pos2, keys: &str, h: f32
 
 /// A count badge, 18 high: the waiting one in the warning fill with dark ink. Placed with its left end at `left`.
 pub(super) fn badge(p: &Painter, look: &Look, left: Pos2, n: &str, warn: bool) -> Rect {
-    let (fill, ink) = if warn { (look.warn, look.on_warn) } else { (look.raised2, look.ink1) };
+    let (fill, ink) = if warn { (look.warn_fill, look.on_warn) } else { (look.raised2, look.ink1) };
     let g = p.layout_no_wrap(n.to_string(), FontId::new(11.0, FontFamily::Name(crate::fonts::MONO_BOLD.into())), ink);
     let w = (g.size().x + 12.0).max(18.0);
     let r = Rect::from_min_size(pos2(left.x, left.y - 9.0), vec2(w, 18.0));
@@ -206,14 +277,16 @@ pub(super) fn badge(p: &Painter, look: &Look, left: Pos2, n: &str, warn: bool) -
 
 /// The waiting mark: a warning disc with a dark "!".
 pub(super) fn wait_disc(p: &Painter, look: &Look, c: Pos2, d: f32) {
-    p.circle_filled(c, d / 2.0, look.warn);
+    p.circle_filled(c, d / 2.0, look.warn_fill);
     p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, "!", ui((d * 0.7).round(), W::SemiBold), look.on_warn);
 }
 
-/// The working mark: a faint ring with an arc of `color` turning on it (still when `turn` is None).
+/// The working mark: a faint ring with an arc of `color` turning on it (still when `turn` is None). An agent's colour comes
+/// through `Look::ink_of`.
 pub(super) fn arc(p: &Painter, c: Pos2, d: f32, color: Color32, turn: Option<f64>) {
     let r = d / 2.0 - 0.75;
-    p.circle_stroke(c, r, Stroke::new(1.5_f32, Color32::from_white_alpha(28)));
+    let ring = if p.ctx().style().visuals.dark_mode { Color32::from_white_alpha(28) } else { color.gamma_multiply(0.22) };
+    p.circle_stroke(c, r, Stroke::new(1.5_f32, ring));
     let start = turn.map_or(-0.6, |t| (t * 4.0 % std::f64::consts::TAU) as f32);
     let n = 24;
     let pts: Vec<Pos2> = (0..=n).map(|i| start + std::f32::consts::PI * i as f32 / n as f32).map(|a| c + vec2(a.cos(), a.sin()) * r).collect();
@@ -225,12 +298,12 @@ pub(super) fn arc(p: &Painter, c: Pos2, d: f32, color: Color32, turn: Option<f64
 pub(super) fn state_mark(p: &Painter, look: &Look, c: Pos2, state: Option<crate::status::State>, hue: Color32, turn: Option<f64>) {
     use crate::status::State;
     match state {
-        Some(State::Working) => arc(p, c, 16.0, hue, turn),
+        Some(State::Working) => arc(p, c, 16.0, look.ink_of(hue), turn),
         Some(State::Done) => icons::draw(p, Icon::Check, icons::center_rect(c, 16.0), look.good),
         Some(State::Blocked) => wait_disc(p, look, c, 16.0),
         Some(State::Error) => {
             p.circle_filled(c, 8.0, look.bad);
-            p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, "!", ui(11.0, W::SemiBold), Color32::from_rgb(0x1A, 0x05, 0x06));
+            p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, "!", ui(11.0, W::SemiBold), look.on_bad);
         }
         _ => {}
     }
@@ -260,7 +333,7 @@ pub(super) fn button(ui_: &mut egui::Ui, look: &Look, r: Rect, label: &str, kind
     let p = ui_.painter();
     let round = if r.height() < 30.0 { 7.0 } else { 8.0 };
     let (fill, ink) = match kind {
-        Kind::Primary => (crate::theme::lerp_color(look.accent, Color32::WHITE, 0.12 * hot), look.on_accent),
+        Kind::Primary => (look.lit(look.accent, 0.12 * hot), look.on_accent),
         Kind::Secondary => (crate::theme::lerp_color(look.raised2, look.line, 0.5 * hot), look.ink1),
     };
     if fill.a() > 0 {
@@ -282,20 +355,46 @@ mod tests {
     use super::*;
     use s_style::color::contrast;
 
-    /// Every theme keeps Roster's order of surfaces (frame < stage < raised < raised 2, sunk under the ground), and
-    /// its quiet ink reads at 4.5:1 on the frame, the stage and raised cards.
+    /// Every dark theme keeps Roster's order of surfaces (frame < stage < raised < raised 2, sunk under the ground), a light
+    /// one the paper's (sunk < frame < stage < raised < ground), and every quiet ink reads at 4.5:1 on the frame, the stage
+    /// and raised cards.
     #[test]
     fn surfaces_step_and_the_quiet_ink_reads_in_every_theme() {
         let lum = |c: Color32| s_style::color::luminance(rgb_of(c));
-        for (id, _) in s_style::PRESETS {
-            let l = Look::of(&Theme::preset(id));
-            let ground = c32(Theme::preset(id).bg);
-            assert!(lum(l.sunk) < lum(ground) && lum(l.frame) < lum(ground), "{id}");
-            assert!(lum(ground) < lum(l.stage) && lum(l.stage) < lum(l.raised) && lum(l.raised) < lum(l.raised2), "{id}");
+        for (id, _) in crate::theme::presets() {
+            let theme = crate::theme::preset(id);
+            let (l, ground) = (Look::of(&theme), c32(theme.bg));
+            if l.light {
+                let ladder = [l.sunk, l.frame, l.stage, l.raised, ground, l.lifted].map(lum);
+                assert!(ladder.windows(2).all(|w| w[0] < w[1]), "{id}: {ladder:?}");
+                assert!(lum(l.raised2) < lum(l.stage) && lum(l.raised2) > lum(l.frame), "{id}: a chip shows on the stage and on the frame");
+            } else {
+                assert!(lum(l.sunk) < lum(ground) && lum(l.frame) < lum(ground), "{id}");
+                assert!(lum(ground) < lum(l.stage) && lum(l.stage) < lum(l.raised) && lum(l.raised) < lum(l.raised2), "{id}");
+                assert_eq!((l.lifted, l.warn_fill), (l.raised2, l.warn), "{id}");
+            }
             for s in [l.frame, l.stage, l.raised] {
                 assert!(contrast(rgb_of(l.ink3), rgb_of(s)) >= 4.5, "{id}: ink 3 on {s:?}");
                 assert!(contrast(rgb_of(l.ink2), rgb_of(s)) >= 4.5, "{id}: ink 2 on {s:?}");
             }
+            // The cards that ask, and the discs that say so.
+            for tone in [l.warn, l.bad] {
+                let on = |ink: Color32| contrast(rgb_of(Look::on_tint(ink, tone, l.raised)), s_style::color::over(Look::tint(tone), rgb_of(l.raised)));
+                assert!(on(l.ink3) >= 4.5 && on(l.ink1) >= 4.5, "{id}: a card's inks");
+            }
+            assert!(contrast(rgb_of(l.on_warn), rgb_of(l.warn_fill)) >= 4.5 && contrast(rgb_of(l.on_bad), rgb_of(l.bad)) >= 4.5, "{id}: the marks");
+        }
+    }
+
+    /// What was drawn on the dark themes before there were light ones is what is drawn still.
+    #[test]
+    fn dark_themes_tint_and_dim_as_they_did() {
+        for (id, _) in s_style::PRESETS {
+            let l = Look::of(&crate::theme::preset(id));
+            for c in [l.warn, l.bad, l.good, l.accent] {
+                assert_eq!(Look::tint(c), c.gamma_multiply(0.14), "{id}: {c:?}");
+            }
+            assert_eq!((l.shade(130), l.unfocused(1.0), l.ink_of(l.accent)), (Color32::from_black_alpha(130), Color32::from_black_alpha(70), l.accent), "{id}");
         }
     }
 
