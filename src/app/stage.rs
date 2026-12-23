@@ -1,4 +1,4 @@
-//! The stage's head: where the focused pane works (what it does, the roster says); the island (the command field that opens
+//! The stage's head: what the focused pane is about (its project and branch, the roster says); the island (the command field that opens
 //! the palette and Ask S-term) in the middle of the stage whatever runs, Files and Review, the menu of the
 //! other views, and the window buttons. Its empty space moves the frameless window and a double click maximizes it. Its
 //! container is in `regions.rs`. And how the stage is shared (`Staging`): all of the tab's panes, or Review or a file with the
@@ -225,22 +225,25 @@ impl STerm {
         self.more_menu(ui, &look, more, open, &mut acts);
         right = more.min.x - 6.0;
         let p = ui.painter().clone();
-        let full: Vec<f32> = VIEWS.iter().map(|(v, name, _)| p.layout_no_wrap(name.to_string(), look::ui(13.0, W::Medium), look.ink2).size().x + 20.0 + if *v == View::Changes { 24.0 } else { 0.0 }).collect();
-        // The title is the place: the focused pane's project, its branch, the folder in it. What each pane does the roster says,
-        // so no command changes it. Beside the rail, which has no names, it is who is there. Settings is a page on the stage.
+        // (How many changes there are the roster says beside the project; the rail has no room for it.)
+        let count = if self.stage.roster { 14.0 } else { 24.0 };
+        let full: Vec<f32> = VIEWS.iter().map(|(v, name, _)| p.layout_no_wrap(name.to_string(), look::ui(13.0, W::Medium), look.ink2).size().x + 20.0 + if *v == View::Changes { count } else { 0.0 }).collect();
+        // The title is what the focused pane is about, and then the folder in the project. The project and its branch are said
+        // only beside the rail, which has no names. Settings is a page on the stage.
         let tab = self.tab();
         let who = tab.and_then(|t| self.idents.by_pane.get(&t.focus));
-        let project = who.and_then(|w| w.project.clone().or_else(|| w.place.clone())).unwrap_or_default();
         let (title, place) = match who {
             _ if self.settings_open => ("Settings".to_string(), String::new()),
-            Some(w) if !self.stage.roster => (super::panes::short(&w.name, 60), w.where_().unwrap_or_default()),
-            Some(w) => (project, w.branch.as_ref().map(|b| format!(" ⎇ {b}")).unwrap_or_default()),
+            Some(w) => {
+                let named = tab.is_some_and(|t| w.tool.is_some() || self.idents.given_name(t, t.focus).is_some() || self.launched(t.focus).is_some());
+                about(w, named, self.stage.roster)
+            }
             None => (String::new(), String::new()),
         };
-        let within = who.filter(|w| self.stage.roster && !self.settings_open && w.project.is_some() && !w.within.is_empty()).map(|w| w.within.clone()).unwrap_or_default();
         let mut notes = Vec::new();
         if self.settings_open {
-            notes.push("Changes apply and save as you make them");
+            // (A dialog, in a window too small for the page, says it itself.)
+            notes.extend(self.settings_on_stage().then_some("Changes apply and save as you make them"));
         } else {
             if tab.is_some_and(|t| t.zoomed.is_some() && !matches!(t.root, crate::layout::Node::Leaf(_))) && !self.stage.review {
                 notes.push("one maximized");
@@ -295,8 +298,12 @@ impl STerm {
             let ink = if on { look.ink1 } else { crate::theme::lerp_color(look.ink2, look.ink1, hot) };
             if words {
                 let tr = p.text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, *name, look::ui(13.0, W::Medium), ink);
-                if *view == View::Changes && changes > 0 {
-                    p.text(pos2(tr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, changes.min(999).to_string(), look::mono(11.0), look.ink3);
+                if *view == View::Changes && self.stage.roster {
+                    if changes > 0 {
+                        p.circle_filled(pos2(tr.max.x + 9.0, r.center().y), 2.5, look.accent);
+                    }
+                } else if *view == View::Changes && changes > 0 {
+                    p.text(pos2(tr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, changes.min(999).to_string(), look::ui(11.0, W::Medium), look.ink3);
                 } else if *view == View::Changes {
                     // (Its place is kept, so that nothing beside it moves with the count.)
                     p.circle_filled(pos2(tr.max.x + 13.0, r.center().y), 1.5, look.ink3.gamma_multiply(0.7));
@@ -340,21 +347,16 @@ impl STerm {
         } else {
             let (big, small) = (look::display(17.0), look::ui(13.0, W::Regular));
             let place_w = p.layout_no_wrap(place.clone(), small.clone(), look.ink2).size().x;
-            // The project's name whole if it can be, then as much of its branch as there is room for.
-            let mut hit = look::text_cut(&p, pos2(left, cy), &title, big, look.ink1, if place.is_empty() { room } else { (room - place_w.min(90.0)).max(room * 0.5) });
-            let mut x = hit.max.x + 10.0;
+            // The title whole if it can be, then as much of the place as there is room for.
+            let most = if place.is_empty() { room } else { (room - place_w.min(90.0)).max(room * 0.5) };
+            let mut hit = if title.is_empty() { Rect::from_min_size(pos2(left, cy), egui::Vec2::ZERO) } else { look::text_cut(&p, pos2(left, cy), &title, big, look.ink1, most) };
+            let mut x = if title.is_empty() { left } else { hit.max.x + 12.0 };
             let end = left + room;
-            for (said, ink) in [(&place, look.ink2), (&within, look.ink3), (&notes, look.ink3)] {
+            for (said, ink) in [(&place, look.ink2), (&notes, look.ink3)] {
                 if said.is_empty() || end - x < 36.0 {
                     continue;
                 }
-                let r = match said.strip_prefix(" ⎇ ") {
-                    Some(branch) => {
-                        icons::draw(&p, Icon::Git, icons::center_rect(pos2(x + 6.0, cy + 1.0), 12.0), look.ink3);
-                        look::text_cut(&p, pos2(x + 15.0, cy + 1.0), branch, small.clone(), ink, end - x - 15.0)
-                    }
-                    None => look::place_cut(&p, pos2(x, cy + 1.0), said, small.clone(), ink, end - x),
-                };
+                let r = look::place_cut(&p, pos2(x, cy + 1.0), said, small.clone(), ink, end - x);
                 hit = hit.union(r);
                 x = r.max.x + 14.0;
             }
@@ -363,7 +365,7 @@ impl STerm {
                 acts.push(Act::StartRename(self.active));
             }
             let grid = self.focused().map(|p| format!("  ·  {}×{}", p.size.cols, p.size.rows)).unwrap_or_default();
-            let whole = who_tip.unwrap_or_else(|| title.clone());
+            let whole = who_tip.into_iter().fold(title.clone(), |t, place| if t.is_empty() { place } else { format!("{t}\n{place}") });
             resp.on_hover_text(format!("{whole}{grid}  ·  Double-click to rename this tab"));
         }
         acts
@@ -421,7 +423,7 @@ impl STerm {
         resp.on_hover_text(tip).clicked()
     }
 
-    /// More, in `r`: the views opened now and then, and Settings. Lit while one of those views is open, with a green dot while
+    /// More, in `r`: the views opened now and then, and Settings where the roster's foot doesn't have it. Lit while one of those views is open, with a green dot while
     /// a launcher runs.
     fn more_menu(&self, ui: &mut egui::Ui, look: &Look, r: Rect, open: Option<View>, acts: &mut Vec<Act>) {
         let id = Id::new("s-term-more");
@@ -447,11 +449,14 @@ impl STerm {
             ui.memory_mut(|m| m.toggle_popup(menu));
         }
         let key = |id: &str| self.keys_for(id).unwrap_or_default();
-        let mut rows = vec![(Icon::History, "History", key("history"), open == Some(View::History), Act::View(View::History)), (Icon::Play, "Launchpad", String::new(), open == Some(View::Launch), Act::View(View::Launch))];
+        let mut rows = vec![(Icon::History, "History", key("history"), open == Some(View::History), Act::View(View::History)), (Icon::Play, "Launchpad", key("launchpad"), open == Some(View::Launch), Act::View(View::Launch))];
         if self.config.any_ai_tool() {
-            rows.push((Icon::Pulse, "AI usage", String::new(), open == Some(View::Ai), Act::View(View::Ai)));
+            rows.push((Icon::Pulse, "AI usage", key("usage"), open == Some(View::Ai), Act::View(View::Ai)));
         }
-        rows.push((Icon::Gear, "Settings", key("settings"), self.settings_open, Act::Settings));
+        // (The roster's foot has the gear for it.)
+        if !self.stage.roster || !self.config.status_bar {
+            rows.push((Icon::Gear, "Settings", key("settings"), self.settings_open, Act::Settings));
+        }
         // Its right end under the button's: it would touch the window's edge if it began there.
         let mut under = resp.clone();
         under.rect = Rect::from_min_max(pos2(r.max.x - 242.0, r.min.y), pos2(r.max.x, r.max.y + 4.0));
@@ -477,7 +482,7 @@ impl STerm {
             }
         });
         if !shown {
-            resp.on_hover_text(if launching { "More: a launcher is running" } else { "More: History, Launchpad, AI usage and Settings" });
+            resp.on_hover_text(if launching { "More: a launcher is running" } else { "More: History, Launchpad and AI usage" });
         }
     }
 
@@ -574,9 +579,32 @@ impl STerm {
     }
 }
 
+/// The head's title and what stands beside it, for a pane: what it is about (`named`: an agent's task, a launcher, a name the user
+/// gave; a shell is about nothing), and the folder in its project. With no roster in view (the rail) also a shell's name, the project
+/// and its branch.
+fn about(w: &super::ident::Ident, named: bool, roster: bool) -> (String, String) {
+    let name = super::panes::short(&w.name, 60);
+    if !roster {
+        return (name, w.where_().unwrap_or_default());
+    }
+    let within = if w.project.is_some() { w.within.clone() } else { String::new() };
+    (if named { name } else { String::new() }, within)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Beside the roster the head never says the project or its branch again; beside the rail it does.
+    #[test]
+    fn the_head_says_what_the_roster_doesnt() {
+        let w = |name: &str, within: &str| super::super::ident::Ident { name: name.into(), project: Some("tesi".into()), branch: Some("main".into()), place: Some("~/tesi".into()), within: within.into(), ..Default::default() };
+        let of = |w: &super::super::ident::Ident, named, roster| { let (a, b) = about(w, named, roster); (a, b) };
+        assert_eq!(of(&w("Fix the login", ""), true, true), ("Fix the login".into(), String::new()));
+        assert_eq!(of(&w("Shell", ""), false, true), (String::new(), String::new()));
+        assert_eq!(of(&w("src", "src"), false, true), (String::new(), "src".into()));
+        assert_eq!(of(&w("Shell", ""), false, false), ("Shell".into(), "tesi ⎇ main".into()));
+    }
 
     /// Beside Review a pane has eighty columns or more, whatever the window and the cell, or it isn't there at all.
     #[test]

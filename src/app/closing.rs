@@ -24,7 +24,8 @@ use crate::icons::{self, Icon};
 use crate::input::{Keybind, BINDABLE_ACTIONS};
 use crate::pane::PaneId;
 use crate::status::State;
-use crate::usage_ui::{tool_glyph, AgentPane};
+use crate::usage_ui::AgentPane;
+use crate::words::span;
 
 /// How often what runs is looked at again while the question shows.
 const READ_EVERY: Duration = Duration::from_millis(500);
@@ -211,8 +212,8 @@ impl STerm {
             let secs = (up - j.start as f64 / ticks()).max(0.0) as i64;
             let does = match (j.stopped, j.front) {
                 (true, _) => SUSPENDED.to_string(),
-                (_, true) => format!("running {}", lasting(secs)),
-                _ => format!("in the background {}", lasting(secs)),
+                (_, true) => format!("running {}", span(secs)),
+                _ => format!("in the background {}", span(secs)),
             };
             // A launcher's run goes by the launcher's name.
             let (name, does) = match self.launched(id).filter(|_| j.front) {
@@ -225,7 +226,7 @@ impl STerm {
         if let (true, None, Some(c)) = (rows.is_empty(), front, running) {
             if !p.at_empty_prompt() {
                 let secs = c.started.map_or(0, |t| t.elapsed().as_secs() as i64);
-                rows.push(Row { name: typed.unwrap_or_else(|| "A command".into()), does: format!("running {}", lasting(secs)), place, ..Default::default() });
+                rows.push(Row { name: typed.unwrap_or_else(|| "A command".into()), does: format!("running {}", span(secs)), place, ..Default::default() });
             }
         }
         rows
@@ -309,8 +310,10 @@ impl STerm {
                 let room = (screen.height() - 260.0).clamp(ROW_H * 1.5, ROW_H * 6.5);
                 let list = egui::ScrollArea::vertical().id_salt("s-term-closing-rows").max_height(room).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    // (Where they are is said when they aren't all in one place.)
+                    let apart = q.rows.iter().any(|r| r.place != q.rows[0].place);
                     for r in &q.rows {
-                        row_ui(ui, &look, r, turn);
+                        row_ui(ui, &look, r, apart, turn);
                     }
                 });
                 super::dialog_scroll(ui, list.id);
@@ -320,11 +323,11 @@ impl STerm {
                     ui.add(egui::Label::new(role::SMALL.rich(ui.ctx(), back).color(theme.ink.secondary)).wrap());
                 }
                 ui.add_space(18.0);
-                ui.horizontal(|ui| {
+                let buttons = |ui: &mut egui::Ui| {
                     let several = matches!(&q.what, What::Tabs(t) if t.len() > 1);
-                    // The first button loses nothing, and has the keyboard from the start, and again when a click beside the
+                    // The main button, at the right as in every dialog, loses nothing, and has the keyboard from the start, and again when a click beside the
                     // buttons took it away: Enter, the terminal's reflex, is its.
-                    let safe = form::button(ui, &theme, Kind::Primary, if can_stay && q.rows.len() > 1 { "Keep them running" } else if can_stay { "Keep it running" } else if several { "Keep them open" } else { "Keep it open" });
+                    let safe = look::main_button(ui, &theme, if can_stay && q.rows.len() > 1 { "Keep them running" } else if can_stay { "Keep it running" } else if several { "Keep them open" } else { "Keep it open" }, Some("Enter"), true);
                     let first = !std::mem::replace(&mut q.shown, true);
                     if first || ui.memory(|m| m.focused()).is_none() {
                         safe.request_focus();
@@ -336,7 +339,8 @@ impl STerm {
                     let answered = !first && !held;
                     end = answered && ends.clicked();
                     (stay, keep) = (can_stay && answered && safe.clicked(), keep || !held && (back || !can_stay && safe.clicked()));
-                });
+                };
+                look::dialog_foot(ui, buttons, |_| {});
                 if can_stay {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
@@ -371,7 +375,7 @@ impl Row {
 /// An agent's row: what it is called and what it does. `known` is whether no state means that it does nothing.
 fn agent_row(tool: &'static str, a: Option<&AgentPane>, state: Option<State>, known: bool, hue: Option<Color32>, now: i64) -> Row {
     let name = a.map(|a| a.name.trim()).filter(|n| !n.is_empty()).unwrap_or(tool_name(tool)).to_string();
-    let held = a.and_then(|a| a.since).map(|t| lasting(now - t));
+    let held = a.and_then(|a| a.since).map(|t| span(now - t));
     let (does, idle) = match state {
         Some(State::Working) => ("working", false),
         Some(State::Blocked) => ("waiting for you", false),
@@ -387,22 +391,23 @@ fn agent_row(tool: &'static str, a: Option<&AgentPane>, state: Option<State>, kn
     Row { tool: Some(tool), name, does, state, hue, idle, ..Default::default() }
 }
 
-/// One row: the tool's icon, its name, and under it what it does and where; its mark at the right, as in the roster.
-fn row_ui(ui: &mut egui::Ui, look: &Look, r: &Row, turn: Option<f64>) {
+/// One row: the agent's tile (or a program's icon), its name, and under it what it does and, with `place`, where; its mark at the right, as in the roster.
+fn row_ui(ui: &mut egui::Ui, look: &Look, r: &Row, place: bool, turn: Option<f64>) {
     let (s, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), egui::Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{}, {}", r.name, r.does)));
     let p = ui.painter();
     let (icon, x, cy) = (pos2(s.min.x + 14.0, s.center().y), s.min.x + 36.0, s.center().y);
     p.hline(s.x_range(), s.min.y + 0.5, Stroke::new(1.0_f32, look.hair));
-    if !r.tool.is_some_and(|t| tool_glyph(t, p, icon, 9.0, look.ink2, 1.0)) {
-        icons::draw(p, Icon::Terminal, icons::center_rect(icon, 16.0), look.ink2);
+    match r.tool {
+        Some(tool) => look::tile(p, look, tool, r.hue.unwrap_or(look.ink3), r.hue.is_none(), icon, 24.0),
+        None => icons::draw(p, Icon::Terminal, icons::center_rect(icon, 16.0), look.ink2),
     }
     let mark = pos2(s.max.x - 14.0, cy);
     let room = mark.x - 16.0 - x;
     look::text_cut(p, pos2(x, cy - 9.0), &r.name, look::ui(13.0, W::SemiBold), look.ink1, room);
-    let font = look::ui(12.0, W::Regular);
+    let font = look::ui(12.5, W::Regular);
     let does = look::text_cut(p, pos2(x, cy + 9.0), &r.does, font.clone(), look.ink2, room);
-    if let Some(place) = r.place.as_ref().filter(|_| room - does.width() > 60.0) {
+    if let Some(place) = r.place.as_ref().filter(|_| place && room - does.width() > 60.0) {
         let dot = look::text(p, pos2(does.max.x, cy + 9.0), Align2::LEFT_CENTER, " · ", font.clone(), look.ink3, 0.0);
         look::place_cut(p, pos2(dot.max.x, cy + 9.0), place, font, look.ink3, x + room - dot.max.x);
     }
@@ -460,18 +465,6 @@ fn comes_back(rows: &[Row], window: bool, keys: Option<&str>) -> Option<String> 
         _ => "; what they are doing now would stop.",
     };
     Some(format!("{whose} can be reopened {how}{next}{stops}"))
-}
-
-/// "40 s", "12 min", "1 h 5 min", "2 days 3 h": how long, in words.
-fn lasting(secs: i64) -> String {
-    let s = secs.max(0);
-    let two = |a: String, b: i64, unit: &str| if b > 0 { format!("{a} {b} {unit}") } else { a };
-    match s {
-        0..=59 => format!("{s} s"),
-        60..=3599 => format!("{} min", s / 60),
-        3600..=86_399 => two(format!("{} h", s / 3600), s % 3600 / 60, "min"),
-        _ => two(format!("{} day{}", s / 86_400, if s < 2 * 86_400 { "" } else { "s" }), s % 86_400 / 3600, "h"),
-    }
 }
 
 // ------------------------------------------------------------------------------------------------ what runs
@@ -682,12 +675,6 @@ mod tests {
         assert_eq!(read(&[shell.clone(), p(60, 10, 60, 10)], Some(60)), none);
         assert_eq!(read(&[shell.clone(), p(60, 10, 60, 10), p(70, 60, 70, 10)], Some(60)), [(70, false, false)]);
         assert_eq!(read(&[shell, p(60, 10, 60, 10), p(70, 60, 70, 10)], Some(70)), [(70, true, false)]);
-    }
-
-    #[test]
-    fn it_says_how_long() {
-        let said: Vec<String> = [0, 40, 60, 250, 720, 3600, 3900, 86_400, 86_400 * 2 + 3 * 3600, -5].into_iter().map(lasting).collect();
-        assert_eq!(said, ["0 s", "40 s", "1 min", "4 min", "12 min", "1 h", "1 h 5 min", "1 day", "2 days 3 h", "0 s"]);
     }
 
     #[test]

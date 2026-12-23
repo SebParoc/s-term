@@ -15,6 +15,7 @@ use crate::pane::PaneId;
 use crate::sidebar::UiAction;
 use crate::status::State;
 use crate::usage::Live;
+use crate::words::span;
 
 /// Shorter than this isn't away.
 const AWAY: Duration = Duration::from_secs(90);
@@ -74,20 +75,11 @@ fn since(left: &Left, live: &Live) -> Since {
     }
 }
 
-/// "12 min", "2 h 5 min".
-fn span(secs: u64) -> String {
-    match secs / 60 {
-        m if m < 60 => format!("{} min", m.max(1)),
-        m if m % 60 == 0 => format!("{} h", m / 60),
-        m => format!("{} h {} min", m / 60, m % 60),
-    }
-}
-
 /// How it stands now, in a few words.
 fn stands(state: Option<State>, msg: Option<&str>, held: Option<i64>) -> Option<String> {
     let msg = msg.map(str::trim).filter(|m| !m.is_empty());
     let ago = |s: Option<i64>| match s {
-        Some(s) if s >= 60 => format!(" {} ago", span(s as u64)),
+        Some(s) if s >= 60 => format!(" {} ago", span(s)),
         Some(_) => " just now".to_string(),
         None => String::new(),
     };
@@ -180,7 +172,8 @@ impl STerm {
             }
             let files = what.map(|w| w.files).unwrap_or_default();
             let away = back.since.duration_since(back.left.at).as_secs();
-            let (act, x) = line(ctx, &look, &theme, id, rect, self.stage.header, a.tool, away, says.as_deref(), a.state, &facts, &files);
+            let hue = self.idents.by_pane.get(&id).and_then(|w| w.hue).unwrap_or(look.ink3);
+            let (act, x) = line(ctx, &look, &theme, id, rect, self.stage.header, (a.tool, hue), away, says.as_deref(), a.state, &facts, &files);
             if x || act.is_some() {
                 close.push(id);
             }
@@ -211,7 +204,7 @@ enum Pick {
 /// One line along the top of the pane, under its header (`top`): the least of what the agent printed is covered. A narrow pane
 /// takes a second line for the figures and the files.
 #[allow(clippy::too_many_arguments)]
-fn line(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, id: PaneId, pane: Rect, top: f32, tool: &str, away: u64, says: Option<&str>, state: Option<State>, facts: &[String], files: &[String]) -> (Option<Pick>, bool) {
+fn line(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, id: PaneId, pane: Rect, top: f32, (tool, hue): (&str, egui::Color32), away: u64, says: Option<&str>, state: Option<State>, facts: &[String], files: &[String]) -> (Option<Pick>, bool) {
     let (mut pick, mut close) = (None, false);
     let r = Rect::from_min_size(pos2(pane.min.x + 8.0, pane.min.y + top + 6.0), vec2(pane.width() - 16.0, 36.0));
     let two = r.width() < 640.0 && !(facts.is_empty() && files.is_empty());
@@ -230,10 +223,10 @@ fn line(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, id: PaneI
         icons::draw(&p, Icon::Close, icons::center_rect(xr.center(), 12.0), if x.hovered() { look.ink1 } else { look.ink3 });
         close = x.on_hover_text("Close (typing here closes it too)").clicked();
         // ---- the files and the figures: from the right end back, or on the second line
-        let font = look::ui(12.0, W::Medium);
+        let font = look::ui(12.5, W::Medium);
         let wide = |s: &str, f: &egui::FontId| p.layout_no_wrap(s.to_string(), f.clone(), look.ink1).size().x;
         let facts = facts.join("  ·  ");
-        let facts_w = if facts.is_empty() { 0.0 } else { wide(&facts, &look::ui(12.0, W::Regular)) + 14.0 };
+        let facts_w = if facts.is_empty() { 0.0 } else { wide(&facts, &look::ui(12.5, W::Regular)) + 14.0 };
         let all = if files.len() == 1 { files[0].rsplit('/').next().unwrap_or(&files[0]).to_string() } else { format!("All {} changes", files.len()) };
         let mut chips: Vec<(String, f32, Option<&String>)> = Vec::new();
         if !files.is_empty() {
@@ -254,7 +247,7 @@ fn line(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, id: PaneI
         let (mut at, cy) = if two { (r.min.x + 14.0, y + 28.0) } else { (xr.min.x - 6.0 - chips_w - facts_w, y) };
         let end = if two { xr.min.x } else { at } - 12.0;
         if facts_w > 0.0 {
-            look::text_cut(&p, pos2(at, cy), &facts, look::ui(12.0, W::Regular), look.ink3, facts_w);
+            look::text_cut(&p, pos2(at, cy), &facts, look::ui(12.5, W::Regular), look.ink3, facts_w);
             at += facts_w;
         }
         for (i, (name, w, file)) in chips.iter().enumerate() {
@@ -269,8 +262,8 @@ fn line(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, id: PaneI
             at += w + 6.0;
         }
         // ---- how long, and how it stands
-        crate::usage_ui::tool_glyph(tool, &p, pos2(r.min.x + 18.0, y), 6.0, look.ink2, 1.0);
-        let from = look::text_cut(&p, pos2(r.min.x + 34.0, y), &format!("Away {}", span(away)), look::ui(12.5, W::Regular), look.ink3, end - r.min.x - 34.0).max.x + 12.0;
+        look::tile(&p, look, tool, hue, false, pos2(r.min.x + 18.0, y), 20.0);
+        let from = look::text_cut(&p, pos2(r.min.x + 36.0, y), &format!("Away {}", span(away as i64)), look::ui(12.5, W::Regular), look.ink3, end - r.min.x - 36.0).max.x + 12.0;
         if let Some(s) = says.filter(|_| end - from > 40.0) {
             let ink = if state == Some(State::Error) { look.bad } else { look.ink1 };
             let got = look::text_cut(&p, pos2(from, y), s.lines().next().unwrap_or(s), look::ui(13.0, W::Medium), ink, end - from);
@@ -306,7 +299,6 @@ mod tests {
         assert_eq!(stands(Some(State::Done), None, Some(5)).unwrap(), "Finished just now");
         assert_eq!(stands(Some(State::Blocked), Some("Allow Bash(ls)?"), Some(5)).unwrap(), "It waits for you: Allow Bash(ls)?");
         assert_eq!(stands(Some(State::Working), Some(" "), None).unwrap(), "Still working");
-        assert_eq!([61, 3600, 7500].map(span), ["1 min", "1 h", "2 h 5 min"]);
         assert_eq!((stands(Some(State::Idle), None, None), stands(None, Some("x"), None)), (None, None));
     }
 }

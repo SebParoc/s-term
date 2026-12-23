@@ -212,19 +212,18 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         e("Scroll to top", "Terminal", "Shift+Home", Icon::ChevronRight, Cmd::Act(Action::ScrollTop)),
         e("Scroll to bottom", "Terminal", "Shift+End", Icon::ChevronRight, Cmd::Act(Action::ScrollBottom)),
         e("Go to file…", "View", "Ctrl+Shift+G", Icon::Search, Cmd::Act(Action::GoToFile)),
-        Entry { label: "Show Files".into(), group: "View", keys: "Ctrl+Shift+B", icon: Icon::Files, cmd: Cmd::View(View::Files), search: "explorer tree folder" },
+        Entry { label: "Files".into(), group: "View", keys: "Ctrl+Shift+B", icon: Icon::Files, cmd: Cmd::View(View::Files), search: "show explorer tree folder side panel sidebar" },
         e("Files: add folder…", "View", "", Icon::Folder, Cmd::AddFolder),
         e(&format!("Files: toggle hidden files ({})", on_off(c.show_hidden)), "View", "", Icon::Files, Cmd::ToggleHidden),
         Entry { label: "Close the file on show, or show the last one again".into(), group: "View", keys: "Ctrl+Shift+K", icon: Icon::Files, cmd: Cmd::Act(Action::ToggleFile), search: "viewer reader reopen document" },
-        e("Review changes", "View", "Ctrl+Shift+D", Icon::Git, Cmd::Act(Action::Review)),
+        Entry { label: "Review".into(), group: "View", keys: "Ctrl+Shift+D", icon: Icon::Git, cmd: Cmd::Act(Action::Review), search: "show changes diff" },
         e("Show Source Control", "View", "", Icon::Git, Cmd::View(View::Changes)),
-        e("New task for an agent…", "Branches", "Ctrl+Shift+Y", Icon::Sparkle, Cmd::Act(Action::NewBranch)),
+        Entry { label: "New task".into(), group: "Branches", keys: "Ctrl+Shift+Y", icon: Icon::Sparkle, cmd: Cmd::Act(Action::NewBranch), search: "agent start branch worktree" },
         e("Show branches and worktrees", "Branches", "", Icon::Git, Cmd::Branches(false)),
         e("Clean up worktrees and branches…", "Branches", "", Icon::Trash, Cmd::Branches(true)),
-        e("Show Launchpad", "View", "", Icon::Play, Cmd::View(View::Launch)),
+        Entry { label: "Launchpad".into(), group: "View", keys: "Ctrl+Shift+S", icon: Icon::Play, cmd: Cmd::View(View::Launch), search: "show launchers start servers" },
         e("Launchpad: new launcher…", "Launchpad", "", Icon::Plus, Cmd::NewLauncher),
-        e("Show History", "View", "Ctrl+Shift+H", Icon::History, Cmd::View(View::History)),
-        e("Toggle side panel", "View", "", Icon::Panel, Cmd::Act(Action::ToggleSidebar)),
+        Entry { label: "History".into(), group: "View", keys: "Ctrl+Shift+H", icon: Icon::History, cmd: Cmd::View(View::History), search: "show closed tabs sessions" },
         e("Open settings", "Preferences", "Ctrl+,", Icon::Gear, Cmd::Settings),
         e("Font: bigger", "Preferences", "Ctrl+=", Icon::Text, Cmd::Act(Action::FontBigger)),
         e("Font: smaller", "Preferences", "Ctrl+-", Icon::Text, Cmd::Act(Action::FontSmaller)),
@@ -252,7 +251,7 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         v.push(e("Ask S-term about selection", "Assistant", "Ctrl+Shift+A", Icon::Sparkle, Cmd::Act(Action::AskSelection)));
     }
     if c.any_ai_tool() {
-        v.push(e("Show AI Usage", "View", "", Icon::Sparkle, Cmd::View(View::Ai)));
+        v.push(Entry { label: "AI usage".into(), group: "View", keys: "Ctrl+Shift+I", icon: Icon::Pulse, cmd: Cmd::View(View::Ai), search: "show plan limits cost tokens" });
     }
     let words = "swap exchange rearrange layout dock";
     if app.tab().is_some_and(|t| matches!(t.root, crate::layout::Node::Split { .. })) {

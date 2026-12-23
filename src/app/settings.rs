@@ -233,27 +233,19 @@ fn heading(ui: &mut egui::Ui, theme: &Theme, title: &str, sub: &str) {
 
 fn group(ui: &mut egui::Ui, theme: &Theme, title: &str) {
     ui.add_space(18.0);
-    ui.label(s_style::tokens::role::OVERLINE.rich(ui.ctx(), title.to_uppercase()).color(theme.ink.tertiary));
-    ui.add_space(2.0);
+    ui.label(s_style::tokens::role::HEADING.rich(ui.ctx(), title).color(theme.ink.primary));
+    ui.add_space(4.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, theme.border);
 }
 
-/// How a theme's card stands: not picked, kept for when its side's turn comes, or worn.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pick {
-    No,
-    Kept,
-    Worn,
-}
-
-/// A clickable card with a small window in the theme's own colours: the roster on the frame, a pane on the stage.
-fn theme_card(ui: &mut egui::Ui, current: &Theme, id: &'static str, name: &str, pick: Pick) -> bool {
+/// A clickable card with a small window in the theme's own colours: the roster on the frame, a pane on the stage. Only the one
+/// `worn` has the ring and the tick; `kept` is said under the one that waits for its turn ("used in the light").
+fn theme_card(ui: &mut egui::Ui, current: &Theme, id: &'static str, name: &str, worn: bool, kept: &str) -> bool {
     let t = crate::theme::preset(id);
     let (r, resp) = ui.allocate_exact_size(vec2(158.0, 112.0), Sense::click());
-    let picked = pick != Pick::No;
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, name));
-    let hv = ui.ctx().animate_bool_with_time(Id::new(("s-term-themecard", id)), resp.hovered() || picked, 0.12);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, worn, name));
+    let hv = ui.ctx().animate_bool_with_time(Id::new(("s-term-themecard", id)), resp.hovered() || worn, 0.12);
     let p = ui.painter();
     let window = Rect::from_min_size(r.min, vec2(r.width(), 82.0));
     p.rect_filled(window, 10.0, t.bar);
@@ -285,46 +277,62 @@ fn theme_card(ui: &mut egui::Ui, current: &Theme, id: &'static str, name: &str, 
             p.rect_filled(Rect::from_min_size(pos2(x, y - 2.5), vec2(4.0, 8.0)), 1.0, c32(t.cursor));
         }
     }
-    let edge = if picked { current.accent } else { lerp_color(current.border, current.accent.gamma_multiply(0.5), hv) };
-    p.rect_stroke(window.shrink(0.5), 10.0, Stroke::new(if picked { 2.0_f32 } else { 1.0 }, edge));
-    p.text(pos2(r.min.x + 4.0, r.max.y - 14.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), current.text);
-    // The one worn has the full mark; the other side's, kept for later, its outline.
-    let mark = pos2(r.max.x - 12.0, r.max.y - 14.0);
-    if pick == Pick::Worn {
+    let edge = if worn { current.accent } else { lerp_color(current.border, current.accent.gamma_multiply(0.5), hv) };
+    p.rect_stroke(window.shrink(0.5), 10.0, Stroke::new(if worn { 2.0_f32 } else { 1.0 }, edge));
+    let said = p.text(pos2(r.min.x + 4.0, r.max.y - 14.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), current.text);
+    p.text(pos2(said.max.x + 8.0, r.max.y - 14.0), Align2::LEFT_CENTER, kept, FontId::proportional(12.5), current.ink.secondary);
+    if worn {
+        let mark = pos2(r.max.x - 12.0, r.max.y - 14.0);
         p.circle_filled(mark, 8.0, current.accent);
-    } else if pick == Pick::Kept {
-        p.circle_stroke(mark, 7.5, Stroke::new(1.0_f32, current.accent));
+        p.text(mark, Align2::CENTER_CENTER, "✓", FontId::proportional(11.0), current.bar);
     }
-    if picked {
-        p.text(mark, Align2::CENTER_CENTER, "✓", FontId::proportional(11.0), if pick == Pick::Worn { current.bar } else { current.accent });
-    }
-    let clicked = resp.clicked();
-    if pick == Pick::Kept {
-        resp.on_hover_text("Worn when its turn comes");
-    }
-    clicked
+    resp.clicked()
 }
 
-/// The themes, dark and light apart, each with the one picked for that side; and which side is worn, or whether the desktop
-/// says. A click on a card wears it, or while the desktop says, keeps it for its side.
+/// Which side is worn, or that the desktop says; the themes of the side that is worn; and folded under them those of the other, with
+/// the one kept for its turn in words. A click on a card wears it, or while the desktop says, keeps it for its side.
 fn theme_choice(ui: &mut egui::Ui, theme: &Theme, cfg: &mut Config) {
+    use s_style::tokens::role;
     row(ui, theme, "Light and dark", "Light is made for a bright room. With the desktop, S-term turns when GNOME's Dark Style does.", |ui| {
         form::segmented(ui, theme, "Light and dark", &mut cfg.theme_mode, &[(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light"), (ThemeMode::Desktop, "Match the desktop")]);
     });
-    for (side, themes) in [("Light", crate::theme::LIGHT), ("Dark", crate::theme::PRESETS)] {
-        ui.add_space(14.0);
-        ui.label(s_style::tokens::role::BODY.rich(ui.ctx(), side).color(theme.ink.secondary));
-        ui.add_space(8.0);
+    let light = crate::theme::is_light(theme);
+    let own = if light { cfg.theme.clone() } else { cfg.theme_light.clone() };
+    let mut cards = |ui: &mut egui::Ui, side: bool, kept: &str| {
+        ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
-            for (id, name) in themes {
-                let kept = if side == "Light" { cfg.theme_light == *id } else { cfg.theme == *id };
-                let pick = if theme.id == *id { Pick::Worn } else if kept { Pick::Kept } else { Pick::No };
-                if theme_card(ui, theme, id, name, pick) {
+            for (id, name) in if side { crate::theme::LIGHT } else { crate::theme::PRESETS } {
+                let mine = if side { cfg.theme_light == *id } else { cfg.theme == *id };
+                if theme_card(ui, theme, id, name, theme.id == *id, if mine && theme.id != *id { kept } else { "" }) {
                     if cfg.theme_mode == ThemeMode::Desktop { cfg.keep_theme(id) } else { cfg.wear_theme(id) }
                 }
             }
         });
+    };
+    cards(ui, light, "");
+    // ---- the other side
+    let (what, kept) = if light { ("The dark themes", "used in the dark") } else { ("The light themes", "used in the light") };
+    let key = Id::new("s-term-other-themes");
+    let mut open = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    ui.add_space(6.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, what));
+    if resp.clicked() {
+        open ^= true;
+        ui.data_mut(|d| d.insert_temp(key, open));
+    }
+    let p = ui.painter();
+    let ink = if resp.hovered() { theme.ink.primary } else { theme.ink.secondary };
+    s_style::widgets::chevron(p, pos2(r.min.x + 5.0, r.center().y), if open { 1.0 } else { 0.0 }, ink);
+    let said = p.text(pos2(r.min.x + 18.0, r.center().y), Align2::LEFT_CENTER, what, role::BODY.font(ui.ctx()), ink);
+    if let Some((_, name)) = crate::theme::presets().find(|t| t.0 == own.as_str()).filter(|_| !open) {
+        p.text(pos2(said.max.x + 10.0, r.center().y), Align2::LEFT_CENTER, format!("{name} is {kept}"), role::SMALL.font(ui.ctx()), theme.ink.secondary);
+    }
+    s_style::focus::ring(ui, resp.id, r, 6.0, theme);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if open {
+        cards(ui, !light, kept);
     }
     ui.add_space(6.0);
 }
@@ -355,13 +363,17 @@ impl STerm {
         };
     }
 
+    /// Settings is a page on the stage, not a dialog over a dimmed window: the stage has the room for one.
+    pub(super) fn settings_on_stage(&self) -> bool {
+        self.central.is_positive() && self.central.width() >= 640.0 && self.central.height() >= 420.0
+    }
+
     pub(super) fn settings_page(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
         let area = screen;
         let mut close = false;
-        // A page on the stage, where the panes are (the roster stays beside it); a dialog over a dimmed window only
-        // when the stage is too small for one.
-        let page = self.central.is_positive() && self.central.width() >= 640.0 && self.central.height() >= 420.0;
+        // (Where the panes are: the roster stays beside it.)
+        let page = self.settings_on_stage();
 
         egui::Area::new(Id::new("s-term-settings-backdrop")).order(egui::Order::Middle).fixed_pos(area.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(area.size(), Sense::click());
@@ -424,7 +436,7 @@ impl STerm {
                                 ui.add_space(ui.available_height() - 40.0);
                                 ui.horizontal(|ui| {
                                     ui.add_space(18.0);
-                                    ui.label(RichText::new("Saved automatically").size(10.5).color(theme.muted));
+                                    ui.label(RichText::new("Changes save as you make them").size(11.0).color(theme.muted));
                                 });
                             }
                         });
@@ -463,7 +475,7 @@ impl STerm {
     fn settings_section(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut Config, reset: &mut bool) {
         match self.settings.section {
             Section::Appearance => {
-                heading(ui, theme, "Appearance", "Theme, glass, font and motion. Changes apply instantly.");
+                heading(ui, theme, "Appearance", "Theme, glass, font and motion.");
                 group(ui, theme, "Theme");
                 theme_choice(ui, theme, cfg);
                 row(ui, theme, "Glass", "Light and depth on the frame, the island and what floats. Terminal text stays on solid ground.", |ui| {
