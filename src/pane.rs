@@ -222,6 +222,8 @@ pub struct Pane {
     pub output: u64,
     /// How often something was typed here (`typed`).
     used: std::cell::Cell<u32>,
+    /// It was opened with the text of a pane that was closed: work goes on here.
+    seeded: std::cell::Cell<bool>,
     /// The last line entered at a prompt, by the prompt's number.
     entered: std::cell::RefCell<Option<(u64, String)>>,
     commands_read: (u64, u64),
@@ -370,6 +372,7 @@ impl Pane {
             output: 0,
             // (One that was taken over is in use: it offers nothing to start.)
             used: std::cell::Cell::new(again as u32),
+            seeded: Default::default(),
             commands_read: (0, 0),
             entered: Default::default(),
             ran: Vec::new(),
@@ -422,6 +425,11 @@ impl Pane {
     /// How often something was typed here: it tells whether something was since.
     pub fn typed(&self) -> u32 {
         self.used.get()
+    }
+
+    /// It has the text of the closed pane it was reopened from.
+    pub fn reopened(&self) -> bool {
+        self.seeded.get()
     }
 
     /// Nothing was ever typed here, and the shell waits at its first prompt.
@@ -667,6 +675,7 @@ impl Pane {
         if text.trim().is_empty() {
             return;
         }
+        self.seeded.set(true);
         let mut term = self.term.lock();
         let mut proc: alacritty_terminal::vte::ansi::Processor = Default::default();
         let text = format!("{}\x1b[0;2m─── restored from history ───\x1b[0m\r\n", text.lines().flat_map(|l| [l, "\r\n"]).collect::<String>());

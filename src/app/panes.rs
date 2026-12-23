@@ -636,7 +636,7 @@ impl STerm {
             if offset > 0 && super::blocks::word(ui, &self.look, pos2(body.max.x - 16.0, body.max.y - 18.0), &format!("↓ {offset} more line{}", if offset == 1 { "" } else { "s" }), "Back to the end", egui::Id::new(("s-term-to-end", id))).1 {
                 block = Some((id, BlockAct::End));
             }
-            if self.config.start_page && !alt && offset == 0 && !dialog && pane.untouched() {
+            if self.config.start_page && !alt && offset == 0 && !dialog && pane.untouched() && !pane.reopened() {
                 let under = { let t = pane.term.lock(); origin.y + (t.grid().cursor.point.line.0 as f32 + 2.6) * cell.y };
                 fresh.push(id);
                 if let Some(a) = super::start::paint(ui, &self.look, &place, under, box_keys.as_deref(), &self.start, focused) {

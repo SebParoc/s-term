@@ -295,7 +295,7 @@ impl STerm {
     fn tries(&self) -> Vec<Try> {
         let t = |icon, title, words, id: &str, act| Try { icon, title, words, keys: self.keys_for(id), act };
         vec![
-            t(Icon::Sparkle, "Give an agent a task", "Say what should be done: it works on a branch in a folder of its own, and you review what it did.", "new-branch", Action::NewBranch),
+            t(Icon::Sparkle, "Start a task", "Say what should be done: an agent works on it on a branch in a folder of its own, and you review what it did.", "new-branch", Action::NewBranch),
             t(Icon::Search, "Find anything", "One box for files, panes, branches, past commands, settings and what was printed.", "palette", Action::OpenPalette),
             t(Icon::SplitRight, "Split the pane", "Two shells side by side, in the same folder. Alt and the arrows go from one to the other.", "split-right", Action::SplitSideBySide),
         ]
