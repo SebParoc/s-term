@@ -144,6 +144,10 @@ mod tests {
 impl STerm {
     pub(super) fn apply_acts(&mut self, acts: Vec<Act>) {
         for a in acts {
+            // What is asked for shows, so Settings gives its place back (an answer to an agent takes none).
+            if self.settings_open && !matches!(a, Act::Settings | Act::View(_) | Act::Answer(..) | Act::MoveTab(..)) {
+                self.settings_open = false;
+            }
             match a {
                 Act::Settings => self.settings_open = !self.settings_open,
                 Act::Ask => {

@@ -459,6 +459,7 @@ impl Pane {
         if size == self.size && cell == self.cell {
             return;
         }
+        let below = if size.cols != self.size.cols { self.rows_below_prompt() } else { None };
         self.size = size;
         self.cell = cell;
         self.status.set_size(window_size(size, cell));
@@ -466,7 +467,48 @@ impl Pane {
         if let Some(r) = &self.ring {
             r.lock().unwrap_or_else(|e| e.into_inner()).resized(size.cols, size.rows);
         }
+        if let Some((n, rows)) = below {
+            self.room_for_prompt(n, rows);
+        }
         self.notifier.on_resize(window_size(size, cell));
+    }
+
+    /// Bash waits at a prompt of one line, wrapped or not: which one, and how many rows under its first the cursor stands.
+    fn rows_below_prompt(&self) -> Option<(u64, i32)> {
+        let n = self.status.log().waiting()?;
+        if self.foreground() != ("bash".to_string(), true) {
+            return None;
+        }
+        let term = self.term.lock();
+        let (grid, last) = (term.grid(), term.grid().columns() - 1);
+        if term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) || grid.display_offset() != 0 {
+            return None;
+        }
+        let at = grid.cursor.point.line.0;
+        let p = crate::commands::prompts(&term, 0, grid.screen_lines() as i32, false).into_iter().rev().find(|p| p.n == n && p.col == 0)?;
+        use alacritty_terminal::index::{Column, Line};
+        let wraps = |l: i32| grid[Line(l)][Column(last)].flags.contains(alacritty_terminal::term::cell::Flags::WRAPLINE);
+        (at >= p.top && (p.top..at).all(wraps)).then_some((n, at - p.top))
+    }
+
+    /// Bash draws prompt `n` again when it hears of a new width, from as many rows above the cursor as there were in the old one
+    /// (`rows`): with fewer now it would write over the output above, with more it would leave its beginning there. So the
+    /// place is made as bash takes it to be: nothing from the prompt's first row on, and the cursor `rows` under that.
+    fn room_for_prompt(&self, n: u64, rows: i32) {
+        let mut term = self.term.lock();
+        let lines = term.grid().screen_lines() as i32;
+        let Some(top) = crate::commands::prompts(&term, 0, lines, false).into_iter().rev().find(|p| p.n == n && p.col == 0).map(|p| p.top) else { return };
+        if top + rows >= lines {
+            return;
+        }
+        let text = format!("\x1b[{};1H\x1b[J\x1b[{};1H", top + 1, top + rows + 1);
+        let mut proc: alacritty_terminal::vte::ansi::Processor = Default::default();
+        for &b in text.as_bytes() {
+            proc.advance(&mut *term, b);
+        }
+        if let Some(r) = &self.ring {
+            r.lock().unwrap_or_else(|e| e.into_inner()).append(text.as_bytes());
+        }
     }
 
     pub fn shell_pid(&self) -> u32 {

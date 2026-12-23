@@ -375,15 +375,16 @@ impl STerm {
         // (Where the panes are: the roster stays beside it.)
         let page = self.settings_on_stage();
 
-        egui::Area::new(Id::new("s-term-settings-backdrop")).order(egui::Order::Middle).fixed_pos(area.min).show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(area.size(), Sense::click());
-            if !page {
+        // (Beside a page the roster and the stage's head work as ever: a click there goes where it says, see `apply_acts`.)
+        if !page {
+            egui::Area::new(Id::new("s-term-settings-backdrop")).order(egui::Order::Middle).fixed_pos(area.min).show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(area.size(), Sense::click());
                 ui.painter().rect_filled(r, 0.0, self.look.shade(130));
-            }
-            if resp.clicked() {
-                close = true;
-            }
-        });
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        }
 
         let size = if page { self.central.size() } else { vec2((area.width() - 48.0).min(980.0), (area.height() - 48.0).min(760.0)) };
         let rect = if page { self.central } else { Rect::from_center_size(screen.center(), size) };
