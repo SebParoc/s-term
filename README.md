@@ -104,8 +104,8 @@ In GNOME Files (Nautilus), right-click a folder, or the background of one, and p
 there. Files only loads such entries through `nautilus-python`, so install that once (`sudo dnf install nautilus-python`
 or `sudo apt install python3-nautilus`) and restart Files with `nautilus -q`.
 
-The first time S-term starts, a short setup asks which AI coding tools you use and which provider the assistant
-should talk to. Both are optional, and you can change them later in Settings.
+The first time S-term starts, it turns on the AI coding tools it finds here, and *Start working* is all there is to press.
+*Set it up first* asks which of them you use and which provider the assistant should talk to; both can be changed later in Settings.
 
 ## The window
 
@@ -159,9 +159,10 @@ the panes. There is no title bar, tab strip or status bar.
   - Under 940 px wide (1180 with the inspector or Review open) the roster becomes a rail: how many need you, a tile per
     agent in its colour, an icon per shell under their project's name, what is left of the plan and today's cost. Rest the pointer on a tile and its row opens beside it, with its question, its
     answers and the field.
-- **The stage's head:** where you are (the project, its branch, the folder in it), the **island** in the middle, always in
+- **The stage's head:** what the focused pane is about (an agent's task, a name you gave) and the folder it is in, when that isn't
+  the project's own; the project and its branch are in the roster, and here only beside the rail. The **island** in the middle, always in
   the same place (click it, or `Ctrl+Shift+P`, for [the box](#the-box) that goes anywhere; it says when S-term is working
-  or waiting for your OK), **Files · Review** (with how many files changed), **⋯** with History, Launchpad, AI usage and Settings (a green dot
+  or waiting for your OK), **Files · Review** (with a dot when files changed; how many, the roster says), **⋯** with History, Launchpad and AI usage (a green dot
   while a launcher runs), and the window buttons (close; minimize and maximize
   are optional). Drag the head's empty space to move the window, and double-click it to maximize. Settings →
   Appearance → *System title bar* uses your desktop's title bar instead.
@@ -171,11 +172,10 @@ the panes. There is no title bar, tab strip or status bar.
 
 ## Panes and tabs
 
-- **A new pane** has a page under its prompt until you type in it: the project it is in, with the agents to start there and its
-  last conversations, and your other projects as cards, the open ones first and then those you worked in lately, each with its
-  branch, how many files aren't committed and what you last talked about there. A click on a card goes to the project, one on a
-  conversation goes on with it (or to its pane, when it is still open). Under them, your launchers and the last sessions. When
-  there are no projects yet, it has three things to try instead. A small pane has short lists of the same. A click types the line
+- **A new pane** has a page under its prompt until you type in it. First what to go on with: the last conversations and closed tabs of
+  the project it is in, the newest first (one that is still open leads to its pane). Then what to start: your agents, a new task,
+  the project's launchers. Then your other projects, the open ones first and then those you worked in lately. When there is none of
+  that yet, it has three things to try instead. A small pane has fewer of each. A click types the line
   you would (`cd …`, `claude --resume …`) and runs it, and only in the pane that has the keyboard: in another it just gives it
   the keyboard. *Hide*, or Settings → Appearance → *Offers in a new pane*, turns the page off. By keyboard, [the box](#the-box)
   finds the same projects.
@@ -305,7 +305,7 @@ it uses is listed in the conversation.
 ## Side panel
 
 `Ctrl+Shift+B` opens Files in the side panel (the inspector at the stage's right), or closes the panel, whatever is in it.
-The stage's head has Files and Review; its **⋯** has History, Launchpad, AI usage and Settings. The panel follows the
+The stage's head has Files and Review; its **⋯** has History (`Ctrl+Shift+H`), Launchpad (`Ctrl+Shift+S`) and AI usage (`Ctrl+Shift+I`). The panel follows the
 focused pane's folder and refreshes about once a second on a background thread. It never takes git's index lock, so
 it won't get in the way of git commands an agent is running.
 
@@ -430,9 +430,10 @@ author or a `Co-authored-by` line. Right-click a commit to type or copy its hash
 Two agents in one folder share one branch and trip over each other. A git *worktree* is another folder of the same
 repository with another branch in it, and S-term makes them, shows them and clears them away.
 
-- **New task for an agent:** `Ctrl+Shift+Y`, or **New task** in the roster. Write what is to be done, choose who does it, and
-  the agent starts with those words. The branch is named after the task until you type another name; *Here* makes none, and
-  with no task the agent (or only a terminal) just opens there. The folder is made beside the project (`shop` gets `shop-fix-login`), so paths like `../other-project` still
+- **New task:** `Ctrl+Shift+Y`, or **New task** in the roster. Its title says which project it is for, and leads to the others that
+  are open. Write what is to be done and press `Enter`: the agent starts with those words. A line under them says what is decided
+  already: who does it, on which branch, from where. *Change* opens that, and who and where are remembered. The branch is named after
+  the task until you type another name; *Here* makes none, and with no task the agent (or only a terminal) just opens there. The folder is made beside the project (`shop` gets `shop-fix-login`), so paths like `../other-project` still
   work. Your `.env` files and Claude Code's local settings are copied there, or what a `.worktreeinclude` file lists.
 - **Source control → Branches** lists every worktree and branch: what isn't committed, which commits aren't in the main branch,
   the size on disk and which agent works there. Click one to go to it, merge it, switch to it or remove it.
@@ -695,8 +696,10 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+K` | Close the file on show, or show the last one again |
 | `Ctrl+Shift+PageDown/PageUp` | In Review: the next / previous change |
 | `Ctrl+Shift+H` | Show or hide History |
+| `Ctrl+Shift+I` | Show or hide AI usage |
+| `Ctrl+Shift+S` | Show or hide the Launchpad |
 | `Ctrl+Shift+G` | Go to file: search the project's files |
-| `Ctrl+Shift+Y` | New task for an agent, on a branch of its own or here |
+| `Ctrl+Shift+Y` | New task: an agent starts on it, on a branch of its own or here |
 | `Ctrl+Shift+Enter` | Write the commit message, from anywhere |
 | `Ctrl+Enter` | In the commit message: commit |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
@@ -799,8 +802,8 @@ glibc as new as yours.
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
 | `src/app/roster.rs` | The roster: who needs you first, as cards with the answers (`who_first`, `raise`, `answer_top`), then a section per project with a row per pane that works there, and the field to write to an agent; New session, New task, the foot; the rail when narrow, and its card |
-| `src/app/stage.rs` | The stage's head (the place, the island, Files and Review, the ⋯ menu, the window buttons), and how Review or a file and the panes share the stage |
-| `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the marks, badges, key hints and buttons it draws with |
+| `src/app/stage.rs` | The stage's head (what the pane is about, the island, Files and Review, the ⋯ menu, the window buttons), and how Review or a file and the panes share the stage |
+| `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the marks, badges, key hints and buttons it draws with; a dialog's main button and its last line |
 | `src/app/ident.rs` | Who is in each pane: a name that stays, its last command, colour, state and cost, and what each agent has changed |
 | `src/projects.rs` | The projects the panes work in, in an order that stays, their branches and how much isn't committed |
 | `src/app/chrome.rs` | What the frame's clicks ask for, tab names, the window's edge and resizing |
@@ -810,7 +813,7 @@ glibc as new as yours.
 | `src/app/finder.rs` | The box (`Ctrl+Shift+P`): one search over panes, files, folders, commands, history and what panes printed |
 | `src/app/palette.rs` | The list of commands the box searches, and the Ask S-term popup |
 | `src/app/blocks.rs` | What a pane shows of each command (its line, mark, time, buttons, the command kept at the top) |
-| `src/app/start.rs` | What a new pane offers until something is typed |
+| `src/app/start.rs` | What a new pane offers until something is typed: what to go on with, what to start, the other projects |
 | `src/app/moving.rs` | Moving a pane by its title bar or the keyboard, and to another tab |
 | `src/app/pick.rs` | Letters on what can be picked in a pane (`Ctrl+Shift+Space`) |
 | `src/app/away.rs` | The note of what an agent did while its pane was out of sight |

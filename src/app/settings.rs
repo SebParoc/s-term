@@ -85,7 +85,7 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("explorer", "Files", "Hide ignored files", "gitignore"),
     ("explorer", "Files", "Editor", "edit files vim nano code open"),
     ("explorer", "Files", "Offer to clean up worktrees", "git branch remove leftover"),
-    ("explorer", "Files", "Open panel at startup", "sidebar"),
+    ("explorer", "Files", "Open Files at startup", "sidebar"),
     ("assistant", "Assistant", "Provider and key", "api key anthropic openai"),
     ("assistant", "Assistant", "Model", "assistant ai"),
     ("assistant", "Assistant", "Run commands without asking", "auto run approve"),
@@ -129,9 +129,9 @@ const TOUR: [(Option<Icon>, &str, &str, &str, Go); 10] = [
     (Some(Icon::Sync), "It goes on without a window", "Close the window, or lose it: open S-term again and your panes are as they were.", "", Go::Section(Section::Terminal)),
     (Some(Icon::History), "History", "Reopen closed tabs and your last session, with their folders and splits.", "Ctrl+Shift+H", Go::View(View::History)),
     (Some(Icon::Files), "Files", "The focused pane's project tree, with a file, Markdown and image viewer.", "Ctrl+Shift+B", Go::View(View::Files)),
-    (Some(Icon::Play), "Launchpad", "Save the commands that start a project, then run them in one click.", "", Go::View(View::Launch)),
+    (Some(Icon::Play), "Launchpad", "Save the commands that start a project, then run them in one click.", "Ctrl+Shift+S", Go::View(View::Launch)),
     (None, "Ask S-term", "Optional: an assistant that reads your panes and runs commands once you say OK.", "", Go::Ask),
-    (Some(Icon::Pulse), "AI usage", "Optional: context, plan limits and tokens for Claude Code, Codex and Antigravity.", "", Go::View(View::Ai)),
+    (Some(Icon::Pulse), "AI usage", "Optional: context, plan limits and tokens for Claude Code, Codex and Antigravity.", "Ctrl+Shift+I", Go::View(View::Ai)),
 ];
 
 const CREDITS: &[(&str, &str)] = &[
@@ -156,9 +156,9 @@ fn tile(ui: &mut egui::Ui, theme: &Theme, size: egui::Vec2, icon: Option<Icon>, 
         None => super::chrome::paint_glyph(p, logo, Rect::from_center_size(c, vec2(19.0, 19.0)), theme.accent),
     }
     let x = r.min.x + 52.0;
-    p.text(pos2(x, r.min.y + 20.0), Align2::LEFT_CENTER, title, FontId::proportional(13.5), theme.text);
+    p.text(pos2(x, r.min.y + 20.0), Align2::LEFT_CENTER, title, FontId::proportional(13.0), theme.text);
     if !keys.is_empty() {
-        let g = p.layout_no_wrap(keys.to_string(), FontId::monospace(10.5), theme.muted);
+        let g = p.layout_no_wrap(keys.to_string(), FontId::monospace(11.0), theme.muted);
         let kr = Rect::from_min_size(pos2(r.max.x - 24.0 - g.size().x, r.min.y + 11.0), g.size() + vec2(12.0, 6.0));
         p.rect_filled(kr, 5.0, theme.bar);
         p.rect_stroke(kr.shrink(0.5), 5.0, Stroke::new(1.0_f32, theme.border));
@@ -341,7 +341,7 @@ fn theme_choice(ui: &mut egui::Ui, theme: &Theme, cfg: &mut Config) {
 fn shell_note(ui: &mut egui::Ui, theme: &Theme, shell: &str) {
     if let Some(why) = crate::shell::without_marks(shell) {
         ui.add_space(6.0);
-        ui.label(RichText::new(why).size(11.5).color(c32(theme.palette[3])));
+        ui.label(RichText::new(why).size(12.5).color(c32(theme.palette[3])));
     }
 }
 
@@ -649,7 +649,7 @@ impl STerm {
                 heading(ui, theme, "Files", "The project's tree. Extra folders are stacked under the focused pane's project.");
                 group(ui, theme, "Folders");
                 ui.add_space(8.0);
-                ui.label(RichText::new("The focused pane's project is always shown first.").size(11.5).color(theme.muted));
+                ui.label(RichText::new("The focused pane's project is always shown first.").size(12.5).color(theme.muted));
                 let mut remove = None;
                 let mut swap = None;
                 let n = cfg.explorer_folders.len();
@@ -711,8 +711,8 @@ impl STerm {
                     form::switch(ui, theme, "Offer to clean up worktrees", &mut cfg.offer_cleanup);
                 });
                 group(ui, theme, "Panel");
-                row(ui, theme, "Open panel at startup", "Show the side panel when S-term starts.", |ui| {
-                    form::switch(ui, theme, "Open panel at startup", &mut cfg.panel_on_start);
+                row(ui, theme, "Open Files at startup", "Show the panel at the right when S-term starts.", |ui| {
+                    form::switch(ui, theme, "Open Files at startup", &mut cfg.panel_on_start);
                 });
             }
             Section::Assistant => {
@@ -722,8 +722,8 @@ impl STerm {
                     super::ask::provider_picker(ui, theme, cfg);
                 });
                 ui.add_space(10.0);
-                ui.label(RichText::new("API key").size(13.5).color(theme.text));
-                ui.label(RichText::new(super::ask::key_status(cfg.ai_provider)).size(11.5).color(theme.muted));
+                ui.label(RichText::new("API key").size(13.0).color(theme.text));
+                ui.label(RichText::new(super::ask::key_status(cfg.ai_provider)).size(12.5).color(theme.muted));
                 ui.add_space(8.0);
                 super::ask::key_field(ui, theme, cfg, &mut self.ask);
                 ui.add_space(10.0);
@@ -776,7 +776,7 @@ impl STerm {
                     "Run commands without asking",
                     "Off: you approve every command, keystroke and closed pane first. On: S-term does them right away.",
                     |ui| {
-                        form::switch(ui, theme, "Model", &mut cfg.ai_auto_run);
+                        form::switch(ui, theme, "Run commands without asking", &mut cfg.ai_auto_run);
                     },
                 );
                 group(ui, theme, "Privacy");
@@ -787,7 +787,7 @@ impl STerm {
                          The assistant reads other panes only through its tools, and you can see every tool it used in the conversation.",
                         p.name()
                     ))
-                    .size(11.5)
+                    .size(12.5)
                     .color(theme.muted),
                 );
             }
@@ -820,7 +820,7 @@ impl STerm {
                 let ok = statusline_configured();
                 if !cfg.show_claude {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Claude Code is turned off above.").size(11.5).color(theme.muted));
+                    ui.label(RichText::new("Claude Code is turned off above.").size(12.5).color(theme.muted));
                     return;
                 }
                 row(
@@ -835,8 +835,8 @@ impl STerm {
                 );
                 if !ok {
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Add to ~/.claude/settings.json:").size(11.5).color(theme.muted));
-                    ui.label(RichText::new(r#""statusLine": { "type": "command", "command": "~/.local/bin/s-term statusline" }"#).monospace().size(11.5).color(theme.accent2));
+                    ui.label(RichText::new("Add to ~/.claude/settings.json:").size(12.5).color(theme.muted));
+                    ui.label(RichText::new(r#""statusLine": { "type": "command", "command": "~/.local/bin/s-term statusline" }"#).monospace().size(12.5).color(theme.accent2));
                 }
             }
             Section::Keys => {
@@ -887,7 +887,7 @@ impl STerm {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let fg = if capturing { theme.bar } else if custom.is_some() { theme.accent } else { theme.text };
-                            let g = ui.painter().layout_no_wrap(label, FontId::monospace(11.5), fg);
+                            let g = ui.painter().layout_no_wrap(label, FontId::monospace(12.5), fg);
                             let (r, resp) = ui.allocate_exact_size(g.size() + vec2(16.0, 8.0), Sense::click());
                             let fill = if capturing { theme.accent } else if resp.hovered() { theme.header_focused } else { theme.bar };
                             let rim = if capturing || custom.is_some() { theme.accent.gamma_multiply(0.7) } else { theme.border };
@@ -913,7 +913,7 @@ impl STerm {
                         ui.label(RichText::new(*what).size(13.0).color(theme.text));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             for part in k.split(", ").collect::<Vec<_>>().into_iter().rev() {
-                                let g = ui.painter().layout_no_wrap(part.to_string(), FontId::monospace(11.5), theme.text);
+                                let g = ui.painter().layout_no_wrap(part.to_string(), FontId::monospace(12.5), theme.text);
                                 let (r, _) = ui.allocate_exact_size(g.size() + vec2(14.0, 8.0), Sense::hover());
                                 ui.painter().rect_filled(r, 6.0, theme.bar);
                                 ui.painter().rect_stroke(r.shrink(0.5), 6.0, Stroke::new(1.0_f32, theme.border));
@@ -943,7 +943,7 @@ impl STerm {
                 ui.vertical(|ui| {
                     ui.add_space(2.0);
                     ui.label(s_style::tokens::role::TITLE.rich(ui.ctx(), "S-term").color(theme.ink.primary));
-                    ui.label(RichText::new(format!("Version {}  ·  Linux  ·  MIT license", env!("CARGO_PKG_VERSION"))).size(11.5).color(theme.muted));
+                    ui.label(RichText::new(format!("Version {}  ·  Linux  ·  MIT license", env!("CARGO_PKG_VERSION"))).size(12.5).color(theme.muted));
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(RichText::new(TAGLINE).size(12.5).color(theme.text)).wrap());
                 });
@@ -959,7 +959,7 @@ impl STerm {
         let w = ((full - gap * (cols - 1) as f32) / cols as f32).floor();
         let mut go = None;
         for chunk in TOUR.chunks(cols) {
-            let descs: Vec<_> = chunk.iter().map(|t| ui.painter().layout(t.2.to_string(), FontId::proportional(11.5), theme.muted, w - 66.0)).collect();
+            let descs: Vec<_> = chunk.iter().map(|t| ui.painter().layout(t.2.to_string(), FontId::proportional(12.5), theme.muted, w - 66.0)).collect();
             let h = 48.0 + descs.iter().map(|g| g.size().y).fold(0.0, f32::max);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -1029,7 +1029,7 @@ impl STerm {
                     "S-term goes online only for the assistant, and only to the provider you picked. Usage tracking reads Claude Code, \
                      Codex and Antigravity files on this computer and never changes them.",
                 )
-                .size(11.5)
+                .size(12.5)
                 .color(theme.muted),
             )
             .wrap(),

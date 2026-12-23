@@ -452,10 +452,15 @@ fn page(ui: &egui::Ui, look: &Look, room: Rect, id: Id, keys: Option<&str>, star
     if tries > 0 && y + TITLE + TRY_H <= room.max.y {
         title(&mut y, "Three things to try");
         for (i, t) in start.tries.iter().enumerate() {
-            if y + TRY_H <= room.max.y && try_row(ui, look, Rect::from_min_max(pos2(x - 8.0, y), pos2(x + w, y + TRY_H - 6.0)), t, id.with(("try", i)), sense) {
+            // (As high as its words: one line or two.)
+            let mut job = egui::text::LayoutJob::simple(t.words.to_string(), look::ui(12.5, W::Regular), look.ink2, w - 38.0);
+            job.wrap.max_rows = 2;
+            let words = ui.painter().layout_job(job);
+            let h = 27.0 + words.size().y + 9.0;
+            if y + h <= room.max.y && try_row(ui, look, Rect::from_min_size(pos2(x - 8.0, y), vec2(w + 8.0, h)), t, words, id.with(("try", i)), sense) {
                 act = Some(StartAct::Do(t.act));
             }
-            y += TRY_H;
+            y += h + 6.0;
         }
         y += GAP - 8.0;
     }
@@ -534,7 +539,7 @@ fn other(ui: &egui::Ui, look: &Look, r: Rect, c: &Card, now: i64, id: Id, sense:
 }
 
 /// Something to try in `r`: what, its keys, and what it is good for.
-fn try_row(ui: &egui::Ui, look: &Look, r: Rect, t: &Try, id: Id, sense: Sense) -> bool {
+fn try_row(ui: &egui::Ui, look: &Look, r: Rect, t: &Try, words: std::sync::Arc<egui::Galley>, id: Id, sense: Sense) -> bool {
     let (resp, _) = lit(ui, look, r, t.title, id, sense);
     let p = ui.painter();
     icons::draw(p, t.icon, icons::center_rect(pos2(r.min.x + 18.0, r.min.y + 16.0), 16.0), look.accent);
@@ -546,10 +551,7 @@ fn try_row(ui: &egui::Ui, look: &Look, r: Rect, t: &Try, id: Id, sense: Sense) -
             look::key_hint(p, look, pos2(name.max.x + 12.0 + w, r.min.y + 16.0), k, 20.0);
         }
     }
-    let mut job = egui::text::LayoutJob::simple(t.words.to_string(), look::ui(12.5, W::Regular), look.ink2, r.max.x - x - 8.0);
-    job.wrap.max_rows = 2;
-    let g = p.layout_job(job);
-    p.galley(pos2(x, r.min.y + 27.0), g, look.ink2);
+    p.galley(pos2(x, r.min.y + 27.0), words, look.ink2);
     resp.clicked()
 }
 

@@ -122,8 +122,13 @@ impl Kind {
 #[derive(Clone, PartialEq)]
 enum Mark {
     Icon(Icon),
-    /// An agent, by its tile: in its colour while it is open, grey once it is closed.
-    Agent(&'static str, Option<Color32>),
+    /// An agent, by its tile, as in the roster: in its colour, quieter while it has nothing to do (`true`), grey once it is closed.
+    Agent(&'static str, Option<Color32>, bool),
+}
+
+/// An agent in this state has nothing to do, or doesn't say: its tile is quiet, as in the roster.
+fn idle(state: Option<State>) -> bool {
+    matches!(state, None | Some(State::Idle))
 }
 
 #[derive(Clone, PartialEq)]
@@ -624,7 +629,7 @@ impl STerm {
             let Some(who) = self.idents.by_pane.get(&id).filter(|_| here != Some(id)) else { continue };
             let tab = self.tabs.iter().position(|t| t.root.contains(id)).map(|i| self.tab_name(i)).unwrap_or_default();
             let place = who.where_().unwrap_or_default();
-            let mark = who.tool.map_or(Mark::Icon(Icon::Terminal), |t| Mark::Agent(t, who.hue));
+            let mark = who.tool.map_or(Mark::Icon(Icon::Terminal), |t| Mark::Agent(t, who.hue, idle(who.state)));
             let mut h = Hit::new(who.name.clone(), place.clone(), mark, Go::Pane(None, id));
             h.state = who.state;
             // (A shell's name is only its place: the row says what it runs or ran last too.)
@@ -641,7 +646,7 @@ impl STerm {
         }
         for a in self.sidebar.agents.iter().filter(|a| a.window.is_some()) {
             let name = if a.name.is_empty() { super::ident::agent_name(a.tool, &a.title) } else { a.name.clone() };
-            let mut h = Hit::new(name.clone(), if a.state == Some(State::Blocked) { a.msg.clone().unwrap_or_default() } else { "in another window".into() }, Mark::Agent(a.tool, a.hue.map(|s| crate::theme::agent_hue(&self.theme, s))), Go::Pane(a.window, a.pane));
+            let mut h = Hit::new(name.clone(), if a.state == Some(State::Blocked) { a.msg.clone().unwrap_or_default() } else { "in another window".into() }, Mark::Agent(a.tool, a.hue.map(|s| crate::theme::agent_hue(&self.theme, s)), idle(a.state)), Go::Pane(a.window, a.pane));
             h.state = a.state;
             if let Some((score, at)) = rank(Kind::Panes, query, &name, &format!("{} pane window", super::ident::tool_name(a.tool))) {
                 (h.score, h.at) = (score, at);
@@ -757,7 +762,7 @@ impl STerm {
             let closed = self.hist.store.entries.iter().filter_map(|e| {
                 let (title, detail) = e.describe();
                 let (s, at) = rank(Kind::Closed, query, &title, &detail)?;
-                let mark = e.panes().iter().find_map(|p| p.agent.as_ref()).map_or(Mark::Icon(Icon::History), |a| Mark::Agent(a.kind.id(), None));
+                let mark = e.panes().iter().find_map(|p| p.agent.as_ref()).map_or(Mark::Icon(Icon::History), |a| Mark::Agent(a.kind.id(), None, true));
                 let mut h = Hit::new(title, detail, mark, Go::Closed(e.id));
                 (h.score, h.at) = (s, at);
                 Some(h)
@@ -1045,7 +1050,7 @@ fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, hover: bo
     let ink = crate::theme::lerp_color(look.ink3, look.ink1, t);
     match (&h.mark, &h.go) {
         (_, Go::Ask) => super::chrome::paint_glyph(p, logo, icons::center_rect(c, 18.0), ink),
-        (Mark::Agent(tool, hue), _) => look::tile(p, look, tool, hue.unwrap_or(look.ink3), hue.is_none(), c, 20.0),
+        (Mark::Agent(tool, hue, quiet), _) => look::tile(p, look, tool, hue.unwrap_or(look.ink3), *quiet, c, 20.0),
         (Mark::Icon(i), _) => icons::draw(p, *i, icons::center_rect(c, 14.0), ink),
     }
     let mut right = r.max.x - 12.0;
