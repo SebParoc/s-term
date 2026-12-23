@@ -90,7 +90,8 @@ fn edits_in(edited: &[String], root: &Path, changes: &[Change]) -> Option<Edits>
 /// An agent's name: the conversation's title (the agents name their terminal after it), else the tool's name.
 pub(super) fn agent_name(tool: &str, title: &str) -> String {
     let t = super::chrome::tab_title(title).trim();
-    if t.is_empty() || t.eq_ignore_ascii_case(tool) || t == "Claude Code" { tool_name(tool).to_string() } else { t.to_string() }
+    // (A folder is what the shell called the terminal before the agent came.)
+    if t.is_empty() || t.starts_with(['/', '~']) || t.eq_ignore_ascii_case(tool) || t == "Claude Code" { tool_name(tool).to_string() } else { t.to_string() }
 }
 
 /// The identities, and what makes them: agents' colours and the repositories' branches.
@@ -324,6 +325,14 @@ fn tilde(dir: &Path, home: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_goes_by_its_conversation_or_its_tool() {
+        assert_eq!(agent_name("claude", "Fix the login redirect"), "Fix the login redirect");
+        for title in ["", "claude", "Claude Code", "/etc", "~", "~/code/tesi"] {
+            assert_eq!(agent_name("claude", title), "Claude Code", "{title:?}");
+        }
+    }
 
     /// A new agent takes the first of the colours no live agent wears, here or in another window, and keeps it; when all
     /// are worn, the one worn least.
