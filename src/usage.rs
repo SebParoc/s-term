@@ -94,6 +94,19 @@ pub enum Window {
     Week,
 }
 
+impl Window {
+    pub const ALL: [Self; 3] = [Self::FiveHours, Self::Today, Self::Week];
+
+    /// When it began (unix seconds).
+    fn since(self, now: i64) -> i64 {
+        match self {
+            Self::FiveHours => now - 5 * 3600,
+            Self::Today => now - (now + local_offset(now)).rem_euclid(86400),
+            Self::Week => now - 7 * 86400,
+        }
+    }
+}
+
 pub struct Live {
     /// Project folder name (Claude) or conversation title (Antigravity).
     pub label: String,
@@ -123,12 +136,56 @@ pub struct AgentProc {
     pub pgid: u32,
 }
 
+/// What one conversation used of a window's tokens, its subagents' included.
+#[derive(Clone, Default)]
+pub struct Spent {
+    pub tool: &'static str,
+    /// Its id, as `PaneAgent::conv` has it for one that runs in a pane.
+    pub id: String,
+    /// What it is about, as its tool names it, and the name of the folder it runs in. Empty when unknown.
+    pub title: String,
+    pub folder: String,
+    pub last_ts: i64,
+    pub totals: Vec<ModelTotal>,
+}
+
+impl Spent {
+    /// What it cost, as far as its models have prices.
+    pub fn usd(&self) -> f64 {
+        self.totals.iter().filter_map(|t| t.cost).map(|c| c.total()).sum()
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.totals.iter().map(|t| t.total()).sum()
+    }
+}
+
+/// How many conversations of a window are told apart: the dearest. (The rest is what is left of the whole.)
+const SPENT_MAX: usize = 12;
+
+/// The conversations that used something since `since`, the dearest first. `sessions`: each one's id and its records, a
+/// subagent's under the id of the conversation that started it.
+fn spent<'a>(tool: &'static str, sessions: impl Iterator<Item = (String, &'a [Rec])>, since: i64) -> Vec<Spent> {
+    let mut by: HashMap<String, Vec<&Rec>> = HashMap::new();
+    for (id, recs) in sessions {
+        let recs: Vec<&Rec> = recs.iter().filter(|r| r.ts >= since).collect();
+        if !recs.is_empty() {
+            by.entry(id).or_default().extend(recs);
+        }
+    }
+    let mut out: Vec<Spent> = by.into_iter().map(|(id, recs)| Spent { tool, id, last_ts: recs.iter().map(|r| r.ts).max().unwrap_or(0), totals: aggregate(recs.into_iter()), ..Default::default() }).collect();
+    out.sort_by(|a, b| b.usd().total_cmp(&a.usd()).then(b.tokens().cmp(&a.tokens())).then(a.id.cmp(&b.id)));
+    out.truncate(SPENT_MAX);
+    out
+}
+
 /// What the agent in one pane is doing, from its tool's files.
 pub struct PaneAgent {
     pub tool: &'static str,
     /// The name of the folder it runs in (`~` for home).
     pub folder: Option<String>,
-    /// Its conversation's last reply: None before the first one, or while no conversation is open.
+    /// Its conversation's id, and that one's last reply: None before the first one, or while no conversation is open.
+    pub conv: Option<String>,
     pub live: Option<Live>,
 }
 
@@ -138,13 +195,11 @@ pub struct ToolStats {
     /// A process of the tool (`claude` / `agy`) is currently running.
     pub running: bool,
     pub windows: HashMap<Window, Vec<ModelTotal>>,
-    /// Output tokens per hour for the last 24 hours (index 23 = current hour).
-    pub hourly: [u64; 24],
-    /// Input tokens per hour, cache reads and writes included, like `hourly`.
-    pub hourly_in: [u64; 24],
-    pub sessions_today: usize,
+    /// The conversations that cost most in each window.
+    pub spent: HashMap<Window, Vec<Spent>>,
     pub live: Option<Live>,
     pub last_active: Option<i64>,
+    pub sessions_today: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -180,25 +235,12 @@ impl QuotaGroup {
         let n = self.name.trim();
         n.strip_suffix(" Models").or_else(|| n.strip_suffix(" models")).unwrap_or(n)
     }
-
-    fn covers(&self, model: &str) -> bool {
-        let m = model_key(model);
-        self.models.iter().any(|k| !k.is_empty() && m.contains(k.as_str()))
-    }
 }
 
 /// Antigravity's plan quota, as `agy -p /usage` reports it.
 pub struct AgyQuota {
     pub groups: Vec<QuotaGroup>,
     pub updated: i64,
-}
-
-impl AgyQuota {
-    /// The group `model` belongs to, else the one whose 5-hour limit is most used.
-    pub fn group_for(&self, model: Option<&str>, now: i64) -> Option<&QuotaGroup> {
-        let used = |g: &QuotaGroup| g.five_hour.map_or(0.0, |l| l.at(now).pct);
-        model.and_then(|m| self.groups.iter().find(|g| g.covers(m))).or_else(|| self.groups.iter().max_by(|a, b| used(a).total_cmp(&used(b))))
-    }
 }
 
 /// Lowercase, with every run of other characters as one dash: "Claude Opus 5.5" -> "claude-opus-5-5".
@@ -313,11 +355,6 @@ pub fn local_offset(now: i64) -> i64 {
         }
         tm.tm_gmtoff as i64
     }
-}
-
-/// Local hour of day (0-23) of a unix time.
-pub fn hour_of(ts: i64) -> i64 {
-    (ts + local_offset(ts)).rem_euclid(86400) / 3600
 }
 
 /// Local day number of a unix time.
@@ -511,27 +548,13 @@ fn aggregate<'a>(recs: impl Iterator<Item = &'a Rec>) -> Vec<ModelTotal> {
 
 /// Shared stats over a set of sessions (each a list of records).
 fn tool_stats<'a>(sessions: impl Iterator<Item = &'a [Rec]> + Clone, now: i64) -> ToolStats {
-    let today = now - (now + local_offset(now)).rem_euclid(86400);
-    let since = |w: Window| match w {
-        Window::FiveHours => now - 5 * 3600,
-        Window::Today => today,
-        Window::Week => now - 7 * 86400,
-    };
     let mut st = ToolStats { installed: true, ..Default::default() };
-    for w in [Window::FiveHours, Window::Today, Window::Week] {
-        let s = since(w);
+    for w in Window::ALL {
+        let s = w.since(now);
         st.windows.insert(w, aggregate(sessions.clone().flatten().filter(|r| r.ts >= s)));
     }
-    let hour0 = now - now.rem_euclid(3600) - 23 * 3600;
-    for r in sessions.clone().flatten() {
-        if r.ts >= hour0 {
-            let i = ((r.ts - hour0) / 3600).clamp(0, 23) as usize;
-            st.hourly[i] += r.output;
-            st.hourly_in[i] += r.context();
-        }
-        st.last_active = st.last_active.max(Some(r.ts));
-    }
-    st.sessions_today = sessions.filter(|s| s.iter().any(|r| r.ts >= today)).count();
+    st.sessions_today = sessions.clone().filter(|s| s.iter().any(|r| r.ts >= Window::Today.since(now))).count();
+    st.last_active = sessions.flatten().map(|r| r.ts).max();
     st
 }
 
@@ -704,6 +727,8 @@ impl IndexEntry {
 struct ClaudeScanner {
     files: HashMap<PathBuf, ClaudeFile>,
     models: HashMap<String, Arc<str>>,
+    /// What the conversations shown by name are called and the folder they run in, and how long the transcript was then.
+    names: HashMap<String, (u64, Option<String>, Option<String>)>,
     /// The cache (None: none), what it held for the files not seen yet, whether more was read since it was
     /// written, and when that was.
     index: Option<PathBuf>,
@@ -715,6 +740,42 @@ struct ClaudeScanner {
     chunk: u64,
 }
 
+/// What a transcript of Claude Code says its conversation is called (the name the user gave it, else the one it gave itself,
+/// else the first line of the last prompt), and the name of the folder it runs in: from its end, where they are written
+/// again and again.
+fn conv_name(path: &Path, len: u64) -> (Option<String>, Option<String>) {
+    const TAIL: u64 = 256 << 10;
+    let mut buf = Vec::new();
+    let read = std::fs::File::open(path).and_then(|mut f| {
+        f.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
+        f.take(TAIL).read_to_end(&mut buf)
+    });
+    if read.is_err() {
+        return (None, None);
+    }
+    let (mut own, mut given, mut asked, mut folder) = (None, None, None, None);
+    let has = |l: &[u8], w: &[u8]| memchr::memmem::find(l, w).is_some();
+    for l in buf.split(|&b| b == b'\n').rev() {
+        if own.is_some() && folder.is_some() {
+            break;
+        }
+        // (Long lines, a tool's output, are only read for the folder.)
+        let named = l.len() < 8192 && (has(l, b"-title\"") || has(l, b"\"last-prompt\"") || has(l, b"\"summary\""));
+        if !named && (folder.is_some() || !has(l, b"\"cwd\":")) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(l) else { continue };
+        let text = |k: &str| v[k].as_str().map(|s| s.lines().next().unwrap_or("").trim().to_string()).filter(|s| !s.is_empty());
+        match v["type"].as_str() {
+            Some("custom-title") => own = own.or(text("customTitle")),
+            Some("ai-title") => given = given.or(text("aiTitle")),
+            Some("summary") => given = given.or(text("summary")),
+            Some("last-prompt") => asked = asked.or(text("lastPrompt")),
+            _ => folder = folder.or(v["cwd"].as_str().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().into_owned())),
+        }
+    }
+    (own.or(given).or(asked), folder)
+}
 
 fn find_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -828,7 +889,7 @@ impl ClaudeScanner {
     }
 
     fn line(models: &mut HashMap<String, Arc<str>>, f: &mut ClaudeFile, line: &[u8]) {
-        if !line.windows(8).any(|w| w == b"\"usage\":") {
+        if !memchr::memmem::find(line, b"\"usage\":").is_some() {
             return;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
@@ -882,6 +943,29 @@ impl ClaudeScanner {
     /// Claude Code's project folder name for a cwd.
     fn project_dir(cwd: &Path) -> String {
         cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    }
+
+    /// The conversation a transcript is of: its own name, or for a subagent's (`<id>/subagents/*.jsonl`) that of the one that
+    /// started it.
+    fn conv_of(p: &Path) -> String {
+        let sub = p.parent().filter(|d| d.file_name().is_some_and(|n| n == "subagents")).and_then(|d| d.parent()).and_then(|d| d.file_name());
+        sub.or(p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// The conversations that cost most in each window, by name.
+    fn spent(&mut self, now: i64) -> HashMap<Window, Vec<Spent>> {
+        let mut out: HashMap<Window, Vec<Spent>> = Window::ALL.into_iter().map(|w| (w, spent("claude", self.files.iter().map(|(p, f)| (Self::conv_of(p), f.recs.as_slice())), w.since(now)))).collect();
+        for s in out.values_mut().flatten() {
+            let Some(p) = self.files.keys().find(|p| p.file_stem().is_some_and(|n| n.to_string_lossy() == s.id)) else { continue };
+            let len = std::fs::metadata(p).map_or(0, |m| m.len());
+            let known = self.names.entry(s.id.clone()).or_default();
+            if known.0 != len {
+                let (title, folder) = conv_name(p, len);
+                *known = (len, title.or(known.1.take()), folder.or(known.2.take()));
+            }
+            (s.title, s.folder) = (known.1.clone().unwrap_or_default(), known.2.clone().unwrap_or_default());
+        }
+        out
     }
 
     fn stats(&self, now: i64, focus: Option<&Path>, status: &HashMap<String, (i64, Value)>) -> ToolStats {
@@ -1297,6 +1381,14 @@ impl AgyScanner {
 
     fn stats(&self, now: i64, focus: Option<&Path>) -> ToolStats {
         let mut st = tool_stats(self.convs.values().map(|c| c.recs.as_slice()), now);
+        let id = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        for w in Window::ALL {
+            let mut v = spent("agy", self.convs.iter().map(|(p, c)| (id(p), c.recs.as_slice())), w.since(now));
+            for s in &mut v {
+                s.title = self.meta.get(&s.id).map(|(t, _)| t.clone()).unwrap_or_default();
+            }
+            st.spent.insert(w, v);
+        }
         let focus_s = focus.map(|f| f.to_string_lossy().into_owned());
         let mut best: Option<(&PathBuf, &AgyConv, i64, bool)> = None;
         for (p, c) in &self.convs {
@@ -1769,6 +1861,16 @@ impl CodexScanner {
 
     fn stats(&self, now: i64, focus: Option<&Path>) -> ToolStats {
         let mut st = tool_stats(self.files.values().map(|f| f.recs.as_slice()), now);
+        // (A rollout's name ends with the conversation's id.)
+        let id = |p: &Path| p.file_stem().map(|s| s.to_string_lossy()).map(|s| s.chars().skip(s.chars().count().saturating_sub(36)).collect()).unwrap_or_default();
+        for w in Window::ALL {
+            let mut v = spent("codex", self.files.iter().map(|(p, f)| (id(p), f.recs.as_slice())), w.since(now));
+            for s in &mut v {
+                let of = self.files.iter().find(|(p, _)| id(p) == s.id).and_then(|(_, f)| f.cwd.as_deref());
+                s.folder = of.and_then(|c| Path::new(c).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            }
+            st.spent.insert(w, v);
+        }
         let want = focus.map(|f| f.to_string_lossy().into_owned());
         let mut best: Option<(&CodexFile, i64, bool)> = None;
         for f in self.files.values() {
@@ -1823,14 +1925,15 @@ fn pane_agents(procs: &[AgentProc], claude: &ClaudeScanner, codex: &CodexScanner
     procs
         .iter()
         .map(|a| {
-            let live = crate::history::conversation(a.tool, a.pgid).and_then(|id| match a.tool {
-                "claude" => claude.session(&id, status),
-                "codex" => codex.session(&id),
-                "agy" => agy.session(&id),
+            let conv = crate::history::conversation(a.tool, a.pgid);
+            let live = conv.as_deref().and_then(|id| match a.tool {
+                "claude" => claude.session(id, status),
+                "codex" => codex.session(id),
+                "agy" => agy.session(id),
                 _ => None,
             });
             let folder = std::fs::read_link(format!("/proc/{}/cwd", a.pgid)).ok().and_then(|d| if d == home { Some("~".into()) } else { d.file_name().map(|n| n.to_string_lossy().into_owned()) });
-            (a.pgid, PaneAgent { tool: a.tool, folder, live })
+            (a.pgid, PaneAgent { tool: a.tool, folder, conv, live })
         })
         .collect()
 }
@@ -1894,6 +1997,7 @@ impl Usage {
                     let agy_installed = agy.scan(now);
                     let mut c = claude.stats(now, focus.as_deref(), &status);
                     c.installed = claude_installed;
+                    c.spent = claude.spent(now);
                     let mut a = agy.stats(now, focus.as_deref());
                     a.installed = agy_installed;
                     let codex_installed = codex.scan(now);
@@ -2290,14 +2394,6 @@ mod tests {
         assert_eq!(c.weekly.unwrap().pct, 0.0);
         assert_eq!(c.weekly.unwrap().resets_at, None);
         assert!(g.weekly.unwrap().resets_at.is_some());
-        // Model ids find their group; with none, the busiest 5-hour limit is shown.
-        let name = |m| q.group_for(m, now).map(|g| g.short_name());
-        assert_eq!(name(Some("gemini-4-neon-high")), Some("Gemini"));
-        assert_eq!(name(Some("gemini-pro-orchestrator-neon")), Some("Gemini"));
-        assert_eq!(name(Some("gemini-3.8-flash-low")), Some("Gemini"));
-        assert_eq!(name(Some("claude-opus-5-5-high")), Some("Claude and GPT"));
-        assert_eq!(name(Some("gpt-oss-120b-medium")), Some("Claude and GPT"));
-        assert_eq!(name(None), Some("Claude and GPT"));
         // After its reset time a limit is back to 0%.
         let later = parse_ts("2026-11-24T22:30:00Z").unwrap();
         assert_eq!(g.five_hour.unwrap().at(later).pct, 0.0);
@@ -2509,7 +2605,7 @@ mod tests {
         };
         let st = tool_stats(s.files.values().map(|f| f.recs.as_slice()), now);
         let mut out: Vec<String> = [Window::FiveHours, Window::Today, Window::Week].iter().map(|w| format!("{w:?}: {}", t(&st.windows[w]))).collect();
-        out.push(format!("hours {:?} {:?} last {:?} today {}", st.hourly, st.hourly_in, st.last_active, st.sessions_today));
+        out.push(format!("last {:?} today {}", st.last_active, st.sessions_today));
         let mut ids: Vec<String> = s.files.keys().filter_map(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).collect();
         ids.sort();
         for id in ids {

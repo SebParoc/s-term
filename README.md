@@ -34,7 +34,7 @@ panes and runs commands once you say OK. All of that is optional.
 - **Nine themes**, two of them light for a bright room (S-term can follow the desktop's light and dark), a matte frame and stage of its own, and settings that apply as you change them
 - **Ask S-term** (optional): an assistant in the island at the top that reads your panes, opens new ones and runs commands with
   your approval. Bring your own Anthropic, OpenAI or Gemini API key.
-- **AI usage** (optional): live context, plan limits, tokens per model and an activity heatmap for Claude Code, the
+- **AI usage** (optional): whether your plan lasts, and which conversation is eating it, for Claude Code, the
   Codex CLI and the Antigravity CLI
 
 S-term uses [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) for terminal emulation, scrollback
@@ -112,7 +112,7 @@ should talk to. Both are optional, and you can change them later in Settings.
 Two surfaces: a darker frame with the **roster** down its left side, and one lighter sheet, the **stage**, that holds
 the panes. There is no title bar, tab strip or status bar.
 
-- **The roster** is a map: which projects are open, who is in each, and what they are doing or wait for, each once.
+- **The roster** says who needs you, and under that who is where and what they are doing, each once.
   - **A section per project**, in the order they were opened, which never changes by itself; worktrees of one repository
     stand together. Its heading has the branch and how many files aren't committed (click that to review them, whichever
     project you are in), and a **+** that opens a session there. Every pane is under the project *it* works in, also when a
@@ -130,14 +130,18 @@ the panes. There is no title bar, tab strip or status bar.
     to close it, and right-click for the rest. `Alt+1`…`Alt+9` and `Ctrl+PgUp`/`Ctrl+PgDn` go through the tabs as the roster
     lists them; hold `Alt` for a moment and the rows show their numbers. Agents in other S-term windows follow under their own heading: click one and its window comes to the
     front, at that pane, even from minimised.
-  - **Who needs you:** the row of an agent that waits on a question (or failed while you weren't looking) turns amber
-    (or red) where it stands, with its question and how long it has waited, and opens into a card. When the question
-    is on screen in this window, the card has its answers as buttons (*Allow*, *Deny*, *Always for cargo test*…), and
-    it shows the question as the screen asks it, so the buttons answer what you read; S-term presses the keys you
-    would, checking before each that the same question is still there, and a card that has just opened or moved
-    takes a click only once it stands still. When there isn't room for all of them open, the focused pane's and those that
-    have waited longest are; rest the pointer on another to open it. The head says how many need you: click it, or
-    press `Ctrl+Shift+J`, to go to them in turn. The list's edge says so when one is out of view.
+  - **Who needs you** stands first, over the projects, whichever project or window it is in: a card per agent that waits on a
+    question, the one that has waited longest on top, then one per agent that failed. A card has the question as the
+    screen asks it, how long it has waited, and the answers as buttons (*Allow*, *Deny*, *Always for cargo test*…); S-term
+    presses the keys you would, checking before each that the same question is still there. **`Ctrl+Shift+1`, `2` and `3`
+    answer the top one from any pane**, by the numbers the agent gives its answers, and your pane keeps the keyboard; hold
+    `Ctrl+Shift` to see them on the buttons. An agent stopped by an error stays until you press *Try again*, write to it
+    or put it away with its ×. The number in the head is that of these cards: click it, or press `Ctrl+Shift+J`, to go to
+    them in turn. Nothing comes, goes or moves while the pointer is on the list, and a card that has just opened takes a click
+    only once it stands still. When there isn't room for all of them open, those that have waited longest are; rest the
+    pointer on another to open it.
+  - **An agent whose program ended** keeps its row, its name and its colour until something else runs in that pane, with
+    *Start again*, which goes on with the same conversation. One that quit with an error is a card like the others.
   - **Tell an agent from its row:** a question without a menu has a field for your answer in its card, and **Reply** opens
     one on an agent that has finished (point at an idle one for it). `Enter` sends, `Shift+Enter` begins a line, `Esc` goes
     back to the pane. S-term types it into the agent's input box and checks that it stands there before it presses
@@ -148,11 +152,12 @@ the panes. There is no title bar, tab strip or status bar.
   - **New session** (`Ctrl+Shift+T`) opens a tab. Drop folders or files on it to open a tab in each. **New task**
     (`Ctrl+Shift+Y`): write what is to be done, and an agent starts on it, on [a branch of its own](#branches-and-worktrees)
     or here. Both stay in view under the list.
-  - **The foot:** your plan's 5-hour use and when it resets, over a thin bar, and what today has cost at API prices
-    (with the focused agent's context, or the week's use). Click it for the AI usage view. The gear opens Settings.
+  - **The foot:** what is left of the plan limit that presses most and when it resets, over a bar that drains, and what today
+    has cost at API prices. It is quiet while the plan lasts, and amber when it won't. Click it for
+    [AI usage](#ai-usage), which tells the same figures in the same words. The gear opens Settings.
   - Drag the roster's edge to make it 220 to 480 px wide; double-click it to go back. A long name takes a second line.
   - Under 940 px wide (1180 with the inspector or Review open) the roster becomes a rail: how many need you, a tile per
-    agent in its colour, an icon per shell. Rest the pointer on a tile and its row opens beside it, with its question, its
+    agent in its colour, an icon per shell under their project's name, what is left of the plan and today's cost. Rest the pointer on a tile and its row opens beside it, with its question, its
     answers and the field.
 - **The stage's head:** where you are (the project, its branch, the folder in it), the **island** in the middle, always in
   the same place (click it, or `Ctrl+Shift+P`, for [the box](#the-box) that goes anywhere; it says when S-term is working
@@ -306,8 +311,13 @@ it won't get in the way of git commands an agent is running.
 
 ### Files
 
-The project tree of the focused pane's folder. Changed files are colored, and git-ignored files are dimmed (or hidden,
-see Settings → Files).
+What is new in the focused pane's project, and its tree. The first line says how many files changed; the folders that hold
+them are open from the start (unless that would add more than a dozen rows or so, or you closed them), and each has its git letter and
+its +/− lines at the right. Git-ignored files are dimmed (or hidden, see Settings → Files).
+
+- **Changed**, beside the search, shows only what changed, deleted files too.
+- **Under the pointer** a file has its change in Review (or your editor, when it has none) and its path for the terminal; a folder
+  has a new file and a terminal there.
 
 - **Click a file** to see it in [the viewer](#the-viewer). `Ctrl+Click` and `Shift+Click` pick several rows, to drag them or
   right-click them together.
@@ -321,12 +331,12 @@ see Settings → Files).
   - from another program into the tree, to copy them into the folder you let them go on. A closed folder opens when you wait
     over it.
   - onto a pane, to paste their paths, or onto the viewer, to see them.
-- **New files and folders:** the two buttons in the heading, or right-click a folder. `sub/name.txt` makes the folder too.
+- **New files and folders:** the button in the heading and its **⋯** menu, or right-click a folder. `sub/name.txt` makes the folder too.
 - **Right-click** a row to edit it, open it with its program, open its folder in the file manager, open a terminal there,
   insert or copy its path, rename it, duplicate it, or move it to the trash. Nothing is ever overwritten, and the notice
   that follows has an **Undo**.
-- **Where the tree is:** click a folder of the path at the top to show that one instead. The terminal button beside it goes
-  back to the pane's folder.
+- **Other folders:** **⋯** → *Go up to…* shows the folder above the project. There, a line at the top has the path, whose
+  folders you can click, and the arrow back to the pane's folder.
 - **Middle-click a file** to type its path into the terminal.
 - **More folders:** add one from the **⋯** menu in the heading, by right-clicking a folder, or in Settings →
   Files. Each folder gets a section under the focused pane's project, which you can fold or remove. Drag the line
@@ -439,9 +449,10 @@ touched. **Undo** brings back worktrees and branches, but not ignored files or b
 ### Launchpad
 
 The Launchpad starts projects in one click. A **launcher** is a folder plus the commands you'd type there every time,
-for example `npm install` and then `npm run dev`. Press its play button and S-term opens a new tab in the folder,
+for example `npm install` and then `npm run dev`. Click it and S-term opens a new tab in the folder,
 waits for the prompt, and types `npm install && npm run dev`, so each command runs only if the one before it
-succeeded. The output stays in a normal terminal tab, where you can watch it, type into it or press `Ctrl+C`.
+succeeded. The output stays in a normal terminal tab, where you can watch it, type into it or press `Ctrl+C`. The panel's first
+line says what runs and for how long, or how many there are to start here; those of this project stand before the others.
 
 - **Make one** with the **+** in the Launchpad header, from [the box](#the-box), or by right-clicking a folder in
   Files or an entry in History. The editor fills in the name and folder from the focused pane's folder, and you
@@ -449,9 +460,10 @@ succeeded. The output stays in a normal terminal tab, where you can watch it, ty
   folder the focused pane is in. `Ctrl+Enter` saves and `Esc` cancels.
 - **Run in** a new tab (the default), a split to the right, or the focused pane. *This pane* types into the focused
   pane only when it's idle at a prompt, and otherwise opens a new tab.
-- **While it runs,** its play button turns into a stop button (`Ctrl+C`), the row shows the running program and its
-  tab, and the tab is named after the launcher. Click the row to go to that tab. Pressing play again later reruns it
+- **While it runs,** it stands first, its row shows the running program, its tab and for how long, and the tab is named after
+  the launcher. Click the row to go to that tab; the button under the pointer stops it (`Ctrl+C`). A click later on reruns it
   in the same tab if that tab is back at its prompt.
+- **Edit** and **Delete** are under the pointer too, and a deleted one can be taken back for a while (**Undo**).
 - **Right-click** a launcher to restart it, go to its tab, close its pane, edit, duplicate, reorder or delete it, or
   copy the exact command line it types.
 - Every launcher is also in the box as **Run: *name***.
@@ -460,9 +472,10 @@ Launchers are saved with your settings, in `~/.config/s-term/config.json`.
 
 ### History
 
-History (`Ctrl+Shift+H`) lists the tabs and panes you closed, newest first, grouped by day. Click one to reopen it in
-a new tab, or press `Ctrl+Shift+R` to reopen the newest. A closed shell can't come back to life, so reopening starts
-new shells from what was saved:
+History (`Ctrl+Shift+H`) has the tabs and panes you closed. The last one is at the top with its **Reopen** (`Ctrl+Shift+R`), the
+others under it by day. Click one to see what was in it; **Reopen** and **Delete** are under the pointer, and a double click
+reopens it too. With more than ten there is a search. A closed shell can't come back to life, so reopening starts new shells
+from what was saved:
 
 - **The layout, folders and scrollback:** a tab with splits comes back with the same splits, each pane in its old
   folder and with the name you gave it, and with what it printed last, in its colours, above the fresh prompt.
@@ -478,8 +491,8 @@ new shells from what was saved:
   their panes' text as it was at most 20 seconds before, because each window keeps its open tabs in
   `~/.local/share/s-term/sessions/<pid>.json`.
 
-Right-click an entry to reopen a single pane as a split, copy its folder, make a launcher for it, or delete it. The
-trash button in the header clears everything. A lone idle shell in your home folder isn't kept, and the list holds
+Right-click an entry to reopen a single pane as a split, copy its folder, make a launcher for it, or delete it. *Clear
+history* at the end deletes everything. What was deleted can be taken back for 20 seconds (**Undo**, at the foot). A lone idle shell in your home folder isn't kept, and the list holds
 the newest 60 entries.
 
 History is saved in `~/.local/share/s-term/history.json`, readable only by you, since it holds folder names, command
@@ -515,18 +528,18 @@ It works in panes opened after S-term was updated, so restart windows that were 
 
 Usage tracking is optional. During setup, S-term asks which AI coding tools you use (Claude Code, Codex, Antigravity)
 and turns on the ones it finds. You can change them in Settings → AI tools. Who runs where, and what each agent does or
-asks, is in the [roster](#the-window). The AI view has the numbers, in three sections:
+asks, is in the [roster](#the-window). The panel (`Ctrl+Shift+I`, a click on the roster's foot, or **⋯**) answers one
+question: can I go on, and what is eating it?
 
-- **Plan limits:** Claude Code's 5-hour and weekly limits, and Antigravity's for each of its model groups, with reset
-  countdowns
-- **Usage:** tokens per model across the tools you turned on, for the last 5 hours, today or the last 7 days. Next to
-  them is what they would cost on the providers' pay-as-you-go APIs, in USD, at
-  Anthropic's, OpenAI's and Google's list prices (Claude Code's 1-hour cache writes and fast mode included). It's an
-  equivalent: your plan bills differently. Hover a model for its breakdown by kind of token.
-- **Activity**, folded until you click it: a chart of the last 24 hours, with output tokens per hour above the line and
-  input tokens (cache included) mirrored below it, each half with its own scale and its peak; and a calendar heatmap of
-  daily tokens (output tokens or all tokens, see Settings → AI tools). Pick a model to see only that model, and hover a
-  day for its details.
+- **Its first line is the answer**, at the pace of now: *Claude lasts until it resets*, or *Claude runs out at 12:02*. Under
+  it is what is left of each limit (Claude Code's 5 hours and week, Antigravity's groups), on a bar that drains; the mark on
+  it is where an even pace would be. Amber means that it won't last.
+- **Where it went:** what the last 5 hours, today or 7 days came to on the providers' pay-as-you-go APIs, in USD, beside a
+  usual day, and which conversations cost most. Open one for its model, its context and *Go to its pane*. It's an
+  equivalent, at Anthropic's, OpenAI's and Google's list prices (Claude Code's 1-hour cache writes and fast mode included):
+  your plan bills differently.
+- **By model** and **By day**, folded until you open them: each model's cost and tokens, and a calendar of the last months
+  (all tokens, or those written, see Settings → AI tools). What you open stays open.
 
 A model newer than S-term's price list goes by the nearest older model of its line (Opus 5.7 by Opus 5.6), and every
 amount with such a price in it has a `≈`; its tooltip says whose price stands in. Tokens of a model with no line to go
@@ -547,12 +560,7 @@ When a price is missing or changed, put it in `~/.config/s-term/prices.json`, in
 The key is a model's id as `s-term usage` prints it (a snapshot's date or an effort level after it don't matter), or the
 start of one and `*`, for all that begin so; the longest that fits wins. `cache_write` may be left out: it is then what
 `input` is. (Claude Code writes its cache for an hour, so for Claude give that price.) Your prices win over S-term's own,
-and open windows take them in within seconds. An entry that can't be read is left out, and the AI view says which.
-
-The roster's foot follows the tool running in the focused pane (or, when that pane runs none, whichever is
-running: Claude Code, then Codex, then Antigravity). It shows the tool's context and its 5-hour and weekly limits: Claude
-Code's plan limits, Antigravity's for the model group of the conversation in use, and for Codex the tokens of the last
-5 hours and 7 days, with today's cost; hover it for each figure, and click it to open the AI view.
+and open windows take them in within seconds. An entry that can't be read is left out, and the panel says which.
 
 Token counts come from Claude Code's transcripts in `~/.claude/projects`, Codex's session logs in `~/.codex/sessions`
 and Antigravity's conversation databases in `~/.gemini/antigravity-cli/conversations`, all read-only. S-term also
@@ -582,7 +590,7 @@ it from leaving a log file each time. S-term never reads Antigravity's login. Tu
 Settings → AI tools stops it.
 
 That check can't open a window over your work: it runs without a display and with programs in place of `xdg-open` and
-the browsers that only fail (`~/.cache/s-term/no-browser`), for at most 20 seconds. If you aren't signed in, the AI view
+the browsers that only fail (`~/.cache/s-term/no-browser`), for at most 20 seconds. If you aren't signed in, the AI usage panel
 says so, and S-term doesn't ask again by itself: **Sign in** runs `agy` in a new pane, and the limits show up within a
 minute or so of signing in there. **Try again** asks once more.
 
@@ -672,6 +680,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+Tab` or `Ctrl+PageUp` | Previous tab |
 | `Alt+1..9` | Jump to tab 1–9 (held, `Alt` shows the numbers in the roster) |
 | `Ctrl+Shift+N` | New window, in the focused pane's folder |
+| `Ctrl+Shift+1..3` | Answer the agent at the top of the roster, from any pane, with its 1st, 2nd or 3rd answer |
 | `Ctrl+Shift+M` | Write to the agent that most needs a word, from the roster |
 
 ### Everything else
@@ -746,7 +755,7 @@ the provider you picked, and Antigravity's own quota check when that tool is tur
 | `s-term statusline` | The Claude Code status-line hook (see [Claude Code plan limits](#claude-code-plan-limits)) |
 | `s-term agents`, `s-term read <pane>`, `s-term send <pane> <message>` | See and message the AI agents in other panes (see [Agents messaging each other](#agents-messaging-each-other)) |
 | `s-term --help` | Lists these commands |
-| `s-term usage` | Prints the token totals and API costs the AI view shows, per tool and model |
+| `s-term usage` | Prints the token totals and API costs AI usage shows, per tool and model |
 | `S_TERM_FONT="Family Name" s-term` | Forces a terminal font |
 
 ## Development
@@ -789,7 +798,7 @@ glibc as new as yours.
 | `src/ctl.rs` | `s-term agents`, `read` and `send`: agents in different panes reading and messaging each other |
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
-| `src/app/roster.rs` | The roster: a section per project, a row per pane that works there, which opens into a card with the answers when its agent needs you, and the field to write to it; New session, New task, the foot; the rail when narrow, and its cards |
+| `src/app/roster.rs` | The roster: who needs you first, as cards with the answers (`who_first`, `raise`, `answer_top`), then a section per project with a row per pane that works there, and the field to write to an agent; New session, New task, the foot; the rail when narrow, and its card |
 | `src/app/stage.rs` | The stage's head (the place, the island, Files and Review, the ⋯ menu, the window buttons), and how Review or a file and the panes share the stage |
 | `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the marks, badges, key hints and buttons it draws with |
 | `src/app/ident.rs` | Who is in each pane: a name that stays, its last command, colour, state and cost, and what each agent has changed |
@@ -850,10 +859,11 @@ glibc as new as yours.
 | `vendor/alacritty_terminal/` | The terminal emulation crate, with emoji made of several characters kept in one cell (its README says why) |
 | `vendor/smithay-clipboard/` | The clipboard crate egui uses on Wayland, with drag and drop added (its README says why) |
 | `src/launchpad.rs` | Launchpad view: the launcher list and editor, and the command lines they type |
+| `src/panels.rs` | What Files, History and Launchpad share: a text field with an id of its own, and the foot with Undo |
 | `src/history.rs` | History: entries and their files, reading what a pane runs (agent conversation ids), the History view |
 | `src/usage.rs` | Claude Code, Codex and Antigravity usage readers |
 | `src/pricing.rs` | API list prices per model, the user's own (`prices.json`), and which price stands in for a newer model's |
-| `src/usage_ui.rs` | AI view, how a cost is told (`Spend`), an agent's hover card, the tools' icons and the foot's meter |
+| `src/usage_ui.rs` | The AI usage panel: its answer, the plan's limits (`Left`, which the roster's foot tells too), how a cost is told (`Spend`), an agent's hover card and tile, the tools' icons |
 | `src/config.rs` | Settings file |
 | `../s-style` | Its own repo, shared with S-study: color themes, glass surfaces, line icons, bundled fonts, the scorpion mark, window chrome |
 | `src/theme.rs` | The two light themes and what a light ground needs, following the desktop's light and dark, terminal color lookups (256 colors, OSC overrides), and the agents' ten colours |

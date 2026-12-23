@@ -1,16 +1,19 @@
-//! The roster: the window's left column, a map of who is where and what they do, each once. Its head (the mark, the name, and
-//! how many agents need the user); then a section per project, in an order that never changes by itself: the project, its
-//! branch, what isn't committed there (a click reviews it) and a `+` that opens a session in it, over a row per pane that works
-//! there, in tab order. A row is a name that no command changes (an agent's task, a shell's place in the project, the name
-//! the user gave) and under it the latest thing that happened: what the agent does, or the command that runs or ran last, how it
-//! ended and when. The panes of one split tab are tied by a line. An agent that needs the user has no second place: its row, where it
-//! stands, takes the warning's tint and its question, and opens into a card with the answers while there is room
-//! (`opened`). Then the agents in other windows. An agent is told what to do from here too: a question with a free answer
-//! has a field in its card, and any other agent's row opens into one ("Reply"); what is written goes to it off the UI
-//! thread, with the checks of `ctl::Handle::send`, and stays in the field, with the reason, when it can't (`Telling`).
-//! "New session", which files dropped on open tabs at, and "New task" stay in view under the list, over a foot with the
-//! plan, today's cost and the gear. The right edge is dragged to make it wider. In a narrow window (`roster_narrow`) it is a
-//! rail of icons, where an agent's whole row floats beside its tile. Its container is in `regions.rs`.
+//! The roster: the window's left column, who is where and what they do, each once. Its question is "who needs me?": under its
+//! head (the mark, the name, and how many need the user) the agents that wait or failed stand first, whichever project or
+//! window they are in, as cards with their question and its answers (`who_first`, `raise`), the one that has waited longest
+//! on top; `Ctrl+Shift+1` to `3` answer that one from any pane. A failed one stays until it is answered or dismissed. Under
+//! them a map: a section per project, in an order that never changes by itself: the project, its branch, what isn't committed
+//! there (a click reviews it) and a `+` that opens a session in it, over a row per pane that works there, in tab order. A row
+//! is a name that no command changes (an agent's task, a shell's place in the project, the name the user gave) and under it
+//! the latest thing that happened. An agent whose program ended keeps its row, with "Start again", until something else runs
+//! there. The panes of one split tab are tied by a line. Then the agents in other windows. Cards open while there is room
+//! (`opened`); nothing goes up or down the list while the pointer moves over it. An agent is told what to do from here too: a
+//! question with a free answer has a field in its card, and any other agent's row opens into one ("Reply"); what is written
+//! goes to it off the UI thread, with the checks of `ctl::Handle::send`, and stays in the field, with the reason, when it
+//! can't (`Telling`). "New session", which files dropped on open tabs at, and "New task" stay in view under the list, over a
+//! foot with what is left of the plan, today's cost and the gear. The right edge is dragged to make it wider. In a narrow
+//! window (`roster_narrow`) it is a rail of icons, where an agent's whole row floats beside its tile. Its container is in
+//! `regions.rs`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -28,7 +31,8 @@ use crate::icons::{self, Icon};
 use crate::pane::PaneId;
 use crate::sidebar::Tab as View;
 use crate::status::State;
-use crate::usage_ui::{tool_glyph, AgentPane};
+use crate::usage_ui::{tool_glyph, AgentPane, Left};
+use crate::words;
 
 /// How narrow and how wide the roster's edge can be dragged (`Config::roster_width` is where it was left), and the rail.
 const ROSTER_MIN: f32 = crate::config::ROSTER_W.0;
@@ -43,9 +47,11 @@ const CARD_W: f32 = 300.0;
 /// The rows' left and right edges inside the roster, and the overlines' left edge.
 const EDGE: f32 = 12.0;
 const TEXT: f32 = 24.0;
-/// A row (and a card that isn't open: the same, so nothing moves when an agent begins to wait), and what is between two.
+/// A row (and a card that isn't open), and what is between two.
 const LIVE_H: f32 = 44.0;
 const GAP: f32 = 2.0;
+/// What a card that needs the user has more between it and the next.
+const CARD_GAP: f32 = 4.0;
 /// A heading: its name's line, and its branch's under it; the space over it, and under it.
 const HEAD_H: f32 = 24.0;
 const BRANCH_H: f32 = 18.0;
@@ -55,7 +61,9 @@ const HEAD_UNDER: f32 = 4.0;
 const TIE_H: f32 = 18.0;
 /// "New session" and "New task", under the list.
 const NEW_H: f32 = 34.0;
-const FOOT_H: f32 = 116.0;
+const FOOT_H: f32 = 112.0;
+/// The line of a card that says which project its agent works in and how long it has waited.
+const FROM_H: f32 = 17.0;
 /// An agent's tile, its middle from the row's left edge, and where the rows' text begins.
 const TILE: f32 = 28.0;
 const TILE_X: f32 = 22.0;
@@ -94,6 +102,9 @@ struct Row {
     tab: Option<usize>,
     split: bool,
     tie: Option<(String, bool)>,
+    /// It stands among those that need the user, over the projects, and the project it works in when there are several.
+    raised: bool,
+    from: Option<String>,
 }
 
 impl Row {
@@ -105,7 +116,7 @@ impl Row {
     /// take a choice and not words; and in another window only when agents may be written to from outside (`others`:
     /// `Config::agent_messages`, which that window goes by too).
     fn hint(&self, others: bool) -> Option<&'static str> {
-        let a = self.agent.as_ref().filter(|_| self.window.is_none() || others)?;
+        let a = self.agent.as_ref().filter(|a| (self.window.is_none() || others) && a.ended.is_none())?;
         match &a.ask {
             Some(c) if c.failed => Some("Tell it what to do"),
             Some(c) => c.free.then_some("Your answer"),
@@ -122,13 +133,14 @@ struct Live {
     state: Option<State>,
     /// What it does, for how long, and in which ink.
     say: String,
-    time: Option<String>,
     ink: Color32,
     edits: Option<Edits>,
     ask: Option<Ask>,
+    /// Its program ended; the line that starts it again, when that is known.
+    ended: Option<Option<String>>,
 }
 
-/// What an agent needs the user for: it waits on a question, or failed while they weren't looking.
+/// What an agent needs the user for: it waits on a question, or failed.
 struct Ask {
     said: String,
     failed: bool,
@@ -161,6 +173,11 @@ pub(super) struct Telling {
     width: Option<f32>,
     /// The card beside the rail.
     peek: Option<Peek>,
+    /// The failures the user has put away, by when each happened: a later one of the same agent asks again.
+    dismissed: HashMap<Key, Option<i64>>,
+    /// Those that stand first, in their order, and since when the top one has been there with its question (`answer_top`).
+    needing: Vec<Key>,
+    top: Option<(Key, String, Instant)>,
 }
 
 impl Telling {
@@ -179,6 +196,16 @@ impl Telling {
             self.said.remove(&key);
         }
         (self.open, self.take) = (Some(key), Some(key));
+    }
+
+    /// Somebody needs the user.
+    pub(super) fn needed(&self) -> bool {
+        !self.needing.is_empty()
+    }
+
+    /// The failure of the agent at `key`, which happened at `since`, was put away.
+    pub(super) fn put_away(&self, key: Key, since: Option<i64>) -> bool {
+        self.dismissed.get(&key) == Some(&since)
     }
 
     /// It was sent a moment ago.
@@ -245,7 +272,7 @@ struct List<'a> {
 
 /// A project's rows (or the other windows'), and the heading over them.
 struct Group {
-    /// None: the agents of other windows.
+    /// None: the agents of other windows, or (with no name) those that need the user.
     project: Option<Project>,
     name: String,
     rows: Vec<Row>,
@@ -253,6 +280,9 @@ struct Group {
 
 impl Group {
     fn head_h(&self) -> f32 {
+        if self.name.is_empty() {
+            return 0.0;
+        }
         HEAD_UNDER + HEAD_H + if self.project.as_ref().is_some_and(|p| p.branch.is_some()) { BRANCH_H } else { 0.0 }
     }
 
@@ -292,66 +322,57 @@ struct Found {
     drag: Option<(usize, bool)>,
 }
 
-/// The foot: the plan's 5-hour use and when it resets (or, with no limits known, the tool's tokens), the week's use and
-/// the focused agent's context, what today has cost, and the lines of its tooltip.
-#[derive(Clone, Default)]
-pub(super) struct Foot {
-    pub plan: Option<(f32, Option<i64>)>,
-    pub week: Option<f32>,
-    pub context: Option<f32>,
-    /// The tool and its tokens in the last 5 hours, when it has no limits.
-    pub tokens: Option<(&'static str, u64)>,
+/// The foot: the plan limit that presses most, told as the AI usage panel does (what is left of it), what today has cost, and
+/// the lines of its tooltip.
+#[derive(Default)]
+struct Foot {
+    limit: Option<Left>,
     /// What today has cost, as `usage_ui::Spend::today` tells it: the figure and the words after it.
-    pub today: Option<(String, &'static str)>,
-    pub tip: Vec<String>,
+    today: Option<(String, &'static str)>,
+    tip: Vec<String>,
 }
 
-/// "1:20", "14:12", "1h 02m": how long, as a clock.
-fn clock(secs: i64) -> String {
-    let s = secs.max(0);
-    if s >= 3600 { format!("{}h {:02}m", s / 3600, (s % 3600) / 60) } else { format!("{}:{:02}", s / 60, s % 60) }
-}
-
-/// "6m", "2h": how long ago, in as little room as there is beside a name.
-fn ago(secs: i64) -> String {
-    match secs.max(0) {
-        0..=59 => "now".into(),
-        s @ 60..=3599 => format!("{}m", s / 60),
-        s @ 3600..=86399 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86400),
+/// What an agent's row says it does (what it says itself, or its state in a word) and since when, and in which ink. The time is in
+/// the words, once it has been a minute: beside the name it took the room the name needs, and said of what it was the time to nobody.
+fn caption(look: &Look, tool: &str, state: Option<State>, msg: Option<&str>, since: Option<i64>, now: i64) -> (String, Color32) {
+    let msg = msg.map(str::trim).filter(|m| !m.is_empty());
+    let held = since.map(|t| now - t).filter(|s| *s >= 60).map(words::short);
+    let with = |head: String| msg.map_or(head.clone(), |m| format!("{head} · {m}"));
+    let ago = |head: &str| held.as_ref().map_or(head.to_string(), |t| format!("{head} {t} ago"));
+    match state {
+        Some(State::Blocked) => (msg.map_or_else(|| waits(false, held.as_deref()), |m| held.as_ref().map_or(m.to_string(), |t| format!("{t} · {m}"))), look.warn),
+        Some(State::Working) => (match (&held, msg) {
+            (Some(t), Some(m)) => format!("{t} · {m}"),
+            (Some(t), None) => format!("Working {t}"),
+            (None, m) => m.unwrap_or("Working").to_string(),
+        }, look.ink2),
+        // (Its mark is a tick: with the time that is enough.)
+        Some(State::Done) => (match (&held, msg) {
+            (Some(t), Some(m)) => format!("{t} ago · {m}"),
+            _ => with(ago("Done")),
+        }, look.ink2),
+        Some(State::Error) => (with(ago("Failed")), look.ink2),
+        _ => (held.map_or_else(|| if since.is_some() { "Idle" } else { tool_name(tool) }.to_string(), |t| format!("Idle {t}")), look.ink2),
     }
 }
 
-/// "Tue 12:00": a local day and time.
-fn weekday_time(ts: i64) -> String {
-    let local = ts + crate::usage::local_offset(ts);
-    let day = local.div_euclid(86400);
-    // 1970-01-01 was a Thursday.
-    let wd = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][(day + 3).rem_euclid(7) as usize];
-    let s = local.rem_euclid(86400);
-    format!("{wd} {:02}:{:02}", s / 3600, (s % 3600) / 60)
-}
-
-/// What an agent's row says it does (what it says itself, or its state in a word), since when, and in which ink.
-fn caption(look: &Look, tool: &str, state: Option<State>, msg: Option<&str>, since: Option<i64>, now: i64) -> (String, Option<String>, Color32) {
-    let msg = msg.map(str::trim).filter(|m| !m.is_empty());
-    let held = since.map(|t| now - t);
-    let with = |head: &str| msg.map_or(head.to_string(), |m| format!("{head} · {m}"));
-    match state {
-        Some(State::Blocked) => (msg.unwrap_or("Waits for you").to_string(), held.map(clock), look.warn),
-        Some(State::Working) => (msg.unwrap_or("Working").to_string(), held.map(clock), look.ink2),
-        Some(State::Done) => (with("Done"), held.map(ago), look.ink2),
-        Some(State::Error) => (with("Failed"), held.map(ago), look.bad),
-        _ => (if held.is_some() { "Idle" } else { tool_name(tool) }.to_string(), held.map(ago), look.ink2),
+/// How long a card has been there, as its second line says it.
+fn waits(failed: bool, held: Option<&str>) -> String {
+    match (failed, held) {
+        (false, Some(t)) => format!("Waiting {t}"),
+        (false, None) => "Waiting for you".into(),
+        (true, Some(t)) => format!("Failed {t} ago"),
+        (true, None) => "Failed just now".into(),
     }
 }
 
 /// What an agent needs the user for, if anything.
-fn asks(a: &AgentPane) -> Option<Ask> {
+/// `away`: its failure was put away.
+fn asks(a: &AgentPane, away: bool) -> Option<Ask> {
     use crate::status::Wait;
     let failed = match a.state {
         Some(State::Blocked) => false,
-        Some(State::Error) if a.unseen => true,
+        Some(State::Error) if !away => true,
         _ => return None,
     };
     // Buttons only for a menu whose question is on the screen, and then the card says that question.
@@ -370,6 +391,41 @@ fn asks(a: &AgentPane) -> Option<Ask> {
     let free = !failed && a.menu.is_none() && !matches!(a.wait, Some(Wait::Permission | Wait::Auth));
     Some(Ask { said, failed, menu, free, since: a.since })
 }
+
+/// The agents that need the user, in the order they stand in: those that wait before those that failed, each by how long, so
+/// that a new one comes under those that were there. `asking`: each one's key, whether it failed, and since when. While the list
+/// is held (the pointer moves over it) it stays as it `was`: nobody comes, and one that was just answered doesn't go.
+fn who_first(mut asking: Vec<(Key, bool, Option<i64>)>, was: &[Key], held: bool) -> Vec<Key> {
+    if held {
+        return was.to_vec();
+    }
+    asking.sort_by_key(|(key, failed, since)| (*failed, since.unwrap_or(i64::MAX), *key));
+    asking.into_iter().map(|a| a.0).collect()
+}
+
+/// The groups with the rows of `first` taken out of their sections and put before them, each with the project it works in when
+/// there are several. A section stays, also when it has no other row: its branch and its changes are still there.
+fn raise(mut groups: Vec<Group>, first: &[Key]) -> Vec<Group> {
+    let several = groups.len() > 1;
+    let mut up: Vec<Row> = Vec::new();
+    for key in first {
+        for g in &mut groups {
+            if let Some(i) = g.rows.iter().position(|r| r.key() == *key) {
+                let row = g.rows.remove(i);
+                let from = several.then(|| if g.project.is_some() { g.name.clone() } else { "In another window".into() });
+                up.push(Row { raised: true, tie: None, from, ..row });
+            }
+        }
+    }
+    groups.retain(|g| g.project.is_some() || !g.rows.is_empty());
+    if !up.is_empty() {
+        groups.insert(0, Group { project: None, name: String::new(), rows: up });
+    }
+    groups
+}
+
+/// How long the pointer has to rest on the list before it counts as gone: then who needs the user may come and go again.
+const HELD_S: f32 = 1.5;
 
 /// Which of the agents that need the user stand open, with the whole question and the answers. `order` is who comes first, and
 /// how much taller than its row each card is: they open in turn while there is `room`, the first whatever the room.
@@ -396,8 +452,8 @@ fn did(who: &super::ident::Ident, shell: &str) -> (String, bool, Option<String>)
     let said = who.ran.clone().unwrap_or_else(|| shell.to_string());
     let Some(run) = who.run.as_ref().filter(|_| who.ran.is_some()) else { return (said, false, None) };
     match (run.running(), run.started, run.ended) {
-        (true, Some(t), _) if t.elapsed().as_millis() > 900 => (said, true, Some(clock(t.elapsed().as_secs() as i64))),
-        (false, _, Some(t)) => (said, false, Some(ago(t.elapsed().as_secs() as i64))),
+        (true, Some(t), _) if t.elapsed().as_millis() > 900 => (said, true, Some(words::short(t.elapsed().as_secs() as i64))),
+        (false, _, Some(t)) => (said, false, Some(words::short(t.elapsed().as_secs() as i64)).filter(|_| t.elapsed().as_secs() >= 60)),
         _ => (said, false, None),
     }
 }
@@ -423,6 +479,12 @@ fn changed_words(e: &Edits) -> Option<String> {
         Some((a, d)) => Some(format!("+{a} −{d} in {} it edited, not committed yet", files(e.files))),
         None => Some(format!("Edited {}", files(e.files))),
     }
+}
+
+/// A project's name on the rail: the word of it that says most ("guitar" of "s-guitar-tabs"), as much as fits.
+fn rail_name(name: &str) -> String {
+    let word = name.split(|c: char| !c.is_alphanumeric()).find(|w| w.chars().count() > 2).unwrap_or(name);
+    word.chars().take(7).collect()
 }
 
 /// What the rail's agents wear beside their colour when several run the same tool: each one's initial, or its number among them
@@ -453,6 +515,9 @@ fn tile(p: &egui::Painter, look: &Look, a: &Live, c: Pos2, d: f32, tag: Option<&
         p.text(c + vec2(0.0, 7.5), Align2::CENTER_CENTER, t, look::ui(11.0, W::SemiBold), ink);
     }
 }
+
+/// What starts an agent whose program ended again.
+const AGAIN: &str = "Start again";
 
 /// An agent's row laid out: its name, and what it opens to, from the top: the question, the answers and the lines they flow
 /// into, the field, and what is said under it.
@@ -658,8 +723,7 @@ impl Row {
             tip.push_str(&format!("\nIt failed: exit {code}"));
         }
         if let Some(a) = &self.agent {
-            let time = a.time.as_ref().map(|t| format!("  ·  {t}")).unwrap_or_default();
-            tip.push_str(&format!("\n{}{time}", a.ask.as_ref().map_or(&a.say, |c| &c.said)));
+            tip.push_str(&format!("\n{}", a.ask.as_ref().map_or(&a.say, |c| &c.said)));
             if let Some(c) = a.edits.as_ref().and_then(changed_words) {
                 tip.push_str(&format!("\n{c}"));
             }
@@ -676,9 +740,19 @@ impl STerm {
         let snap = self.sidebar.usage.snapshot();
         let step = crate::usage_ui::live_of(snap.as_deref(), &self.sidebar.usage_ui, a).and_then(|l| l.step.as_ref()).filter(|(_, at)| a.state == Some(State::Working) && a.since.is_none_or(|t| *at >= t - 2));
         let msg = a.msg.as_deref().filter(|m| !m.trim().is_empty()).or(step.map(|s| s.0.as_str()));
-        let (say, time, ink) = caption(look, a.tool, a.state, msg, a.since, now);
+        let (say, ink) = caption(look, a.tool, a.state, msg, a.since, now);
         let edits = self.idents.edits.get(&a.pgid).copied().filter(|e| e.files > 0);
-        Live { tool: a.tool, pgid: a.pgid, hue, state: a.state, say, time, ink, edits, ask: asks(a) }
+        let away = self.telling.put_away((a.window, a.pane), a.since);
+        Live { tool: a.tool, pgid: a.pgid, hue, state: a.state, say, ink, edits, ask: asks(a, away), ended: None }
+    }
+
+    /// An agent whose program ended, in the pane it ran in: its row stays as it was called and coloured. One that quit with an
+    /// error needs the user, as one that failed does.
+    fn ended_row(&self, look: &Look, pane: PaneId, e: &super::ident::Ended, now: i64) -> Live {
+        let bad = e.code.filter(|c| *c != 0 && *c != 130 && !self.telling.put_away((None, pane), Some(e.at)));
+        let ask = bad.map(|c| Ask { said: format!("Its program ended with exit {c}"), failed: true, menu: None, free: false, since: Some(e.at) });
+        let state = if ask.is_some() { Some(State::Error) } else { Some(State::Idle) };
+        Live { tool: e.tool, pgid: 0, hue: e.hue, state, say: format!("Ended {}", words::ago(now - e.at)).replace("Ended now", "Ended"), ink: look.ink3, edits: None, ask, ended: Some(e.again.clone()) }
     }
 
     /// The tabs in the order the roster lists them, which is what Alt+1 to Alt+9 and the next and previous tab go by: by the
@@ -712,6 +786,7 @@ impl STerm {
             for id in ids {
                 let (Some(p), Some(who)) = (self.panes.get(&id), self.idents.by_pane.get(&id)) else { continue };
                 let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id).map(|a| self.live_row(look, a, who.hue.unwrap_or(look.accent), now));
+                let agent = agent.or_else(|| who.ended.as_ref().map(|e| self.ended_row(look, id, e, now)));
                 let focused = ti == self.active && t.focus == id;
                 let (did, running, time) = did(who, &shell);
                 let row = Row {
@@ -732,6 +807,8 @@ impl STerm {
                     tab: Some(ti),
                     split,
                     tie: tie.clone(),
+                    raised: false,
+                    from: None,
                 };
                 match groups.iter_mut().find(|g| g.project.as_ref().is_some_and(|p| p.root == who.root)) {
                     Some(g) => g.rows.push(row),
@@ -765,6 +842,8 @@ impl STerm {
                 tab: None,
                 split: false,
                 tie: None,
+                raised: false,
+                from: None,
             }
         }).collect();
         if !others.is_empty() {
@@ -773,23 +852,17 @@ impl STerm {
         groups
     }
 
-    /// The foot's figures, of the AI tools turned on: the meter of the one in the focused pane (or whichever runs),
-    /// and what today has cost.
+    /// The foot's figures, of the AI tools turned on: the plan limit that presses most, and what today has cost.
     fn foot(&self) -> Foot {
-        if let Some(f) = &self.foot_demo {
-            return f.clone();
-        }
-        let Some(s) = self.sidebar.usage.snapshot() else { return Foot::default() };
-        let cfg = &self.config;
-        let fg = self.focused().and_then(|p| p.ai_tool());
-        let used = [(cfg.show_claude, &s.claude), (cfg.show_codex, &s.codex), (cfg.show_antigravity, &s.agy)];
-        let spend = crate::usage_ui::Spend::of(used.into_iter().filter(|(on, _)| *on).filter_map(|(_, t)| t.windows.get(&crate::usage::Window::Today)).flatten());
-        let today = cfg.any_ai_tool().then(|| spend.today());
-        let notes = spend.notes();
-        match crate::usage_ui::meter(&s, cfg, fg) {
-            Some(m) => Foot { plan: m.five_hour.map(|l| (l.pct, l.resets_at)), week: m.week.map(|l| l.pct), context: m.context, tokens: m.tokens.map(|(h5, _)| (m.tool, h5)), today, tip: m.tip.into_iter().chain(notes).collect() },
-            None => Foot { today, tip: notes, ..Default::default() },
-        }
+        let Some(s) = self.sidebar.usage.snapshot().filter(|_| self.config.any_ai_tool()) else { return Foot::default() };
+        let (cfg, state) = (&self.config, &self.sidebar.usage_ui);
+        let tools: Vec<_> = [(cfg.show_claude, &s.claude), (cfg.show_codex, &s.codex), (cfg.show_antigravity, &s.agy)].into_iter().filter(|t| t.0).map(|t| t.1).collect();
+        let spend = crate::usage_ui::spent_in(state, crate::usage::Window::Today, &tools);
+        let mut limits = crate::usage_ui::limits(&s, state, cfg);
+        let mut tip: Vec<String> = limits.iter().map(|l| [Some(format!("{}: {}", l.label, l.left())), l.resets()].into_iter().flatten().collect::<Vec<_>>().join(", ")).collect();
+        tip.extend(spend.notes());
+        let at = crate::usage_ui::pressing(&limits).and_then(|l| limits.iter().position(|x| std::ptr::eq(x, l)));
+        Foot { limit: at.map(|i| limits.swap_remove(i)), today: Some(spend.today()), tip }
     }
 
     /// Whether a window `width` wide has the rail in place of the roster: an open inspector or Review needs the room sooner.
@@ -917,35 +990,39 @@ impl STerm {
         let span = w - NAME_X - 10.0;
         let quiet = a.ask.is_none() && matches!(a.state, None | Some(State::Idle));
         let mark = if !quiet { 30.0 } else if row.attention.is_some() { 27.0 } else { 10.0 };
-        let time = a.time.as_ref().map_or(0.0, |t| p.layout_no_wrap(t.clone(), look::mono(11.0), look.ink3).size().x + 6.0);
         let cut = |s: &str, font, ink, w: f32, rows| {
             let mut job = egui::text::LayoutJob::simple(s.to_string(), font, ink, w.max(24.0));
             (job.wrap.max_rows, job.wrap.overflow_character) = (rows, Some('…'));
             p.layout_job(job)
         };
-        let name = cut(&row.name, look::ui(13.0, W::SemiBold), look.ink1, w - NAME_X - mark - time, 2);
+        let name = cut(&row.name, look::ui(13.0, W::SemiBold), look.ink1, w - NAME_X - mark, 2);
         let more = if name.rows.len() > 1 { (name.size().y - name.rows[0].height()).round() } else { 0.0 };
         let shut = LIVE_H + more;
         // ---- the question, up to three lines
-        let q = a.ask.as_ref().map(|c| cut(&c.said, look::mono(12.0), if c.failed { look.bad } else { look.warn }, span, 3));
-        let mut y = q.as_ref().map_or(SAID_H, |q| Q_TOP + q.size().y) + more;
+        let q = a.ask.as_ref().map(|c| cut(&c.said, look::ui(13.0, W::Regular), look.ink1, span, 3));
+        let mut y = q.as_ref().map_or(SAID_H, |q| Q_TOP + FROM_H + q.size().y) + more;
         // ---- the answers: the first (allow) and the last (deny) side by side, the others after them, flowing onto more lines
-        // when they don't fit. One that failed has "Reply", until it is pressed.
+        // when they don't fit. One that failed is told to try again, or something else; one whose program ended starts again.
         let hint = row.hint(self.config.agent_messages);
         let asked = float || self.telling.open == Some(key) || a.ask.as_ref().is_some_and(|c| c.free);
         let writes = has_field(hint.is_some(), self.telling.sent(key), asked, self.telling.had == Some(key));
         let labels: Vec<String> = match &a.ask {
-            Some(c) if c.failed => hint.filter(|_| !writes).map(|_| "Reply".to_string()).into_iter().collect(),
+            Some(c) if c.failed => match &a.ended {
+                Some(again) => again.iter().map(|_| AGAIN.to_string()).collect(),
+                None => hint.filter(|_| !writes).map(|_| ["Try again", "Reply"].map(String::from)).into_iter().flatten().collect(),
+            },
             Some(c) => c.menu.as_ref().map(|m| m.options.iter().map(|o| crate::ctl::answer_label(o)).collect()).unwrap_or_default(),
             None => Vec::new(),
         };
         let widths: Vec<f32> = labels.iter().map(|l| look::button_w(p, l, 24.0).min(span)).collect();
+        // (A failure's × stands at the end of its buttons' line.)
+        let x_w = if a.ask.as_ref().is_some_and(|c| c.failed) { 30.0 } else { 0.0 };
         let n = labels.len();
         let order: Vec<usize> = if n > 2 { [0, n - 1].into_iter().chain(1..n - 1).collect() } else { (0..n).collect() };
         let mut lines: Vec<Vec<usize>> = Vec::new();
         let mut used = f32::INFINITY;
         for &i in &order {
-            if used + 6.0 + widths[i] > span {
+            if used + 6.0 + widths[i] > span - x_w {
                 lines.push(Vec::new());
                 used = -6.0;
             }
@@ -953,6 +1030,9 @@ impl STerm {
             if let Some(l) = lines.last_mut() {
                 l.push(i);
             }
+        }
+        if lines.is_empty() && x_w > 0.0 && !writes {
+            lines.push(Vec::new());
         }
         if !lines.is_empty() {
             y += 8.0 + lines.len() as f32 * 24.0 + (lines.len() - 1) as f32 * 6.0;
@@ -985,7 +1065,12 @@ impl STerm {
         let was = self.telling.typing.take();
         self.telling.had = was;
         self.telling.peek = None;
-        let groups = self.roster_model(&look);
+        let head = Rect::from_min_size(full.min, vec2(full.width(), 60.0));
+        let over = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| full.contains(p) && !head.contains(p)) && i.pointer.time_since_last_movement() < HELD_S);
+        if over {
+            ui.ctx().request_repaint_after(Duration::from_secs_f32(HELD_S));
+        }
+        let groups = self.needing_first(self.roster_model(&look), over);
         let turn = self.config.animations.then(|| ui.input(|i| i.time));
         if turn.is_some() && groups.iter().flat_map(|g| &g.rows).any(|r| r.running || r.agent.as_ref().is_some_and(|a| a.state == Some(State::Working))) {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -995,7 +1080,6 @@ impl STerm {
 
         // ---- head: the mark and the name, and how many agents need the user; its empty space moves the window like the
         // stage's head
-        let head = Rect::from_min_size(full.min, vec2(full.width(), 60.0));
         if !self.config.system_titlebar {
             s_style::shell::title_drag(ui, head, self.frame_resizing);
         }
@@ -1017,7 +1101,7 @@ impl STerm {
         let figures = if self.config.status_bar { self.foot() } else { Foot::default() };
         // (Nothing known to show there, once the logs had time to be read: then it is as low as the gear.)
         let read = self.sidebar.usage.snapshot().is_some() || ui.input(|i| i.time) > 8.0;
-        let bare = !self.config.status_bar || read && figures.plan.is_none() && figures.tokens.is_none() && figures.today.is_none();
+        let bare = !self.config.status_bar || read && figures.limit.is_none();
         let foot = Rect::from_min_max(pos2(full.min.x, full.max.y - if bare { 56.0 } else { FOOT_H }), full.max);
         self.roster_foot(ui, &look, foot, figures, &mut acts);
         let new = Rect::from_min_max(pos2(full.min.x + EDGE, foot.min.y - 10.0 - NEW_H), pos2(full.max.x - EDGE, foot.min.y - 10.0));
@@ -1034,6 +1118,7 @@ impl STerm {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.add_space(4.0);
             for (i, g) in groups.iter().enumerate() {
+                // (The first section of the map keeps its room under those that need the user.)
                 found.section = i;
                 self.group(ui, &l, g, i == 0, &mut found, &mut acts);
             }
@@ -1084,6 +1169,58 @@ impl STerm {
         acts
     }
 
+    /// `groups` with the agents that need the user first (`who_first`, `raise`). `held`: the pointer moves over the list.
+    fn needing_first(&mut self, groups: Vec<Group>, held: bool) -> Vec<Group> {
+        let rows = || groups.iter().flat_map(|g| &g.rows);
+        let asking: Vec<_> = rows().filter_map(|r| Some((r.key(), r.agent.as_ref()?.ask.as_ref()?))).map(|(k, c)| (k, c.failed, c.since)).collect();
+        let was: Vec<Key> = self.telling.needing.iter().copied().filter(|k| rows().any(|r| r.key() == *k)).collect();
+        let first = who_first(asking, &was, held);
+        // What the keys answer: the top one, once it has been there for a moment with the question it has now.
+        let top = first.first().and_then(|k| rows().find(|r| r.key() == *k)).and_then(|r| Some((r.key(), r.agent.as_ref()?.ask.as_ref()?.said.clone())));
+        if top.as_ref() != self.telling.top.as_ref().map(|(k, said, _)| (*k, said.clone())).as_ref() {
+            self.telling.top = top.map(|(k, said)| (k, said, Instant::now()));
+        }
+        self.telling.dismissed.retain(|k, _| rows().any(|r| r.key() == *k));
+        self.telling.needing = first;
+        raise(groups, &self.telling.needing)
+    }
+
+    /// `Ctrl+Shift+1` to `3`: the nth answer of the agent at the top of the list, from any pane, which keeps the keyboard. A
+    /// question with a free answer opens its field.
+    pub(super) fn answer_top(&mut self, n: usize) {
+        let look = self.look.clone();
+        let say = |s: &mut Self, words: String| s.zoom_hud = Some((words, Instant::now()));
+        let Some((key, _, at)) = self.telling.top.clone() else { return say(self, "No agent needs you".into()) };
+        // (A question that has just come up isn't the one the key was pressed for.)
+        if at.elapsed().as_secs_f64() < SETTLE_S {
+            return;
+        }
+        let Some(row) = self.roster_model(&look).into_iter().flat_map(|g| g.rows).find(|r| r.key() == key) else { return };
+        let Some((a, c)) = row.agent.as_ref().and_then(|a| Some((a, a.ask.as_ref()?))) else { return };
+        match &c.menu {
+            Some(m) => {
+                let Some(o) = m.options.get(n) else { return say(self, format!("It has no answer {}", n + 1)) };
+                say(self, format!("{}: {}", row.name, crate::ctl::answer_label(o)));
+                self.apply_acts(vec![Act::Answer(row.pane, m.clone(), n)]);
+            }
+            None if c.failed && n == 0 => {
+                say(self, format!("{}: {}", row.name, if a.ended.is_some() { AGAIN } else { "Try again" }));
+                self.try_again(&row);
+            }
+            None if row.hint(self.config.agent_messages).is_some() => self.telling.write_to(key),
+            // (A dialog that isn't told whole, or another window's question.)
+            None => self.apply_acts(vec![Act::Go(row.window, row.pane)]),
+        }
+    }
+
+    /// A failed agent is told to go on; one whose program ended is started again, in the same conversation.
+    fn try_again(&mut self, row: &Row) {
+        match row.agent.as_ref().and_then(|a| a.ended.as_ref()) {
+            Some(again) => self.to_type.extend(again.clone().map(|line| (row.pane, line, Instant::now()))),
+            None => self.tell(row.key(), "Try again".into(), false),
+        }
+    }
+
     /// A field that was to have the keyboard, but whose agent is gone or can't be told anything any more.
     fn forget_take(&mut self, groups: &[Group]) {
         let others = self.config.agent_messages;
@@ -1092,8 +1229,7 @@ impl STerm {
         }
     }
 
-    /// The cards that stand open this frame (`opened`): the focused pane's first, then who has waited longest, then the
-    /// failures, as Ctrl+Shift+J goes round them. The card written in (`was`: its field had the keyboard) stays, and one with
+    /// The cards that stand open this frame (`opened`), in the order they stand in. The card written in (`was`: its field had the keyboard) stays, and one with
     /// something unsent in it.
     fn open_cards(&self, ui: &egui::Ui, look: &Look, groups: &[Group], list: Rect, was: Option<Key>) -> Vec<Key> {
         let id = Id::new("s-term-roster-open");
@@ -1105,8 +1241,8 @@ impl STerm {
                 let lay = self.lay(ui.painter(), look, r, list.width() - 2.0 * EDGE, false);
                 match (r.agent.as_ref().and_then(|a| a.ask.as_ref()), &lay) {
                     (Some(c), Some(l)) => {
-                        taken += GAP + l.shut;
-                        order.push(((!r.focused, c.failed, c.since.unwrap_or(i64::MAX)), (r.key(), l.h - l.shut)));
+                        taken += GAP + CARD_GAP + l.shut;
+                        order.push(((c.failed, c.since.unwrap_or(i64::MAX)), (r.key(), l.h - l.shut)));
                     }
                     (_, l) => taken += GAP + l.as_ref().map_or(LIVE_H, |l| l.h),
                 }
@@ -1171,7 +1307,9 @@ impl STerm {
         if !first {
             ui.add_space(HEAD_GAP);
         }
-        self.heading(ui, look, l.w, g, acts);
+        if !g.name.is_empty() {
+            self.heading(ui, look, l.w, g, acts);
+        }
         // The first row of the split tab being drawn, where its line begins.
         let mut from: Option<f32> = None;
         for (i, row) in g.rows.iter().enumerate() {
@@ -1195,7 +1333,7 @@ impl STerm {
                 self.row(ui, l, row, found, acts);
             }
             if g.rows.get(i + 1).is_none_or(|n| n.tab != row.tab) {
-                if row.split && row.tab.is_some() {
+                if row.split && row.tab.is_some() && !row.raised {
                     let (x, bottom) = (top.x + EDGE / 2.0, ui.cursor().min.y - GAP);
                     ui.painter().line_segment([pos2(x, from_y + 8.0), pos2(x, bottom - 8.0)], Stroke::new(2.0_f32, if row.tab == Some(self.active) { look.accent } else { look.line }));
                 }
@@ -1361,7 +1499,7 @@ impl STerm {
         let full = lay.as_ref().filter(|_| ask.is_some() || writes).map_or(life.full, |l| l.h);
         let t = ease(ctx.animate_bool_with_time(id.with("open"), open, if self.config.animations && !l.float { OPEN_S } else { 0.0 }));
         let h = lay.as_ref().map_or(LIVE_H, |l| (l.shut + (full.max(l.shut) - l.shut) * t).round());
-        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + GAP), egui::Sense::hover());
+        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + GAP + if row.raised { CARD_GAP } else { 0.0 }), egui::Sense::hover());
         let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(l.w - 2.0 * EDGE, h));
         let life = Life { full, ..life }.drawn(now, r.min.y, h);
         ctx.data_mut(|d| d.insert_temp(id, life));
@@ -1386,7 +1524,7 @@ impl STerm {
         }
 
         // ---- what takes a click: the row, then what lies on it
-        let resp = ui.interact(r, id, if row.tab.is_some() && !l.float { CLICK_DRAG } else { CLICK });
+        let resp = ui.interact(r, id, if row.tab.is_some() && !l.float && !row.raised { CLICK_DRAG } else { CLICK });
         if let Some(ti) = row.tab {
             found.rows.push((found.section, ti, r));
             if resp.dragged() || resp.drag_stopped() {
@@ -1401,7 +1539,7 @@ impl STerm {
         let alone = row.tab.filter(|_| !row.split && ask.is_none());
         let x = alone.filter(|_| row.agent.is_none()).map(|ti| (ti, ui.interact(Rect::from_center_size(mark, vec2(20.0, 20.0)), id.with("x"), CLICK)));
         let p = ui.painter().clone();
-        let small = look::mono(11.0);
+        let small = look::ui(12.0, W::Regular);
         let (adds, dels, count) = row.agent.as_ref().and_then(|a| a.edits.as_ref()).map(figure).unwrap_or_default();
         let parts: Vec<Arc<egui::Galley>> = [(adds, look.good, &small), (dels, look.bad, &small), (count, look.ink3, &look::ui(11.5, W::Regular))].into_iter().filter_map(|(s, ink, font)| Some(p.layout_no_wrap(s?, font.clone(), ink.gamma_multiply(0.9)))).collect();
         let fig_w = parts.iter().map(|g| g.size().x).sum::<f32>() + 5.0 * parts.len().saturating_sub(1) as f32;
@@ -1419,37 +1557,39 @@ impl STerm {
             (at, fr, row.window.is_none().then(|| ui.interact(fr, id.with("changes"), CLICK)))
         });
         let on_fig = fig.as_ref().is_some_and(|(.., resp)| resp.as_ref().is_some_and(|r| r.hovered()));
-        // "Reply", on the same line: always beside an agent that finished, and beside one that idles under the pointer.
+        // "Reply" (or "Start again"), on the same line: always beside an agent that finished, and beside one that idles under the pointer.
         let hint = row.hint(self.config.agent_messages);
         let state = row.agent.as_ref().and_then(|a| a.state);
-        let reply = hint.filter(|_| ask.is_none() && !writes && state != Some(State::Working) && !self.telling.sent(key)).map(|_| {
+        let ended = row.agent.as_ref().and_then(|a| a.ended.as_ref());
+        let reply = Some(()).filter(|_| (hint.is_some() || ended.is_some_and(|a| a.is_some())) && ask.is_none() && !writes && state != Some(State::Working) && !self.telling.sent(key)).map(|_| {
             // (What was written and not sent waits there.)
-            let words = if self.telling.drafts.contains_key(&key) { "Draft" } else { "Reply" };
+            let words = if ended.is_some() { AGAIN } else if self.telling.drafts.contains_key(&key) { "Draft" } else { "Reply" };
             let g = p.layout_no_wrap(words.into(), look::ui(12.0, W::Medium), Color32::PLACEHOLDER);
             let right = fig_at.map_or(r.max.x - 10.0, |at| at.x - 12.0);
             let rr = Rect::from_min_max(pos2(right - g.size().x - 6.0, says_y - 9.0), pos2(right + 6.0, says_y + 9.0));
             let resp = ui.interact(rr, id.with("reply"), CLICK);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Reply to {}", row.name)));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{words}: {}", row.name)));
             (g, rr, resp)
         });
         let on_reply = reply.as_ref().is_some_and(|(.., r)| r.hovered());
         let on_x = x.as_ref().is_some_and(|(_, r)| r.hovered());
         let over = resp.hovered() || on_fig || on_x || on_reply;
         let hot = ctx.animate_bool_with_time(id.with("h"), over, 0.1);
-        let reply = reply.filter(|_| over || state == Some(State::Done) || self.telling.drafts.contains_key(&key));
+        let reply = reply.filter(|_| over || ended.is_some() || state == Some(State::Done) || self.telling.drafts.contains_key(&key));
 
         // ---- the ground. A card's is solid: with glass its tint lies on a raised surface, never on the frame's light
         // (which would lift the tint, and its ink, past their contrast); matte, on the frame. Its quiet inks keep 4.5:1.
         let (mut ink2, mut ink3) = (look.ink2, look.ink3);
         if let Some(c) = ask {
             let tone = if c.failed { look.bad } else { look.warn };
-            let ground = if row.focused { look.lifted } else if crate::glass::level(&ctx) == crate::glass::Level::Off && !l.float { look.frame } else { look.raised };
+            let ground = if row.focused { look.lifted } else if crate::glass::level(&ctx) == crate::glass::Level::Off && !l.float { look.frame } else { look.stage };
             if ground != look.frame {
                 p.rect_filled(r, 8.0, ground);
             }
             (ink2, ink3) = (Look::on_tint(ink2, tone, ground), Look::on_tint(ink3, tone, ground));
-            p.rect_filled(r, 8.0, Look::tint(tone).gamma_multiply(1.0 + 0.4 * hot));
-            let (w, k) = if row.focused { (1.5_f32, 1.0) } else { (1.0, 0.6) };
+            // (Quiet: the mark, the edge and its place say that it needs somebody; the question is what is to be read.)
+            p.rect_filled(r, 8.0, Look::tint(tone).gamma_multiply(0.35 + 0.35 * hot));
+            let (w, k) = if row.focused { (1.5_f32, 0.9) } else { (1.0, 0.45) };
             p.rect_stroke(r.shrink(w / 2.0), 8.0, Stroke::new(w, tone.gamma_multiply(k)));
         } else if row.focused {
             p.rect_filled(r, 8.0, look.raised);
@@ -1466,24 +1606,17 @@ impl STerm {
         let nx = r.min.x + NAME_X;
         let mut picked = None;
         if let (Some(a), Some(lay)) = (&row.agent, &lay) {
-            // ---- an agent: its tile, its name, since when, its state; under them what it does (or asks) and what it changed
+            // ---- an agent: its tile, its name, its state; under them since when, what it does (or asks) and what it changed
             tile(&p, look, a, pos2(r.min.x + TILE_X, r.min.y + LIVE_H / 2.0), TILE, None);
             let idle = a.state.is_none() || a.state == Some(State::Idle);
-            let mut end = r.max.x - 10.0;
             if ask.is_some_and(|c| !c.failed) {
                 look::wait_disc(&p, look, mark, 16.0);
-                end = mark.x - 13.0;
+            } else if ask.is_none() && a.state == Some(State::Error) {
+                // (A failure that was put away is told in words only.)
             } else if !idle {
                 look::state_mark(&p, look, mark, a.state, a.hue, turn);
-                end = mark.x - 13.0;
             } else if let Some(c) = row.attention {
                 p.circle_filled(mark, 4.0, c);
-            }
-            if let Some(t) = &a.time {
-                if idle && row.attention.is_some() {
-                    end = mark.x - 10.0;
-                }
-                p.text(pos2(end, r.min.y + 14.5), Align2::RIGHT_CENTER, t, small.clone(), ink3);
             }
             let line = lay.name.rows.first().map_or(16.0, |r| r.height());
             p.galley(pos2(nx, r.min.y + 14.0 - line / 2.0), lay.name.clone(), look.ink1);
@@ -1497,11 +1630,37 @@ impl STerm {
                 (Some(c), Some(q)) => {
                     let tone = if c.failed { look.bad } else { look.warn };
                     if t <= 0.0 {
-                        look::text_cut(&p, pos2(nx, says_y), &if sent { "Sent".to_string() } else { c.said.replace('\n', " ") }, look::mono(12.0), tone, span);
+                        look::text_cut(&p, pos2(nx, says_y), &if sent { "Sent".to_string() } else { c.said.replace('\n', " ") }, look::ui(12.0, W::Medium), tone, span);
                     } else {
                         ui.set_clip_rect(clip.intersect(r));
-                        ui.painter().galley(pos2(nx, r.min.y + Q_TOP + more), q.clone(), tone);
-                        let mut by = r.min.y + Q_TOP + more + q.size().y + 8.0;
+                        let held = c.since.map(|t| crate::history::now() - t).filter(|s| *s >= 60).map(words::short);
+                        let line = match (&row.from, waits(c.failed, held.as_deref())) {
+                            (Some(from), w) => format!("{from} · {}", w.to_lowercase()),
+                            (None, w) => w,
+                        };
+                        look::text_cut(ui.painter(), pos2(nx, says_y), &line, look::ui(12.0, W::Regular), ink3, span);
+                        let q_top = r.min.y + Q_TOP + FROM_H + more;
+                        ui.painter().galley(pos2(nx, q_top), q.clone(), look.ink1);
+                        let mut by = q_top + q.size().y + 8.0;
+                        // The number that `Ctrl+Shift` takes to each answer of the first card, shown while they are held.
+                        let numbered = self.telling.needing.first() == Some(&key) && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt);
+                        if c.failed {
+                            // ---- put away: at the end of the last line of buttons
+                            let xr = Rect::from_min_size(pos2(r.max.x - 10.0 - 24.0, by + 30.0 * lay.lines.len().saturating_sub(1) as f32), vec2(24.0, 24.0));
+                            if !lay.lines.is_empty() {
+                                let b = ui.interact(xr, id.with("away"), CLICK);
+                                b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss"));
+                                if b.hovered() {
+                                    ui.painter().rect_filled(xr, 6.0, look.raised2);
+                                }
+                                icons::draw(ui.painter(), Icon::Close, icons::center_rect(xr.center(), 11.0), if b.hovered() { look.ink1 } else { ink2 });
+                                if b.on_hover_text("Dismiss: it goes back to its place in the list").clicked() {
+                                    self.telling.dismissed.insert(key, c.since);
+                                    self.telling.needing.retain(|k| *k != key);
+                                    ctx.request_repaint();
+                                }
+                            }
+                        }
                         for line in &lay.lines {
                             let mut bx = nx;
                             for &i in line {
@@ -1509,7 +1668,19 @@ impl STerm {
                                 bx += lay.widths[i] + 6.0;
                                 let kind = if i == 0 && !c.failed { Kind::Primary } else { Kind::Secondary };
                                 let b = look::button(ui, look, br, &lay.labels[i], kind, id.with(("answer", i)));
-                                let whole = c.menu.as_ref().and_then(|m| m.options.get(i)).cloned().unwrap_or_else(|| "Write to it from here".into());
+                                let key_of = Some(i + 1).filter(|n| *n <= 3 && (c.menu.is_some() || i == 0));
+                                if let Some(n) = key_of.filter(|_| numbered) {
+                                    let chip = Rect::from_center_size(pos2(br.max.x - 3.0, br.min.y + 2.0), vec2(15.0, 15.0));
+                                    ui.painter().rect_filled(chip, 4.0, look.ink1);
+                                    ui.painter().text(chip.center(), Align2::CENTER_CENTER, n.to_string(), look::ui(11.0, W::SemiBold), look.frame);
+                                }
+                                let whole = c.menu.as_ref().and_then(|m| m.options.get(i)).cloned().unwrap_or_else(|| match lay.labels[i].as_str() {
+                                    AGAIN => "Goes on with the same conversation".into(),
+                                    "Reply" => "Write to it from here".into(),
+                                    _ => "Tells it: Try again".into(),
+                                });
+                                let keys = key_of.filter(|_| self.telling.needing.first() == Some(&key)).and_then(|n| self.keys_for(["answer-1", "answer-2", "answer-3"][n - 1]));
+                                let whole = keys.map_or(whole.clone(), |k| format!("{whole}\n{k} from any pane"));
                                 // Only once the card has stood still: a click meant for what was under the pointer is dropped.
                                 // The second click of a double one isn't an answer either: it could be one to the agent's next question.
                                 let b = b.on_hover_text(whole);
@@ -1612,8 +1783,13 @@ impl STerm {
             }
             p.galley_with_override_text_color(pos2(rr.min.x + 6.0, rr.center().y - g.size().y / 2.0), g, if on_reply { look.ink1 } else { crate::theme::lerp_color(look.ink3, look.ink2, hot) });
             let keys = self.keys_for("write-to-agent").map(|k| format!("\n{k} writes to the agent that has waited longest")).unwrap_or_default();
-            if resp.on_hover_text(format!("Tell it what's next without leaving this pane{keys}")).clicked() {
-                self.telling.write_to(key);
+            let tip = if ended.is_some() { "Goes on with the same conversation".to_string() } else { format!("Tell it what's next without leaving this pane{keys}") };
+            if resp.on_hover_text(tip).clicked() {
+                if ended.is_some() {
+                    self.try_again(row);
+                } else {
+                    self.telling.write_to(key);
+                }
                 ctx.request_repaint();
             }
         }
@@ -1651,6 +1827,7 @@ impl STerm {
         let resp = resp.with_new_rect(r);
         match (picked, ask.and_then(|c| c.menu.as_ref())) {
             (Some(i), Some(m)) => acts.push(Act::Answer(row.pane, m.clone(), i)),
+            (Some(0), None) => self.try_again(row),
             (Some(_), None) => self.telling.write_to(key),
             _ if resp.double_clicked() && !l.float && row.tab.is_some() => acts.extend(row.tab.map(|ti| if row.split { Act::RenamePane(row.pane) } else { Act::StartRename(ti) })),
             _ if resp.clicked() => {
@@ -1763,52 +1940,54 @@ impl STerm {
         }
     }
 
-    /// The foot in `r`: a hairline; "Plan 41 %" and when it resets, over a 2 px bar; "$1.04 today"; the gear. A
-    /// click on the plan or the cost opens the AI view in the inspector.
+    /// The foot in `r`: a hairline; "Claude 29 % left" and when it resets, over a bar that drains, as in the AI usage panel;
+    /// "$5.25 today"; the gear. A click on the plan or the cost opens that panel.
     fn roster_foot(&mut self, ui: &mut egui::Ui, look: &Look, r: Rect, f: Foot, acts: &mut Vec<Act>) {
         let p = ui.painter().clone();
         let (x0, x1) = (r.min.x + TEXT, r.max.x - TEXT);
         p.hline(x0..=x1, r.min.y + 0.5, Stroke::new(1.0_f32, look.hair));
         let ai = self.config.any_ai_tool() && self.config.status_bar;
-        let area = Rect::from_min_max(pos2(r.min.x + EDGE, r.min.y + 8.0), pos2(r.max.x - 48.0, r.max.y - 12.0));
+        let area = Rect::from_min_max(pos2(r.min.x + EDGE, r.min.y + 8.0), pos2(r.max.x - EDGE, r.max.y - 12.0));
         let id = Id::new("s-term-foot");
         let resp = ui.interact(area, id, CLICK);
         let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered() && ai, 0.1);
         if hot > 0.0 {
             p.rect_filled(area, 8.0, look.stage.gamma_multiply(hot));
         }
-        let now = crate::history::now();
         let mut tip = f.tip.clone();
         let y = r.min.y + 25.0;
-        if let Some((pct, resets)) = f.plan {
-            let lr = p.text(pos2(x0, y), Align2::LEFT_CENTER, "Plan", look::ui(13.0, W::Medium), look.ink1);
-            p.text(pos2(lr.max.x + 6.0, y), Align2::LEFT_CENTER, format!("{pct:.0} %"), look::mono(12.5), look.ink1);
-            if let Some(t) = resets.filter(|t| *t > now) {
-                p.text(pos2(x1, y), Align2::RIGHT_CENTER, format!("resets {}", weekday_time(t)), look::ui(12.5, W::Regular), look.ink2);
+        if let Some(l) = &f.limit {
+            use s_style::panel::Standing;
+            let ink = match l.standing() {
+                Standing::Fine => None,
+                Standing::Short(_) | Standing::Low => Some(look.warn),
+                Standing::Out => Some(look.bad),
+            };
+            let who = l.label.split(',').next().unwrap_or_default();
+            let resets = l.resets().map(|t| p.layout_no_wrap(t, look::ui(12.5, W::Regular), look.ink2));
+            let left = p.layout_no_wrap(l.left(), look::ui(13.0, W::SemiBold), ink.unwrap_or(look.ink1));
+            // (In a narrow roster whose limit it is gives way first.)
+            let room = x1 - x0 - left.size().x - 6.0 - resets.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+            let name = p.layout_no_wrap(who.into(), look::ui(13.0, W::Medium), look.ink1);
+            let mut x = x0;
+            if name.size().x <= room {
+                let w = name.size().x;
+                p.galley(pos2(x, y - name.size().y / 2.0), name, look.ink1);
+                x += w + 6.0;
             }
-            let bar = Rect::from_min_max(pos2(x0, r.min.y + 43.0), pos2(x1, r.min.y + 45.0));
-            p.rect_filled(bar, 1.0, look.line);
-            let fill = if pct >= 90.0 { look.bad } else if pct >= 75.0 { look.warn } else { look.ink2 };
-            p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (pct / 100.0).clamp(0.0, 1.0), 2.0)), 1.0, fill);
-        } else if let Some((tool, h5)) = f.tokens {
-            p.text(pos2(x0, y), Align2::LEFT_CENTER, tool_name(tool), look::ui(13.0, W::Medium), look.ink1);
-            p.text(pos2(x1, y), Align2::RIGHT_CENTER, format!("{} in 5 h", crate::usage_ui::tokens(h5)), look::ui(12.5, W::Regular), look.ink2);
+            let end = x + left.size().x;
+            p.galley(pos2(x, y - left.size().y / 2.0), left, look.ink1);
+            if let Some(g) = resets.filter(|g| end + 10.0 + g.size().x <= x1) {
+                p.galley(pos2(x1 - g.size().x, y - g.size().y / 2.0), g, look.ink2);
+            }
+            let bar = Rect::from_min_max(pos2(x0, r.min.y + 42.0), pos2(x1, r.min.y + 45.0));
+            p.rect_filled(bar, 1.5, look.line);
+            p.rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * l.part()).max(if l.part() > 0.0 { 3.0 } else { 0.0 }), bar.height())), 1.5, ink.unwrap_or(look.ink2));
         }
         let y = if r.height() > 60.0 { r.min.y + 69.0 } else { r.center().y };
         if let Some((cost, words)) = &f.today {
-            let cr = p.text(pos2(x0, y), Align2::LEFT_CENTER, cost, look::mono(12.5), look.ink1);
-            let tr = p.text(pos2(cr.max.x + 6.0, y + 0.5), Align2::LEFT_CENTER, *words, look::ui(12.5, W::Regular), look.ink2);
-            // The focused agent's context, else the week's use: what runs out next.
-            let more = match (f.context, f.week) {
-                (Some(c), _) => Some((format!("· context {c:.0} %"), if c >= 75.0 { look.bad } else if c >= 50.0 { look.warn } else { look.ink3 })),
-                (None, Some(w)) => Some((format!("· week {w:.0} %"), if w >= 90.0 { look.bad } else if w >= 75.0 { look.warn } else { look.ink3 })),
-                _ => None,
-            };
-            // (A cost told with its unpriced tokens can take all the room.)
-            let room = r.max.x - 48.0 - tr.max.x - 6.0;
-            if let Some((t, ink)) = more.filter(|_| room > 56.0) {
-                look::text_cut(&p, pos2(tr.max.x + 6.0, y + 0.5), &t, look::ui(12.5, W::Regular), ink, room);
-            }
+            let cr = p.text(pos2(x0, y), Align2::LEFT_CENTER, cost, look::ui(13.0, W::Medium), look.ink1);
+            look::text_cut(&p, pos2(cr.max.x + 5.0, y), words, look::ui(12.5, W::Regular), look.ink2, r.max.x - 48.0 - cr.max.x - 5.0);
             tip.push("Today's use, at API prices".into());
         } else if !self.config.any_ai_tool() && self.config.status_bar {
             p.text(pos2(x0, y), Align2::LEFT_CENTER, "AI tools off", look::ui(12.5, W::Regular), look.ink3);
@@ -1846,7 +2025,8 @@ impl STerm {
         self.told_back();
         let was = self.telling.typing.take();
         self.telling.had = was;
-        let groups = self.roster_model(&look);
+        let over = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| full.contains(p)) && i.pointer.time_since_last_movement() < HELD_S);
+        let groups = self.needing_first(self.roster_model(&look), over || self.telling.peek.is_some());
         let turn = self.config.animations.then(|| ui.input(|i| i.time));
         let cx = full.center().x;
         let head = Rect::from_min_size(full.min, vec2(full.width(), 60.0));
@@ -1867,11 +2047,19 @@ impl STerm {
         }
         let mut tiles: Vec<(Key, Rect)> = Vec::new();
         let cell = |y: f32| Rect::from_center_size(pos2(cx, y + 20.0), vec2(40.0, 40.0));
-        let bottom = full.max.y - 104.0;
+        let figures = if self.config.status_bar { self.foot() } else { Foot::default() };
+        let bottom = full.max.y - if figures.limit.is_some() { 122.0 } else { 104.0 };
         let who: Vec<(&str, &str)> = groups.iter().flat_map(|g| &g.rows).filter_map(|r| r.agent.as_ref().map(|a| (a.tool, r.name.as_str()))).collect();
         let mut tags = rail_tags(&who).into_iter();
         for (gi, g) in groups.iter().enumerate() {
-            if gi > 0 {
+            if g.rows.is_empty() {
+                continue;
+            }
+            // Which project the tiles under it are of, in the word that says most of its name; a line where there is none.
+            if g.project.is_some() && y + 60.0 < bottom {
+                p.text(pos2(cx, y + 6.0), Align2::CENTER_CENTER, rail_name(&g.name), look::ui(11.0, W::Medium), look.ink2);
+                y += 17.0;
+            } else if gi > 0 {
                 p.hline(cx - 12.0..=cx + 12.0, y + 4.0, Stroke::new(1.0_f32, look.hair));
                 y += 9.0;
             }
@@ -1906,19 +2094,19 @@ impl STerm {
                                 p.circle_filled(corner, 5.5, look.frame);
                                 p.circle_filled(corner, 4.0, look.good);
                             }
-                            Some(State::Error) => {
-                                p.circle_filled(corner, 5.5, look.frame);
-                                p.circle_filled(corner, 4.0, look.bad);
+                            Some(State::Error) if a.ask.is_some() => {
+                                p.rect_stroke(r.shrink(2.5), 10.0, Stroke::new(1.5_f32, look.bad));
+                                look::state_mark(&p, &look, corner, a.state, a.hue, None);
                             }
                             _ => {}
                         }
                     }
                     None => {
-                        // (Its project's first letters, and its number among the shells there.)
-                        let ink = if row.focused { look.ink1 } else { look.ink3 };
+                        // (Its number among the shells of its project, when there are several.)
+                        let ink = if row.focused { look.ink1 } else { look.ink2 };
                         let number = row.name.rsplit(' ').next().filter(|n| n.bytes().all(|b| b.is_ascii_digit())).unwrap_or("");
-                        icons::draw(&p, row.icon, icons::center_rect(r.center() - vec2(0.0, 6.0), 16.0), ink);
-                        p.text(r.center() + vec2(0.0, 10.0), Align2::CENTER_CENTER, format!("{} {number}", g.name.chars().take(3).collect::<String>()).trim(), look::ui(10.5, W::Medium), ink);
+                        icons::draw(&p, row.icon, icons::center_rect(r.center() - vec2(if number.is_empty() { 0.0 } else { 5.0 }, 0.0), 17.0), ink);
+                        p.text(r.center() + vec2(11.0, 0.5), Align2::CENTER_CENTER, number, look::ui(12.0, W::SemiBold), ink);
                         if let Some(c) = row.exit.map(|_| look.bad).or(row.attention) {
                             p.circle_filled(r.center() + vec2(10.0, -10.0), 4.0, c);
                         }
@@ -1969,7 +2157,29 @@ impl STerm {
         };
         if self.config.any_ai_tool() {
             let on = self.sidebar.open && self.sidebar.view() == View::Ai;
-            if foot_btn(Icon::Sparkle, pos2(cx, full.max.y - 82.0), "AI usage".into(), on, "s-term-rail-ai") {
+            let tip = figures.tip.iter().cloned().chain(figures.today.iter().map(|(cost, words)| format!("{cost} {words}, at API prices"))).chain(["Click for AI usage".into()]).collect::<Vec<_>>().join("\n");
+            // What is left of the plan, over its bar, and what today has cost: the list's foot, made narrow.
+            let clicked = match &figures.limit {
+                Some(l) => {
+                    let r = Rect::from_center_size(pos2(cx, full.max.y - 84.0), vec2(48.0, 48.0));
+                    let resp = ui.interact(r, Id::new("s-term-rail-ai"), CLICK);
+                    let hot = ui.ctx().animate_bool_with_time(Id::new("s-term-rail-ai-h"), resp.hovered() || on, 0.1);
+                    p.rect_filled(r, 10.0, look.raised.gamma_multiply(hot));
+                    let ink = if l.standing() == s_style::panel::Standing::Fine { None } else { Some(look.warn) };
+                    p.text(r.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, words::percent(l.part() * 100.0), look::ui(12.5, W::SemiBold), ink.unwrap_or(look.ink1));
+                    let bar = Rect::from_center_size(r.center() + vec2(0.0, 0.5), vec2(36.0, 3.0));
+                    p.rect_filled(bar, 1.5, look.line);
+                    p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * l.part(), 3.0)), 1.5, ink.unwrap_or(look.ink2));
+                    if let Some((cost, _)) = &figures.today {
+                        // (With tokens that have no price yet: "$5.62+".)
+                        let short = cost.split_once(" + ").map_or(cost.clone(), |(usd, _)| format!("{usd}+"));
+                        p.text(r.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, short, look::ui(11.0, W::Medium), look.ink2);
+                    }
+                    resp.on_hover_text(tip).clicked()
+                }
+                None => foot_btn(Icon::Sparkle, pos2(cx, full.max.y - 82.0), tip, on, "s-term-rail-ai"),
+            };
+            if clicked {
                 acts.push(Act::View(View::Ai));
             }
         }
@@ -2028,8 +2238,11 @@ impl STerm {
                 crate::glass::frame(ui, &theme, 14.0, look.raised, crate::glass::Lift::High, egui::Margin { left: 0.0, right: 0.0, top: 10.0, bottom: 8.0 }, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.set_width(CARD_W);
-                    let (r, _) = ui.allocate_exact_size(vec2(CARD_W, HEAD_H - 4.0), egui::Sense::hover());
-                    look::overline(ui.painter(), pos2(r.min.x + TEXT, r.center().y - 2.0), row.place.as_deref().unwrap_or(&g.name).replace(" ⎇ ", " · ").as_str(), look.ink3, CARD_W - 2.0 * TEXT);
+                    // (A card of one that needs the user says where it works itself.)
+                    if !row.raised {
+                        let (r, _) = ui.allocate_exact_size(vec2(CARD_W, HEAD_H - 4.0), egui::Sense::hover());
+                        look::text_cut(ui.painter(), pos2(r.min.x + TEXT, r.center().y - 2.0), row.place.as_deref().unwrap_or(&g.name).replace(" ⎇ ", " · ").as_str(), look::ui(12.0, W::Medium), look.ink2, CARD_W - 2.0 * TEXT);
+                    }
                     self.row(ui, &l, row, &mut found, acts);
                 });
             });
@@ -2067,13 +2280,35 @@ mod tests {
     use crate::status::Wait;
 
     #[test]
-    fn times_read_as_clocks_and_days_as_weekdays() {
-        assert_eq!((clock(80), clock(852), clock(3723), clock(-5)), ("1:20".into(), "14:12".into(), "1h 02m".into(), "0:00".into()));
-        assert_eq!((ago(30), ago(360), ago(7300), ago(200_000)), ("now".into(), "6m".into(), "2h".into(), "2d".into()));
-        // A weekday and a time of day, whatever the zone.
-        let s = weekday_time(1_765_800_000);
-        let (wd, hm) = s.split_once(' ').unwrap();
-        assert!(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(&wd) && hm.len() == 5 && hm.as_bytes()[2] == b':', "{s}");
+    fn who_needs_the_user_stands_first_by_how_long() {
+        let k = |n: u64| (None, n);
+        let asking = vec![(k(4), true, Some(10)), (k(1), false, Some(90)), (k(2), false, Some(50)), (k(3), false, None)];
+        assert_eq!(who_first(asking.clone(), &[], false), [k(2), k(1), k(3), k(4)], "those that wait, the longest first, then the failures");
+        // While the pointer moves over the list nobody comes up it, and one that was answered doesn't go from under it.
+        assert_eq!(who_first(asking, &[k(9), k(1)], true), [k(9), k(1)]);
+    }
+
+    #[test]
+    fn they_leave_their_sections_and_say_which_project() {
+        let row = |pane, tab| Row { pane, tab: Some(tab), ..blank() };
+        let g = |name: &str, rows| Group { project: Some(Project { name: name.into(), ..Default::default() }), name: name.into(), rows };
+        let names = |g: &[Group]| g.iter().map(|g| format!("{}:{}", g.name, g.rows.iter().map(|r| r.pane.to_string()).collect::<Vec<_>>().join(","))).collect::<Vec<_>>();
+        let up = raise(vec![g("thesis", vec![row(1, 0), row(2, 1)]), g("api", vec![row(3, 2)])], &[(None, 3), (None, 1)]);
+        assert_eq!(names(&up), [":3,1", "thesis:2", "api:"], "a section stays without its rows: its changes are still there");
+        assert_eq!(up[0].rows.iter().map(|r| (r.raised, r.from.as_deref())).collect::<Vec<_>>(), [(true, Some("api")), (true, Some("thesis"))]);
+        assert_eq!(up[0].head_h(), 0.0);
+        // With one project there is nothing to tell apart; with nobody waiting nothing changes.
+        assert_eq!(raise(vec![g("thesis", vec![row(1, 0)])], &[(None, 1)])[0].rows[0].from, None);
+        assert_eq!(names(&raise(vec![g("thesis", vec![row(1, 0)])], &[])), ["thesis:1"]);
+    }
+
+    fn blank() -> Row {
+        Row { window: None, pane: 1, name: String::new(), agent: None, place: None, icon: Icon::Terminal, did: String::new(), running: false, idle: false, focused: false, attention: None, hidden: false, exit: None, time: None, tab: None, split: false, tie: None, raised: false, from: None }
+    }
+
+    #[test]
+    fn a_project_on_the_rail_is_the_word_that_says_most() {
+        assert_eq!(["s-guitar-tabs", "clasificador-de-señales", "s-term", "ab"].map(rail_name), ["guitar", "clasifi", "term", "ab"]);
     }
 
     #[test]
@@ -2088,12 +2323,15 @@ mod tests {
     fn a_row_says_what_its_agent_does_and_since_when() {
         let look = Look::default();
         let c = |state, msg, since| caption(&look, "claude", state, msg, since, 1000);
-        assert_eq!(c(Some(State::Blocked), Some("Allow Bash(ls)?"), Some(920)), ("Allow Bash(ls)?".into(), Some("1:20".into()), look.warn));
-        assert_eq!(c(Some(State::Working), Some("Editing src/tokens.rs"), Some(748)), ("Editing src/tokens.rs".into(), Some("4:12".into()), look.ink2));
-        assert_eq!(c(Some(State::Working), Some(" "), None), ("Working".into(), None, look.ink2));
-        assert_eq!(c(Some(State::Done), Some("All 41 tests pass"), Some(640)), ("Done · All 41 tests pass".into(), Some("6m".into()), look.ink2));
-        assert_eq!(c(Some(State::Error), Some("Model overloaded"), None), ("Failed · Model overloaded".into(), None, look.bad));
-        assert_eq!((c(None, None, None).0, c(Some(State::Idle), None, Some(0)).0), ("Claude Code".into(), "Idle".into()));
+        assert_eq!(c(Some(State::Blocked), Some("Allow Bash(ls)?"), Some(920)), ("1 min · Allow Bash(ls)?".into(), look.warn));
+        assert_eq!(c(Some(State::Working), Some("Editing src/tokens.rs"), Some(748)), ("4 min · Editing src/tokens.rs".into(), look.ink2));
+        assert_eq!(c(Some(State::Working), Some("Editing src/tokens.rs"), Some(960)).0, "Editing src/tokens.rs", "nothing ticks in the first minute");
+        assert_eq!((c(Some(State::Working), Some(" "), None).0, c(Some(State::Working), None, Some(400)).0), ("Working".into(), "Working 10 min".into()));
+        assert_eq!(c(Some(State::Done), Some("All 41 tests pass"), Some(640)), ("6 min ago · All 41 tests pass".into(), look.ink2));
+        assert_eq!((c(Some(State::Done), Some("All pass"), Some(990)).0, c(Some(State::Done), None, Some(640)).0), ("Done · All pass".into(), "Done 6 min ago".into()));
+        assert_eq!(c(Some(State::Error), Some("Model overloaded"), Some(640)), ("Failed 6 min ago · Model overloaded".into(), look.ink2));
+        assert_eq!((c(None, None, None).0, c(Some(State::Idle), None, Some(0)).0, c(Some(State::Idle), None, Some(990)).0), ("Claude Code".into(), "Idle 16 min".into(), "Idle".into()));
+        assert_eq!([waits(false, None), waits(false, Some("3 min")), waits(true, None), waits(true, Some("2 h"))], ["Waiting for you", "Waiting 3 min", "Failed just now", "Failed 2 h ago"]);
     }
 
     /// The shortcut writes to who asks first, then to who finished or failed, by how long; the focused pane's agent only when there is no
@@ -2114,8 +2352,8 @@ mod tests {
         let row = |window, state, wait, menu: bool| {
             let mut a = agent(window, state, wait, None, true);
             a.menu = menu.then(|| crate::ctl::Menu { options: vec!["Yes".into(), "No".into()], selected: 0, question: Vec::new() });
-            let agent = Some(Live { tool: "claude", pgid: 1, hue: Color32::WHITE, state, say: String::new(), time: None, ink: Color32::WHITE, edits: None, ask: asks(&a) });
-            Row { window, pane: 1, name: String::new(), agent, place: None, icon: Icon::Terminal, did: String::new(), running: false, idle: false, focused: false, attention: None, hidden: false, exit: None, time: None, tab: None, split: false, tie: None }
+            let agent = Some(Live { tool: "claude", pgid: 1, hue: Color32::WHITE, state, say: String::new(), ink: Color32::WHITE, edits: None, ask: asks(&a, false), ended: None });
+            Row { window, agent, ..blank() }
         };
         let (blocked, done) = (Some(State::Blocked), Some(State::Done));
         assert_eq!(row(None, blocked, Some(Wait::Question), false).hint(false), Some("Your answer"));
@@ -2137,22 +2375,23 @@ mod tests {
         AgentPane { window, pane: 1, tool: "claude", pgid: 1, tab: 0, title: String::new(), state, wait, msg: msg.map(String::from), since: Some(5), unseen, hue: None, name: String::new(), menu: None }
     }
 
-    /// Who waits, and who failed unseen, needs the user; its answers are offered only for a question that shows, in this
+    /// Who waits, and who failed until that is put away, needs the user; its answers are offered only for a question that shows, in this
     /// window.
     #[test]
-    fn only_who_waits_or_failed_unseen_asks() {
-        let said = |a: &AgentPane| asks(a).map(|c| (c.said, c.failed, c.menu.is_some()));
+    fn only_who_waits_or_failed_asks() {
+        let said = |a: &AgentPane| asks(a, false).map(|c| (c.said, c.failed, c.menu.is_some()));
         assert_eq!(said(&agent(None, Some(State::Blocked), Some(Wait::Permission), None, false)), Some(("Asks for permission".into(), false, false)));
         assert_eq!(said(&agent(None, Some(State::Error), None, Some("Overloaded"), true)), Some(("Overloaded".into(), true, false)));
-        assert_eq!(said(&agent(None, Some(State::Error), None, Some("Overloaded"), false)), None, "seen");
+        assert_eq!(said(&agent(None, Some(State::Error), None, Some("Overloaded"), false)).map(|c| c.1), Some(true), "also when its pane was looked at");
+        assert!(asks(&agent(None, Some(State::Error), None, None, true), true).is_none(), "put away");
         for s in [Some(State::Working), Some(State::Done), Some(State::Idle), None] {
             assert_eq!(said(&agent(None, s, None, None, true)), None);
         }
         let menu = |q: &[&str]| Some(crate::ctl::Menu { options: vec!["Yes".into(), "No".into()], selected: 0, question: q.iter().map(|q| q.to_string()).collect() });
         let with = |window, q: &[&str]| AgentPane { menu: menu(q), ..agent(window, Some(State::Blocked), None, Some("Allow it?"), false) };
-        assert_eq!(asks(&with(None, &["Run ls?"])).map(|c| c.menu.is_some()), Some(true));
-        assert_eq!(asks(&with(None, &[])).map(|c| c.menu.is_some()), Some(false), "its question isn't on the screen");
-        assert_eq!(asks(&with(Some(7), &["Run ls?"])).map(|c| c.menu.is_some()), Some(false), "another window's");
+        assert_eq!(asks(&with(None, &["Run ls?"]), false).map(|c| c.menu.is_some()), Some(true));
+        assert_eq!(asks(&with(None, &[]), false).map(|c| c.menu.is_some()), Some(false), "its question isn't on the screen");
+        assert_eq!(asks(&with(Some(7), &["Run ls?"]), false).map(|c| c.menu.is_some()), Some(false), "another window's");
     }
 
     #[test]
@@ -2178,9 +2417,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(did(&who(None, None, None), "zsh"), ("zsh".into(), false, None));
-        assert_eq!(did(&who(Some("ls"), back(200), back(190)), "zsh"), ("ls".into(), false, Some("3m".into())));
-        assert_eq!(did(&who(Some("cargo test"), back(80), None), "zsh"), ("cargo test".into(), true, Some("1:20".into())));
+        assert_eq!(did(&who(Some("ls"), back(200), back(190)), "zsh"), ("ls".into(), false, Some("3 min".into())));
+        assert_eq!(did(&who(Some("cargo test"), back(80), None), "zsh"), ("cargo test".into(), true, Some("1 min".into())));
         assert_eq!(did(&who(Some("ls"), back(0), None), "zsh"), ("ls".into(), false, None), "nothing blinks for a quick one");
+        assert_eq!(did(&who(Some("ls"), back(20), back(19)), "zsh"), ("ls".into(), false, None), "just now needs no time");
     }
 
     #[test]
@@ -2194,7 +2434,7 @@ mod tests {
 
     #[test]
     fn a_split_tab_says_its_name_once_in_each_project() {
-        let row = |tab, tie: Option<&str>| Row { window: None, pane: 1, name: String::new(), agent: None, place: None, icon: Icon::Terminal, did: String::new(), running: false, idle: true, focused: false, attention: None, hidden: false, exit: None, time: None, tab: Some(tab), split: tie.is_some(), tie: tie.map(|t| (t.into(), false)) };
+        let row = |tab, tie: Option<&str>| Row { idle: true, tab: Some(tab), split: tie.is_some(), tie: tie.map(|t| (t.to_string(), false)), ..blank() };
         let g = Group { project: None, name: String::new(), rows: vec![row(0, None), row(1, Some("Thesis")), row(1, Some("Thesis")), row(2, Some("Server"))] };
         assert_eq!((0..4).map(|i| g.tied(i).is_some()).collect::<Vec<_>>(), [false, true, false, true]);
     }

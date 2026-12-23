@@ -27,11 +27,13 @@ pub(super) struct Hints {
 }
 
 /// What they do, in the words of the card. The actions left out here come last, under their names in Settings.
-const GROUPS: [(&str, &[(&str, &str)]); 4] = [
-    ("Go to", &[("palette", "Anything: search or run"), ("next-waiting", "The agent that waits"), ("write-to-agent", "Write to an agent"), ("go-to-file", "A file"), ("history", "Closed tabs"), ("toggle-sidebar", "Side panel"), ("ask-selection", "Ask about the selection")]),
-    ("Panes", &[("new-tab", "New tab"), ("new-branch", "New task for an agent"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
-    ("Here", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick text by a letter")]),
-    ("Beside the panes", &[("review", "Review the changes"), ("review-next", "The next change"), ("review-prev", "The one before"), ("file", "The file, away or back")]),
+const GROUPS: [(&str, &[(&str, &str)]); 6] = [
+    ("Go to", &[("palette", "Anything: search or run"), ("go-to-file", "A file")]),
+    ("Agents", &[("answer-1", "Answer who waits: 1, 2 or 3"), ("next-waiting", "Go to who waits"), ("write-to-agent", "Write to one"), ("new-branch", "New task")]),
+    ("Panes", &[("new-tab", "New tab"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
+    ("In this pane", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick text by a letter"), ("ask-selection", "Ask about the selection")]),
+    ("Beside the panes", &[("toggle-sidebar", "Files"), ("review", "Review"), ("review-next", "Review: the next change"), ("review-prev", "Review: the one before"), ("commit-message", "Review: write the message"), ("history", "History"), ("usage", "AI usage"), ("launchpad", "Launchpad"), ("file", "The file, away or back")]),
+    ("Window", &[("new-window", "New window"), ("quit", "Quit S-term")]),
 ];
 
 /// The key `id` has with Ctrl+Shift, if that is how it is bound now.
@@ -47,8 +49,8 @@ fn cap(config: &Config, id: &str) -> Option<String> {
 /// The groups as they are bound now: what is on other keys isn't here. `skip` says what can't be done at the moment.
 fn groups(config: &Config, skip: impl Fn(&str) -> bool) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
     let mut out: Vec<(&'static str, Vec<(String, &'static str)>)> = GROUPS.iter().map(|(name, rows)| (*name, rows.iter().filter(|r| !skip(r.0)).filter_map(|r| Some((cap(config, r.0)?, r.1))).collect())).collect();
-    out[1].1.push(("Arrows".to_string(), "Resize the pane"));
-    let here = &mut out[2].1;
+    out[2].1.push(("Arrows".to_string(), "Resize the pane"));
+    let here = &mut out[3].1;
     here.extend([("C".to_string(), "Copy the selection"), ("V".to_string(), "Paste")]);
     let known = |id: &str| GROUPS.iter().any(|g| g.1.iter().any(|r| r.0 == id));
     here.extend(BINDABLE_ACTIONS.iter().filter(|b| !known(b.0) && !skip(b.0)).filter_map(|b| Some((cap(config, b.0)?, b.1))));
@@ -94,6 +96,9 @@ impl STerm {
         let gs = groups(&self.config, |id| match id {
             "new-branch" => !repo && !self.config.any_ai_tool(),
             "ask-selection" => !asks || !picked,
+            // (One row tells the three keys.)
+            "answer-1" => !self.telling.needed(),
+            "answer-2" | "answer-3" => true,
             _ => false,
         });
         card(ctx, &self.look, &self.theme, area, &gs, t);
@@ -105,7 +110,8 @@ fn card(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, area: Rec
     // Side by side while they fit; below each other in a narrow window.
     let mut heights = vec![0.0_f32; cols];
     let places: Vec<(usize, f32)> = gs.iter().enumerate().map(|(i, g)| {
-        let c = i % cols;
+        // (Those that don't fit beside the others go under the shortest.)
+        let c = if i < cols { i } else { (0..cols).min_by(|a, b| heights[*a].total_cmp(&heights[*b])).unwrap_or(0) };
         let y = heights[c];
         heights[c] += 28.0 + g.1.len() as f32 * ROW + 10.0;
         (c, y)
@@ -118,10 +124,10 @@ fn card(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, area: Rec
             let p = ui.painter();
             for ((name, rows), (c, y)) in gs.iter().zip(places) {
                 let at = r.min + vec2(c as f32 * COL_W, y);
-                look::overline(p, at + vec2(0.0, 8.0), name, look.ink3, COL_W - 12.0);
+                look::text_cut(p, at + vec2(0.0, 8.0), name, look::ui(13.0, W::SemiBold), look.ink1, COL_W - 12.0);
                 for (i, (key, what)) in rows.iter().enumerate() {
                     let cy = at.y + 28.0 + (i as f32 + 0.5) * ROW;
-                    let g = p.layout_no_wrap(key.clone(), look::mono(11.5), look.ink1);
+                    let g = p.layout_no_wrap(key.clone(), look::mono(11.0), look.ink1);
                     let k = Rect::from_min_size(pos2(at.x, cy - 10.5), vec2((g.size().x + 12.0).max(22.0), 21.0));
                     p.rect(k, 5.0, look.sunk, Stroke::new(1.0_f32, look.line));
                     p.galley(k.center() - g.size() / 2.0, g, look.ink1);
@@ -129,7 +135,7 @@ fn card(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, area: Rec
                     look::text_cut(p, pos2(x, cy), what, look::ui(13.0, W::Regular), look.ink2, at.x + COL_W - 12.0 - x);
                 }
             }
-            look::text_cut(p, pos2(r.min.x, r.max.y - 8.0), "Alt+arrows: the next pane, with Shift to move it there   ·   Alt+1 to 9: a tab   ·   Ctrl+Alt+Up and Down: from command to command", look::ui(12.0, W::Regular), look.ink3, r.width() - 10.0);
+            look::text_cut(p, pos2(r.min.x, r.max.y - 8.0), "Alt+arrows: the next pane, with Shift to move it there   ·   Alt+1 to 9: a tab   ·   Ctrl+Alt+Up and Down: from command to command", look::ui(12.5, W::Regular), look.ink3, r.width() - 10.0);
         });
     });
 }
@@ -162,7 +168,11 @@ mod tests {
         let gs = groups(&c, |id| id == "new-branch");
         let all: Vec<(&str, &str)> = gs.iter().flat_map(|g| g.1.iter().map(|r| (r.0.as_str(), r.1))).collect();
         assert!(all.contains(&("D", "Split right")) && all.contains(&("P", "Anything: search or run")) && all.contains(&("Q", "Quit S-term")), "{all:?}");
-        assert!(!all.iter().any(|r| ["Split down", "Close", "New task for an agent", "Settings"].contains(&r.1)), "{all:?}");
+        assert!(!all.iter().any(|r| ["Split down", "Close", "New task", "Settings"].contains(&r.1)), "{all:?}");
+        // One name for one thing, the same as in the menu.
+        for name in ["Files", "Review", "History", "AI usage", "Launchpad"] {
+            assert!(all.iter().any(|r| r.1 == name) && BINDABLE_ACTIONS.iter().any(|b| b.1 == name), "{name}");
+        }
         // Every action the card names is one that can be bound.
         assert!(GROUPS.iter().flat_map(|g| g.1).all(|r| BINDABLE_ACTIONS.iter().any(|b| b.0 == r.0)));
     }

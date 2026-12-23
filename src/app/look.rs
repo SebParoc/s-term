@@ -240,17 +240,6 @@ pub(super) fn path_fit(p: &Painter, s: &str, font: &FontId, max_w: f32) -> Strin
     }
 }
 
-/// A section's overline: 11 SemiBold capitals, tracked, in the quiet ink. Returns its rect.
-pub(super) fn overline(p: &Painter, at: Pos2, s: &str, color: Color32, max_w: f32) -> Rect {
-    let mut job = egui::text::LayoutJob::default();
-    job.append(&s.to_uppercase(), 0.0, egui::TextFormat { font_id: ui(11.0, W::SemiBold), color, extra_letter_spacing: 0.6, ..Default::default() });
-    job.wrap = egui::text::TextWrapping { max_width: max_w.max(8.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    let g = p.layout_job(job);
-    let r = Align2::LEFT_CENTER.anchor_size(at, g.size());
-    p.galley(r.min, g, color);
-    r
-}
-
 // ---------------------------------------------------------------------------------------------------- marks
 
 /// A key hint ("Ctrl+Shift+P"): sunk, a hairline, mono. Placed with its right end at `right` (vertically centred).
@@ -301,9 +290,7 @@ pub(super) fn state_mark(p: &Painter, look: &Look, c: Pos2, state: Option<crate:
 /// An agent's tile in a pane's header, the roster's made small: its colour with its tool's glyph in dark ink; dimmed, the
 /// glyph in the colour, while it is `quiet`. The glyphs are pixel art: at this size they are drawn pixel for pixel.
 pub(crate) fn tile(p: &Painter, look: &Look, tool: &str, hue: Color32, quiet: bool, c: Pos2, d: f32) {
-    let (fill, ink) = if quiet { (crate::theme::lerp_color(look.frame, hue, 0.28), hue) } else { (hue, Color32::from_rgb(0x10, 0x12, 0x18)) };
-    p.rect_filled(Rect::from_center_size(c, vec2(d, d)), 6.0, fill);
-    crate::usage_ui::tool_glyph(tool, p, c, if tool == "codex" { 5.5 } else { 4.0 }, ink, 0.0);
+    crate::usage_ui::tile(p, look.frame, tool, hue, quiet, c, d);
 }
 
 // ---------------------------------------------------------------------------------------------------- controls
@@ -345,6 +332,43 @@ pub(super) fn button(ui_: &mut egui::Ui, look: &Look, r: Rect, label: &str, kind
         ui_.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// A dialog's main button, which takes the keyboard's focus as the others of a dialog do, with the key that presses it. While it
+/// can't be pressed it is plain, and what it would do still reads.
+pub(super) fn main_button(ui_: &mut egui::Ui, theme: &Theme, label: &str, key: Option<&str>, ready: bool) -> egui::Response {
+    let tone = &theme.tone.accent;
+    let ink = if ready { tone.on } else { theme.ink.secondary };
+    let words = ui_.painter().layout_no_wrap(label.to_string(), ui(13.0, W::SemiBold), ink);
+    let key = key.map(|k| ui_.painter().layout_no_wrap(k.to_string(), ui(11.0, W::Medium), ink));
+    let w = words.size().x + key.as_ref().map_or(0.0, |k| k.size().x + 10.0) + 28.0;
+    let (r, resp) = ui_.allocate_exact_size(vec2(w.max(84.0), 32.0), if ready { egui::Sense::click() } else { egui::Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ready, label));
+    let hot = ui_.ctx().animate_bool_with_time(resp.id.with("h"), ready && resp.hovered(), 0.1);
+    let p = ui_.painter();
+    let toward = if crate::theme::is_light(theme) { Color32::BLACK } else { Color32::WHITE };
+    p.rect_filled(r, 8.0, if ready { crate::theme::lerp_color(tone.fill, toward, 0.12 * hot) } else { theme.surface.raised });
+    if !ready {
+        p.rect_stroke(r.shrink(0.5), 8.0, Stroke::new(1.0_f32, theme.line.subtle));
+    }
+    let x = if key.is_some() { r.min.x + 14.0 } else { r.center().x - words.size().x / 2.0 };
+    p.galley(pos2(x, r.center().y - words.size().y / 2.0), words, ink);
+    if let Some(k) = key {
+        p.galley(pos2(r.max.x - 14.0 - k.size().x, r.center().y - k.size().y / 2.0 + 0.5), k, ink);
+    }
+    s_style::focus::ring(ui_, resp.id, r, 8.0, theme);
+    if ready { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+/// The last line of a dialog, the same in all of them: `buttons` from the right end back, the main one first and beside it what
+/// changes nothing; `left` has what is left of the line.
+pub(super) fn dialog_foot(ui_: &mut egui::Ui, buttons: impl FnOnce(&mut egui::Ui), left: impl FnOnce(&mut egui::Ui)) {
+    let (r, _) = ui_.allocate_exact_size(vec2(ui_.available_width(), 32.0), egui::Sense::hover());
+    let mut right = ui_.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    right.spacing_mut().item_spacing.x = 8.0;
+    buttons(&mut right);
+    let r = r.with_max_x((right.min_rect().min.x - 12.0).max(r.min.x));
+    left(&mut ui_.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center))));
 }
 
 #[cfg(test)]

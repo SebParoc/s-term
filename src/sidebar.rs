@@ -853,7 +853,7 @@ impl Sidebar {
 
     /// A text field in the panel has the keyboard, so keys must not also go to the shell.
     pub fn typing(&self) -> bool {
-        self.typing || self.launchpad.typing
+        self.typing || self.launchpad.typing || self.history_ui.typing
     }
 
     /// Opens the Launchpad with a new launcher for `dir` (default: the followed folder).
@@ -953,7 +953,7 @@ impl Sidebar {
     fn send_watch(&mut self) {
         let w = Watch {
             dir: self.watching.clone(),
-            expanded: self.expanded.iter().chain(&self.extra_expanded).cloned().collect(),
+            expanded: self.expanded.iter().chain(&self.extra_expanded).chain(&self.ex.peek).cloned().collect(),
             ..self.sent.clone()
         };
         self.sent = w.clone();
@@ -1024,7 +1024,7 @@ impl Sidebar {
     /// collapsed. `typing` is set again by whichever of the panel's fields has the keyboard.
     pub fn begin(&mut self, ctx: &egui::Context, theme: &Theme, cfg: &crate::config::Config) {
         self.typing = false;
-        self.launchpad.typing = false;
+        (self.launchpad.typing, self.history_ui.typing) = (false, false);
         self.take_loaded();
         self.take_done();
         self.drag_chip(ctx, theme);
@@ -1035,109 +1035,53 @@ impl Sidebar {
         }
         self.shown = self.snapshot();
         self.follow_trees();
-        if let Some(s) = &self.shown {
+        if let Some(s) = self.shown.clone() {
             // (Not one Review looks at meanwhile: the pane's is as it was afterwards.)
             if self.pin.is_none() && self.watched_root.as_ref() != Some(&s.root) {
-                // New project: start with a collapsed tree.
+                // New project: start with a collapsed tree, but for the folders that hold changes.
                 self.watched_root = Some(s.root.clone());
                 self.fold_all();
+                self.ex.news = Some(s.root.clone());
                 // (What was looked for was of the other one.)
                 if !self.ex.filter_focus {
                     self.filter.clear();
                 }
             }
+            if self.pin.is_none() {
+                self.open_news(&s);
+            }
+            self.ex.last = Some(s);
         }
     }
 
-    /// The panel's contents in `ui`: the view's heading and its buttons, then the view (`Tab`). `runs` is what each
-    /// Launchpad launcher's pane is doing; `hist` is the History. Clicks that the app carries out go to `actions`.
+    /// The panel's contents, over the whole of `ui`: each view (`Tab`) draws its own head, whose first line answers what one opens it
+    /// for. `runs` is what each Launchpad launcher's pane is doing; `hist` is the History. Clicks that the app carries out go to
+    /// `actions`.
     pub fn panel_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, cfg: &mut crate::config::Config, runs: &crate::launchpad::Statuses, hist: &crate::history::History, actions: &mut Vec<UiAction>) {
-        if self.tab == Tab::Ai {
-            actions.append(&mut self.later);
-            let usage = self.usage.snapshot();
-            // The panel stands on its own axes: it takes the frame's margins too.
-            let mut full = ui.new_child(egui::UiBuilder::new().max_rect(ui.clip_rect().intersect(ui.max_rect().expand2(egui::vec2(14.0, 12.0)))));
-            ui.allocate_rect(ui.max_rect(), egui::Sense::hover());
-            let (pick, closed) = crate::usage_ui::tab(&mut full, theme, usage.as_deref(), &mut self.usage_ui, cfg, &self.agents);
-            match pick {
-                Some(crate::usage_ui::Pick::SignIn) => actions.push(UiAction::Run("agy".into())),
-                Some(crate::usage_ui::Pick::AskAgain) => self.usage.retry_agy(),
-                Some(crate::usage_ui::Pick::SetUp) => actions.push(UiAction::Settings("ai")),
-                None => {}
-            }
-            self.open &= !closed;
-            return;
-        }
-        if self.tab == Tab::Changes {
-            actions.append(&mut self.later);
-            let mut full = ui.new_child(egui::UiBuilder::new().max_rect(ui.clip_rect().intersect(ui.max_rect().expand2(egui::vec2(14.0, 12.0)))));
-            ui.allocate_rect(ui.max_rect(), egui::Sense::hover());
-            self.source(&mut full, theme, actions);
-            return;
-        }
-        let snap = self.shown.clone();
-        let (title, count) = match self.tab {
-            Tab::Changes => ("CHANGES", None),
-            Tab::Files => ("FILES", None),
-            Tab::Launch => ("LAUNCHPAD", Some(runs.values().filter(|s| s.busy()).count())),
-            Tab::History => ("HISTORY", None),
-            Tab::Ai => ("AI USAGE", None),
-        };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(11.0).strong().color(theme.muted));
-            if let Some(n) = count.filter(|&n| n > 0) {
-                ui.label(RichText::new(format!(" {n} ")).size(10.5).color(theme.bar).background_color(theme.accent));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if crate::icons::button(ui, crate::icons::Icon::Close, 22.0, theme.muted, theme.header, false, Id::new("s-term-sb-close"))
-                    .on_hover_text("Hide panel (Ctrl+Shift+B)")
-                    .clicked()
-                {
-                    self.open = false;
-                }
-                if self.tab == Tab::Files {
-                    self.explorer_tools(ui, theme, snap.as_deref(), cfg);
-                }
-                if self.tab == Tab::History
-                    && !hist.entries.is_empty()
-                    && crate::icons::button(ui, crate::icons::Icon::Trash, 22.0, theme.muted, theme.header, self.history_ui.confirm_clear, Id::new("s-term-sb-hist-clear"))
-                        .on_hover_text("Clear history")
-                        .clicked()
-                {
-                    self.history_ui.confirm_clear = !self.history_ui.confirm_clear;
-                }
-                if self.tab == Tab::Launch
-                    && crate::icons::button(ui, crate::icons::Icon::Plus, 22.0, theme.muted, theme.header, self.launchpad.editing_new(), Id::new("s-term-sb-launch-add"))
-                        .on_hover_text("New launcher")
-                        .clicked()
-                {
-                    if self.launchpad.editing_new() {
-                        self.launchpad.close_editor();
-                    } else {
-                        self.launchpad.new_draft(self.cwd.as_deref());
-                    }
-                }
-            });
-        });
-        ui.add_space(8.0);
         actions.append(&mut self.later);
-
-        if self.tab == Tab::Files {
-            self.files(ui, theme, snap.as_deref(), cfg, actions);
-            return;
-        }
-        if self.tab == Tab::Launch {
-            let cwd = self.cwd.clone();
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                crate::launchpad::panel(ui, theme, &mut self.launchpad, cfg, runs, cwd.as_deref(), actions);
-            });
-            return;
-        }
-        if self.tab == Tab::History {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                crate::history::panel(ui, theme, &mut self.history_ui, hist, actions);
-            });
-        }
+        let here = self.shown.as_ref().map(|s| s.root.clone()).or_else(|| self.cwd.clone());
+        let closed = match self.tab {
+            Tab::Files => self.files(ui, theme, cfg, actions),
+            Tab::Launch => crate::launchpad::panel(ui, theme, &mut self.launchpad, cfg, runs, self.cwd.as_deref(), here.as_deref(), actions),
+            Tab::History => crate::history::panel(ui, theme, &mut self.history_ui, hist, here.as_deref(), actions),
+            Tab::Ai => {
+                let usage = self.usage.snapshot();
+                let (pick, closed) = crate::usage_ui::tab(ui, theme, usage.as_deref(), &mut self.usage_ui, cfg, &self.agents);
+                match pick {
+                    Some(crate::usage_ui::Pick::SignIn) => actions.push(UiAction::Run("agy".into())),
+                    Some(crate::usage_ui::Pick::AskAgain) => self.usage.retry_agy(),
+                    Some(crate::usage_ui::Pick::SetUp) => actions.push(UiAction::Settings("ai")),
+                    Some(crate::usage_ui::Pick::Go(window, pane)) => actions.push(UiAction::FocusPane(window, pane)),
+                    None => {}
+                }
+                closed
+            }
+            Tab::Changes => {
+                self.source(ui, theme, actions);
+                false
+            }
+        };
+        self.open &= !closed;
     }
 
     /// Every frame, after the panel's contents: a drag that was let go goes where it was let go, whether or not the row

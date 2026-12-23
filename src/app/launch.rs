@@ -149,7 +149,7 @@ impl STerm {
                     (None, false) => State::Finished,
                 };
                 let tab = self.tabs.iter().position(|t| t.root.contains(run.pane)).map_or(0, |i| i + 1);
-                status.insert(*id, Status { state, tab });
+                status.insert(*id, Status { state, tab, since: run.sent });
             }
             self.launch_status = status;
         }

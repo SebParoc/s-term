@@ -49,6 +49,28 @@ pub(super) struct Ident {
     pub msg: Option<String>,
     /// What an agent's conversation has cost so far ("$0.31", or its tokens when no price is known).
     pub cost: Option<String>,
+    /// The agent that ran here last, while nothing else has run since.
+    pub ended: Option<Ended>,
+}
+
+/// An agent whose program ended: its pane keeps its name and colour until something else runs there.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Ended {
+    pub tool: &'static str,
+    pub hue: Color32,
+    name: String,
+    /// The number of the command it was, when the shell marks its commands; how it ended, and when (unix seconds).
+    run: Option<u64>,
+    pub code: Option<i32>,
+    pub at: i64,
+    /// The line that goes on with its conversation.
+    pub again: Option<String>,
+}
+
+/// Whether the agent that ended stays the pane's: until another command is run there. `last`: the number of the shell's last
+/// command, when it marks them; `busy`: a program runs in front.
+fn still_ended(e: &Ended, last: Option<u64>, busy: bool) -> bool {
+    !busy && (last.is_none() || e.run.is_none() || last == e.run)
 }
 
 impl Ident {
@@ -223,6 +245,28 @@ impl STerm {
                 (None, None, Some(cmd)) => Some(brief(&command_line(cmd))),
                 (None, None, None) => Some(command_line(&p.ran)).filter(|l| !l.is_empty() && *l != shell).map(|l| brief(&l)),
             };
+            // An agent that just ended, or did before and nothing ran since.
+            let was = ids.by_pane.get(&id);
+            let ended = match (agent, was) {
+                (None, Some(w)) => match (w.tool, &w.ended) {
+                    (Some(tool), _) => Some(Ended {
+                        tool,
+                        hue: w.hue.unwrap_or(self.theme.accent),
+                        name: w.name.clone(),
+                        run: run.as_ref().map(|c| c.n),
+                        code: run.as_ref().and_then(|c| c.code),
+                        at: crate::history::now(),
+                        again: live.and_then(|l| crate::history::resume_line(l.agent.as_ref()?, &l.command)),
+                    }),
+                    (None, Some(e)) if still_ended(e, run.as_ref().map(|c| c.n), run.as_ref().map_or(running.is_some(), |c| c.running())) => {
+                        // (Its exit code can come a moment after it.)
+                        let code = e.code.or(run.as_ref().and_then(|c| c.code));
+                        Some(Ended { code, ..e.clone() })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
             // A pane the History hasn't read yet (it reads every 2 s) is asked once a frame until it has.
             let cwd = live.map_or_else(|| p.cwd(), |l| l.cwd.clone());
             let dir = cwd.clone().or_else(|| home.clone()).unwrap_or_else(|| "/".into());
@@ -231,6 +275,7 @@ impl STerm {
             // An agent is named as `track_agents` named it (screenshot mode's samples have their own titles).
             let name = match agent {
                 Some(a) => own.get(&id).cloned().unwrap_or_else(|| a.name.clone()),
+                None if ended.is_some() && !own.contains_key(&id) => ended.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
                 None => given.remove(&id).unwrap_or_else(|| ids.shell_name(id, &at.root, &within, ran.is_none())),
             };
             let hue = agent.map(|a| crate::theme::agent_hue(&self.theme, a.hue.unwrap_or_else(|| ids.slot(id, []))));
@@ -254,6 +299,7 @@ impl STerm {
                     None => a.msg.clone(),
                 }),
                 cost: agent.and_then(|a| self.sidebar.agent_cost(usage.as_deref(), a)),
+                ended,
             });
             places.push(at);
         }

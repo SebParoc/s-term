@@ -227,7 +227,7 @@ impl STerm {
         ];
         let here = std::env::current_dir().ok().filter(|d| d.join(".git").exists());
         let real: Vec<String> = here.as_ref().and_then(|d| Some(crate::git::nul_split(&crate::git::git(d, &["status", "--porcelain", "-z", "-uall"])?).iter().filter_map(|l| Some(d.join(l.get(3..)?).to_string_lossy().into_owned())).collect())).unwrap_or_default();
-        let (mut list, mut data) = (Vec::new(), std::collections::HashMap::new());
+        let (mut list, mut data, mut spent) = (Vec::new(), std::collections::HashMap::new(), Vec::new());
         let mut panes = Vec::new();
         for (ti, tab) in self.tabs.iter().enumerate() {
             let mut leaves = Vec::new();
@@ -261,7 +261,10 @@ impl STerm {
             let changed: Vec<String> = if real.is_empty() { changed.iter().map(|f| format!("/home/user/s-term/{f}")).collect() } else { real.iter().enumerate().filter(|(k, _)| i < 2 && k % 5 % 2 == i).map(|(_, f)| f.clone()).collect() };
             let changed_at = changed.iter().map(|_| now - 200).collect();
             let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed, changed_at, step: Some(("Editing the settings page".into(), now - 5)) });
-            data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live });
+            if !model.is_empty() {
+                spent.push(crate::usage::Spent { tool, id: pgid.to_string(), last_ts: now - reply, totals: live.as_ref().map(|l: &Live| l.totals.clone()).unwrap_or_default(), ..Default::default() });
+            }
+            data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), conv: Some(pgid.to_string()), live });
         }
         // This window's samples take their colours as `track_agents` gives them: free of the other windows' ones.
         let others: Vec<usize> = list.iter().filter(|a| a.window.is_some()).filter_map(|a| a.hue).collect();
@@ -271,14 +274,13 @@ impl STerm {
         // What each changed: lines in the project in view, only the number of files in another.
         let edits = [(0, 4, Some((120, 8))), (1, 1, Some((34, 12))), (2, 6, Some((212, 97))), (4, 1, Some((18, 0))), (6, 3, None), (8, 1, Some((6, 2)))];
         self.idents.edits_demo = Some(edits.map(|(i, files, lines)| (990_000 + i, super::ident::Edits { files, lines, at: now - 200 })).into_iter().collect());
+        self.sidebar.usage_ui.demo_spent = spent;
         self.sidebar.agents_demo(list, data, here);
         // (So that those in the other window can be written to as well.)
         self.config.agent_messages = true;
-        // The roster's foot: a plan at 41 % that resets at the next noon, and a day's cost.
-        let local = now + crate::usage::local_offset(now);
-        let noon = local - local.rem_euclid(86400) + 12 * 3600;
-        let noon = if noon <= local { noon + 86400 } else { noon };
-        self.foot_demo = Some(super::roster::Foot { plan: Some((41.0, Some(noon - (local - now)))), week: Some(12.0), today: Some(("$1.04".into(), "today")), ..Default::default() });
+        // The plan: 71 % of its 5 hours gone with 1 h 46 min to go, and 38 % of its week.
+        let l = |pct, h: f32| crate::usage::Limit { pct, resets_at: Some(now + (h * 3600.0) as i64) };
+        self.sidebar.usage_ui.demo_limits = Some(crate::usage::Limits { five_hour: Some(l(71.0, 1.77)), seven_day: Some(l(38.0, 83.0)), updated: now });
     }
 
     pub(super) fn devshot(&mut self, ctx: &egui::Context) {
@@ -311,7 +313,7 @@ impl STerm {
             for step in d.demo.clone() {
                 match step.as_str() {
                     "ai" => self.sidebar.show_view(View::Ai),
-                    "activity" => self.sidebar.usage_ui.activity = true,
+                    "activity" => ["usage/models", "usage/days"].iter().for_each(|k| s_style::panel::set_open(ctx, k, true)),
                     s if s == "agents" || s.starts_with("agents=") => self.agents_demo(d.agents().unwrap_or(6)),
                     "changes" => self.sidebar.show_changes_list(),
                     "review" => self.sidebar.show_review(None),
@@ -410,7 +412,7 @@ impl STerm {
                         }
                     }
                     s if s.starts_with("viewfind=") => self.sidebar.viewer_find(&s[9..]),
-                    s if s.starts_with("filter=") || s.starts_with("reveal=") || s == "filenotice" => self.sidebar.explorer_demo(s),
+                    s if s.starts_with("filter=") || s.starts_with("reveal=") || s == "filenotice" || s == "changedonly" => self.sidebar.explorer_demo(s),
                     s if s.starts_with("folder=") => crate::sidebar::Sidebar::add_folder(&mut self.config, PathBuf::from(&s[7..])),
                     s if s.starts_with("theme=") => self.config.wear_theme(&s[6..]),
                     s if s.starts_with("glass=") => {

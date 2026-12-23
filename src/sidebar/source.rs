@@ -335,38 +335,6 @@ impl Sidebar {
         }
     }
 
-    /// The branch, how far it is from its remote, and how many files changed.
-    pub(super) fn branch_line(ui: &mut egui::Ui, theme: &Theme, g: &GitInfo) {
-        // Right side (change count, ahead/behind) is placed first; the branch gets the space that's
-        // left and ends in "…" when it doesn't fit, so a long branch name never runs into it.
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-        let p = ui.painter();
-        let cy = r.center().y;
-        let n = g.changes.len();
-        let (txt, col) = if n == 0 { ("clean".to_string(), c32(theme.palette[2])) } else { (format!("{n} changed"), c32(theme.palette[3])) };
-        let rg = p.layout_no_wrap(txt, FontId::proportional(11.0), col);
-        let mut x = r.max.x - rg.size().x;
-        p.galley(pos2(x, cy - rg.size().y / 2.0), rg, col);
-        let mut ab = Vec::new();
-        if g.ahead > 0 {
-            ab.push(format!("↑{}", g.ahead));
-        }
-        if g.behind > 0 {
-            ab.push(format!("↓{}", g.behind));
-        }
-        if !ab.is_empty() {
-            let ag = p.layout_no_wrap(ab.join(" "), FontId::monospace(11.5), theme.muted);
-            x -= ag.size().x + 8.0;
-            p.galley(pos2(x, cy - ag.size().y / 2.0), ag, theme.muted);
-        }
-        crate::icons::draw(p, crate::icons::Icon::Git, crate::icons::center_rect(pos2(r.min.x + 7.0, cy), 14.0), theme.accent2);
-        let mut job = egui::text::LayoutJob::simple_singleline(g.branch.clone(), FontId::monospace(12.0), theme.accent2);
-        job.wrap = egui::text::TextWrapping { max_width: (x - 12.0 - (r.min.x + 20.0)).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        let bg = p.layout_job(job);
-        p.galley(pos2(r.min.x + 20.0, cy - bg.size().y / 2.0), bg, theme.accent2);
-        resp.on_hover_text(&g.branch);
-    }
-
     /// The changes alone, in the narrow panel: how much changed, the files, the last commits closed under them, and the commit
     /// box as its foot.
     fn changes_page(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, g: &GitInfo, actions: &mut Vec<UiAction>) {
@@ -762,7 +730,7 @@ mod tests {
             let mut agents = self.sb.agents.clone();
             agents.push(AgentPane { window: None, pane, tool: "claude", pgid, tab: 0, title: name.into(), state: None, wait: None, msg: None, since: None, unseen: false, menu: None, hue: Some(agents.len()), name: name.into() });
             let mut data = self.sb.usage_ui.demo.take().unwrap_or_default();
-            data.insert(pgid, PaneAgent { tool: "claude", folder: None, live: Some(live) });
+            data.insert(pgid, PaneAgent { tool: "claude", folder: None, conv: None, live: Some(live) });
             self.sb.agents_demo(agents, data, None);
         }
 

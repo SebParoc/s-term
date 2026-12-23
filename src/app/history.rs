@@ -262,7 +262,7 @@ impl STerm {
             Op::Restore => self.restore(id, false),
             Op::Split => self.restore(id, true),
             Op::Delete => {
-                self.hist.store.take(id);
+                self.hist.store.forget(id);
                 if self.hist.offer == Some(id) {
                     self.hist.offer = None;
                 }
@@ -271,6 +271,7 @@ impl STerm {
                 self.hist.store.clear();
                 self.hist.offer = None;
             }
+            Op::PutBack => self.hist.store.put_back(),
             Op::Launcher => {
                 let dir = self.hist.store.get(id).and_then(|e| e.panes().first().and_then(|p| p.cwd.clone()));
                 self.sidebar.new_launcher(dir);

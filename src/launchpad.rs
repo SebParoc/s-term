@@ -1,6 +1,6 @@
 //! Launchpad: saved series of commands ("launchers") that start with one click.
 //!
-//! A launcher is a folder and a list of commands. Its play button opens a new tab (or a split, or
+//! A launcher is a folder and a list of commands. A click on it opens a new tab (or a split, or
 //! uses the focused pane) in that folder and types the commands joined with `&&`, so each one runs
 //! only if the one before it succeeded. This file draws the panel and edits `Config::launchers`;
 //! the app (`app/launch.rs`) owns the panes, types the commands and reports each one's `Status`.
@@ -8,17 +8,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, Stroke};
+use egui::{pos2, vec2, Id, Rect, RichText, Sense};
+use s_style::panel::{Action, Body, Empty, Panel, Row, Section};
+use s_style::tokens::{role, space};
+use s_style::widgets::{self, Kind};
 
-use crate::app::CLICK;
 use crate::config::{Config, Launcher, RunIn};
-use crate::icons::{self, Icon};
+use crate::icons::Icon;
+use crate::panels;
 use crate::sidebar::UiAction;
-use crate::theme::{c32, lerp_color, Theme};
-
-const ROW_H: f32 = 48.0;
+use crate::theme::Theme;
 
 /// What the panel asks the app to do with a launcher.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,6 +51,8 @@ pub struct Status {
     pub state: State,
     /// 1-based number of the tab its pane is in.
     pub tab: usize,
+    /// When its line was typed.
+    pub since: Option<Instant>,
 }
 
 impl Status {
@@ -149,6 +152,11 @@ pub struct LaunchpadUi {
     picked: Arc<Mutex<Option<PathBuf>>>,
     /// A field in the editor has the keyboard, so keys must not also reach the shell.
     pub typing: bool,
+    /// The launchers that stand under "Running". They go there, and back, only while the pointer isn't over the panel: a row
+    /// that was just started stays where it was clicked.
+    up: Vec<u64>,
+    /// The launcher last deleted, where it stood in the list, and when.
+    gone: Option<(usize, Launcher, Instant)>,
 }
 
 impl LaunchpadUi {
@@ -161,12 +169,8 @@ impl LaunchpadUi {
         self.draft = Some(Draft { id: None, name, dir: dir.map(tilde).unwrap_or_default(), commands: String::new(), run_in: RunIn::Tab, focus: true, extra: Default::default() });
     }
 
-    pub fn editing_new(&self) -> bool {
+    fn editing_new(&self) -> bool {
         self.draft.as_ref().is_some_and(|d| d.id.is_none())
-    }
-
-    pub fn close_editor(&mut self) {
-        self.draft = None;
     }
 
     fn edit(&mut self, l: &Launcher) {
@@ -190,8 +194,53 @@ enum EditOut {
 
 // ------------------------------------------------------------------------------------------ panel
 
-/// The Launchpad view. `cwd` is the focused pane's folder, where new launchers start.
-pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut Config, runs: &Statuses, cwd: Option<&Path>, actions: &mut Vec<UiAction>) {
+/// Where a launcher stands in the panel, in this order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Group {
+    Running,
+    Here,
+    Elsewhere,
+}
+
+impl Group {
+    fn title(self) -> &'static str {
+        match self {
+            Group::Running => "Running",
+            Group::Here => "In this project",
+            Group::Elsewhere => "Elsewhere",
+        }
+    }
+}
+
+/// Whether a launcher is about the project `here`: its folder is in it, or it has none and runs wherever one is.
+fn is_here(l: &Launcher, here: Option<&Path>) -> bool {
+    expand(&l.dir).is_none_or(|d| here.is_some_and(|h| d.starts_with(h)))
+}
+
+/// The panel's first line: what runs and for how long, else how many there are to start.
+fn answer(launchers: &[Launcher], runs: &Statuses, here: Option<&Path>) -> (String, String) {
+    let busy: Vec<(&Launcher, &Status)> = launchers.iter().filter_map(|l| Some((l, runs.get(&l.id).filter(|s| s.busy())?))).collect();
+    match &busy[..] {
+        [] => match launchers.iter().filter(|l| is_here(l, here)).count() {
+            0 => (format!("{} to start", launchers.len()), "None of them is for this project".into()),
+            n => (format!("{n} to start here"), String::new()),
+        },
+        [(l, s)] if s.state == State::Starting => (format!("{} starts", l.name), String::new()),
+        [(l, s)] => (format!("{} runs{}", l.name, ran(s).map(|t| format!(", {t}")).unwrap_or_default()), String::new()),
+        all => (format!("{} run", all.len()), all.iter().map(|(l, _)| l.name.as_str()).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// For how long it has run, from the first minute on.
+fn ran(s: &Status) -> Option<String> {
+    let secs = s.since?.elapsed().as_secs() as i64;
+    (secs >= 60).then(|| crate::words::span(secs))
+}
+
+/// The Launchpad view. `cwd` is the focused pane's folder, where new launchers start, and `here` its project. Returns whether
+/// the panel is to be hidden.
+#[allow(clippy::too_many_arguments)]
+pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut Config, runs: &Statuses, cwd: Option<&Path>, here: Option<&Path>, actions: &mut Vec<UiAction>) -> bool {
     st.typing = false;
     if let Some(p) = lock(&st.picked).take() {
         if let Some(d) = &mut st.draft {
@@ -201,31 +250,72 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut C
             d.dir = tilde(&p);
         }
     }
-    let mut edit_out = None;
-    let mut change = None;
-    if st.editing_new() {
-        edit_out = editor(ui, theme, st);
+    if !ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+        st.up = cfg.launchers.iter().filter(|l| runs.get(&l.id).is_some_and(Status::busy)).map(|l| l.id).collect();
     }
-    if cfg.launchers.is_empty() && st.draft.is_none() {
-        empty_state(ui, theme, st, cwd);
-    }
+    st.gone.take_if(|g| !panels::undo_stands(ui.ctx(), g.2));
+    let gone = st.gone.as_ref().map(|g| format!("Deleted “{}”", g.1.name)).unwrap_or_default();
     let n = cfg.launchers.len();
-    for (i, l) in cfg.launchers.iter().enumerate() {
-        if st.draft.as_ref().is_some_and(|d| d.id == Some(l.id)) {
-            edit_out = editor(ui, theme, st);
-            continue;
+    let (line, note) = if n > 0 { answer(&cfg.launchers, runs, here) } else { Default::default() };
+    let (mut edit_out, mut change, mut put_back) = (None, None, false);
+    let add = [Action::new(Icon::Plus, "New launcher")];
+    let shell = Panel::new("launchpad", "Launchpad").answer(&line).note(&note).closes(panels::HIDE);
+    // (An empty one has its button in the middle.)
+    let shell = if n > 0 && !st.editing_new() { shell.actions(&add) } else { shell };
+    let foot = if gone.is_empty() { 0.0 } else { panels::UNDO_H };
+    let out = shell.show_with_foot(ui, theme, foot, |ui| put_back = panels::undo(ui, theme, &gone), |p| {
+        if st.editing_new() {
+            edit_out = p.ui(|ui| editor(ui, theme, st));
+            p.space(if n > 0 { space::XXL } else { 0.0 });
+        } else if n == 0 {
+            let label = match cwd.filter(|d| d.parent().is_some() && home().as_deref() != Some(*d)).and_then(|d| d.file_name()) {
+                Some(n) => format!("New launcher for {}", n.to_string_lossy()),
+                None => "New launcher".into(),
+            };
+            if p.empty(Empty::new("Start a project in one click").icon(Icon::Play).hint("A launcher keeps a folder and the commands you always run there, and runs them in order in a tab of its own.").button(&label)) {
+                st.new_draft(cwd);
+            }
         }
-        if let Some(c) = row(ui, theme, l, runs.get(&l.id), i, n, actions) {
-            change = Some(c);
+        let group = |l: &Launcher, up: &[u64]| if up.contains(&l.id) { Group::Running } else if is_here(l, here) { Group::Here } else { Group::Elsewhere };
+        let groups: Vec<(Group, Vec<usize>)> = [Group::Running, Group::Here, Group::Elsewhere].into_iter().map(|g| (g, (0..n).filter(|&i| group(&cfg.launchers[i], &st.up) == g).collect::<Vec<_>>())).filter(|g| !g.1.is_empty()).collect();
+        let mut rows = |p: &mut Body, g: Group, these: &[usize]| {
+            for &i in these {
+                let l = &cfg.launchers[i];
+                if st.draft.as_ref().is_some_and(|d| d.id == Some(l.id)) {
+                    p.space(space::M);
+                    edit_out = p.ui(|ui| editor(ui, theme, st));
+                    p.space(space::XL);
+                } else if let Some(c) = row(p, theme, l, runs.get(&l.id), g, (i, n), actions) {
+                    change = Some(c);
+                }
+            }
+        };
+        match &groups[..] {
+            // One kind alone needs no title.
+            [(g, these)] => rows(p, *g, these),
+            all => {
+                for (g, these) in all {
+                    p.section(Section::new(g.title()), |p| rows(p, *g, these));
+                }
+            }
         }
-        ui.add_space(6.0);
+    });
+    if out.action.is_some() {
+        st.new_draft(cwd);
     }
-    if n > 0 {
-        ui.add_space(4.0);
-        ui.label(RichText::new("Click a running launcher to go to its tab. Right-click for more.").size(10.5).color(theme.muted));
+    if put_back {
+        if let Some((i, l, _)) = st.gone.take() {
+            cfg.launchers.insert(i.min(cfg.launchers.len()), l);
+        }
     }
 
     let pos = |cfg: &Config, id: u64| cfg.launchers.iter().position(|l| l.id == id);
+    let delete = |st: &mut LaunchpadUi, cfg: &mut Config, id: u64| {
+        if let Some(i) = pos(cfg, id) {
+            st.gone = Some((i, cfg.launchers.remove(i), Instant::now()));
+        }
+        st.draft.take_if(|d| d.id == Some(id));
+    };
     match change {
         Some(Change::Edit(id)) => {
             if let Some(i) = pos(cfg, id) {
@@ -249,12 +339,7 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut C
                 }
             }
         }
-        Some(Change::Delete(id)) => {
-            cfg.launchers.retain(|l| l.id != id);
-            if st.draft.as_ref().is_some_and(|d| d.id == Some(id)) {
-                st.draft = None;
-            }
-        }
+        Some(Change::Delete(id)) => delete(st, cfg, id),
         None => {}
     }
     match edit_out {
@@ -269,114 +354,61 @@ pub fn panel(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cfg: &mut C
             }
             st.draft = None;
         }
-        Some(EditOut::Delete(id)) => {
-            cfg.launchers.retain(|l| l.id != id);
-            st.draft = None;
-        }
+        Some(EditOut::Delete(id)) => delete(st, cfg, id),
         Some(EditOut::Cancel) => st.draft = None,
         None => {}
     }
+    out.closed
 }
 
-/// What the panel shows before there are any launchers.
-fn empty_state(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi, cwd: Option<&Path>) {
-    crate::usage_ui::card(ui, theme, |ui| {
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 17.0, theme.accent.gamma_multiply(0.16));
-            icons::draw(ui.painter(), Icon::PlaySolid, icons::center_rect(r.center() + vec2(0.8, 0.0), 14.0), theme.accent);
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Start a project in one click").size(13.5).strong().color(theme.text));
-                ui.label(RichText::new("No more typing the same commands").size(11.5).color(theme.muted));
-            });
-        });
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("A launcher remembers a folder and the commands you run there. Its play button opens a tab in the folder and runs them in order.")
-                .size(11.5)
-                .color(theme.muted),
-        );
-        ui.add_space(10.0);
-        let here = cwd.filter(|d| d.parent().is_some() && home().as_deref() != Some(*d)).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
-        let label = match &here {
-            Some(n) => format!("New launcher for {n}"),
-            None => "New launcher".into(),
-        };
-        let btn = egui::Button::new(RichText::new(label).color(theme.bar)).fill(theme.accent).sense(CLICK);
-        if ui.add(btn).clicked() {
-            st.new_draft(cwd);
-        }
-    });
-}
-
-/// One launcher: the play/stop button, its name and what it's doing, and an edit button.
-fn row(ui: &mut egui::Ui, theme: &Theme, l: &Launcher, status: Option<&Status>, i: usize, n: usize, actions: &mut Vec<UiAction>) -> Option<Change> {
+/// One launcher: a click runs it, or goes to it while it runs.
+fn row(p: &mut Body, theme: &Theme, l: &Launcher, status: Option<&Status>, group: Group, (i, n): (usize, usize), actions: &mut Vec<UiAction>) -> Option<Change> {
     let mut change = None;
-    let id = Id::new(("s-term-launch", l.id));
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), CLICK);
-    // The buttons sit on top of the row, so "hovered" would go off over them.
-    let hover = ui.ctx().animate_bool_with_time(id.with("h"), ui.rect_contains_pointer(r), 0.1);
     let busy = status.is_some_and(Status::busy);
-    let (green, red) = (c32(theme.palette[2]), c32(theme.palette[1]));
-    let p = ui.painter();
-    p.rect_filled(r, 10.0, lerp_color(theme.header.gamma_multiply(0.45), theme.header, hover));
-    if busy {
-        p.rect_stroke(r.shrink(0.5), 10.0, Stroke::new(1.0_f32, green.gamma_multiply(0.35)));
-    }
-
-    let bc = pos2(r.min.x + 24.0, r.center().y);
-    let go = ui.interact(Rect::from_center_size(bc, vec2(32.0, 32.0)), id.with("go"), CLICK);
-    let gh = ui.ctx().animate_bool_with_time(id.with("go-h"), go.hovered(), 0.1);
-    if busy {
-        p.circle_filled(bc, 15.0, lerp_color(green.gamma_multiply(0.16), red, gh));
-        p.circle_stroke(bc, 15.0, Stroke::new(1.0_f32, green.gamma_multiply(0.7 * (1.0 - gh))));
-        icons::draw(p, Icon::Stop, icons::center_rect(bc, 12.0), lerp_color(green, Color32::WHITE, gh));
-    } else {
-        p.circle_filled(bc, 15.0, lerp_color(theme.accent.gamma_multiply(0.16), theme.accent, gh));
-        icons::draw(p, Icon::PlaySolid, icons::center_rect(bc + vec2(0.8, 0.0), 13.0), lerp_color(theme.accent, theme.bar, gh));
-    }
-
-    let er = Rect::from_center_size(pos2(r.max.x - 20.0, r.center().y), vec2(26.0, 26.0));
-    let edit = ui.interact(er, id.with("edit"), CLICK);
-    if edit.hovered() {
-        p.rect_filled(er, 7.0, theme.header_focused);
-    }
-    icons::draw(p, Icon::Pencil, icons::center_rect(er.center(), 13.0), lerp_color(theme.muted, theme.text, f32::from(edit.hovered())).gamma_multiply(0.3 + 0.7 * hover));
-
-    let x = r.min.x + 48.0;
-    let clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(er.min.x - 4.0, r.max.y)));
-    let room = er.min.x - 6.0 - x;
-    let name_font = FontId::proportional(13.5);
-    clip.text(pos2(x, r.min.y + 16.5), Align2::LEFT_CENTER, s_style::chrome::elide_title(&clip, &l.name, &name_font, room), name_font, theme.text);
-    let missing = expand(&l.dir).is_some_and(|d| !d.is_dir());
-    let (sub, col) = match status {
-        Some(Status { state: State::Starting, tab }) => (format!("starting in tab {tab}…"), theme.accent),
-        Some(Status { state: State::Running(fg), tab }) => (format!("● running {fg} · tab {tab}"), green),
-        Some(Status { state: State::Finished, tab }) => (format!("finished · tab {tab}"), theme.muted),
-        None if missing => (format!("folder not found: {}", l.dir.trim()), red),
-        None => (steps(l).join("  →  "), theme.muted),
+    let missing = !busy && expand(&l.dir).is_some_and(|d| !d.is_dir());
+    let detail = match status {
+        Some(Status { state: State::Starting, tab, .. }) => format!("Starts in tab {tab}"),
+        Some(Status { state: State::Running(fg), tab, .. }) => format!("{fg} in tab {tab}"),
+        _ if missing => format!("Its folder is gone: {}", l.dir.trim()),
+        Some(Status { state: State::Finished, tab, .. }) => format!("Finished in tab {tab}"),
+        None => steps(l).join("  →  "),
     };
-    let sub_font = FontId::monospace(10.5);
-    clip.text(pos2(x, r.min.y + 33.0), Align2::LEFT_CENTER, s_style::chrome::elide_title(&clip, &sub, &sub_font, room), sub_font, col);
-
-    let tip = if busy { "Stop (Ctrl+C)" } else if status.is_some() { "Run again in its tab" } else { "Run" };
-    if go.on_hover_text(tip).clicked() {
-        actions.push(UiAction::Launcher(l.id, if busy { Op::Stop } else { Op::Run }));
+    let value = match status {
+        Some(s) if busy => ran(s).unwrap_or_default(),
+        // Which folder, for one of another project.
+        _ if group == Group::Elsewhere => expand(&l.dir).and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).filter(|n| *n != l.name).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let (icon, ink) = if busy { (Icon::Pulse, theme.tone.good.fg) } else if missing { (Icon::Folder, theme.tone.bad.fg) } else { (Icon::PlaySolid, theme.ink.secondary) };
+    let show = format!("Go to tab {}", status.map_or(0, |s| s.tab));
+    let running = [Action::new(Icon::Stop, "Stop (Ctrl+C)"), Action::new(Icon::ArrowRight, &show)];
+    let idle = [Action::new(Icon::Pencil, "Edit"), Action::new(Icon::Trash, "Delete").danger()];
+    let out = p.row(Row::new(&l.name).key(l.id).detail(&detail).value(&value).value_ink(theme.ink.secondary).icon(icon).icon_ink(ink).actions(if busy { &running } else { &idle }));
+    match (out.action, busy) {
+        (Some(0), true) => actions.push(UiAction::Launcher(l.id, Op::Stop)),
+        (Some(_), true) => actions.push(UiAction::Launcher(l.id, Op::Show)),
+        (Some(0), false) => change = Some(Change::Edit(l.id)),
+        (Some(_), false) => change = Some(Change::Delete(l.id)),
+        (None, _) if !out.clicked => {}
+        _ if missing => change = Some(Change::Edit(l.id)),
+        (None, _) => actions.push(UiAction::Launcher(l.id, if busy { Op::Show } else { Op::Run })),
     }
-    if edit.on_hover_text("Edit").clicked() {
-        change = Some(Change::Edit(l.id));
-    }
-    let resp = resp.on_hover_ui(|ui| {
-        ui.label(RichText::new(&l.name).strong());
+    let resp = out.response.on_hover_ui(|ui| {
+        let does = match (busy, missing, l.run_in) {
+            (true, ..) => show.as_str(),
+            (_, true, _) => "Choose another folder for it",
+            _ if status.is_some() => "Run it again in its tab",
+            (.., RunIn::Tab) => "Run in a new tab",
+            (.., RunIn::Split) => "Run in a split",
+            (.., RunIn::Here) => "Run in this pane",
+        };
+        ui.label(RichText::new(does).strong());
         let folder = if l.dir.trim().is_empty() { "the focused pane's folder" } else { l.dir.trim() };
-        ui.label(RichText::new(format!("in {folder}")).color(theme.muted));
+        ui.label(RichText::new(format!("in {folder}")).color(theme.ink.secondary));
         for (k, s) in steps(l).iter().enumerate() {
             ui.label(RichText::new(format!("{}. {s}", k + 1)).monospace());
         }
     });
-    if resp.clicked() && status.is_some() {
-        actions.push(UiAction::Launcher(l.id, Op::Show));
-    }
     resp.context_menu(|ui| {
         let item = |ui: &mut egui::Ui, enabled: bool, label: &str| {
             let hit = ui.add_enabled(enabled, egui::Button::new(label)).clicked();
@@ -427,101 +459,83 @@ fn row(ui: &mut egui::Ui, theme: &Theme, l: &Launcher, status: Option<&Status>, 
     change
 }
 
-/// The launcher editor card: name, folder, commands, where to run them.
+/// The launcher's editor, in the row's place: name, folder, commands, where to run them.
 fn editor(ui: &mut egui::Ui, theme: &Theme, st: &mut LaunchpadUi) -> Option<EditOut> {
     let d = st.draft.as_mut()?;
     let ids = ["name", "dir", "cmds"].map(|k| Id::new(("s-term-launch-edit", k)));
     let mut out = None;
-    let mut browse = false;
-    crate::usage_ui::card(ui, theme, |ui| {
-        let title = if d.id.is_some() { "Edit launcher" } else { "New launcher" };
-        ui.label(RichText::new(title).size(13.0).strong().color(theme.text));
-        ui.add_space(6.0);
-        // Each field with room inside it, its label above it and its hint under it, readable.
-        let label = |ui: &mut egui::Ui, text: &str| {
-            ui.add_space(8.0);
-            ui.label(RichText::new(text).size(12.0).color(theme.ink.secondary));
-            ui.add_space(2.0);
-        };
-        let pad = egui::Margin::symmetric(8.0, 6.0);
-        label(ui, "Name");
-        let name = ui.add(egui::TextEdit::singleline(&mut d.name).id(ids[0]).hint_text("my-app").margin(pad).desired_width(f32::INFINITY));
-        label(ui, "Folder");
-        // Right to left: the button takes its size and the field gets exactly the rest (a field
-        // sized by guessing the button's width overflows, and the side panel grows to fit it).
-        let dir = ui
-            .horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    browse = ui.add(egui::Button::new("Browse…").sense(CLICK)).clicked();
-                    let field = egui::TextEdit::singleline(&mut d.dir).id(ids[1]).hint_text("the focused pane's").margin(pad).font(egui::TextStyle::Monospace);
-                    ui.add(field.desired_width(ui.available_width()))
-                })
-                .inner
-            })
-            .inner;
-        let folder = expand(&d.dir);
-        if folder.as_ref().is_some_and(|f| !f.is_dir()) {
-            ui.label(RichText::new("Not a folder").size(10.5).color(c32(theme.palette[1])));
-        }
-        label(ui, "Commands, one per line");
-        let cmds = ui.add(
-            egui::TextEdit::multiline(&mut d.commands).id(ids[2]).margin(pad).font(egui::TextStyle::Monospace).desired_rows(4).desired_width(f32::INFINITY),
-        );
-        ui.add_space(2.0);
-        ui.label(RichText::new("Each one runs only if the one before it succeeded.").size(11.5).color(theme.ink.tertiary));
-        label(ui, "Run in");
-        crate::app::segmented(ui, theme, &mut d.run_in, &[(RunIn::Tab, "New tab"), (RunIn::Split, "Split"), (RunIn::Here, "This pane")], "s-term-launch-run-in");
-        let where_ = match d.run_in {
-            RunIn::Tab => "Opens a new tab in the folder.",
-            RunIn::Split => "Opens a pane to the right of the focused one.",
-            RunIn::Here => "Types into the focused pane when it's idle at a prompt; otherwise opens a new tab.",
-        };
-        ui.add_space(2.0);
-        ui.label(RichText::new(where_).size(11.5).color(theme.ink.tertiary));
-
-        let l = d.launcher();
-        let valid = !steps(&l).is_empty();
-        // What gets typed: a new pane already starts in the folder, so it needs no `cd`.
-        let cd = !(folder.as_ref().is_some_and(|f| f.is_dir()) && d.run_in != RunIn::Here);
-        if valid {
-            ui.add_space(6.0);
-            ui.label(RichText::new(format!("❯ {}", command_line(&l, cd))).monospace().size(10.5).color(theme.accent2));
-        }
-
-        if std::mem::take(&mut d.focus) {
-            // The name usually comes filled in from the folder; then the commands are what's left to type.
-            ui.memory_mut(|m| m.request_focus(if d.name.is_empty() { ids[0] } else { ids[2] }));
-        }
-        // Enter in a one-line field moves on to the next field (egui would just drop the focus).
-        let (enter, cmd_enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.command && i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-        if enter && !cmd_enter && name.lost_focus() {
-            ui.memory_mut(|m| m.request_focus(ids[1]));
-        }
-        if enter && !cmd_enter && dir.lost_focus() {
-            ui.memory_mut(|m| m.request_focus(ids[2]));
-        }
-        // Only keys meant for the editor: Esc in a pane must not cancel it.
-        let mine = [&name, &dir, &cmds].iter().any(|r| r.has_focus() || r.lost_focus());
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let save = egui::Button::new(RichText::new("Save").color(if valid { theme.bar } else { theme.muted })).fill(if valid { theme.accent } else { theme.header }).sense(CLICK);
-            if ui.add_enabled(valid, save).on_disabled_hover_text("Add a command first").clicked() || (valid && mine && cmd_enter) {
-                out = Some(EditOut::Save(l.clone()));
-            }
-            if ui.add(egui::Button::new("Cancel").sense(CLICK)).clicked() || (mine && esc) {
-                out = Some(EditOut::Cancel);
-            }
-            if let Some(id) = d.id {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("Delete").color(c32(theme.palette[1]))).frame(false).sense(CLICK)).clicked() {
-                        out = Some(EditOut::Delete(id));
-                    }
-                });
-            }
-        });
-        ui.label(RichText::new("Ctrl+Enter saves · Esc cancels").size(10.0).color(theme.muted.gamma_multiply(0.8)));
+    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+    let say = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).font(role::SMALL.font(ui.ctx())).color(theme.ink.secondary));
+    let next = |ui: &egui::Ui| Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), panels::FIELD_H));
+    let title = if d.id.is_some() { "Edit launcher" } else { "New launcher" };
+    ui.label(RichText::new(title).font(role::HEADING.font(ui.ctx())).color(theme.ink.primary));
+    ui.add_space(6.0);
+    say(ui, "Name");
+    let name = panels::field(ui, theme, ids[0], next(ui), &mut d.name, "my-app", (1, false), (12.0, 12.0));
+    ui.add_space(8.0);
+    say(ui, "Folder");
+    let r = next(ui);
+    let at = Rect::from_min_max(pos2(r.max.x - 84.0, r.min.y), r.max);
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let browse = widgets::button(&mut right, theme, Kind::Secondary, None, "Browse…", false).clicked();
+    let dir = panels::field(ui, theme, ids[1], Rect::from_min_max(r.min, pos2(right.min_rect().min.x - 8.0, r.max.y)), &mut d.dir, "the focused pane's", (1, true), (12.0, 12.0));
+    let folder = expand(&d.dir);
+    if folder.as_ref().is_some_and(|f| !f.is_dir()) {
+        ui.label(RichText::new("There is no such folder").font(role::SMALL.font(ui.ctx())).color(theme.tone.bad.fg));
+    }
+    ui.add_space(8.0);
+    say(ui, "Commands, one on each line");
+    let cmds = panels::field(ui, theme, ids[2], next(ui), &mut d.commands, "npm install\nnpm run dev", (4, true), (12.0, 12.0));
+    say(ui, "Each runs only if the one before it worked.");
+    ui.add_space(8.0);
+    say(ui, "Run in");
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    s_style::panel::choice(ui, theme, Id::new("s-term-launch-run-in"), r, &mut d.run_in, &[(RunIn::Tab, "New tab"), (RunIn::Split, "Split"), (RunIn::Here, "This pane")]);
+    say(ui, match d.run_in {
+        RunIn::Tab => "Opens a new tab in the folder.",
+        RunIn::Split => "Opens a pane beside the focused one.",
+        RunIn::Here => "Types into the focused pane when it is idle, else opens a new tab.",
     });
+
+    let l = d.launcher();
+    let valid = !steps(&l).is_empty();
+    if std::mem::take(&mut d.focus) {
+        // The name usually comes filled in from the folder; then the commands are what's left to type.
+        ui.memory_mut(|m| m.request_focus(if d.name.is_empty() { ids[0] } else { ids[2] }));
+    }
+    // Enter in a one-line field moves on to the next field (egui would just drop the focus).
+    let (enter, cmd_enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.command && i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    if enter && !cmd_enter && name.lost_focus() {
+        ui.memory_mut(|m| m.request_focus(ids[1]));
+    }
+    if enter && !cmd_enter && dir.lost_focus() {
+        ui.memory_mut(|m| m.request_focus(ids[2]));
+    }
+    // Only keys meant for the editor: Esc in a pane must not cancel it.
+    let mine = [&name, &dir, &cmds].iter().any(|r| r.has_focus() || r.lost_focus());
+
+    ui.add_space(10.0);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // (Never greyed out: without a command it isn't the main button yet, and leads to where one is missing.)
+        let save = widgets::button(ui, theme, if valid { Kind::Primary } else { Kind::Secondary }, None, "Save", false).on_hover_text(if valid { "Ctrl+Enter" } else { "Write a command first" }).clicked();
+        if save && !valid {
+            ui.memory_mut(|m| m.request_focus(ids[2]));
+        } else if valid && (save || (mine && cmd_enter)) {
+            out = Some(EditOut::Save(l.clone()));
+        }
+        if widgets::button(ui, theme, Kind::Ghost, None, "Cancel", false).on_hover_text("Esc").clicked() || (mine && esc) {
+            out = Some(EditOut::Cancel);
+        }
+        if let Some(id) = d.id {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if widgets::button(ui, theme, Kind::Danger, None, "Delete", false).clicked() {
+                    out = Some(EditOut::Delete(id));
+                }
+            });
+        }
+    });
+    ui.add_space(2.0);
+    say(ui, if valid { "Ctrl+Enter saves, Esc cancels." } else { "Write a command, then save it." });
     // Read from memory, not the responses: a focus requested this frame already counts.
     st.typing = out.is_none() && ui.memory(|m| ids.iter().any(|id| m.has_focus(*id)));
     if browse {
@@ -583,36 +597,113 @@ mod tests {
         assert_eq!(new_id(&cfg), u64::MAX);
     }
 
-    /// Drives real egui frames: the play button asks to run, and to stop once it's running.
-    #[test]
-    fn play_button_runs_and_stops() {
-        use egui::{Event, PointerButton, RawInput};
-        let ctx = egui::Context::default();
-        let theme = Theme::preset("graphite");
-        let mut cfg = Config { launchers: vec![launcher("", &["sleep 5"])], ..Config::default() };
-        let mut st = LaunchpadUi::default();
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0));
-        let mut frame = |events: Vec<Event>, runs: &Statuses| {
-            let mut actions = Vec::new();
-            let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| panel(ui, &theme, &mut st, &mut cfg, runs, None, &mut actions));
-            });
-            actions
-        };
-        let idle = Statuses::new();
-        frame(vec![], &idle);
-        let btn = ctx.read_response(Id::new(("s-term-launch", 1u64)).with("go")).expect("play button").rect.center();
-        let click = |pressed| Event::PointerButton { pos: btn, button: PointerButton::Primary, pressed, modifiers: Default::default() };
-        let ops = |a: Vec<UiAction>| a.into_iter().filter_map(|a| if let UiAction::Launcher(id, op) = a { Some((id, op)) } else { None }).collect::<Vec<_>>();
-        frame(vec![Event::PointerMoved(btn)], &idle);
-        frame(vec![click(true)], &idle);
-        assert_eq!(ops(frame(vec![click(false)], &idle)), [(1, Op::Run)]);
+    /// The panel in a window, driven by real input.
+    struct Rig {
+        ctx: egui::Context,
+        st: LaunchpadUi,
+        cfg: Config,
+        runs: Statuses,
+    }
 
-        let running = Statuses::from([(1, Status { state: State::Running("sleep".into()), tab: 2 })]);
-        frame(vec![], &running);
-        frame(vec![click(true)], &running);
-        assert_eq!(ops(frame(vec![click(false)], &running)), [(1, Op::Stop)]);
+    impl Rig {
+        fn new(launchers: Vec<Launcher>) -> Self {
+            let mut r = Rig { ctx: egui::Context::default(), st: LaunchpadUi::default(), cfg: Config { launchers, ..Config::default() }, runs: Statuses::new() };
+            for _ in 0..3 {
+                r.frame(vec![]);
+            }
+            r
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(u64, Op)> {
+            let mut actions = Vec::new();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 700.0))), events, ..Default::default() };
+            let Rig { ctx, st, cfg, runs } = self;
+            let _ = ctx.run(input, |ctx| {
+                egui::SidePanel::left("p").exact_width(360.0).frame(egui::Frame::none()).show(ctx, |ui| panel(ui, &Theme::preset("graphite"), st, cfg, runs, None, None, &mut actions));
+            });
+            actions.into_iter().filter_map(|a| if let UiAction::Launcher(id, op) = a { Some((id, op)) } else { None }).collect()
+        }
+
+        fn to(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                self.frame(vec![]);
+            }
+        }
+
+        fn click(&mut self, pos: egui::Pos2) -> Vec<(u64, Op)> {
+            let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.to(pos);
+            self.frame(vec![click(true)]);
+            let out = self.frame(vec![click(false)]);
+            self.frame(vec![]);
+            out
+        }
+
+        fn row(id: u64) -> Id {
+            Id::new(("s-style-panel", "launchpad")).with(Id::new(id))
+        }
+
+        fn at(&self, id: Id) -> egui::Pos2 {
+            self.ctx.read_response(id).expect("drawn").rect.center()
+        }
+    }
+
+    fn running(tab: usize) -> Status {
+        Status { state: State::Running("sleep".into()), tab, since: Some(Instant::now()) }
+    }
+
+    #[test]
+    fn a_click_runs_it_then_goes_to_it_and_its_action_stops_it() {
+        let mut r = Rig::new(vec![launcher("", &["sleep 5"]), Launcher { id: 2, ..launcher("", &["ls"]) }]);
+        let row = r.at(Rig::row(2)) - vec2(60.0, 0.0);
+        assert_eq!(r.click(row), [(2, Op::Run)]);
+        r.runs.insert(2, running(2));
+        r.frame(vec![]);
+        // It stays where it was clicked, so that a second click can't start the one that would come there.
+        assert_eq!(r.at(Rig::row(2)) - vec2(60.0, 0.0), row);
+        assert_eq!(r.click(row), [(2, Op::Show)]);
+        let stop = r.at(Rig::row(2).with(("tool", 0)));
+        assert_eq!(r.click(stop), [(2, Op::Stop)]);
+        // Once the pointer has gone, what runs stands first.
+        r.to(pos2(700.0, 300.0));
+        assert!(r.at(Rig::row(2)).y < r.at(Rig::row(1)).y);
+    }
+
+    #[test]
+    fn a_deleted_launcher_can_be_taken_back() {
+        let all = vec![launcher("", &["make"]), Launcher { id: 2, ..launcher("", &["ls"]) }, Launcher { id: 3, ..launcher("", &["top"]) }];
+        let mut r = Rig::new(all);
+        let row = r.at(Rig::row(2));
+        r.to(row);
+        let delete = r.at(Rig::row(2).with(("tool", 1)));
+        assert_eq!(r.click(delete), []);
+        assert_eq!(r.cfg.launchers.iter().map(|l| l.id).collect::<Vec<_>>(), [1, 3]);
+        let (i, l, _) = r.st.gone.as_ref().unwrap();
+        assert_eq!((*i, l.id), (1, 2));
+        // The foot's Undo, at the panel's right axis.
+        assert_eq!(r.click(pos2(360.0 - 20.0 - 20.0, 700.0 - panels::UNDO_H + 25.0)), []);
+        assert_eq!(r.cfg.launchers.iter().map(|l| l.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(r.st.gone.is_none());
+    }
+
+    #[test]
+    fn the_first_line_says_what_runs_or_what_there_is_to_start() {
+        let l = |id, name: &str, dir: &str| Launcher { id, name: name.into(), ..launcher(dir, &["make"]) };
+        let all = [l(1, "Site", "/srv/web/app"), l(2, "Ping", ""), l(3, "API", "/srv/api")];
+        let here = Some(Path::new("/srv/web"));
+        let says = |runs: &[(u64, Status)]| answer(&all, &runs.iter().cloned().collect(), here).0;
+        assert_eq!(says(&[]), "2 to start here");
+        assert_eq!(answer(&all[2..], &Statuses::new(), here).0, "1 to start");
+        assert_eq!(says(&[(3, running(1))]), "API runs");
+        assert_eq!(says(&[(3, Status { state: State::Starting, ..running(1) })]), "API starts");
+        if let Some(t) = Instant::now().checked_sub(std::time::Duration::from_secs(12 * 60)) {
+            assert_eq!(says(&[(1, Status { since: Some(t), ..running(1) })]), "Site runs, 12 min");
+        }
+        assert_eq!(answer(&all, &[(1, running(1)), (3, running(2))].into(), here), ("2 run".into(), "Site, API".into()));
+        // One that has finished doesn't run.
+        assert_eq!(says(&[(1, Status { state: State::Finished, ..running(1) })]), "2 to start here");
     }
 
     /// In a resizable panel, anything wider than the room it's given makes the panel grow each frame.
@@ -629,7 +720,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))), ..Default::default() };
             let _ = ctx.run(input, |ctx| {
                 let r = egui::SidePanel::left("t").resizable(true).default_width(340.0).width_range(240.0..=900.0).show(ctx, |ui| {
-                    panel(ui, &theme, &mut st, &mut cfg, &Statuses::new(), None, &mut Vec::new());
+                    panel(ui, &theme, &mut st, &mut cfg, &Statuses::new(), None, None, &mut Vec::new());
                 });
                 width = r.response.rect.width();
             });
@@ -646,7 +737,7 @@ mod tests {
         let mut st = LaunchpadUi::default();
         st.new_draft(None);
         let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| panel(ui, &theme, &mut st, &mut cfg, &Statuses::new(), None, &mut Vec::new()));
+            egui::CentralPanel::default().show(ctx, |ui| panel(ui, &theme, &mut st, &mut cfg, &Statuses::new(), None, None, &mut Vec::new()));
         });
         assert!(st.typing);
     }
