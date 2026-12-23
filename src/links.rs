@@ -108,8 +108,11 @@ fn read_line<T>(term: &Term<T>, (top, bottom): (i32, i32)) -> Row {
             let cell = &grid[Line(l)][Column(c)];
             // (The second half of a wide character belongs to the first.)
             if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                row.chars.push(cell.c);
-                row.at.push(Point::new(Line(l), Column(c)));
+                // An accent written by itself, or the rest of an emoji, is in the cell of what it joins.
+                for &ch in std::iter::once(&cell.c).chain(cell.zerowidth().into_iter().flatten()) {
+                    row.chars.push(ch);
+                    row.at.push(Point::new(Line(l), Column(c)));
+                }
             }
         }
     }
@@ -1101,5 +1104,10 @@ mod tests {
         // Only what shows: a line behind a fold isn't there.
         let found = picks(&shown(&r.term, &[1, 4]), None, &mut Known::new());
         assert_eq!(found.iter().map(|p| p.places.len()).collect::<Vec<_>>(), [1, 1]);
+        // An accent of its own, as names from a Mac have it, stays in what is copied.
+        let mut r = Reader::new(30, 2, 7);
+        r.print("`perche\u{301} no`");
+        let accents = picks(&shown(&r.term, &[0]), None, &mut Known::new());
+        assert_eq!((accents[0].text.as_str(), &accents[0].places), ("perche\u{301} no", &vec![vec![(0, 1, 10)]]));
     }
 }
