@@ -1076,6 +1076,7 @@ impl Sidebar {
                 Some(crate::usage_ui::Pick::SignIn) => actions.push(UiAction::Run("agy".into())),
                 Some(crate::usage_ui::Pick::AskAgain) => self.usage.retry_agy(),
                 Some(crate::usage_ui::Pick::SetUp) => actions.push(UiAction::Settings("ai")),
+                Some(crate::usage_ui::Pick::Go(window, pane)) => actions.push(UiAction::FocusPane(window, pane)),
                 None => {}
             }
             self.open &= !closed;

@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
-use egui::{pos2, vec2, Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke};
+use egui::{pos2, vec2, Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke};
 
 use crate::theme::{c32, lerp_color, Theme};
 use s_style::tokens::text_size;
-use s_style::panel::{self, Empty, Figure, Meter, Notice, Panel, Row, Section, Standing};
-use s_style::widgets::text_toggle;
+use s_style::icons::Icon;
+use s_style::panel::{self, Action, Empty, Figure, Meter, Notice, Panel, Row, Section, Standing};
+use crate::words;
 use crate::config::{Config, HeatMetric};
-use crate::usage::{civil, weekday, AgyLogin, DayStat, Limit, Live, ModelTotal, PaneAgent, Snapshot, ToolStats, Window};
+use crate::usage::{civil, weekday, AgyLogin, DayStat, Limit, Live, ModelTotal, PaneAgent, Snapshot, Spent, ToolStats, Window};
 
 pub const CLAUDE_ORANGE: Color32 = Color32::from_rgb(0xd9, 0x77, 0x57);
 const GEMINI_BLUE: Color32 = Color32::from_rgb(0x42, 0x85, 0xf4);
@@ -20,17 +21,17 @@ pub const CODEX_TEAL: Color32 = Color32::from_rgb(0x3e, 0xc6, 0xa8);
 
 pub struct UsageUi {
     window: Window,
-    /// The Activity part (the last 24 hours, the heatmap) is open.
-    pub activity: bool,
-    /// Heatmap filter: None = all models.
-    heat_model: Option<String>,
     /// Screenshot mode's sample agents, shown instead of what the snapshot found.
     pub demo: Option<HashMap<u32, PaneAgent>>,
+    /// And what each of their conversations used.
+    pub demo_spent: Vec<Spent>,
+    /// And the plan's limits.
+    pub demo_limits: Option<crate::usage::Limits>,
 }
 
 impl Default for UsageUi {
     fn default() -> Self {
-        Self { window: Window::Today, activity: false, heat_model: None, demo: None }
+        Self { window: Window::Today, demo: None, demo_spent: Vec::new(), demo_limits: None }
     }
 }
 
@@ -85,56 +86,12 @@ fn metric_of(st: &DayStat, m: HeatMetric) -> u64 {
     }
 }
 
-/// GitHub-style calendar of daily usage. In "All" mode each day takes the color of its busiest model.
-fn heatmap(ui: &mut egui::Ui, theme: &Theme, s: &Snapshot, state: &mut UsageUi, metric: &mut HeatMetric) {
-    let horizon = s.today - 371;
-    // Models go by display name, like the Usage list: one Antigravity model has an id per effort level.
-    let mut names: HashMap<&str, String> = HashMap::new();
-    for (_, models) in s.daily.range(horizon..=s.today) {
-        for k in models.keys() {
-            names.entry(k.as_str()).or_insert_with(|| model_name(k));
-        }
-    }
-    // (display name, its busiest id for the color, total)
-    let mut totals: Vec<(String, &str, u64)> = Vec::new();
-    for (_, models) in s.daily.range(horizon..=s.today) {
-        for (k, v) in models {
-            let name = &names[k.as_str()];
-            match totals.iter_mut().find(|t| &t.0 == name) {
-                Some(t) => t.2 += metric_of(v, *metric),
-                None => totals.push((name.clone(), k.as_str(), metric_of(v, *metric))),
-            }
-        }
-    }
-    totals.sort_by_key(|t| std::cmp::Reverse(t.2));
-    if state.heat_model.as_ref().is_some_and(|m| !totals.iter().any(|t| &t.0 == m)) {
-        state.heat_model = None;
-    }
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Tokens per day").size(10.5).color(theme.muted));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (m, label) in [(HeatMetric::Total, "all"), (HeatMetric::Output, "output")] {
-                if text_toggle(ui, theme, label, None, *metric == m, Id::new(("s-term-heat-metric", label))).clicked() {
-                    *metric = m;
-                }
-            }
-        });
-    });
-
+/// A calendar of what each day used, a column a week, in the colour of the day's busiest model. What it measures is set in
+/// Settings (`HeatMetric`); the pointer on a day says it in figures.
+fn calendar(ui: &mut egui::Ui, theme: &Theme, s: &Snapshot, metric: HeatMetric) {
     let value = |day: i64| -> (u64, Option<&str>) {
         let Some(models) = s.daily.get(&day) else { return (0, None) };
-        match &state.heat_model {
-            Some(m) => {
-                let mine = models.iter().filter(|(k, _)| names.get(k.as_str()) == Some(m));
-                (mine.clone().map(|(_, v)| metric_of(v, *metric)).sum(), mine.max_by_key(|(_, v)| metric_of(v, *metric)).map(|(k, _)| k.as_str()))
-            }
-            None => {
-                let sum = models.values().map(|v| metric_of(v, *metric)).sum();
-                let top = models.iter().max_by_key(|(_, v)| metric_of(v, *metric)).map(|(k, _)| k.as_str());
-                (sum, top)
-            }
-        }
+        (models.values().map(|v| metric_of(v, metric)).sum(), models.iter().max_by_key(|(_, v)| metric_of(v, metric)).map(|(k, _)| k.as_str()))
     };
 
     let label_w = 28.0;
@@ -162,7 +119,7 @@ fn heatmap(ui: &mut egui::Ui, theme: &Theme, s: &Snapshot, state: &mut UsageUi, 
     let shade = |lvl: usize, c: Color32| if lvl == 0 { empty } else { lerp_color(empty, c, [0.0, 0.32, 0.55, 0.78, 1.0][lvl]) };
 
     for (i, name) in [(0usize, "Mon"), (2, "Wed"), (4, "Fri")] {
-        p.text(pos2(rect.min.x, rect.min.y + 16.0 + i as f32 * (cell + gap) + cell / 2.0), Align2::LEFT_CENTER, name, FontId::proportional(9.5), theme.muted);
+        p.text(pos2(rect.min.x, rect.min.y + 16.0 + i as f32 * (cell + gap) + cell / 2.0), Align2::LEFT_CENTER, name, FontId::proportional(text_size::CAPTION), theme.muted);
     }
     let mut last_month = 0;
     let mut last_label_col = -10i64;
@@ -173,7 +130,7 @@ fn heatmap(ui: &mut egui::Ui, theme: &Theme, s: &Snapshot, state: &mut UsageUi, 
         let x = rect.min.x + label_w + w as f32 * (cell + gap);
         let (_, m, _) = civil(monday);
         if m != last_month && w - last_label_col >= 3 {
-            p.text(pos2(x, rect.min.y + 6.0), Align2::LEFT_CENTER, MONTHS[(m - 1) as usize], FontId::proportional(9.5), theme.muted);
+            p.text(pos2(x, rect.min.y + 6.0), Align2::LEFT_CENTER, MONTHS[(m - 1) as usize], FontId::proportional(text_size::CAPTION), theme.muted);
             last_label_col = w;
         }
         last_month = m;
@@ -209,7 +166,7 @@ fn heatmap(ui: &mut egui::Ui, theme: &Theme, s: &Snapshot, state: &mut UsageUi, 
                             None => v.push((name, k.as_str(), *st)),
                         }
                     }
-                    v.sort_by_key(|e| std::cmp::Reverse(metric_of(&e.2, *metric)));
+                    v.sort_by_key(|e| std::cmp::Reverse(metric_of(&e.2, metric)));
                     for (name, id, st) in v {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
@@ -226,48 +183,6 @@ fn heatmap(ui: &mut egui::Ui, theme: &Theme, s: &Snapshot, state: &mut UsageUi, 
         });
     }
 
-    // Legend + stats
-    let days: Vec<(i64, u64)> = (start..=s.today).map(|d| (d, value(d).0)).collect();
-    let active = days.iter().filter(|d| d.1 > 0).count();
-    let busiest = days.iter().max_by_key(|d| d.1).filter(|d| d.1 > 0);
-    // Like GitHub: today not used yet doesn't break the streak.
-    let mut streak = 0;
-    let mut it = days.iter().rev().peekable();
-    if it.peek().is_some_and(|d| d.1 == 0) {
-        it.next();
-    }
-    for (_, v) in it {
-        if *v == 0 {
-            break;
-        }
-        streak += 1;
-    }
-    // Model filter: quiet text toggles under the grid.
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-        if text_toggle(ui, theme, "All", None, state.heat_model.is_none(), Id::new("s-term-heat-all")).clicked() {
-            state.heat_model = None;
-        }
-        for (name, id, _) in &totals {
-            let on = state.heat_model.as_deref() == Some(name.as_str());
-            if text_toggle(ui, theme, name, Some(model_color(id, theme)), on, Id::new(("s-term-heat-m", name))).clicked() {
-                state.heat_model = if on { None } else { Some(name.clone()) };
-            }
-        }
-    });
-    // One line of stats instead of a block.
-    let total: u64 = days.iter().map(|d| d.1).sum();
-    let mut parts = vec![tokens(total), format!("{active} active day{}", if active == 1 { "" } else { "s" })];
-    if let Some((d, _)) = busiest {
-        let (_, m, dd) = civil(*d);
-        parts.push(format!("busiest {} {dd}", MONTHS[(m - 1) as usize]));
-    }
-    if streak > 1 {
-        parts.push(format!("{streak}-day streak"));
-    }
-    ui.add_space(4.0);
-    ui.label(RichText::new(parts.join(" · ")).size(10.5).color(theme.muted));
 }
 
 // ------------------------------------------------------------------------------------------ format
@@ -368,7 +283,7 @@ impl Spend {
     /// Today's, for the roster's foot: the figure, and the words after it.
     pub fn today(&self) -> (String, &'static str) {
         let words = if self.usd.is_none() && self.unpriced > 0 { "today, no price yet" } else { "today" };
-        (self.short().unwrap_or_else(|| usd(0.0)), words)
+        (self.short().unwrap_or_else(|| "Nothing used".into()), words)
     }
 
     /// Which price stands in for which model's, and which models have none: a line each, for a tooltip.
@@ -378,24 +293,6 @@ impl Spend {
             out.push(format!("No price yet for {} ({} tokens)", self.no_price.join(", "), tokens(self.unpriced)));
         }
         out
-    }
-}
-
-fn duration(secs: i64) -> String {
-    let s = secs.max(0);
-    match s {
-        0..=59 => format!("{s}s"),
-        60..=3599 => format!("{}m", s / 60),
-        3600..=86399 => format!("{}h {}m", s / 3600, (s % 3600) / 60),
-        _ => format!("{}d {}h", s / 86400, (s % 86400) / 3600),
-    }
-}
-
-fn ago(now: i64, t: i64) -> String {
-    if now - t < 10 {
-        "now".into()
-    } else {
-        format!("{} ago", duration(now - t))
     }
 }
 
@@ -631,8 +528,8 @@ pub fn agent_facts(data: &PaneAgent, now: i64) -> Vec<(&'static str, String)> {
             out.push(("Model", model_name(&l.model)));
         }
         match (pct_of(l), l.context_size) {
-            (Some(p), Some(size)) => out.push(("Context", format!("{p:.0}% of {}", tokens(size)))),
-            (Some(p), None) => out.push(("Context", format!("{p:.0}% ({} tokens)", tokens(l.context_tokens)))),
+            (Some(p), Some(size)) => out.push(("Context", format!("{} of {}", words::percent(p), tokens(size)))),
+            (Some(p), None) => out.push(("Context", format!("{} ({} tokens)", words::percent(p), tokens(l.context_tokens)))),
             (None, _) if l.context_tokens > 0 => out.push(("Context", format!("{} tokens", tokens(l.context_tokens)))),
             _ => {}
         }
@@ -644,7 +541,7 @@ pub fn agent_facts(data: &PaneAgent, now: i64) -> Vec<(&'static str, String)> {
         if !l.changed.is_empty() {
             out.push(("Edited", edited(&l.changed)));
         }
-        out.push(("Last reply", ago(now, l.last_ts)));
+        out.push(("Last reply", words::ago(now - l.last_ts)));
     }
     out.extend(data.folder.clone().map(|f| ("Folder", f)));
     out
@@ -708,47 +605,6 @@ fn model_lines<'a>(totals: impl Iterator<Item = &'a ModelTotal> + Clone) -> Vec<
     out
 }
 
-/// Tokens per hour for the last 24 hours (index 23 = this hour), mirrored around one baseline:
-/// output above it, input (cache included) right below it. Input is hundreds of times output, so
-/// each half has its own scale, and the caller labels each with its peak. Hover an hour for its
-/// numbers.
-fn hour_chart(ui: &mut egui::Ui, theme: &Theme, output: &[u64; 24], input: &[u64; 24]) {
-    let half = 22.0;
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0 * half + 1.0), Sense::hover());
-    let p = ui.painter();
-    let mid = r.min.y + half + 0.5;
-    let w = r.width() / 24.0;
-    let hover = resp.hover_pos().map(|pos| (((pos.x - r.min.x) / w) as usize).min(23));
-    p.line_segment([pos2(r.min.x, mid), pos2(r.max.x, mid)], Stroke::new(1.0_f32, theme.header));
-    for (vals, color, up) in [(output, theme.accent, true), (input, theme.accent2, false)] {
-        let max = *vals.iter().max().unwrap_or(&0);
-        for (i, &v) in vals.iter().enumerate() {
-            if v == 0 || max == 0 {
-                continue;
-            }
-            let f = v as f32 / max as f32;
-            let h = (f * (half - 1.5)).max(2.0);
-            let x = r.min.x + i as f32 * w;
-            let c = if hover == Some(i) { theme.text } else { color.gamma_multiply(0.35 + 0.65 * f) };
-            let (top, bottom) = if up { (mid - 1.5 - h, mid - 1.5) } else { (mid + 1.5, mid + 1.5 + h) };
-            p.rect_filled(Rect::from_min_max(pos2(x + 1.5, top), pos2(x + w - 1.5, bottom)), 1.5, c);
-        }
-    }
-    if let Some(i) = hover {
-        let hours_ago = 23 - i as i64;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let h = crate::usage::hour_of(now - hours_ago * 3600);
-        let when = if hours_ago == 0 { format!("{h:02}:00 (this hour)") } else { format!("{h:02}:00") };
-        // One widget spans all 24 bars, so anchor the tooltip to the hovered column, not the widget's left edge.
-        let col = Rect::from_min_max(pos2(r.min.x + i as f32 * w, r.min.y), pos2(r.min.x + (i + 1) as f32 * w, r.max.y));
-        egui::show_tooltip_for(ui.ctx(), ui.layer_id(), resp.id.with(i), &col, |ui| {
-            ui.label(RichText::new(when).strong());
-            ui.label(format!("{} output tokens", tokens(output[i])));
-            ui.label(format!("{} input tokens", tokens(input[i])));
-        });
-    }
-}
-
 pub fn card(ui: &mut egui::Ui, theme: &Theme, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none().fill(theme.elevated).stroke(Stroke::new(1.0_f32, theme.border)).rounding(12.0).inner_margin(12.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -768,39 +624,49 @@ pub enum Pick {
     AskAgain,
     /// The settings' AI tools, where Claude Code's status line is set up.
     SetUp,
+    /// Go to an agent's pane.
+    Go(Option<u32>, u64),
 }
 
-/// One plan limit as the panel tells it.
-struct Left {
+/// One plan limit, as the panel and the roster's foot tell it: both count what is left.
+pub struct Left {
     /// Whose, and over how long: "Claude, 5 hours".
-    label: String,
-    /// The tool alone, for the head's sentence.
+    pub label: String,
+    /// The tool alone, for the panel's first line.
     who: String,
     used: f32,
     hours: f32,
-    /// Seconds until it starts again.
+    /// Seconds until it starts again, and that time in words.
     resets: Option<(i64, String)>,
     /// When it is gone at the pace so far.
     gone: Option<String>,
 }
 
 impl Left {
-    fn new(who: &str, hours: f32, l: Limit, now: i64) -> Self {
+    pub fn new(who: &str, hours: f32, l: Limit, now: i64) -> Self {
         let l = l.at(now);
         let label = format!("{who}, {}", if hours < 24.0 { "5 hours" } else { "this week" });
         let used = (l.pct / 100.0).clamp(0.0, 1.0);
         let gone = l.resets_at.filter(|_| used > 0.0).map(|t| {
             let been = (hours * 3600.0) as i64 - (t - now);
-            when(now + (been.max(0) as f32 * (1.0 - used) / used) as i64, now)
+            words::when(now + (been.max(0) as f32 * (1.0 - used) / used) as i64, now)
         });
-        Self { label, who: who.to_owned(), used, hours, resets: l.resets_at.map(|t| (t - now, when(t, now))), gone }
+        Self { label, who: who.to_owned(), used, hours, resets: l.resets_at.map(|t| (t - now, words::when(t, now))), gone }
     }
+
     fn elapsed(&self) -> Option<f32> {
         self.resets.as_ref().map(|(s, _)| (1.0 - *s as f32 / (self.hours * 3600.0)).clamp(0.0, 1.0))
     }
-    fn standing(&self) -> panel::Standing {
+
+    pub fn standing(&self) -> Standing {
         panel::standing(self.used, self.elapsed())
     }
+
+    /// Its pace was judged: enough of its time and of itself is gone to say whether it lasts.
+    fn judged(&self) -> bool {
+        self.used >= 0.2 && self.elapsed().is_some_and(|e| e >= 0.1)
+    }
+
     /// How much it presses: used up first, then what runs out earliest, then what has least left.
     fn pressing(&self) -> (u8, f32) {
         match self.standing() {
@@ -810,41 +676,67 @@ impl Left {
             Standing::Fine => (0, self.used),
         }
     }
-}
 
-/// A time to come, by how far it is: "14:00", "tomorrow 09:00", "Tue 12:00".
-fn when(t: i64, now: i64) -> String {
-    let local = t + crate::usage::local_offset(t);
-    let clock = format!("{}:{:02}", local.rem_euclid(86400) / 3600, local.rem_euclid(3600) / 60);
-    match crate::usage::day_of(t) - crate::usage::day_of(now) {
-        0 => clock,
-        1 => format!("tomorrow {clock}"),
-        _ => format!("{} {clock}", WEEKDAYS[weekday(crate::usage::day_of(t)) as usize]),
+    /// What is left of it, 0 to 1, and in words: "29 % left".
+    pub fn part(&self) -> f32 {
+        1.0 - self.used
+    }
+
+    pub fn left(&self) -> String {
+        format!("{} left", words::percent(self.part() * 100.0))
+    }
+
+    /// "resets 12:34".
+    pub fn resets(&self) -> Option<String> {
+        self.resets.as_ref().map(|(_, t)| format!("resets {t}"))
     }
 }
 
-/// The panel's answer, what stands under it, and whether it warns: what is left, by the limit that presses most, over
-/// today's cost; the cost alone where no limit is known.
-fn answer(left: &[Left], today: &Spend) -> (String, String, bool) {
-    // Tokens without a price are never left out in silence.
-    let cost = match (today.usd, today.unpriced) {
-        (None, 0) => "nothing used today".into(),
-        (Some(x), 0) => format!("{} today", today.mark(x)),
-        (Some(x), _) => format!("over {} today", today.mark(x)),
-        (None, _) => format!("{} tokens today, no price yet", tokens(today.unpriced)),
+/// The plan limits that are known, of the tools turned on: Claude Code's from its status line, Antigravity's from
+/// `agy -p /usage`.
+pub fn limits(s: &Snapshot, state: &UsageUi, cfg: &Config) -> Vec<Left> {
+    let mut left: Vec<Left> = Vec::new();
+    let two = |who: &str, five: Option<Limit>, week: Option<Limit>| [(5.0, five), (168.0, week)].into_iter().filter_map(|(h, w)| Some(Left::new(who, h, w?, s.now))).collect::<Vec<_>>();
+    if let Some(l) = state.demo_limits.as_ref().or(s.limits.as_ref()).filter(|_| cfg.show_claude) {
+        left.extend(two("Claude", l.five_hour, l.seven_day));
+    }
+    for g in s.agy_quota.iter().filter(|_| cfg.show_antigravity && s.agy_login != AgyLogin::Out).flat_map(|q| &q.groups) {
+        left.extend(two(g.short_name(), g.five_hour, g.weekly));
+    }
+    left
+}
+
+/// The limit that presses most: the one the roster's foot shows and the panel's first line speaks of.
+pub fn pressing(left: &[Left]) -> Option<&Left> {
+    left.iter().rev().max_by(|a, b| a.pressing().partial_cmp(&b.pressing()).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// The panel's answer, "can I go on?", and whether it warns: whether the plans last at this pace, by the limit that presses
+/// most; today's cost where no limit is known.
+fn answer(left: &[Left], today: &Spend) -> (String, bool) {
+    let Some(l) = pressing(left) else {
+        // Tokens without a price are never left out in silence.
+        let cost = match (today.usd, today.unpriced) {
+            (None, 0) => "Nothing used today".into(),
+            (Some(x), 0) => format!("{} today", today.mark(x)),
+            (Some(x), _) => format!("Over {} today", today.mark(x)),
+            (None, _) => format!("{} tokens today", tokens(today.unpriced)),
+        };
+        return (cost, false);
     };
-    let first = |s: String| s[..1].to_uppercase() + &s[1..];
-    let Some(l) = left.iter().max_by(|a, b| a.pressing().partial_cmp(&b.pressing()).unwrap_or(std::cmp::Ordering::Equal)) else { return (first(cost), String::new(), false) };
     let until = l.resets.as_ref().map_or(String::new(), |(_, t)| format!(" until {t}"));
-    let some = format!("{} % of {} left{until}", ((1.0 - l.used) * 100.0).round(), l.who);
+    let some = format!("{} of {} left{until}", words::percent(l.part() * 100.0), l.who);
     match l.standing() {
-        Standing::Out => (format!("{} is used up{until}", l.who), first(cost), true),
-        Standing::Short(part) => {
-            let at = l.gone.as_ref().map_or(" before it resets".into(), |t| format!(" at {t}"));
-            (format!("{} runs out{at}", l.who), format!("{} before it resets  \u{b7}  {cost}", panel::span(part * l.hours)), true)
+        Standing::Out => (format!("{} is used up{until}", l.who), true),
+        Standing::Short(_) => (l.gone.as_ref().map_or(format!("{} runs out before it resets", l.who), |t| format!("{} runs out at {t}", l.who)), true),
+        Standing::Low => (some, true),
+        // One tool is named; several are told together.
+        Standing::Fine if left.iter().any(|x| x.judged()) => {
+            let one = left.iter().all(|x| x.who == l.who);
+            (if one { format!("{} lasts until it resets", l.who) } else { "Your plans last until they reset".into() }, false)
         }
-        Standing::Low => (some, first(cost), true),
-        Standing::Fine => (some, first(cost), false),
+        Standing::Fine if left.iter().all(|x| x.used < 0.2) => (format!("Plenty of {} left", l.who), false),
+        Standing::Fine => (some, false),
     }
 }
 
@@ -860,11 +752,41 @@ fn days(s: &Snapshot) -> (Vec<f32>, Option<f32>) {
     (all, usual)
 }
 
-/// The AI usage panel, over the whole of `ui`: what is left of the plans, then what the tokens would cost and which
-/// model takes it, then the activity, folded. (Who runs and what each one does is the roster's.) `agents` are the AI
-/// CLIs in S-term's panes. The second answer: × was pressed.
-pub fn tab(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mut UsageUi, cfg: &mut Config, agents: &[AgentPane]) -> (Option<Pick>, bool) {
-    let shell = Panel::new("usage", "AI usage").closes("Hide panel (Ctrl+Shift+B)");
+/// A conversation and what it used, for its row: what it is called, and the pane it runs in when it does.
+struct Eater<'a> {
+    spent: &'a Spent,
+    pane: Option<&'a AgentPane>,
+    name: String,
+    spend: Spend,
+}
+
+/// The conversations that used most in `w`, the dearest first. One in a pane has the name and colour it has in the roster.
+fn eaters<'a>(s: &'a Snapshot, tools: &[&'a ToolStats], w: Window, state: &'a UsageUi, agents: &'a [AgentPane]) -> Vec<Eater<'a>> {
+    let data = state.demo.as_ref().unwrap_or(&s.agents);
+    let all: Vec<&Spent> = if state.demo.is_some() { state.demo_spent.iter().collect() } else { tools.iter().filter_map(|t| t.spent.get(&w)).flatten().collect() };
+    let mut out: Vec<Eater> = all.into_iter().map(|x| {
+        let pane = agents.iter().find(|a| a.tool == x.tool && entry(data, a).is_some_and(|d| d.conv.as_deref() == Some(&x.id)));
+        let name = pane.map(|a| a.name.clone()).into_iter().chain([x.title.clone(), x.folder.clone()]).find(|n| !n.is_empty()).unwrap_or_else(|| "Without a name".into());
+        Eater { spent: x, pane, name, spend: Spend::of(&x.totals) }
+    }).collect();
+    out.sort_by(|a, b| b.spent.usd().total_cmp(&a.spent.usd()).then(b.spent.tokens().cmp(&a.spent.tokens())));
+    out
+}
+
+/// What `tools` used in `w` (or screenshot mode's samples did).
+pub fn spent_in(state: &UsageUi, w: Window, tools: &[&ToolStats]) -> Spend {
+    if state.demo.is_some() { Spend::of(state.demo_spent.iter().flat_map(|x| &x.totals)) } else { Spend::of(tools.iter().filter_map(|t| t.windows.get(&w)).flatten()) }
+}
+
+/// How many conversations show before the rest is one row.
+const EATERS: usize = 4;
+
+/// The AI usage panel, over the whole of `ui`. Its question is "can I go on, and what is eating it?": the first line says
+/// whether the plans last, then the limits, then what the tokens went on, a row a conversation, the dearest first; the models
+/// and the days are folded. (What each agent does is the roster's.) `agents` are the AI CLIs in S-term's panes. The second
+/// answer: × was pressed.
+pub fn tab(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mut UsageUi, cfg: &Config, agents: &[AgentPane]) -> (Option<Pick>, bool) {
+    let shell = Panel::new("usage", "AI usage").closes("Close (Ctrl+Shift+B)");
     let Some(s) = snap else {
         let out = shell.show(ui, theme, |p| p.loading("Reading what your AI tools wrote down", 5));
         return (None, out.closed);
@@ -875,37 +797,25 @@ pub fn tab(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mu
     let agy = (s.agy.installed || running("agy")) && cfg.show_antigravity;
     let codex = (s.codex.installed || running("codex")) && cfg.show_codex;
     if !claude && !agy && !codex {
-        let e = if cfg.show_claude || cfg.show_antigravity || cfg.show_codex {
-            Empty::new("No session yet").hint("What your AI tools cost, and how much of their plans is left, shows here from their first session on.")
+        let on = cfg.show_claude || cfg.show_antigravity || cfg.show_codex;
+        let e = if on {
+            Empty::new("No session yet").hint("How much of your plans is left, and which conversation costs what, shows here from the first one on.")
         } else {
-            Empty::new("Choose your AI tools").hint("Turn on the ones you use in Settings \u{2192} AI tools. Then this panel says what they cost and how much of their plans is left.")
+            Empty::new("Choose your AI tools").hint("Then this panel says how much of their plans is left, and which conversation costs what.").button("Choose them")
         };
-        let out = shell.show(ui, theme, |p| p.empty(e.icon(s_style::icons::Icon::Sparkle)));
-        return (None, out.closed);
+        let out = shell.show(ui, theme, |p| p.empty(e.icon(Icon::Sparkle)));
+        return (out.body.then_some(Pick::SetUp), out.closed);
     }
     let tools: Vec<&ToolStats> = [(claude, &s.claude), (codex, &s.codex), (agy, &s.agy)].into_iter().filter(|t| t.0).map(|t| t.1).collect();
-
-    // ---- what is left: Claude Code's from its status line, Antigravity's from `agy -p /usage`
-    let mut left: Vec<Left> = Vec::new();
-    let claude_lim = s.limits.as_ref().filter(|l| claude && (l.five_hour.is_some() || l.seven_day.is_some()));
-    if let Some(l) = claude_lim {
-        left.extend([(5.0, l.five_hour), (168.0, l.seven_day)].into_iter().filter_map(|(h, w)| Some(Left::new("Claude", h, w?, s.now))));
-    }
-    // Antigravity, when it can't say: it isn't signed in, or it failed. S-term doesn't ask it again by itself.
+    let left = limits(s, state, cfg);
     let quota = s.agy_quota.as_deref().filter(|q| agy && !q.groups.is_empty() && s.agy_login != AgyLogin::Out);
-    for g in quota.map_or(&[][..], |q| &q.groups) {
-        left.extend([(5.0, g.five_hour), (168.0, g.weekly)].into_iter().filter_map(|(h, w)| Some(Left::new(g.short_name(), h, w?, s.now))));
-    }
-    let read = claude_lim.map(|l| l.updated).into_iter().chain(quota.map(|q| q.updated)).min();
+    let claude_known = state.demo_limits.as_ref().or(s.limits.as_ref()).is_some_and(|l| l.five_hour.is_some() || l.seven_day.is_some());
 
     let of = |w: Window| tools.iter().filter_map(move |st| st.windows.get(&w)).flatten();
-    let today = Spend::of(of(Window::Today));
-    let (line, note, warns) = answer(&left, &today);
-    if std::mem::take(&mut state.activity) {
-        panel::set_open(ui.ctx(), "usage/Activity", true);
-    }
-    let shell = shell.answer(&line).note(&note);
-    let shell = if warns { shell.answer_ink(theme.tone.warning.fg) } else { shell };
+    let (line, warns) = answer(&left, &spent_in(state, Window::Today, &tools));
+    let mut window = state.window;
+    let who = eaters(s, &tools, window, state, agents);
+    let shell = if warns { shell.answer(&line).answer_ink(theme.tone.warning.fg) } else { shell.answer(&line) };
     let mut pick = None;
     let out = shell.show(ui, theme, |p| {
         // ---- what needs the user
@@ -924,187 +834,161 @@ pub fn tab(ui: &mut egui::Ui, theme: &Theme, snap: Option<&Snapshot>, state: &mu
             p.notice(Notice::warning("prices.json can't be used").text(&format!("{problem}. The built-in prices stand in. It is at {}", crate::pricing::own_path().display())));
         }
 
-        if !left.is_empty() || claude {
-            let note = read.map_or(String::new(), |t| format!("read {}", ago(s.now, t)));
-            p.section(Section::new("What is left").note(&note).fixed(), |p| {
-                for l in &left {
-                    let m = Meter::new(&l.label, l.used).hours(l.hours);
-                    let m = l.elapsed().map_or(m, |e| m.elapsed(e));
-                    p.meter(match &l.resets {
-                        Some((_, t)) => m.resets(t),
-                        None => m.line("Starts with the next message"),
-                    });
-                }
-                if claude && claude_lim.is_none() {
-                    p.meter(Meter::unknown("Claude", if s.statusline_seen { "Shows after Claude Code's next reply" } else { "Claude Code says it in its status line, once that is set up" }));
-                    if !s.statusline_seen && p.buttons(&[(s_style::widgets::Kind::Secondary, "Set it up")]).is_some() {
-                        pick = Some(Pick::SetUp);
-                    }
-                }
-                if codex {
-                    p.meter(Meter::unknown("Codex", "Codex doesn't say how much is left"));
-                }
+        // ---- whether it lasts: a bar a limit, right under the sentence they are the reason for
+        for l in &left {
+            let m = Meter::new(&l.label, l.used).hours(l.hours);
+            let m = l.elapsed().map_or(m, |e| m.elapsed(e));
+            p.meter(match &l.resets {
+                Some((_, t)) => m.resets(t),
+                None => m.line("Starts with the next message"),
             });
         }
+        if claude && !claude_known {
+            p.meter(Meter::unknown("Claude", if s.statusline_seen { "Shows after Claude Code's next reply" } else { "Claude Code says how much is left in its status line, once that is set up" }));
+            if !s.statusline_seen && p.buttons(&[(s_style::widgets::Kind::Secondary, "Set it up")]).is_some() {
+                pick = Some(Pick::SetUp);
+            }
+        }
+        if codex {
+            p.meter(Meter::unknown("Codex", "Codex doesn't say how much is left"));
+        }
 
-        // ---- what it costs, and which model takes it
-        p.section(Section::new("Cost").note(if left.is_empty() { "at API prices" } else { "API prices, not your bill" }).fixed(), |p| {
-            p.choice(&mut state.window, &[(Window::FiveHours, "5 hours"), (Window::Today, "Today"), (Window::Week, "7 days")]);
+        // ---- what it went on: the one thing here that one can stop
+        p.section(Section::new("Where it went").note("at API prices").fixed().key("cost"), |p| {
+            p.choice(&mut window, &[(Window::FiveHours, "5 hours"), (Window::Today, "Today"), (Window::Week, "7 days")]);
             p.space(6.0);
-            cost(p, theme, s, state.window, &Spend::of(of(state.window)), model_lines(of(state.window)));
+            let total = spent_in(state, state.window, &tools);
+            if total.tokens == 0 {
+                p.text(match state.window {
+                    Window::FiveHours => "Nothing used in the last 5 hours.",
+                    Window::Today => "Nothing used today.",
+                    Window::Week => "Nothing used in the last 7 days.",
+                });
+                return;
+            }
+            sum(p, s, state.window, &total);
+            p.space(4.0);
+            for e in who.iter().take(EATERS) {
+                eater(p, theme, s, state, e, &total, &mut pick);
+            }
+            rest(p, theme, &who, &total, |p, e| eater(p, theme, s, state, e, &total, &mut pick));
         });
 
-        // ---- the last 24 hours and the days
-        let sessions: usize = tools.iter().map(|st| st.sessions_today).sum();
-        let closed = format!("{sessions} session{} today", if sessions == 1 { "" } else { "s" });
-        p.section(Section::new("Activity").closed().note(&closed), |p| {
-            p.ui(|ui| {
-                hours(ui, theme, &tools);
-                ui.add_space(10.0);
-                heatmap(ui, theme, s, state, &mut cfg.heat_metric);
+        // ---- what is looked at now and then, folded
+        let mut models = if state.demo.is_some() { model_lines(state.demo_spent.iter().flat_map(|x| &x.totals)) } else { model_lines(of(state.window)) };
+        let price = |l: &ModelLine| l.t.cost.map(|c| c.total());
+        models.sort_by(|a, b| price(b).unwrap_or(f64::MAX).total_cmp(&price(a).unwrap_or(f64::MAX)));
+        let told = |l: &ModelLine| price(l).map_or("no price yet".to_owned(), |x| l.spend.mark(x));
+        if let Some(first) = models.first() {
+            let more = if models.len() > 1 { format!("  \u{b7}  {} more", models.len() - 1) } else { String::new() };
+            let closed = format!("{} {}{more}", first.name, told(first));
+            p.section(Section::new("By model").key("models").closed().closed_note(&closed), |p| {
+                p.few("models", "models", models.len(), 5, |p, i| model(p, theme, &models[i], &told(&models[i])));
+            });
+        }
+        p.section(Section::new("By day").key("days").closed().closed_note("the last months"), |p| {
+            p.ui(|ui| calendar(ui, theme, s, cfg.heat_metric));
+            p.text(match cfg.heat_metric {
+                HeatMetric::Output => "Tokens written a day, in the colour of the day's busiest model.",
+                HeatMetric::Total => "All tokens a day, in the colour of the day's busiest model.",
             });
         });
     });
+    state.window = window;
     (pick, out.closed)
 }
 
-/// The cost of a window: the sum with what it means, and a row a model, the dearest first, that opens to its tokens.
-fn cost(p: &mut panel::Body, theme: &Theme, s: &Snapshot, w: Window, spend: &Spend, mut models: Vec<ModelLine>) {
-    let unit = match w {
-        Window::FiveHours => "in 5 hours",
-        Window::Today => "today",
-        Window::Week => "in 7 days",
-    };
-    if models.is_empty() {
-        p.text(&format!("Nothing used {unit}."));
-        return;
-    }
+/// What a window's tokens would cost, with what that means.
+fn sum(p: &mut panel::Body, s: &Snapshot, w: Window, spend: &Spend) {
     // Never a sum that leaves tokens out in silence.
     let missing = (spend.unpriced > 0).then(|| match &spend.no_price[..] {
-        [one] => format!("Without {one}, no price yet"),
-        more => format!("Without {} models, no price yet", more.len()),
+        [one] => format!("Without {one}: no price yet for its {} tokens", tokens(spend.unpriced)),
+        more => format!("Without {} models: no price yet for their {} tokens", more.len(), tokens(spend.unpriced)),
     });
     let (days, usual) = days(s);
     let of_usual = usual.filter(|_| w == Window::Today).zip(days.last()).map(|(u, d)| match d / u {
-        r if r < 0.7 => "Fewer tokens than on a usual day",
-        r if r <= 1.4 => "About a usual day's tokens",
-        r if r < 2.5 => "More tokens than on a usual day",
-        _ => "Far more tokens than on a usual day",
+        r if r < 0.7 => "Less than on a usual day",
+        r if r <= 1.4 => "About a usual day",
+        r if r < 2.5 => "More than on a usual day",
+        _ => "Far more than on a usual day",
     });
-    let meaning = missing.clone().or(of_usual.map(String::from)).unwrap_or_else(|| format!("{} tokens; your plan bills differently", tokens(spend.tokens)));
+    let meaning = missing.or(of_usual.map(String::from)).unwrap_or_else(|| "Your plan bills differently".into());
     let sum = spend.usd.map(|x| spend.mark(x));
     let f = match &sum {
         Some(x) => Figure::new(x, "").meaning(&meaning).days(&days).days_are("tokens, 14 days"),
         None => Figure::unknown("No price yet", &meaning),
     };
-    p.figure(if let Some(u) = usual { f.usual(u) } else { f }).on_hover_text(std::iter::once("What these tokens would cost at the providers' pay-as-you-go prices. Your plan bills differently. The bars are the tokens of the last 14 days, the line a usual day.".to_string()).chain(spend.notes()).collect::<Vec<_>>().join("\n\n"));
-    p.space(6.0);
-    let price = |l: &ModelLine| l.t.cost.map(|c| c.total());
-    models.sort_by(|a, b| price(b).unwrap_or(f64::MAX).total_cmp(&price(a).unwrap_or(f64::MAX)));
-    let all = spend.usd.unwrap_or(0.0).max(1e-9);
-    p.few("models", "models", models.len(), 4, |p, i| {
-        let l = &models[i];
-        let value = price(l).map_or("no price yet".to_owned(), |x| l.spend.mark(x));
-        let row = Row::new(&l.name).value(&value);
-        let row = match price(l) {
-            Some(x) => row.share((x / all) as f32),
-            None => row.value_ink(theme.ink.secondary),
-        };
-        p.fold_row(&l.name, row, |p| {
-            let c = l.t.cost;
-            for (what, n, x) in [("Written", l.t.output, c.map(|c| c.output)), ("Read", l.t.input, c.map(|c| c.input)), ("Read again from the cache", l.t.cache_read, c.map(|c| c.cache_read)), ("Kept in the cache", l.t.cache_write, c.map(|c| c.cache_write))] {
-                p.fact(what, &x.map_or(tokens(n), |x| format!("{}  \u{b7}  {}", tokens(n), l.spend.mark(x))));
+    p.figure(if let Some(u) = usual { f.usual(u) } else { f }).on_hover_text(std::iter::once(format!("What these {} tokens would cost at the providers' pay-as-you-go prices. Your plan bills differently. The bars are the tokens of the last 14 days, the line a usual day.", tokens(spend.tokens))).chain(spend.notes()).collect::<Vec<_>>().join("\n\n"));
+}
+
+/// A conversation: its agent's tile, what it is about and what it cost; under it, once opened, what it is. The tile is
+/// dimmed when it runs in no pane.
+fn eater(p: &mut panel::Body, theme: &Theme, s: &Snapshot, state: &UsageUi, e: &Eater, total: &Spend, pick: &mut Option<Pick>) {
+    let cost = e.spend.short().filter(|_| e.spend.usd.is_some()).unwrap_or_else(|| "no price yet".into());
+    let go = [Action::new(Icon::ArrowRight, "Go to its pane")];
+    let row = Row::new(&e.name).icon(Icon::Sparkle).icon_ink(Color32::TRANSPARENT).value(&cost).actions(if e.pane.is_some() { &go } else { &[] });
+    let row = match (e.spend.usd, total.usd) {
+        (Some(x), Some(all)) => row.share((x / all.max(1e-9)) as f32),
+        _ => row.value_ink(theme.ink.secondary),
+    };
+    let data = state.demo.as_ref().unwrap_or(&s.agents);
+    let out = p.fold_row(&format!("{} {}", e.spent.tool, e.spent.id), row, |p| {
+        let known = e.pane.and_then(|a| entry(data, a)).map(|d| agent_facts(d, s.now));
+        for (what, value) in known.unwrap_or_else(|| {
+            let mut models: Vec<String> = e.spent.totals.iter().map(|t| model_name(&t.model)).collect();
+            models.dedup();
+            let folder = Some(e.spent.folder.clone()).filter(|f| !f.is_empty()).map(|f| ("Folder", f));
+            [("Model", models.join(", ")), ("Used", format!("{} tokens", tokens(e.spent.tokens()))), ("Last reply", words::ago(s.now - e.spent.last_ts))].into_iter().chain(folder).collect()
+        }) {
+            // (The row says the cost.)
+            if what != "Cost" {
+                p.fact(what, &value);
             }
-            p.fact("Replies", &l.t.requests.to_string());
-        });
-    });
-}
-
-/// The last 24 hours: output above the line, input below it, each half to its own scale, so each says its peak.
-fn hours(ui: &mut egui::Ui, theme: &Theme, tools: &[&ToolStats]) {
-    let (mut hourly, mut hourly_in) = ([0u64; 24], [0u64; 24]);
-    for st in tools {
-        for i in 0..24 {
-            hourly[i] += st.hourly[i];
-            hourly_in[i] += st.hourly_in[i];
         }
+    });
+    if let (Some(0), Some(a)) = (out.action, e.pane) {
+        *pick = Some(Pick::Go(a.window, a.pane));
     }
-    let peak = |v: &[u64; 24]| tokens(v.iter().copied().max().unwrap_or(0));
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("Output · peak {}", peak(&hourly))).size(10.5).color(theme.muted));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new("last 24 hours").size(10.5).color(theme.muted));
-        });
-    });
-    ui.add_space(2.0);
-    hour_chart(ui, theme, &hourly, &hourly_in);
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("Input · peak {}", peak(&hourly_in))).size(10.5).color(theme.muted));
-    });
+    let r = out.response.rect;
+    let c = pos2(r.min.x - panel::INSET + panel::AXIS + 7.0, r.min.y + panel::ROW_H / 2.0);
+    let hue = e.pane.map_or(theme.ink.secondary, |a| crate::theme::agent_hue(theme, a.hue.unwrap_or(a.pane as usize)));
+    tile(&out.response.ctx.layer_painter(out.response.layer_id).with_clip_rect(out.response.interact_rect), theme.bar, e.spent.tool, hue, e.pane.is_none(), c, 18.0);
 }
 
-/// What the roster's foot shows of one AI tool: the focused pane's (or, when it runs none, whichever runs). Its plan's
-/// 5-hour and weekly use (Claude Code's from its status line, Antigravity's from `agy -p /usage` for the model in use),
-/// or, with no limits known, its tokens in the last 5 hours and 7 days; its context window, when its live
-/// conversation is in the focused pane's folder; and the lines of the foot's tooltip.
-pub struct FootMeter {
-    pub tool: &'static str,
-    pub five_hour: Option<Limit>,
-    pub week: Option<Limit>,
-    pub tokens: Option<(u64, u64)>,
-    pub context: Option<f32>,
-    pub tip: Vec<String>,
+/// What the conversations not shown used, as one row that opens to the next of them.
+fn rest(p: &mut panel::Body, theme: &Theme, who: &[Eater], total: &Spend, mut add: impl FnMut(&mut panel::Body, &Eater)) {
+    let shown = &who[..who.len().min(EATERS)];
+    let of = |f: fn(&Spend) -> u64| f(total).saturating_sub(shown.iter().map(|e| f(&e.spend)).sum());
+    let usd = total.usd.map(|x| (x - shown.iter().filter_map(|e| e.spend.usd).sum::<f64>()).max(0.0)).filter(|x| *x >= 0.005);
+    let left = Spend { usd, tokens: of(|s| s.tokens), unpriced: of(|s| s.unpriced), ..total.clone() };
+    let Some(value) = left.short() else { return };
+    let row = Row::new("Everything else").value(&value).quiet(true);
+    if who.len() > EATERS {
+        p.fold_row("rest", row, |p| who[EATERS..].iter().take(8).for_each(|e| add(p, e)));
+    } else {
+        p.row(row.value_ink(theme.ink.secondary));
+    }
 }
 
-pub fn meter(s: &Snapshot, cfg: &Config, fg: Option<&str>) -> Option<FootMeter> {
-    let now = s.now;
-    let pick = meter_tool(fg, [(s.claude.running, cfg.show_claude), (s.codex.running, cfg.show_codex), (s.agy.running, cfg.show_antigravity)])?;
-    let resets = |l: &Limit| l.resets_at.filter(|t| *t > now).map_or(String::new(), |t| format!("  ·  resets in {}", duration(t - now)));
-    let (st, name) = match pick {
-        "codex" => (&s.codex, "Codex"),
-        "agy" => (&s.agy, "Antigravity"),
-        _ => (&s.claude, "Claude Code"),
-    };
-    let mut m = FootMeter { tool: pick, five_hour: None, week: None, tokens: None, context: None, tip: Vec::new() };
-    if let Some(l) = st.live.as_ref().filter(|l| l.here) {
-        m.context = pct_of(l);
-        match m.context {
-            Some(p) => m.tip.push(format!("{name} · context window: {p:.0}% used ({} tokens)  ·  {}", tokens(l.context_tokens), model_name(&l.model))),
-            None => m.tip.push(format!("{name} · context: {} tokens  ·  {}", tokens(l.context_tokens), model_name(&l.model))),
+/// A model: what it cost, and once opened its tokens.
+fn model(p: &mut panel::Body, theme: &Theme, l: &ModelLine, value: &str) {
+    let row = Row::new(&l.name).dot(model_color(l.ids[0], theme)).value(value);
+    p.fold_row(&l.name, if l.t.cost.is_none() { row.value_ink(theme.ink.secondary) } else { row }, |p| {
+        let c = l.t.cost;
+        for (what, n, x) in [("Written", l.t.output, c.map(|c| c.output)), ("Read", l.t.input, c.map(|c| c.input)), ("Read again from the cache", l.t.cache_read, c.map(|c| c.cache_read)), ("Kept in the cache", l.t.cache_write, c.map(|c| c.cache_write))] {
+            p.fact(what, &x.map_or(tokens(n), |x| format!("{}  \u{b7}  {}", tokens(n), l.spend.mark(x))));
         }
-    }
-    let (five, week, group) = match pick {
-        "claude" => (s.limits.as_ref().and_then(|l| l.five_hour), s.limits.as_ref().and_then(|l| l.seven_day), None),
-        "agy" => match s.agy_quota.as_ref().and_then(|q| q.group_for(st.live.as_ref().map(|l| &*l.model), now)) {
-            Some(g) => (g.five_hour, g.weekly, Some(g.name.clone())),
-            None => (None, None, None),
-        },
-        _ => (None, None, None),
-    };
-    let of = group.map(|g| format!("{g} · ")).unwrap_or_default();
-    m.five_hour = five.map(|l| l.at(now));
-    m.week = week.map(|l| l.at(now));
-    if let Some(f) = m.five_hour {
-        m.tip.push(format!("{of}5-hour limit: {:.0}% used{}", f.pct, resets(&f)));
-    }
-    if let Some(w) = m.week {
-        m.tip.push(format!("{of}Weekly limit: {:.0}% used{}", w.pct, resets(&w)));
-    }
-    if m.five_hour.is_none() && m.week.is_none() {
-        let sum = |w: Window| st.windows.get(&w).map_or(0, |v| v.iter().map(|m| m.total()).sum::<u64>());
-        let (h5, wk) = (sum(Window::FiveHours), sum(Window::Week));
-        m.tokens = Some((h5, wk));
-        m.tip.push(format!("{name} tokens: {} in the last 5 hours  ·  {} in the last 7 days", tokens(h5), tokens(wk)));
-    }
-    Some(m)
+        p.fact("Replies", &l.t.requests.to_string());
+    });
 }
 
-/// Which tool the foot's meter follows (`claude`, `codex` or `agy`). `tools` is (running, turned on)
-/// for each, in that order. The focused pane's program wins over a tool running elsewhere.
-fn meter_tool(fg: Option<&str>, tools: [(bool, bool); 3]) -> Option<&'static str> {
-    const NAMES: [&str; 3] = ["claude", "codex", "agy"];
-    NAMES.iter().zip(tools).find(|(n, (_, on))| *on && fg == Some(**n)).or_else(|| NAMES.iter().zip(tools).find(|(_, (run, on))| *run && *on)).map(|(n, _)| *n)
+/// An agent's tile: its colour, worn whole so that it is told from the others across the desk, with its tool's glyph in dark
+/// ink; dimmed towards `ground`, the glyph in the colour, while it is `quiet`. The glyphs are pixel art, drawn at whole pixels.
+pub fn tile(p: &Painter, ground: Color32, tool: &str, hue: Color32, quiet: bool, c: Pos2, d: f32) {
+    let (fill, ink) = if quiet { (lerp_color(ground, hue, 0.28), hue) } else { (hue, Color32::from_rgb(0x10, 0x12, 0x18)) };
+    p.rect_filled(Rect::from_center_size(c, vec2(d, d)), if d < 22.0 { 5.0 } else { 6.0 }, fill);
+    let r = if d < 19.0 { 3.0 } else { 4.0 };
+    tool_glyph(tool, p, c, if tool == "codex" { r + 1.5 } else { r }, ink, 0.0);
 }
 
 #[cfg(test)]
@@ -1116,21 +1000,36 @@ mod tests {
     }
 
     #[test]
-    fn the_panels_first_line_says_what_presses_most_and_leaves_no_token_out() {
+    fn the_panels_first_line_says_whether_the_plans_last() {
         let now = 1_766_500_000;
-        let left = |hours: f32, pct: f32, resets_in: f32| Left::new("Claude", hours, Limit { pct, resets_at: Some(now + (resets_in * 3600.0) as i64) }, now);
+        let left = |who: &str, hours: f32, pct: f32, resets_in: f32| Left::new(who, hours, Limit { pct, resets_at: Some(now + (resets_in * 3600.0) as i64) }, now);
         let spend = Spend { usd: Some(3.4), ..Default::default() };
         // 78 % gone with 3 of 5 hours: 22 % more lasts 51 minutes of the 2 hours left.
-        let (line, note, warns) = answer(&[left(5.0, 78.0, 2.0), left(168.0, 41.0, 74.0)], &spend);
+        let (line, warns) = answer(&[left("Claude", 5.0, 78.0, 2.0), left("Claude", 168.0, 41.0, 74.0)], &spend);
         assert!(line.starts_with("Claude runs out at ") && warns, "{line}");
-        assert!(note.contains("before it resets") && note.ends_with("$3.40 today"), "{note}");
-        let (line, _, warns) = answer(&[left(5.0, 30.0, 2.0), left(168.0, 41.0, 74.0)], &spend);
-        assert!(line.starts_with("59 % of Claude left until ") && !warns, "{line}");
-        let (line, _, warns) = answer(&[left(5.0, 100.0, 2.0)], &spend);
+        assert_eq!(answer(&[left("Claude", 5.0, 30.0, 2.0), left("Claude", 168.0, 41.0, 74.0)], &spend), ("Claude lasts until it resets".into(), false));
+        assert_eq!(answer(&[left("Claude", 5.0, 30.0, 2.0), left("Gemini", 168.0, 41.0, 74.0)], &spend).0, "Your plans last until they reset");
+        let (line, warns) = answer(&[left("Claude", 5.0, 100.0, 2.0)], &spend);
         assert!(line.starts_with("Claude is used up until ") && warns, "{line}");
+        // Too early to judge a pace: what is left, or that there is plenty.
+        assert_eq!(answer(&[left("Claude", 5.0, 4.0, 4.9)], &spend).0, "Plenty of Claude left");
+        assert!(answer(&[left("Claude", 5.0, 30.0, 4.9)], &spend).0.starts_with("70 % of Claude left until "));
+        // No limit known: what it cost, and no token left out in silence.
         assert_eq!(answer(&[], &spend).0, "$3.40 today");
         assert_eq!(answer(&[], &Spend { usd: Some(3.4), unpriced: 9, ..Default::default() }).0, "Over $3.40 today");
-        assert_eq!(answer(&[], &Spend::default()).0, "Nothing used today");
+        assert_eq!((answer(&[], &Spend { unpriced: 9, ..Default::default() }).0, answer(&[], &Spend::default()).0), ("9 tokens today".into(), "Nothing used today".into()));
+    }
+
+    /// The foot and the panel speak of the same limit, and count what is left of it.
+    #[test]
+    fn the_limit_that_presses_most_is_the_one_told() {
+        let now = 1_766_500_000;
+        let left = |hours: f32, pct: f32, resets_in: f32| Left::new("Claude", hours, Limit { pct, resets_at: Some(now + (resets_in * 3600.0) as i64) }, now);
+        let told = |l: &[Left]| pressing(l).map(|l| (l.label.clone(), l.left()));
+        assert_eq!(told(&[left(5.0, 71.0, 1.7), left(168.0, 38.0, 83.0)]), Some(("Claude, 5 hours".into(), "29 % left".into())));
+        assert_eq!(told(&[left(5.0, 20.0, 1.7), left(168.0, 97.0, 83.0)]), Some(("Claude, this week".into(), "3 % left".into())));
+        assert_eq!(told(&[left(5.0, 0.0, 5.0), left(168.0, 0.0, 168.0)]).map(|t| t.0), Some("Claude, 5 hours".into()), "the nearer one of two alike");
+        assert!(told(&[]).is_none());
     }
 
     #[test]
@@ -1148,7 +1047,7 @@ mod tests {
         // One that stands in marks every sum it is in.
         assert_eq!(told(&[&newer]), ("≈$0.40".into(), Some("≈$0.40".into()), "≈$0.40".into(), 1));
         assert_eq!(told(&[&opus, &newer, &saga]).0, "≈$4.52 + 2.7M tokens unpriced");
-        assert_eq!(told(&[]), ("$0.00".into(), None, "$0.00".into(), 0));
+        assert_eq!(told(&[]), ("$0.00".into(), None, "Nothing used".into(), 0));
         assert_eq!(Spend::of([&saga]).today().1, "today, no price yet");
         assert_eq!(Spend::of([&newer, &newer]).notes(), ["≈ Opus 5.7 has no price here yet: Opus 5.6's stands in for it"]);
         assert_eq!(Spend::of([&saga]).notes(), ["No price yet for Saga 1 (2.7M tokens)"]);
@@ -1169,10 +1068,10 @@ mod tests {
     fn an_agent_s_card_has_what_the_roster_does_not_show() {
         const NOW: i64 = 1_765_000_000;
         let live = |size: Option<u64>, totals: Vec<ModelTotal>, files: &[&str]| Live { label: String::new(), model: "claude-opus-5-6".into(), context_tokens: 124_000, context_size: size, context_pct: None, last_ts: NOW - 130, requests: 12, totals, here: false, changed: files.iter().map(|f| f.to_string()).collect(), changed_at: files.iter().map(|_| 0).collect(), step: None };
-        let facts = |live: Option<Live>| agent_facts(&PaneAgent { tool: "claude", folder: Some("s-term".into()), live }, NOW).into_iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>();
+        let facts = |live: Option<Live>| agent_facts(&PaneAgent { tool: "claude", folder: Some("s-term".into()), conv: None, live }, NOW).into_iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>();
         let full = live(Some(200_000), vec![used("claude-opus-5-6", 2_900_000, Some(4.12), None)], &["/p/src/a.rs", "/p/b.rs", "/p/c.rs", "/p/d.rs"]);
-        assert_eq!(facts(Some(full)), ["Model: Opus 5.6", "Context: 62% of 200k", "Cost: $4.12", "Used: 2.9M tokens in 12 replies", "Edited: a.rs, b.rs, c.rs +1", "Last reply: 2m ago", "Folder: s-term"]);
-        assert_eq!(facts(Some(live(None, vec![], &["/p/b.rs"]))), ["Model: Opus 5.6", "Context: 124k tokens", "Edited: b.rs", "Last reply: 2m ago", "Folder: s-term"]);
+        assert_eq!(facts(Some(full)), ["Model: Opus 5.6", "Context: 62 % of 200k", "Cost: $4.12", "Used: 2.9M tokens in 12 replies", "Edited: a.rs, b.rs, c.rs +1", "Last reply: 2 min ago", "Folder: s-term"]);
+        assert_eq!(facts(Some(live(None, vec![], &["/p/b.rs"]))), ["Model: Opus 5.6", "Context: 124k tokens", "Edited: b.rs", "Last reply: 2 min ago", "Folder: s-term"]);
         assert_eq!(facts(None), ["Folder: s-term"]);
     }
 
@@ -1186,19 +1085,5 @@ mod tests {
         assert_eq!(usd(1234.4), "$1,234");
         assert_eq!(usd(20_005.0), "$20,005");
         assert_eq!(usd(2_500_000.0), "$2.50M");
-    }
-
-    #[test]
-    fn meter_follows_focused_pane() {
-        let all = [(true, true); 3];
-        // Claude runs elsewhere, but the focused pane runs agy.
-        assert_eq!(meter_tool(Some("agy"), all), Some("agy"));
-        assert_eq!(meter_tool(Some("codex"), all), Some("codex"));
-        // A shell or another program in the focused pane: Claude, then Codex, then Antigravity.
-        assert_eq!(meter_tool(Some("vim"), all), Some("claude"));
-        assert_eq!(meter_tool(None, [(false, true), (false, true), (true, true)]), Some("agy"));
-        // A tool turned off in Settings is never shown, even in the focused pane.
-        assert_eq!(meter_tool(Some("agy"), [(true, true), (false, true), (true, false)]), Some("claude"));
-        assert_eq!(meter_tool(None, [(false, true); 3]), None);
     }
 }

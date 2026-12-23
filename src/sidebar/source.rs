@@ -666,7 +666,7 @@ mod tests {
             let mut agents = self.sb.agents.clone();
             agents.push(AgentPane { window: None, pane, tool: "claude", pgid, tab: 0, title: name.into(), state: None, wait: None, msg: None, since: None, unseen: false, menu: None, hue: Some(agents.len()), name: name.into() });
             let mut data = self.sb.usage_ui.demo.take().unwrap_or_default();
-            data.insert(pgid, PaneAgent { tool: "claude", folder: None, live: Some(live) });
+            data.insert(pgid, PaneAgent { tool: "claude", folder: None, conv: None, live: Some(live) });
             self.sb.agents_demo(agents, data, None);
         }
 

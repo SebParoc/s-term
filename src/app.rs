@@ -244,8 +244,6 @@ pub struct STerm {
     tab_typing: bool,
     /// Roster's surfaces, inks and type for the theme in use (`regions` makes it again when the theme changes).
     look: look::Look,
-    /// Screenshot mode's sample plan and cost for the roster's foot.
-    foot_demo: Option<roster::Foot>,
 }
 
 impl STerm {
@@ -371,7 +369,6 @@ impl STerm {
             roster_rows: Vec::new(),
             tab_typing: false,
             look: Default::default(),
-            foot_demo: None,
         };
         if app.config.zoom_ui {
             ctx.set_zoom_factor(app.config.ui_scale);
@@ -960,6 +957,7 @@ impl STerm {
             Action::ReopenClosed => self.reopen_last(),
             Action::NextWaiting => self.next_waiting(),
             Action::WriteToAgent => self.write_to_agent(),
+            Action::AnswerAgent(n) => self.answer_top(n),
             Action::GoToFile => self.sidebar.go_to_file(),
             Action::ToggleFile => {
                 if !self.sidebar.toggle_file() {
@@ -1726,7 +1724,9 @@ impl STerm {
                 let s = p.status.summary();
                 let rank = match (s.as_ref().map(|s| s.state), &p.attention) {
                     (Some(State::Blocked), _) => 0,
-                    (Some(State::Error), _) if s.as_ref().is_some_and(|s| s.unseen) => 1,
+                    // (One that failed needs the user until it is answered or put away, as its card says.)
+                    (Some(State::Error), _) if self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id).is_none_or(|a| !self.telling.put_away((None, id), a.since)) => 1,
+                    (Some(State::Error), _) => continue,
                     (_, Some(a)) if a.is_error() => 1,
                     (Some(State::Done), _) if s.as_ref().is_some_and(|s| s.unseen) => 2,
                     (_, Some(_)) => 2,

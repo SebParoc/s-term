@@ -58,6 +58,8 @@ pub enum Action {
     NewBranch,
     /// Opens the field of the agent that most needs a word, in the roster.
     WriteToAgent,
+    /// The nth answer (from 0) of the agent at the top of the roster, from any pane.
+    AnswerAgent(usize),
     /// Every change of the project in one scroll, beside the panes; and its next and previous change.
     Review,
     ReviewNext,
@@ -199,6 +201,9 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("pick-text", "Pick text by its letter", "Ctrl+Shift+Space", Action::PickText),
     ("next-waiting", "Go to the agent that waits for you", "Ctrl+Shift+J", Action::NextWaiting),
     ("write-to-agent", "Write to an agent from here", "Ctrl+Shift+M", Action::WriteToAgent),
+    ("answer-1", "Answer the first agent that needs you: 1st answer", "Ctrl+Shift+1", Action::AnswerAgent(0)),
+    ("answer-2", "Answer the first agent that needs you: 2nd answer", "Ctrl+Shift+2", Action::AnswerAgent(1)),
+    ("answer-3", "Answer the first agent that needs you: 3rd answer", "Ctrl+Shift+3", Action::AnswerAgent(2)),
     ("prev-prompt", "Jump to previous prompt", "Ctrl+Alt+Up", Action::PrevPrompt),
     ("next-prompt", "Jump to next prompt", "Ctrl+Alt+Down", Action::NextPrompt),
     ("zoom-pane", "Maximize / restore pane", "Ctrl+Shift+X", Action::ToggleZoom),
@@ -290,6 +295,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::P => Some(OpenPalette),
             Key::J => Some(NextWaiting),
             Key::M => Some(WriteToAgent),
+            Key::Num1 | Key::Num2 | Key::Num3 => Some(AnswerAgent(key as usize - Key::Num1 as usize)),
             Key::Tab => Some(PrevTab),
             Key::Plus | Key::Equals => Some(FontBigger),
             _ => None,
