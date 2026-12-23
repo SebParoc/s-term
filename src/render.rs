@@ -1,28 +1,32 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::CursorShape;
 use egui::{pos2, vec2, Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, Stroke, Vec2};
 
+use crate::emoji;
 use crate::fonts::{MONO_BOLD, MONO_BOLD_ITALIC, MONO_ITALIC, TOFU};
 use crate::pane::Listener;
+use crate::sprites::{self, Entry, Sprite, Sprites};
 use crate::theme::{c32, lerp_rect, TermColors, Theme};
 
 /// Laid-out single glyphs, reused across frames (text layout is the expensive part).
 pub struct GlyphCache {
     map: HashMap<(char, bool, bool), Arc<Galley>>,
     size: f32,
+    /// Colour emoji and ligatures, which egui can't lay out.
+    pub sprites: Sprites,
     /// Characters no installed font has, for the app to find a system font for (`fonts::Fallbacks`).
     pub missing: Vec<char>,
 }
 
 impl GlyphCache {
-    pub fn new(size: f32) -> Self {
-        Self { map: HashMap::new(), size, missing: Vec::new() }
+    pub fn new(ctx: &egui::Context, size: f32, faces: sprites::Faces) -> Self {
+        Self { map: HashMap::new(), size, sprites: Sprites::new(ctx, faces), missing: Vec::new() }
     }
 
     pub fn reset(&mut self, size: f32) {
@@ -42,12 +46,62 @@ impl GlyphCache {
 
 struct GlyphReq {
     pos: Pos2,
+    row: usize,
+    col: usize,
     span: f32,
     c: char,
     combining: Option<String>,
     color: Color32,
     bold: bool,
     italic: bool,
+    /// What is behind it: characters are joined only within one selection or one search match.
+    behind: Behind,
+    /// An emoji's picture, painted in the place of its characters.
+    emoji: Option<Sprite>,
+    /// Part of a run whose ligatures are painted at once.
+    joined: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Behind {
+    Ground,
+    Selection,
+    Match,
+}
+
+impl GlyphReq {
+    /// Whether a coding font may join it with others.
+    fn joins(&self) -> bool {
+        self.combining.is_none() && sprites::joins(self.c)
+    }
+
+    /// Whether it goes on with a run of such characters, right after `before` and looking the same.
+    fn follows(&self, before: &GlyphReq) -> bool {
+        self.joins() && self.row == before.row && self.col == before.col + 1 && (self.color, self.bold, self.italic, self.behind) == (before.color, before.bold, before.italic, before.behind)
+    }
+}
+
+/// Puts the emoji that begins in column `col` in `text`, and says how many cells its picture takes, if there is one.
+fn emoji_at(line: &Row<Cell>, col: usize, cols: usize, text: &mut String) -> Option<usize> {
+    let cell = &line[Column(col)];
+    let rest = cell.zerowidth().unwrap_or_default();
+    let next = (col + 1 < cols).then(|| &line[Column(col + 1)]);
+    text.clear();
+    // A flag is two letters, each in its cell.
+    if emoji::is_flag_letter(cell.c) {
+        let other = next.filter(|n| emoji::is_flag_letter(n.c))?;
+        text.extend([cell.c, other.c]);
+        return Some(2);
+    }
+    if !emoji::is_emoji(cell.c, rest) {
+        return None;
+    }
+    text.push(cell.c);
+    text.extend(rest);
+    // ⚠️ and its like move the cursor by one cell only: they are drawn over the blank after them, as large as the
+    // others, and small where there is none.
+    let room = cell.flags.contains(Flags::WIDE_CHAR) || next.is_some_and(|n| n.c == ' ' && n.bg == cell.bg && !n.flags.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES));
+    Some(if room { 2 } else { 1 })
 }
 
 /// Paints Unicode block elements (U+2580–U+259F) procedurally. Returns false for other chars.
@@ -146,6 +200,7 @@ pub struct Frame<'a> {
     pub cell: Vec2,
     pub focused: bool,
     pub faux_bold: bool,
+    pub ligatures: bool,
     /// Smoothing factors for this frame's cursor movement (0..1): leading edge, trailing edge.
     pub cursor_k: f32,
     pub cursor_tail_k: f32,
@@ -234,6 +289,10 @@ pub fn paint_terminal(
     // (cell rect, index of its glyph in reqs, fg, bg)
     let mut cursor_cell: Option<(Rect, Option<usize>, Color32)> = None;
     let mut match_idx = 0usize;
+    glyphs.sprites.begin(p.ctx(), cell, glyphs.size);
+    let mut text = String::new();
+    // The cell with the second letter of a flag that began in the one before, and whether the flag's picture covers it.
+    let mut flag_end: Option<((usize, usize), bool)> = None;
     // The cells that stand for a row of a picture.
     let mut slices: Vec<crate::graphics::Slice> = Vec::new();
 
@@ -281,9 +340,12 @@ pub fn paint_terminal(
         });
 
         let mut fg32 = c32(fg);
+        let mut behind = Behind::Ground;
         if selection.is_some_and(|s| s.contains(point)) {
             p.rect_filled(rect, 0.0, theme.selection);
+            behind = Behind::Selection;
         } else if let Some(is_cur) = search_hit {
+            behind = Behind::Match;
             if is_cur {
                 p.rect_filled(rect, 0.0, theme.accent);
                 fg32 = theme.bar;
@@ -333,7 +395,23 @@ pub fn paint_terminal(
             p.line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], Stroke::new(1.0_f32, fg32));
         }
 
-        let visible = c.c != ' ' && c.c != '\t';
+        let of_flag = flag_end.take().filter(|&(at, _)| at == (row, point.column.0)).map(|(_, covered)| covered);
+        let visible = c.c != ' ' && c.c != '\t' && of_flag != Some(true);
+        let mut picture = None;
+        if visible && of_flag.is_none() && !flags.contains(Flags::HIDDEN) && (!c.c.is_ascii() || c.extra.is_some()) {
+            if let Some(cells) = emoji_at(&grid[point.line], point.column.0, cols, &mut text) {
+                picture = match glyphs.sprites.emoji(&text, cells) {
+                    // No colour font has it: as text.
+                    Entry::Nothing => None,
+                    e => Some(e),
+                };
+                if emoji::is_flag_letter(c.c) {
+                    flag_end = Some(((row, point.column.0 + 1), picture.is_some()));
+                }
+            }
+        }
+        // While its picture is being made, for a frame or two, there is nothing, rather than an outline that then changes.
+        let visible = visible && picture != Some(Entry::Waiting);
         // Block elements are drawn as exact cell-filling rects: font glyphs rarely cover the
         // full cell height (line_height > 1, ascent/descent), which leaves seams between rows.
         let block = visible && paint_block(p, rect, c.c, fg32);
@@ -342,14 +420,24 @@ pub fn paint_terminal(
             cursor_cell = Some((rect, (visible && !block).then_some(reqs.len()), c32(bg)));
         }
         if visible && !block {
+            let emoji = match picture {
+                Some(Entry::Ready(s)) => Some(s),
+                _ => None,
+            };
             reqs.push(GlyphReq {
                 pos,
+                row,
+                col: point.column.0,
                 span,
                 c: c.c,
-                combining: c.zerowidth().map(|zw| std::iter::once(c.c).chain(zw.iter().copied()).collect()),
-                color: fg32,
+                combining: c.zerowidth().filter(|zw| !zw.is_empty()).map(|zw| std::iter::once(c.c).chain(zw.iter().copied()).collect()),
+                // (An emoji keeps its own colours, but is faint in faint text.)
+                color: if emoji.is_none() { fg32 } else if flags.contains(Flags::DIM) { Color32::WHITE.gamma_multiply(0.6) } else { Color32::WHITE },
                 bold,
                 italic,
+                behind,
+                emoji,
+                joined: false,
             });
         }
     }
@@ -359,30 +447,55 @@ pub fn paint_terminal(
     let blank = |row: usize, col: usize| matches!(grid[at(row, col)].c, ' ' | '\t');
     f.pictures.paint(p, f.origin, cell, cols, &slices, f.time, theme.selection, blank, |row, col| selection.is_some_and(|s| s.contains(at(row, col))));
 
+    // Punctuation the font joins (=> != ===): looked for only where two or more of it stand together and look the same,
+    // and not under the cursor, where each character has to be seen.
+    let mut runs: Vec<(usize, Sprite)> = Vec::new();
+    if f.ligatures {
+        let under = cursor_cell.and_then(|c| c.1);
+        let mut i = 0;
+        while i < reqs.len() {
+            if !reqs[i].joins() {
+                i += 1;
+                continue;
+            }
+            let mut end = i + 1;
+            while end < reqs.len() && reqs[end].follows(&reqs[end - 1]) {
+                end += 1;
+            }
+            if (2..=sprites::LONGEST).contains(&(end - i)) && !under.is_some_and(|u| (i..end).contains(&u)) {
+                text.clear();
+                text.extend(reqs[i..end].iter().map(|r| r.c));
+                if let Entry::Ready(s) = glyphs.sprites.run(&text, sprites::style(reqs[i].bold, reqs[i].italic)) {
+                    reqs[i..end].iter_mut().for_each(|r| r.joined = true);
+                    runs.push((i, s));
+                }
+            }
+            i = end;
+        }
+    }
+
     // Resolve all glyphs with one fonts lock; only unseen glyphs get laid out.
-    let galleys: Vec<Arc<Galley>> = p.ctx().fonts(|fonts| {
+    let galleys: Vec<Option<Arc<Galley>>> = p.ctx().fonts(|fonts| {
         reqs.iter()
             .map(|r| match &r.combining {
+                _ if r.emoji.is_some() => None,
                 Some(s) => {
                     let font = glyphs.font(r.bold, r.italic);
                     if r.c != TOFU && !fonts.has_glyph(&font, r.c) {
                         glyphs.missing.push(r.c);
                     }
-                    fonts.layout_no_wrap(s.clone(), font, Color32::WHITE)
+                    Some(fonts.layout_no_wrap(s.clone(), font, Color32::WHITE))
                 }
                 None => {
                     let font = glyphs.font(r.bold, r.italic);
                     let missing = &mut glyphs.missing;
-                    glyphs
-                        .map
-                        .entry((r.c, r.bold, r.italic))
-                        .or_insert_with(|| {
-                            if r.c != TOFU && !fonts.has_glyph(&font, r.c) {
-                                missing.push(r.c);
-                            }
-                            fonts.layout_no_wrap(r.c.to_string(), font, Color32::WHITE)
-                        })
-                        .clone()
+                    let galley = glyphs.map.entry((r.c, r.bold, r.italic)).or_insert_with(|| {
+                        if r.c != TOFU && !fonts.has_glyph(&font, r.c) {
+                            missing.push(r.c);
+                        }
+                        fonts.layout_no_wrap(r.c.to_string(), font, Color32::WHITE)
+                    });
+                    Some(galley.clone())
                 }
             })
             .collect()
@@ -392,12 +505,28 @@ pub fn paint_terminal(
         pos2(r.pos.x + ((r.span - g.size().x) * 0.5).max(0.0), r.pos.y + ((cell.y - g.size().y) * 0.5).max(0.0).round())
     };
     for (r, g) in reqs.iter().zip(&galleys) {
+        let Some(g) = g.as_ref().filter(|_| !r.joined) else { continue };
         let at = place(r, g);
         p.galley_with_override_text_color(at, g.clone(), r.color);
         if r.bold && f.faux_bold {
             p.galley_with_override_text_color(at + vec2(0.6, 0.0), g.clone(), r.color);
         }
     }
+    // The pictures: emoji from the corner of their cell, runs from where their first character stands on its line, to the
+    // physical pixel as egui rounds its own glyphs.
+    let ppp = p.ctx().pixels_per_point();
+    let px = |v: f32| (v * ppp).round();
+    let mut pictures: Vec<(Sprite, Pos2, Color32)> = reqs.iter().filter_map(|r| Some((r.emoji?, pos2(px(r.pos.x), px(r.pos.y)), r.color))).collect();
+    for &(i, s) in &runs {
+        let (r, Some(g)) = (&reqs[i], &galleys[i]) else { continue };
+        let line = g.rows.first().and_then(|row| row.glyphs.first()).map_or(0.0, |first| first.pos.y);
+        let at = pos2(px(r.pos.x), px(place(r, g).y) + px(line));
+        pictures.push((s, at, r.color));
+        if r.bold && f.faux_bold {
+            pictures.push((s, at + vec2(px(0.6).max(1.0), 0.0), r.color));
+        }
+    }
+    sprites::paint(p, pictures);
 
     // ---- cursor
     let Some((cell_rect, glyph, cell_bg)) = cursor_cell else {
@@ -447,12 +576,66 @@ pub fn paint_terminal(
         _ => {
             p.rect_filled(head, 2.0, col);
             if let Some(i) = glyph {
-                // Re-draw the glyph under the block in the cell's background color, fading with the block.
-                let inv = if cell_bg == cc { c32(theme.bg) } else { cell_bg };
-                let g = crate::theme::lerp_color(reqs[i].color, inv, alpha);
-                p.galley_with_override_text_color(place(&reqs[i], &galleys[i]), galleys[i].clone(), g);
+                let r = &reqs[i];
+                if let Some(galley) = &galleys[i] {
+                    // Re-draw the glyph under the block in the cell's background color, fading with the block.
+                    let inv = if cell_bg == cc { c32(theme.bg) } else { cell_bg };
+                    let g = crate::theme::lerp_color(r.color, inv, alpha);
+                    p.galley_with_override_text_color(place(r, galley), galley.clone(), g);
+                } else if let Some(s) = r.emoji {
+                    sprites::paint(p, vec![(s, pos2(px(r.pos.x), px(r.pos.y)), r.color)]);
+                }
             }
         }
     }
     next
+}
+
+#[cfg(test)]
+mod tests {
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::Config;
+    use alacritty_terminal::vte::ansi::Processor;
+
+    use super::*;
+
+    /// The emoji in a line: the column each begins in, its characters, and how many cells its picture takes.
+    fn emoji_in(input: &str) -> Vec<(usize, String, usize)> {
+        let mut term = Term::new(Config::default(), &crate::pane::GridSize { cols: 12, rows: 2 }, VoidListener);
+        let mut parser: Processor = Processor::new();
+        for &b in input.as_bytes() {
+            parser.advance(&mut term, b);
+        }
+        let (line, mut text) = (&term.grid()[Line(0)], String::new());
+        (0..12).filter_map(|col| emoji_at(line, col, 12, &mut text).map(|cells| (col, text.clone(), cells))).collect()
+    }
+
+    #[test]
+    fn a_picture_for_each_emoji() {
+        assert_eq!(emoji_in("ok ✅ 漢 ✔ ⏺"), [(3, "✅".into(), 2)]);
+        assert_eq!(emoji_in("👩‍💻👍🏽"), [(0, "👩‍💻".into(), 2), (2, "👍🏽".into(), 2)]);
+        // One cell for the cursor: over the blank after it, or small.
+        assert_eq!(emoji_in("⚠️ a ⚠️b"), [(0, "⚠️".into(), 2), (4, "⚠️".into(), 1)]);
+        assert_eq!(emoji_in("1️⃣ 2"), [(0, "1️⃣".into(), 2)]);
+        // In the last column there is nothing after it.
+        assert_eq!(emoji_in("           ⚠️"), [(11, "⚠️".into(), 1)]);
+    }
+
+    #[test]
+    fn a_flag_is_two_letters() {
+        assert_eq!(emoji_in("🇮🇹 x")[0], (0, "🇮🇹".into(), 2));
+        // A letter alone is text.
+        assert!(emoji_in("🇮 x").is_empty());
+    }
+
+    #[test]
+    fn a_run_is_of_one_look() {
+        let req = |c: char, col: usize| GlyphReq { pos: Pos2::ZERO, row: 0, col, span: 8.0, c, combining: None, color: Color32::WHITE, bold: false, italic: false, behind: Behind::Ground, emoji: None, joined: false };
+        let first = req('=', 3);
+        assert!(req('>', 4).follows(&first));
+        assert!(!req('>', 5).follows(&first) && !req('a', 4).follows(&first));
+        assert!(!GlyphReq { row: 1, ..req('>', 4) }.follows(&first) && !GlyphReq { bold: true, ..req('>', 4) }.follows(&first));
+        assert!(!GlyphReq { color: Color32::RED, ..req('>', 4) }.follows(&first) && !GlyphReq { behind: Behind::Selection, ..req('>', 4) }.follows(&first));
+        assert!(!GlyphReq { combining: Some(">\u{301}".into()), ..req('>', 4) }.follows(&first));
+    }
 }

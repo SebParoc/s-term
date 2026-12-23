@@ -196,6 +196,8 @@ pub struct Config {
     pub font_family: String,
     pub font_size: f32,
     pub line_height: f32,
+    /// Punctuation a coding font joins (=> != ===) is drawn joined, where the font can.
+    pub ligatures: bool,
     pub cursor_glide: bool,
     /// The cursor fades in and out while idle.
     pub cursor_blink: bool,
@@ -341,6 +343,7 @@ impl Default for Config {
             font_family: String::new(),
             font_size: 14.0,
             line_height: 1.08,
+            ligatures: true,
             cursor_glide: true,
             cursor_blink: true,
             animations: true,

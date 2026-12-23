@@ -194,6 +194,11 @@ the panes. There is no title bar, tab strip or status bar.
   keep it open, and when everything in it ends meanwhile it closes by itself. Idle shells close at once, and so do programs
   that hold nothing (`less`, `man`, `htop`, `tail -f`, `git log`, and `tmux`). Settings → Terminal → *Ask before closing
   something that runs* turns the question off.
+- **Emoji** are in colour, in two cells, with the ones made of several (👩‍💻 👍🏽 🇮🇹 1️⃣) as one picture; copying gives all their
+  characters. They come from the colour emoji font your desktop uses (Noto Color Emoji on most); without one they are outlines
+  in the text's colour. Characters that are text unless a program asks for the emoji (✔ ✳ ▶ ™) stay text.
+- **Ligatures:** `=>` `!=` `===` `->` and the like are drawn as one sign where the font has them, as JetBrains Mono does. Each
+  still takes its own cells, and they come apart under the cursor. Settings → Appearance → *Ligatures* turns them off.
 - **Pictures** show in the panes and scroll with the text: the Kitty graphics protocol (`kitten icat plot.png`, matplotlib's
   kitty backends), iTerm2's inline images (`imgcat`) and Sixel (`img2sixel`, `chafa -f sixel`). Animations show their first
   frame.
@@ -557,7 +562,7 @@ minute or so of signing in there. **Try again** asks once more.
 - **what your panes printed**, scrollback included: it goes to that pane, with the search bar on the match
 - every action, with its shortcut
 - the side panel's views, and actions such as *Files: add folder…* and *Launchpad: new launcher…*
-- themes (*Theme: Ember*, *Switch to the light theme*) and quick toggles (animations, cursor glide, usage in the roster, title bars, the prompt…)
+- themes (*Theme: Ember*, *Switch to the light theme*) and quick toggles (animations, cursor glide, ligatures, usage in the roster, title bars, the prompt…)
 - every setting, which opens Settings at the right section
 - your launchers (*Run: name*)
 
@@ -575,7 +580,7 @@ controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change 
 
 | Section | What's in it |
 |---|---|
-| Appearance | Theme (dark: Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon; light: Daylight, Paper), dark, light or as the desktop has it, glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, what a new pane offers, marking each command, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
+| Appearance | Theme (dark: Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon; light: Daylight, Paper), dark, light or as the desktop has it, glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size, line height and ligatures, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, what a new pane offers, marking each command, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
 | Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, asking before something that runs is closed, what closing the window does with it, remembering closed tabs, reopening the last session at startup, what an agent did meanwhile, desktop notifications |
 | Files | Extra folders, hidden files, git-ignored files, the editor, offering to clean up worktrees, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |
@@ -780,6 +785,8 @@ glibc as new as yours.
 | `src/primary.rs` | The primary selection (middle-click, `Shift+Insert`): a `zwp_primary_selection_v1` client on Wayland, xclip or xsel on X11 |
 | `src/syntax.rs` | Lightweight per-line syntax highlighter for the built-in file viewer |
 | `src/render.rs` | Grid painting (italics, bold, undercurls, colored underlines, search & link highlights) |
+| `src/sprites.rs` | What egui can't draw in a pane, made once each on a thread and kept in shared textures: colour emoji, and the font's ligatures |
+| `src/emoji.rs` | Which characters are emoji, and their pictures from the system's colour emoji font |
 | `src/input.rs` | Keybindings, and keys to escape sequences |
 | `src/sidebar.rs` | Side panel: its views, and git and files on a background thread |
 | `src/sidebar/source.rs` | Source control: the changes, by agent, the commit box, push and pull |
@@ -788,6 +795,7 @@ glibc as new as yours.
 | `src/sidebar/review.rs` | Review: every change in one scroll beside the panes, and the remarks for the agents |
 | `src/sidebar/viewer.rs` | The viewer for files, Markdown and images; it reads Review's diffs too |
 | `src/sidebar/parts.rs` | The buttons, switches and clickable paths the two share |
+| `vendor/alacritty_terminal/` | The terminal emulation crate, with emoji made of several characters kept in one cell (its README says why) |
 | `vendor/smithay-clipboard/` | The clipboard crate egui uses on Wayland, with drag and drop added (its README says why) |
 | `src/launchpad.rs` | Launchpad view: the launcher list and editor, and the command lines they type |
 | `src/history.rs` | History: entries and their files, reading what a pane runs (agent conversation ids), the History view |
@@ -813,7 +821,7 @@ glibc as new as yours.
 S-term ships **JetBrains Mono** for the terminal and **Inter** for the interface, both under the SIL Open Font
 License. They're bundled by [s-style](https://github.com/SebParoc/s-style), with their licenses in its `assets/fonts/`. You can pick any installed monospace font in Settings. A character
 that none of these has (symbols, CJK, Nerd Font icons) is drawn with an installed font that does, found through
-fontconfig. The scorpion
+fontconfig, and so are emoji. The scorpion
 "S" app icon is in `assets/icon/`.
 
 ## License
