@@ -80,6 +80,46 @@ impl Row {
     }
 }
 
+/// The link tags S-term slips into a pane's cells itself, which lead nowhere.
+fn own(uri: &str) -> bool {
+    uri.starts_with(crate::commands::TAG) || uri.starts_with(crate::graphics::TAG)
+}
+
+/// The first and last row of the line of text that row `l` is in, with the rows it wraps over.
+fn line_bounds<T>(term: &Term<T>, l: i32) -> (i32, i32) {
+    let grid = term.grid();
+    let (history, screen, last) = (grid.history_size() as i32, grid.screen_lines() as i32, Column(grid.columns() - 1));
+    let wraps = |l: i32| grid[Line(l)][last].flags.contains(Flags::WRAPLINE);
+    let (mut top, mut bottom) = (l, l);
+    while top > -history && wraps(top - 1) {
+        top -= 1;
+    }
+    while bottom + 1 < screen && wraps(bottom) {
+        bottom += 1;
+    }
+    (top, bottom)
+}
+
+fn read_line<T>(term: &Term<T>, (top, bottom): (i32, i32)) -> Row {
+    let (grid, cols) = (term.grid(), term.grid().columns());
+    let mut row = Row::default();
+    for l in top..=bottom {
+        for c in 0..cols {
+            let cell = &grid[Line(l)][Column(c)];
+            // (The second half of a wide character belongs to the first.)
+            if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                row.chars.push(cell.c);
+                row.at.push(Point::new(Line(l), Column(c)));
+            }
+        }
+    }
+    let len = row.chars.iter().rposition(|c| !c.is_whitespace() && *c != '\0').map_or(0, |i| i + 1);
+    row.chars.truncate(len);
+    row.at.truncate(len);
+    row.full = row.at.last().is_some_and(|p| p.column.0 + 4 >= cols);
+    row
+}
+
 /// Finds a clickable OSC 8 hyperlink, web address, or existing local file or folder under `point`.
 pub fn link_at<T>(term: &Term<T>, point: Point, cwd: Option<&Path>) -> Option<LinkMatch> {
     let grid = term.grid();
@@ -91,7 +131,6 @@ pub fn link_at<T>(term: &Term<T>, point: Point, cwd: Option<&Path>) -> Option<Li
     }
 
     // 1. Explicit OSC 8 hyperlink on the hovered cell. (Those round prompts and in pictures' cells are S-term's own marks.)
-    let own = |uri: &str| uri.starts_with(crate::commands::TAG) || uri.starts_with(crate::graphics::TAG);
     if let Some(hl) = grid[point].hyperlink().filter(|h| !own(h.uri())) {
         let uri = hl.uri().to_string();
         if let Some((start, end)) = osc8_span(grid, history, screen, cols, point, &uri) {
@@ -102,35 +141,8 @@ pub fn link_at<T>(term: &Term<T>, point: Point, cwd: Option<&Path>) -> Option<Li
 
     // 2. The full logical line (following WRAPLINE backwards and forwards), so that wrapped addresses and paths are
     //    whole.
-    let wraps = |l: i32| grid[Line(l)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-    let bounds = |l: i32| {
-        let (mut top, mut bottom) = (l, l);
-        while top > -history && wraps(top - 1) {
-            top -= 1;
-        }
-        while bottom + 1 < screen && wraps(bottom) {
-            bottom += 1;
-        }
-        (top, bottom)
-    };
-    let read = |(top, bottom): (i32, i32)| {
-        let mut row = Row::default();
-        for l in top..=bottom {
-            for c in 0..cols {
-                let cell = &grid[Line(l)][Column(c)];
-                // (The second half of a wide character belongs to the first.)
-                if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    row.chars.push(cell.c);
-                    row.at.push(Point::new(Line(l), Column(c)));
-                }
-            }
-        }
-        let len = row.chars.iter().rposition(|c| !c.is_whitespace() && *c != '\0').map_or(0, |i| i + 1);
-        row.chars.truncate(len);
-        row.at.truncate(len);
-        row.full = row.at.last().is_some_and(|p| p.column.0 + 4 >= cols);
-        row
-    };
+    let bounds = |l: i32| line_bounds(term, l);
+    let read = |lines: (i32, i32)| read_line(term, lines);
     let (top, bottom) = bounds(point.line.0);
     let row = read((top, bottom));
     let index = |row: &Row| row.at.iter().rposition(|p| *p <= point).filter(|&i| !row.chars[i].is_whitespace() && row.at[i].line == point.line && point.column.0 - row.at[i].column.0 <= 1);
@@ -563,6 +575,275 @@ fn resolve(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+// ---------------------------------------------------------------------------------------------------- what is worth picking
+
+/// A part of a row of the grid: the line, its first column and the one after its last.
+pub type Seg = (i32, usize, usize);
+
+/// Something on the screen that is worth copying (`app/pick.rs` puts a letter on each).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick {
+    pub text: String,
+    /// What opens it, if anything does.
+    pub opens: Option<Opens>,
+    /// Each place where it stands, the lowest first, as the parts of rows it covers.
+    pub places: Vec<Vec<Seg>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Opens {
+    Link(LinkTarget),
+    /// A git hash, by the looks of it.
+    Commit,
+}
+
+/// The text in the rows a pane shows, read with the terminal locked, for `picks` to go through without.
+#[derive(Default)]
+pub struct Shown {
+    lines: Vec<i32>,
+    text: Vec<(Row, Vec<(usize, usize, String)>)>,
+    /// Addresses that a program broke over several rows.
+    broken: Vec<LinkMatch>,
+}
+
+/// A stretch of a line of text that is worth picking: its characters `a..b`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bit {
+    a: usize,
+    b: usize,
+    text: String,
+    opens: Option<Opens>,
+}
+
+/// What each line of text was found to have, so that only new ones are looked at again.
+pub type Known = std::collections::HashMap<String, Vec<Bit>>;
+
+/// Reads the rows that show `lines` of the grid (`commands::View::rows`), each with the rest of the text it wraps into.
+pub fn shown<T>(term: &Term<T>, lines: &[i32]) -> Shown {
+    let grid = term.grid();
+    let mut out = Shown { lines: lines.to_vec(), ..Default::default() };
+    let mut done = i32::MIN;
+    for &l in lines.iter().filter(|&&l| l >= -(grid.history_size() as i32) && l < grid.screen_lines() as i32) {
+        if l <= done {
+            continue;
+        }
+        let (top, bottom) = line_bounds(term, l);
+        done = bottom;
+        let row = read_line(term, (top, bottom));
+        if row.chars.is_empty() {
+            continue;
+        }
+        // OSC 8 links, by the characters they cover.
+        let mut links: Vec<(usize, usize, String)> = Vec::new();
+        for (i, p) in row.at.iter().enumerate() {
+            let Some(h) = grid[*p].hyperlink().filter(|h| !own(h.uri())) else { continue };
+            match links.last_mut() {
+                Some(last) if last.1 == i && last.2 == h.uri() => last.1 = i + 1,
+                _ => links.push((i, i + 1, h.uri().to_string())),
+            }
+        }
+        if row.full && row.last_word().iter().collect::<String>().contains("://") {
+            out.broken.extend(row.at.last().and_then(|p| link_at(term, *p, None)).filter(|m| m.end.line.0 > bottom));
+        }
+        out.text.push((row, links));
+    }
+    out
+}
+
+/// Every path (with its line), address, git hash, uuid, number that names something, name with a slash and quoted piece in
+/// `shown`, each once: from the last row up, and from left to right in a row. Paths may be read from `cwd`.
+pub fn picks(shown: &Shown, cwd: Option<&Path>, known: &mut Known) -> Vec<Pick> {
+    let mut out: Vec<Pick> = Vec::new();
+    let mut add = |text: &str, opens: &Option<Opens>, mut place: Vec<Seg>| {
+        place.retain(|s| shown.lines.binary_search(&s.0).is_ok());
+        if place.is_empty() || text.is_empty() {
+            return;
+        }
+        match out.iter_mut().find(|p| p.text == text) {
+            Some(p) => {
+                p.places.push(place);
+                p.opens = p.opens.take().or_else(|| opens.clone());
+            }
+            None => out.push(Pick { text: text.to_string(), opens: opens.clone(), places: vec![place] }),
+        }
+    };
+    let mut told = vec![false; shown.broken.len()];
+    for (row, links) in shown.text.iter().rev() {
+        let mut key: String = row.chars.iter().collect();
+        links.iter().for_each(|l| key += &format!("\0{} {}", l.0, l.2));
+        let bits = known.entry(key).or_insert_with(|| bits(&row.chars, links, cwd));
+        let within = |m: &LinkMatch, i: usize| m.contains(row.at[i]);
+        for (m, told) in shown.broken.iter().zip(&mut told).filter(|(m, told)| !**told && row.at.iter().any(|p| m.contains(*p))) {
+            *told = true;
+            // Its rows, without the blanks a program puts at their sides.
+            let inside = |r: &Row| r.at.iter().zip(&r.chars).filter(|(p, c)| m.contains(**p) && !c.is_whitespace()).map(|(p, _)| *p).collect::<Vec<_>>();
+            let place = shown.text.iter().flat_map(|(r, _)| segments(&inside(r))).collect();
+            add(&m.target.address(), &Some(Opens::Link(m.target.clone())), place);
+        }
+        for b in bits.iter().filter(|b| !shown.broken.iter().any(|m| within(m, b.a) || within(m, b.b - 1))) {
+            add(&b.text, &b.opens, segments(&row.at[b.a..b.b]));
+        }
+    }
+    out
+}
+
+/// The parts of rows that these cells, in order, cover.
+fn segments(at: &[Point]) -> Vec<Seg> {
+    let mut out: Vec<Seg> = Vec::new();
+    for p in at {
+        match out.last_mut() {
+            Some(s) if s.0 == p.line.0 => s.2 = p.column.0 + 1,
+            _ => out.push((p.line.0, p.column.0, p.column.0 + 1)),
+        }
+    }
+    out
+}
+
+/// The kinds of files whose names stand out without a folder before them.
+const EXTENSIONS: &[&str] = &["rs", "py", "js", "ts", "tsx", "jsx", "mjs", "json", "toml", "yaml", "yml", "md", "txt", "sh", "zsh", "fish", "c", "h", "cc", "cpp", "hpp", "go", "java", "kt", "rb", "php", "swift", "css", "scss", "html", "sql", "csv", "ipynb", "log", "lock", "cfg", "conf", "ini", "env", "xml", "svg", "png", "jpg", "pdf", "tex", "zip", "gz", "tar", "wasm", "so", "service", "patch", "diff"];
+
+/// What branches often begin with, before the slash.
+const BRANCHES: &[&str] = &["origin", "upstream", "refs", "heads", "remotes", "feature", "feat", "fix", "bugfix", "hotfix", "release", "chore", "docs", "refactor", "test", "wip"];
+
+fn is_hash(s: &str) -> bool {
+    matches!(s.len(), 7..=40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && s.bytes().any(|b| b.is_ascii_digit()) && s.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Whether a word that isn't a file here, nor an address with a scheme, is worth picking, and what opens it.
+fn worth(s: &str) -> Option<Option<Opens>> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if is_hash(s) {
+        return Some(Some(Opens::Commit));
+    }
+    // A uuid; a number long enough to name something (a process, a job); an issue's or a request's.
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_hexdigit())) || digits(s) && s.len() >= 5 || s.strip_prefix('#').is_some_and(digits) {
+        return Some(None);
+    }
+    // 192.168.1.20, and a port after it, which is most often a page.
+    let (host, port) = s.split_once(':').map_or((s, None), |(h, p)| (h, Some(p)));
+    if host.split('.').count() == 4 && host.split('.').all(|n| digits(n) && n.parse::<u8>().is_ok()) && port.is_none_or(|p| p.parse::<u16>().is_ok()) {
+        return Some(port.map(|_| Opens::Link(LinkTarget::Url(format!("http://{s}")))));
+    }
+    let letters = s.chars().filter(|c| c.is_alphabetic()).count();
+    if s.contains('/') {
+        // A path that isn't here, or a branch; not "and/or", "km/h" or a date.
+        let plain = s.chars().all(|c| c.is_alphanumeric() || "_.-~/+@:%#".contains(c));
+        let slashes = s.matches('/').count();
+        let first = s.split('/').next().unwrap_or("");
+        let name = s.starts_with(['~', '.', '@']) || slashes > 1 || s.contains(|c: char| c.is_ascii_digit() || ".-_".contains(c)) || BRANCHES.contains(&first);
+        return (plain && letters >= 3 && name && !s.starts_with("//") && !(s.starts_with('/') && slashes == 1)).then_some(None);
+    }
+    // main.rs, main.rs:12:5.
+    let (name, at) = s.split_once(':').unwrap_or((s, ""));
+    let (stem, ext) = name.rsplit_once('.')?;
+    let file = !stem.is_empty() && EXTENSIONS.contains(&ext) && name.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c));
+    (file && (at.is_empty() || at.split(':').all(digits))).then_some(None)
+}
+
+/// What is worth picking in a line of text, in order and apart from each other. `links` are its OSC 8 links.
+fn bits(chars: &[char], links: &[(usize, usize, String)], cwd: Option<&Path>) -> Vec<Bit> {
+    let mut out: Vec<Bit> = Vec::new();
+    let free = |out: &[Bit], a: usize, b: usize| out.iter().all(|o| b <= o.a || o.b <= a);
+    let text = |a: usize, b: usize| chars[a..b].iter().collect::<String>();
+    for (a, b, uri) in links {
+        let Some((target, _)) = parse_uri(uri) else { continue };
+        let said = match &target {
+            LinkTarget::File { path, line: Some(l), .. } => format!("{}:{l}", path.display()),
+            t => t.address(),
+        };
+        out.push(Bit { a: *a, b: *b, text: said, opens: Some(Opens::Link(target)) });
+    }
+    // Addresses, and files and folders that are there. A name begins a word, or follows what may stand before one.
+    let before = |c: char| "\"'`“‘([{<=:,|@*".contains(c) || framed(c);
+    let mut i = 0;
+    while i < chars.len() {
+        let begins = !chars[i].is_whitespace() && !before(chars[i]) && (i == 0 || chars[i - 1].is_whitespace() || before(chars[i - 1]));
+        let found = (begins && free(&out, i, i + 1)).then(|| detect_in_line(chars, i, cwd)).flatten();
+        match found {
+            Some((a, b, target, _)) if free(&out, a, b + 1) => {
+                let said = text(a, b + 1);
+                // A folder by its bare name is a word like any other more often than not.
+                if !matches!(target, LinkTarget::Dir(_)) || said.contains(['/', '.', '~']) {
+                    let said = match &target {
+                        LinkTarget::Url(u) => u.clone(),
+                        // (Python's `File "a.py", line 12`.)
+                        _ => said.replace("\", line ", ":"),
+                    };
+                    out.push(Bit { a, b: b + 1, text: said, opens: Some(Opens::Link(target)) });
+                }
+                i = i.max(b) + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    // Words that say what they are by how they look.
+    let cut = |c: char| c.is_whitespace() || "\"'`“”‘’()[]{}<>,;|=".contains(c) || framed(c);
+    let mut i = 0;
+    while i < chars.len() {
+        if cut(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let next = (i..chars.len()).find(|&j| cut(chars[j])).unwrap_or(chars.len());
+        let (mut a, mut b) = (i, next);
+        i = next;
+        while b > a && ".:!?…*".contains(chars[b - 1]) {
+            b -= 1;
+        }
+        while a < b && "*:".contains(chars[a]) {
+            a += 1;
+        }
+        if a == b || !free(&out, a, b) {
+            continue;
+        }
+        let word = text(a, b);
+        // git's `83db48f..bf2a3c1`, and a digest after its kind (`sha256:…`).
+        if let Some((x, y)) = word.split_once("..").map(|(x, y)| (x, y.trim_start_matches('.'))).filter(|(x, y)| is_hash(x) && is_hash(y)) {
+            out.push(Bit { a, b: a + x.len(), text: x.to_string(), opens: Some(Opens::Commit) });
+            out.push(Bit { a: b - y.len(), b, text: y.to_string(), opens: Some(Opens::Commit) });
+        } else if let Some(h) = word.rsplit_once(':').map(|w| w.1).filter(|h| h.len() == 64 && is_hash(h)) {
+            out.push(Bit { a: b - h.len(), b, text: h.to_string(), opens: None });
+        } else if let Some(opens) = worth(&word) {
+            out.push(Bit { a, b, text: word, opens });
+        } else if text(0, a).to_lowercase().ends_with("on branch ") {
+            out.push(Bit { a, b, text: word, opens: None });
+        }
+    }
+    // What stands in quotes: a branch, a command, a name. (Not JSON's keys, nor an apostrophe.)
+    let edge = |c: Option<&char>| c.is_none_or(|c| !c.is_alphanumeric());
+    let mut i = 0;
+    while i < chars.len() {
+        let close = match chars[i] {
+            c @ ('"' | '\'' | '`') => c,
+            '“' => '”',
+            '‘' => '’',
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let opening = i == 0 || edge(chars.get(i - 1));
+        let end = (i + 1..chars.len()).find(|&j| opening && chars[j] == close && edge(chars.get(j + 1)));
+        let Some(j) = end else {
+            i += 1;
+            continue;
+        };
+        let said = text(i + 1, j);
+        if (2..=80).contains(&(j - i - 1)) && said.trim() == said && said.chars().filter(|c| c.is_alphanumeric()).count() >= 2 && chars.get(j + 1) != Some(&':') && free(&out, i, j + 1) {
+            out.push(Bit { a: i + 1, b: j, text: said, opens: None });
+        }
+        i = j + 1;
+    }
+    out.sort_by_key(|b| b.a);
+    out
+}
+
+/// The lines programs draw boxes with, which end a word as a space does.
+fn framed(c: char) -> bool {
+    ('\u{2500}'..='\u{259f}').contains(&c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,5 +1053,53 @@ mod tests {
         assert_eq!(at(plain, 0, 10).map(|m| m.0).as_deref(), Some("https://example.com/one"));
         let short = "https://a.b/c\r\n/d/e\r\n";
         assert_eq!(at(short, 0, 3).map(|m| m.0).as_deref(), Some("https://a.b/c"));
+    }
+
+    /// What is worth picking in a line of text, and whether something opens it.
+    fn worth_in(line: &str, cwd: Option<&Path>) -> Vec<(String, bool)> {
+        bits(&line.chars().collect::<Vec<_>>(), &[], cwd).into_iter().map(|b| (b.text, b.opens.is_some())).collect()
+    }
+
+    #[test]
+    fn what_is_worth_picking_in_a_line() {
+        let d = project("picks");
+        let words = |line: &str| worth_in(line, Some(&d)).into_iter().map(|w| w.0).collect::<Vec<_>>();
+        for (line, want) in [
+            ("I changed src/app.rs:42 and `src/new.rs`, see https://example.com/a.", vec!["src/app.rs:42", "src/new.rs", "https://example.com/a"]),
+            ("8992a42 Keys stay with an open menu; (HEAD -> night, origin/night)", vec!["8992a42", "origin/night"]),
+            ("index 83db48f..bf2a3c1 100644", vec!["83db48f", "bf2a3c1", "100644"]),
+            ("Switched to branch 'r2-stage'", vec!["r2-stage"]),
+            ("On branch night", vec!["night"]),
+            ("run `cargo test --workspace` first", vec!["cargo test --workspace"]),
+            ("  at panes.rs:361:9 (listening on 192.168.1.20:8080, pid 48213)", vec!["panes.rs:361:9", "192.168.1.20:8080", "48213"]),
+            ("session 3f2c8a10-94be-4d11-a0c7-5b1e2d3c4f50, closes #128", vec!["3f2c8a10-94be-4d11-a0c7-5b1e2d3c4f50", "#128"]),
+            (r#"  "name": "s-term","#, vec!["s-term"]),
+            ("│ src/app.rs │", vec!["src/app.rs"]),
+            // Words, dates and half of a sentence are left alone.
+            ("it's and/or isn't at 60 km/h on 12/24/2026, e.g. src or docs. Done in 3.2s!", vec![]),
+        ] {
+            assert_eq!(words(line), want, "{line}");
+        }
+        assert_eq!(worth_in("src/app.rs origin/night 8992a42", Some(&d)), [("src/app.rs".to_string(), true), ("origin/night".into(), false), ("8992a42".into(), true)]);
+        assert_eq!(words(r#"  File "src/app/a.py", line 12, in run"#), ["src/app/a.py:12"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// On a screen each text is there once, at its lowest place first; addresses are whole, and S-term's own marks aren't links.
+    #[test]
+    fn the_screen_is_read_from_its_end() {
+        use crate::status::tests::Reader;
+        let mut r = Reader::new(30, 8, 7);
+        r.print("a1b2c3d one\r\n\x1b]133;A;s=7\x07❯ \x1b]133;B\x07git show a1b2c3d\r\n");
+        r.print("  see https://example.com/one\r\n  /two/three-four-five-six-78\r\n\x1b]8;;https://rust-lang.org\x1b\\日本\x1b]8;;\x1b\\ x");
+        let lines: Vec<i32> = (0..8).collect();
+        let found = picks(&shown(&r.term, &lines), None, &mut Known::new());
+        let texts: Vec<&str> = found.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, ["https://rust-lang.org", "https://example.com/one/two/three-four-five-six-78", "a1b2c3d"]);
+        assert_eq!(found[1].places, [vec![(2, 6, 29), (3, 2, 29)]]);
+        assert_eq!(found[2].places, [vec![(1, 11, 18)], vec![(0, 0, 7)]]);
+        // Only what shows: a line behind a fold isn't there.
+        let found = picks(&shown(&r.term, &[1, 4]), None, &mut Known::new());
+        assert_eq!(found.iter().map(|p| p.places.len()).collect::<Vec<_>>(), [1, 1]);
     }
 }

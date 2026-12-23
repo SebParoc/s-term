@@ -36,6 +36,8 @@ pub enum Action {
     PrevPrompt,
     NextPrompt,
     CopyLastOutput,
+    /// Puts a letter on each path, address, hash and the like in the pane, to copy, open or type it.
+    PickText,
     /// Paste the primary selection (the text last selected in any program), as middle-click does.
     PastePrimary,
     BroadcastAll,
@@ -187,6 +189,7 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("find", "Find in scrollback", "Ctrl+Shift+F", Action::Find),
     ("ask-selection", "Ask S-term about selection", "Ctrl+Shift+A", Action::AskSelection),
     ("copy-last-output", "Copy last command output", "Ctrl+Shift+L", Action::CopyLastOutput),
+    ("pick-text", "Pick text by its letter", "Ctrl+Shift+Space", Action::PickText),
     ("next-waiting", "Go to the agent that waits for you", "Ctrl+Shift+J", Action::NextWaiting),
     ("write-to-agent", "Write to an agent from here", "Ctrl+Shift+M", Action::WriteToAgent),
     ("prev-prompt", "Jump to previous prompt", "Ctrl+Alt+Up", Action::PrevPrompt),
@@ -274,6 +277,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::F => Some(Find),
             Key::A => Some(AskSelection),
             Key::L => Some(CopyLastOutput),
+            Key::Space => Some(PickText),
             Key::N => Some(NewWindow),
             Key::P => Some(OpenPalette),
             Key::J => Some(NextWaiting),

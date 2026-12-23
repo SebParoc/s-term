@@ -204,6 +204,10 @@ the panes. There is no title bar, tab strip or status bar.
 - **Copy and paste:** `Ctrl+Shift+C` and `Ctrl+Shift+V`. Plain `Ctrl+C` interrupts as usual, and plain `Ctrl+V` goes
   to the program, so Claude Code can paste an image from the clipboard. Turn on Settings → Terminal → *Copy on
   select* to copy as soon as you select.
+- **Pick text without the mouse:** `Ctrl+Shift+Space` puts a letter on every path (with its line), address, git hash, uuid,
+  branch, number and quoted piece in the pane, the lowest first. Type the letter to copy it, with `Shift` to open it (a file in
+  the viewer, an address in the browser, a commit in Review), or with `Alt` to type it where the cursor is. `Esc` or any
+  other key leaves; nothing you press meanwhile reaches the shell.
 - **Find in scrollback:** `Ctrl+Shift+F` opens a floating search bar on the focused pane (prefilled from your
   selection if you have one). Matches highlight across wrapped lines; press `Enter` / `Shift+Enter` to step through
   them, toggle `Aa` for case sensitivity, and press `Esc` to close. When it isn't in this pane, the bar names one that has it,
@@ -644,6 +648,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Shift+Insert` / middle-click | Paste the primary selection (the text last selected, in S-term or any other program; selecting in a pane sets it) |
 | `Ctrl+Shift+F` | Find in scrollback (`Enter` / `Shift+Enter` for next / previous match, or on to the pane that has it) |
+| `Ctrl+Shift+Space` | Pick a path, link, hash or the like by its letter: the letter copies it, with `Shift` opens it, with `Alt` types it |
 | `Ctrl+Shift+A` | Ask S-term about the current terminal selection |
 | `Ctrl+Shift+L` | Copy last completed command's output |
 | `Ctrl+Alt+↑/↓` | Jump to previous / next shell prompt |
@@ -749,6 +754,7 @@ glibc as new as yours.
 | `src/app/palette.rs` | The list of commands the box searches, and the Ask S-term popup |
 | `src/app/blocks.rs` | What a pane shows of each command (its line, mark, time, buttons, the command kept at the top) |
 | `src/app/start.rs` | What a new pane offers until something is typed |
+| `src/app/pick.rs` | Letters on what can be picked in a pane (`Ctrl+Shift+Space`) |
 | `src/app/away.rs` | The note of what an agent did while its pane was out of sight |
 | `src/app/hints.rs` | The shortcuts shown while `Ctrl+Shift` is held |
 | `src/app/ask.rs` | The conversation view, and the assistant's tools (reading panes, running commands, approvals) |
@@ -770,7 +776,7 @@ glibc as new as yours.
 | `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows. Its socket also answers `s-term read` and `send` |
 | `src/layout.rs` | The split tree |
 | `src/search.rs` | Scrollback search across wrapped lines |
-| `src/links.rs` | Finding the web address, OSC 8 hyperlink, file (`path:line` and the like) or folder at a place in the text |
+| `src/links.rs` | Finding the web address, OSC 8 hyperlink, file (`path:line` and the like) or folder at a place in the text, and all that is worth picking on a screen |
 | `src/notify.rs` | Click-to-focus desktop notifications (with Wayland `xdg_activation_v1`), the token that lets a program S-term opens come to the front, and synthesized sound presets |
 | `src/dnd.rs` | Files dragged to and from other programs on Wayland, through `vendor/smithay-clipboard` |
 | `src/files.rs` | What is done to files (new, rename, move, copy, trash, undo), opening them in other programs, and the editor |

@@ -9,6 +9,7 @@
 //! - `panes`    : the terminal panes (layout animation, mouse, painting)
 //! - `palette`  : the command palette (Ctrl+Shift+P)
 //! - `settings` : the settings page (Ctrl+,)
+//! - `pick`     : letters on what can be picked in a pane (Ctrl+Shift+Space)
 //! - `launch`   : runs the Launchpad's launchers in their panes
 //! - `history`  : records closed tabs and the session, reopens them
 //! - `closing`  : asks before closing what still runs
@@ -29,6 +30,7 @@ mod launch;
 mod look;
 mod palette;
 mod panes;
+mod pick;
 mod regions;
 mod roster;
 mod search;
@@ -147,6 +149,8 @@ pub struct STerm {
     zoom_accum: f32,
     /// "Font 15px" / "Zoom 110%" indicator and when it was triggered.
     zoom_hud: Option<(String, Instant)>,
+    /// The letters on what can be picked in a pane, while they are there.
+    picking: Option<pick::Picking>,
     /// Launchpad launchers that have a pane, by launcher id.
     launches: HashMap<u64, launch::Run>,
     /// What those panes are doing, refreshed a few times a second.
@@ -290,6 +294,7 @@ impl STerm {
             ),
             zoom_accum: 1.0,
             zoom_hud: None,
+            picking: None,
             launches: HashMap::new(),
             launch_status: Default::default(),
             launch_checked: None,
@@ -862,6 +867,7 @@ impl STerm {
             Action::PrevPrompt => self.jump_prompt(-1),
             Action::NextPrompt => self.jump_prompt(1),
             Action::CopyLastOutput => self.copy_last_output(ctx),
+            Action::PickText => self.pick_text(),
             Action::PastePrimary => self.paste_primary(),
             Action::BroadcastAll | Action::BroadcastOff => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -1082,7 +1088,7 @@ impl STerm {
     fn modal_open(&self) -> bool {
         // The Ask popup in its own window leaves the terminal usable.
         let ask_floating = self.palette.mode == palette::Mode::Ask && self.palette.ask_windowed;
-        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.branching.is_some() || self.closing.open() || self.sidebar.viewer_active()
+        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.branching.is_some() || self.closing.open() || self.sidebar.viewer_active() || self.picking.is_some()
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
@@ -1090,6 +1096,9 @@ impl STerm {
         let image_ctrl_v = std::mem::take(&mut self.image_v);
         if menu_takes_keys(ctx, &events) {
             return;
+        }
+        if self.picking.is_some() {
+            return self.pick_keys(ctx, &events);
         }
         // So does a text field in the side panel, search bar, or tab rename (they report this from the last frame).
         // And while files are dragged, Esc lets go of them.

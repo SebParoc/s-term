@@ -79,6 +79,12 @@ impl STerm {
         out
     }
 
+    /// Where pane `id`'s text is on screen: what it has under its header, and where the first cell begins.
+    pub(super) fn text_place(&self, id: crate::pane::PaneId, ppp: f32) -> Option<(Rect, Pos2)> {
+        let (_, body, inner) = pane_parts(*self.anim_rects.get(&id)?, self.stage.header);
+        Some((body, pos2((inner.min.x * ppp).round() / ppp, (inner.min.y * ppp).round() / ppp)))
+    }
+
     /// No pane shows: something else has the stage's `body`. They keep their size, and nothing finds them under the pointer.
     pub(super) fn no_panes(&mut self, body: Rect) {
         self.central = body;
@@ -329,6 +335,9 @@ impl STerm {
                         }
                         if item(ui, true, "Copy last command output  (Ctrl+Shift+L)") {
                             ctx_action = Some((id, "copy-last"));
+                        }
+                        if item(ui, true, "Pick text by its letter  (Ctrl+Shift+Space)") {
+                            ctx_action = Some((id, "pick"));
                         }
                         if has_sel && item(ui, true, "Ask S-term about selection  (Ctrl+Shift+A)") {
                             ctx_action = Some((id, "ask-sel"));
@@ -770,6 +779,7 @@ impl STerm {
                 "copy" => self.copy_selection(&ctx),
                 "paste" => self.paste_from_clipboard(),
                 "copy-last" => self.copy_last_output(&ctx),
+                "pick" => self.pick_text(),
                 "ask-sel" => self.ask_about_selection(),
                 "split-r" => self.do_action(input::Action::SplitSideBySide, &ctx),
                 "split-d" => self.do_action(input::Action::SplitStacked, &ctx),

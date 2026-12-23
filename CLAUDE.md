@@ -122,6 +122,7 @@ paints floats on light itself (s-style's cast a black shadow) and veils the back
 | Review | beside the panes, in the inspector's place, while `Sidebar::reviewing()`, on the panes' ground. `share_stage` (`stage.rs`) decides before the head is drawn whether it shares the stage and how wide the one pane beside it is (always `tab.focus`, 80 columns or more); `review_edge` drags the edge (`Config::review_cols`); with no room for both, `no_panes` | `Sidebar::review_ui(ui, …)` (`sidebar/review.rs`) | the snapshot, its own diffs, the agents' logs | `UiAction`s; `typing` while a remark or the commit message is written |
 | Panes | a child `Ui` over what the inspector leaves of the stage's body (inset 8 from the stage, under its head) | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
 | Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
+| Picker | over the focused pane | `pick_ui(ctx)` (`pick.rs`) | `rects`, `anim_rects`, what `links::picks` finds in the pane's view | acts on the letter in `pick_keys` |
 | Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)` (`sidebar/viewer.rs`), after `take_loaded` | the loaded file, the snapshot for its change and Insert path | `UiAction`s, and true to close |
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
 | New build offer | bottom centre of the terminal area, when no other offer is there | `build_offer(ctx, area)` (`app/hold.rs`) | whether the program's file was replaced | `STerm::restart` |
@@ -252,6 +253,10 @@ the same inside the box, so Enter always answers for the words before it.
 
 - An open right-click menu takes every key (`menu_takes_keys`, first thing in `handle_keyboard`): none may reach the program behind
   it.
+- While the picker is on (`STerm::picking`, `Ctrl+Shift+Space`), `modal_open` is true and `pick_keys` takes every key. `links::shown`
+  reads the rows of the pane's `View` with the terminal locked, `links::picks` looks through them after (it asks the disk), and each line
+  is looked at once (`Known`). It looks again when the pane printed or scrolled, and a text keeps its letter: a letter that was read must
+  never come to mean something else. To see it: `S_TERM_RUN='git log --oneline' S_TERM_DEMO=key=ctrl+shift+Space`.
 - To add an action: add the `Action` variant, its binding in `action_for`, its handling in `do_action`, an entry in
   the palette's command list (`app/palette.rs`), and a row in the README shortcut table.
 - Clickable widgets use `app::CLICK`, `CLICK_DRAG` and `DRAG` (and an equivalent `CLICK` in sidebar/usage_ui).
