@@ -1024,7 +1024,7 @@ mod tests {
     #[test]
     fn an_agent_s_card_has_what_the_roster_does_not_show() {
         const NOW: i64 = 1_765_000_000;
-        let live = |size: Option<u64>, totals: Vec<ModelTotal>, files: &[&str]| Live { label: String::new(), model: "claude-opus-5-6".into(), context_tokens: 124_000, context_size: size, context_pct: None, last_ts: NOW - 130, requests: 12, totals, here: false, changed: files.iter().map(|f| f.to_string()).collect(), changed_at: files.iter().map(|_| 0).collect(), step: None };
+        let live = |size: Option<u64>, totals: Vec<ModelTotal>, files: &[&str]| Live { label: String::new(), model: "claude-opus-5-6".into(), context_tokens: 124_000, context_size: size, context_pct: None, last_ts: NOW - 130, requests: 12, totals, changed: files.iter().map(|f| f.to_string()).collect(), changed_at: files.iter().map(|_| 0).collect(), step: None };
         let facts = |live: Option<Live>| agent_facts(&PaneAgent { tool: "claude", folder: Some("s-term".into()), conv: None, live }, NOW).into_iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>();
         let full = live(Some(200_000), vec![used("claude-opus-5-6", 2_900_000, Some(4.12), None)], &["/p/src/a.rs", "/p/b.rs", "/p/c.rs", "/p/d.rs"]);
         assert_eq!(facts(Some(full)), ["Model: Opus 5.6", "Context: 62 % of 200k", "Cost: $4.12", "Used: 2.9M tokens in 12 replies", "Edited: a.rs, b.rs, c.rs +1", "Last reply: 2 min ago", "Folder: s-term"]);

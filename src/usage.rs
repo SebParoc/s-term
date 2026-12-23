@@ -118,8 +118,6 @@ pub struct Live {
     pub last_ts: i64,
     pub requests: u32,
     pub totals: Vec<ModelTotal>,
-    /// The live session belongs to the focused pane's folder.
-    pub here: bool,
     /// The files it edited or wrote (its subagents' too), the latest first.
     pub changed: Vec<String>,
     /// When it edited each of them last (unix seconds).
@@ -240,7 +238,6 @@ impl QuotaGroup {
 /// Antigravity's plan quota, as `agy -p /usage` reports it.
 pub struct AgyQuota {
     pub groups: Vec<QuotaGroup>,
-    pub updated: i64,
 }
 
 /// Lowercase, with every run of other characters as one dash: "Claude Opus 5.5" -> "claude-opus-5-5".
@@ -994,7 +991,7 @@ impl ClaudeScanner {
                 .and_then(|d| Path::new(d).file_name().map(|n| n.to_string_lossy().into_owned()))
                 .or_else(|| focus.filter(|_| here).and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-            st.live = Self::live(f, sl, label, here);
+            st.live = Self::live(f, sl, label);
         }
         st
     }
@@ -1002,7 +999,7 @@ impl ClaudeScanner {
     /// A session's last reply: its model and context, with the window size from its status line.
     /// The status line's percentage is used only if it was written after that reply and measured
     /// something: a resumed session's first one reports 0% before its first request.
-    fn live(f: &ClaudeFile, sl: Option<&(i64, Value)>, label: String, here: bool) -> Option<Live> {
+    fn live(f: &ClaudeFile, sl: Option<&(i64, Value)>, label: String) -> Option<Live> {
         let latest = f.recs.iter().max_by_key(|r| r.ts)?;
         let cw = sl.map(|(_, v)| &v["context_window"]);
         let measured = cw.is_some_and(|c| ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().any(|k| c["current_usage"][k].as_u64().unwrap_or(0) > 0));
@@ -1016,7 +1013,6 @@ impl ClaudeScanner {
             last_ts: latest.ts,
             requests: f.recs.iter().map(|r| r.n).sum(),
             totals: aggregate(f.recs.iter()),
-            here,
             changed: f.changed.iter().rev().map(|(p, _)| p.clone()).collect(),
             changed_at: f.changed.iter().rev().map(|(_, t)| *t).collect(),
             step: f.step.clone(),
@@ -1027,7 +1023,7 @@ impl ClaudeScanner {
     /// last one still has its window size.
     fn session(&self, id: &str, status: &HashMap<String, (i64, Value)>) -> Option<Live> {
         let (path, f) = self.files.iter().find(|(p, _)| p.file_stem().is_some_and(|s| s == id) && !p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "subagents"))?;
-        let mut live = Self::live(f, status.get(id), String::new(), false)?;
+        let mut live = Self::live(f, status.get(id), String::new())?;
         // What its subagents (`<id>/subagents/*.jsonl` beside it) changed counts as its own.
         let subs = path.with_extension("").join("subagents");
         let mut changed: Vec<&(String, i64)> = self.files.iter().filter(|(p, _)| p.parent() == Some(subs.as_path())).flat_map(|(_, s)| s.changed.iter()).chain(f.changed.iter()).collect();
@@ -1402,15 +1398,15 @@ impl AgyScanner {
                 best = Some((p, c, last, here));
             }
         }
-        if let Some((p, c, _, here)) = best {
+        if let Some((p, c, ..)) = best {
             let id = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            st.live = self.live(&id, c, here);
+            st.live = self.live(&id, c);
         }
         st
     }
 
     /// Conversation `id`'s last step; labeled with its title.
-    fn live(&self, id: &str, c: &AgyConv, here: bool) -> Option<Live> {
+    fn live(&self, id: &str, c: &AgyConv) -> Option<Live> {
         let latest = c.recs.iter().max_by_key(|r| r.ts)?;
         let label = self.meta.get(id).map(|(t, _)| t.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "conversation".into());
         Some(Live {
@@ -1423,7 +1419,6 @@ impl AgyScanner {
             last_ts: latest.ts,
             requests: c.recs.len() as u32,
             totals: aggregate(c.recs.iter()),
-            here,
             changed: Vec::new(),
             changed_at: Vec::new(),
             step: None,
@@ -1433,7 +1428,7 @@ impl AgyScanner {
     /// Conversation `id` (its database's file name).
     fn session(&self, id: &str) -> Option<Live> {
         let c = self.convs.get(&Self::root().join("conversations").join(format!("{id}.db")))?;
-        self.live(id, c, false)
+        self.live(id, c)
     }
 }
 
@@ -1677,7 +1672,7 @@ fn parse_agy_quota(out: &str, now: i64) -> Option<AgyQuota> {
             (q.five_hour.is_some() || q.weekly.is_some()).then_some(q)
         })
         .collect();
-    (!groups.is_empty()).then_some(AgyQuota { groups, updated: now })
+    (!groups.is_empty()).then_some(AgyQuota { groups })
 }
 
 // ------------------------------------------------------------------------------------------- Codex
@@ -1883,13 +1878,13 @@ impl CodexScanner {
                 best = Some((f, last, here));
             }
         }
-        if let Some((f, _, here)) = best {
-            st.live = Self::live(f, here);
+        if let Some((f, ..)) = best {
+            st.live = Self::live(f);
         }
         st
     }
 
-    fn live(f: &CodexFile, here: bool) -> Option<Live> {
+    fn live(f: &CodexFile) -> Option<Live> {
         let latest = f.recs.iter().max_by_key(|r| r.ts)?;
         let ctx = latest.context();
         let label = f.cwd.as_deref().and_then(|c| Path::new(c).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "session".into());
@@ -1902,7 +1897,6 @@ impl CodexScanner {
             last_ts: latest.ts,
             requests: f.recs.len() as u32,
             totals: aggregate(f.recs.iter()),
-            here,
             changed: f.changed.iter().rev().map(|(p, _)| p.clone()).collect(),
             changed_at: f.changed.iter().rev().map(|(_, t)| *t).collect(),
             step: None,
@@ -1912,7 +1906,7 @@ impl CodexScanner {
     /// Session `id`: the rollout file whose name ends with it.
     fn session(&self, id: &str) -> Option<Live> {
         let (_, f) = self.files.iter().find(|(p, _)| p.file_stem().is_some_and(|s| s.to_string_lossy().ends_with(id)))?;
-        Self::live(f, false)
+        Self::live(f)
     }
 }
 

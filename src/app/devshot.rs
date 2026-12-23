@@ -260,7 +260,7 @@ impl STerm {
             // (In a repository with changes, they share those out: the first two of them.)
             let changed: Vec<String> = if real.is_empty() { changed.iter().map(|f| format!("/home/user/s-term/{f}")).collect() } else { real.iter().enumerate().filter(|(k, _)| i < 2 && k % 5 % 2 == i).map(|(_, f)| f.clone()).collect() };
             let changed_at = changed.iter().map(|_| now - 200).collect();
-            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed, changed_at, step: Some(("Editing the settings page".into(), now - 5)) });
+            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, changed, changed_at, step: Some(("Editing the settings page".into(), now - 5)) });
             if !model.is_empty() {
                 spent.push(crate::usage::Spent { tool, id: pgid.to_string(), last_ts: now - reply, totals: live.as_ref().map(|l: &Live| l.totals.clone()).unwrap_or_default(), ..Default::default() });
             }
