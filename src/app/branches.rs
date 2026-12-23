@@ -571,7 +571,7 @@ fn task_field(ui: &mut egui::Ui, theme: &crate::theme::Theme, text: &mut String,
         .desired_rows(2)
         .desired_width(inner.width())
         .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter));
-    let out = egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(inner.height()).auto_shrink(false).drag_to_scroll(false).show(&mut fui, |ui| ui.add(edit));
+    let out = egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(inner.height()).min_scrolled_height(0.0).auto_shrink(false).drag_to_scroll(false).show(&mut fui, |ui| ui.add(edit));
     super::dialog_scroll(ui, out.id);
     if take {
         out.inner.request_focus();

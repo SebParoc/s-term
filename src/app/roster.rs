@@ -188,6 +188,8 @@ struct Peek {
 
 /// How long a row says "Sent".
 const SENT: Duration = Duration::from_secs(3);
+/// How long a message that wasn't sent shows beside the rail by itself.
+const UNDONE: Duration = Duration::from_secs(8);
 /// How long the pointer rests on a tile of the rail before its card shows, and how long the card stays once it has left.
 const PEEK_S: f64 = 0.12;
 const LEAVE_S: f64 = 0.3;
@@ -530,7 +532,7 @@ fn compose(ui: &mut egui::Ui, look: &Look, r: Rect, id: Id, text: &mut String, h
         .desired_width(inner.width())
         .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
         .interactive(!busy);
-    let resp = egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(inner.height()).auto_shrink(false).drag_to_scroll(false).show(&mut fui, |ui| ui.add(edit)).inner;
+    let resp = egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(inner.height()).min_scrolled_height(0.0).auto_shrink(false).drag_to_scroll(false).show(&mut fui, |ui| ui.add(edit)).inner;
     if take && !busy {
         resp.request_focus();
         // (After what is there already.)
@@ -989,6 +991,8 @@ impl STerm {
         let turn = self.config.animations.then(|| ui.input(|i| i.time));
         if turn.is_some() && groups.iter().flat_map(|g| &g.rows).any(|r| r.running || r.agent.as_ref().is_some_and(|a| a.state == Some(State::Working))) {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if groups.iter().flat_map(|g| &g.rows).any(|r| r.running) {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
 
         // ---- head: the mark and the name, and how many agents need the user; its empty space moves the window like the
@@ -1298,7 +1302,9 @@ impl STerm {
         let hint = row.hint(self.config.agent_messages);
         let state = row.agent.as_ref().and_then(|a| a.state);
         let reply = hint.filter(|_| ask.is_none() && !writes && state != Some(State::Working) && !self.telling.sent(key)).map(|_| {
-            let g = p.layout_no_wrap("Reply".into(), look::ui(12.0, W::Medium), Color32::PLACEHOLDER);
+            // (What was written and not sent waits there.)
+            let words = if self.telling.drafts.contains_key(&key) { "Draft" } else { "Reply" };
+            let g = p.layout_no_wrap(words.into(), look::ui(12.0, W::Medium), Color32::PLACEHOLDER);
             let right = fig_at.map_or(r.max.x - 10.0, |at| at.x - 12.0);
             let rr = Rect::from_min_max(pos2(right - g.size().x - 6.0, says_y - 9.0), pos2(right + 6.0, says_y + 9.0));
             let resp = ui.interact(rr, id.with("reply"), CLICK);
@@ -1309,7 +1315,7 @@ impl STerm {
         let on_x = x.as_ref().is_some_and(|(_, r)| r.hovered());
         let over = resp.hovered() || on_fig || on_x || on_reply;
         let hot = ctx.animate_bool_with_time(id.with("h"), over, 0.1);
-        let reply = reply.filter(|_| over || state == Some(State::Done));
+        let reply = reply.filter(|_| over || state == Some(State::Done) || self.telling.drafts.contains_key(&key));
 
         // ---- the ground. A card's is solid: with glass its tint lies on a raised surface, never on the frame's light
         // (which would lift the tint, and its ink, past their contrast); matte, on the frame. Its quiet inks keep 4.5:1.
@@ -1865,7 +1871,9 @@ impl STerm {
         let mut peek = self.telling.peek.take().filter(|_| !self.modal_open());
         let on_tile = pointer.and_then(|at| tiles.iter().find(|(_, r)| r.contains(at))).map(|t| t.0);
         let shown = peek.as_ref().is_some_and(|k| k.card.is_positive());
-        if let Some(key) = self.telling.take.or(was) {
+        // (What couldn't be sent shows for a while by itself, with why.)
+        let undone = self.telling.open.filter(|k| on_tile.is_none() && self.telling.said.get(k).is_some_and(|(why, at)| why.is_some() && at.elapsed() < UNDONE));
+        if let Some(key) = self.telling.take.or(was).or(undone) {
             match &mut peek {
                 Some(k) if k.key == key => k.seen = now,
                 _ => peek = Some(Peek { key, since: f64::NEG_INFINITY, seen: now, card: Rect::NOTHING }),
