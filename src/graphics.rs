@@ -634,7 +634,7 @@ fn hls(h: usize, l: usize, s: usize) -> [u8; 3] {
 }
 
 fn sixel_size(data: &[u8]) -> Option<(u32, u32)> {
-    let (mut w, mut h) = (0, 0);
+    let (mut w, mut h) = (0usize, 0usize);
     let said = sixels(data, |x, band, n, bits, _| {
         if bits != 0 {
             w = w.max(x + n);
