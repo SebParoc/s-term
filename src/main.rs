@@ -31,6 +31,7 @@ mod files;
 mod fonts;
 mod git;
 mod glass;
+mod graphics;
 mod history;
 mod hold;
 mod icons;

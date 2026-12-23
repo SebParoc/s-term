@@ -30,6 +30,8 @@ libc = "0.2"
 polling = "3"
 # Decode images for the file viewer
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+# Already in the tree through image: the zlib data of the Kitty graphics protocol (graphics.rs)
+flate2 = "1"
 ureq = { version = "2", features = ["json"] }
 egui_commonmark = "0.18"
 # Already in the tree through eframe/winit: Wayland xdg_activation_v1 window raising when a notification is clicked.

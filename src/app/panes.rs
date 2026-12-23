@@ -27,8 +27,6 @@ const PAD: Vec2 = vec2(12.0, 8.0);
 pub(super) const SIDES: f32 = 2.0 * PAD.x;
 /// The name's part of a header that nothing at its right may take.
 const NAME_MIN: f32 = 120.0;
-/// How dark a pane out of focus gets (`dim_inactive`), of 255: told apart, and still easy to read, since watching the
-/// other pane is what a split is for.
 /// The corners of the panes' area (the panes are flush inside it).
 const ROUND: f32 = 10.0;
 /// Exponential smoothing rates (1/s): higher = snappier.
@@ -104,6 +102,9 @@ impl STerm {
         let cursor_k = if glide { 1.0 - (-dt * CURSOR_SPEED).exp() } else { 1.0 };
         let cursor_tail_k = if glide { 1.0 - (-dt * CURSOR_TAIL_SPEED).exp() } else { 1.0 };
         let time = ctx.input(|i| i.time);
+        for p in self.panes.values() {
+            p.status.pictures().tidy(time);
+        }
         let blink = self.config.cursor_blink && ctx.input(|i| i.focused);
         let mut next_frame = f32::INFINITY;
 
@@ -571,6 +572,7 @@ impl STerm {
                 blink,
                 search: search_hi,
                 link: hovered_link.as_ref(),
+                pictures: pane.status.pictures(),
             };
             next_frame = next_frame.min(render::paint_terminal(&frame, &term, &mut self.glyphs, &mut pane.cursor_anim));
             let strips = if self.config.command_marks && !alt { super::blocks::strips(&term, &pane.marks, &pane.status.log(), &view, pane.ai_tool().is_some()) } else { Default::default() };

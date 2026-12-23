@@ -2950,6 +2950,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_commonmark",
+ "flate2",
  "image",
  "libc",
  "polling",

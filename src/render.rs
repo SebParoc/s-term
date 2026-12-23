@@ -158,6 +158,7 @@ pub struct Frame<'a> {
     pub search: Option<SearchHighlight<'a>>,
     /// Optional hovered link (Ctrl+hover) to underline in this pane.
     pub link: Option<&'a crate::links::LinkMatch>,
+    pub pictures: &'a crate::graphics::Pictures,
 }
 
 /// Solid for this long after the cursor moves, then fades in and out.
@@ -233,6 +234,8 @@ pub fn paint_terminal(
     // (cell rect, index of its glyph in reqs, fg, bg)
     let mut cursor_cell: Option<(Rect, Option<usize>, Color32)> = None;
     let mut match_idx = 0usize;
+    // The cells that stand for a row of a picture.
+    let mut slices: Vec<crate::graphics::Slice> = Vec::new();
 
     let (grid, cols) = (term.grid(), term.grid().columns());
     let cells = f.view.rows.iter().enumerate().flat_map(|(row, &l)| {
@@ -240,9 +243,14 @@ pub fn paint_terminal(
         (0..cols).map(move |c| (row, Point::new(Line(l), Column(c)), &line[Column(c)]))
     });
     for (row, point, c) in cells {
-        let flags = c.flags;
+        let mut flags = c.flags;
         if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
             continue;
+        }
+        if let Some((id, part)) = crate::graphics::tag_of(c) {
+            slices.push(crate::graphics::Slice { row, col: point.column.0, id, part });
+            // (The line through it is only for alacritty.)
+            flags.remove(Flags::STRIKEOUT);
         }
 
         let bold = flags.contains(Flags::BOLD);
@@ -345,6 +353,11 @@ pub fn paint_terminal(
             });
         }
     }
+
+    // Over the ground and the selection, and under the cursor. A picture leaves out the cells with text in them.
+    let at = |row: usize, col: usize| Point::new(Line(f.view.rows[row]), Column(col));
+    let blank = |row: usize, col: usize| matches!(grid[at(row, col)].c, ' ' | '\t');
+    f.pictures.paint(p, f.origin, cell, cols, &slices, f.time, theme.selection, blank, |row, col| selection.is_some_and(|s| s.contains(at(row, col))));
 
     // Resolve all glyphs with one fonts lock; only unseen glyphs get laid out.
     let galleys: Vec<Arc<Galley>> = p.ctx().fonts(|fonts| {
