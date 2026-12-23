@@ -783,6 +783,13 @@ pub fn time(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_put_aside_or_interrupted_has_not_failed() {
+        assert!([1, 2, 127, 137, 139, 143].into_iter().all(|c| failure(c) && !suspended(c)));
+        assert!([0, 130, 141].into_iter().all(|c| !failure(c) && !suspended(c)));
+        assert!((146..=150).all(|c| !failure(c) && suspended(c)));
+    }
     use crate::status::tests::Reader;
 
     const SHELL: u32 = 7;

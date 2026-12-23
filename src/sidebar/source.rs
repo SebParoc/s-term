@@ -877,6 +877,24 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_stands_with_what_is_not_staged() {
+        let mut r = Rig::new("ui-conflict", "git checkout -qb side; echo side > a.txt; git commit -qam side; git checkout -q -; echo here > a.txt; git commit -qam here; git merge -q side >/dev/null 2>&1; echo more > extra.txt; git add extra.txt");
+        assert!(r.repo.sh("git status --short").contains("UU a.txt"), "{}", r.repo.sh("git status --short"));
+        r.until("both halves", |r| r.has("Staged") && r.has("Not staged") && r.has("a.txt") && r.has("extra.txt"));
+        assert!(r.at("extra.txt").min.y < r.at("Not staged").min.y && r.at("Not staged").min.y < r.at("a.txt").min.y);
+    }
+
+    #[test]
+    fn the_key_for_the_message_shows_its_field_when_a_file_covers_the_list() {
+        let mut r = Rig::new("ui-covered", "echo new > b.txt");
+        r.sb.write_commit();
+        assert!(!r.sb.reviewing(), "the list has the field itself");
+        r.sb.covered = true;
+        r.sb.write_commit();
+        assert!(r.sb.reviewing());
+    }
+
+    #[test]
     fn one_part_of_a_diff_is_staged_or_thrown_away() {
         let mut r = Rig::new("ui-hunks", "seq 1 40 > a.txt; git commit -qam long; sed -i 's/^3$/three/; s/^33$/last/' a.txt");
         r.click("a.txt", 0);

@@ -1262,10 +1262,22 @@ impl STerm {
         }
     }
 
+    /// Something was typed in `pane` since its agent ended, and may still stand at the prompt.
+    fn half_typed(&self, pane: PaneId) -> bool {
+        let then = self.idents.by_pane.get(&pane).and_then(|w| w.ended.as_ref()).map(|e| e.typed);
+        self.panes.get(&pane).is_some_and(|p| then.is_some_and(|n| n != p.typed()) && !p.at_empty_prompt())
+    }
+
     /// A failed agent is told to go on; one whose program ended is started again, in the same conversation.
     fn try_again(&mut self, row: &Row) {
         match row.agent.as_ref().and_then(|a| a.ended.as_ref()) {
             Some(_) if self.telling.again.is_some_and(|(k, at)| k == row.key() && at.elapsed() < SENT) => {}
+            // (Its line would be run with what stands at the prompt before it.)
+            Some(_) if self.half_typed(row.pane) => {
+                self.settings_open = false;
+                self.focus_pane(row.pane);
+                self.zoom_hud = Some(("Something is typed in its shell: run it or clear it first".into(), Instant::now()));
+            }
             Some(again) => {
                 self.telling.again = Some((row.key(), Instant::now()));
                 self.to_type.extend(again.clone().map(|line| (row.pane, line, Instant::now())));

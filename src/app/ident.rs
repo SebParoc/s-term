@@ -49,6 +49,9 @@ pub(super) struct Ident {
     pub msg: Option<String>,
     /// What an agent's conversation has cost so far ("$0.31", or its tokens when no price is known).
     pub cost: Option<String>,
+    /// The line that goes on with the agent's conversation, and whose it is (its process group): the History can't tell any more
+    /// once its program has ended.
+    pub resume: Option<(u32, String)>,
     /// The agent that ran here last, while nothing else has run since.
     pub ended: Option<Ended>,
 }
@@ -65,6 +68,8 @@ pub(super) struct Ended {
     pub at: i64,
     /// The line that goes on with its conversation, or when that isn't known the one that started it.
     pub again: Option<String>,
+    /// How much had been typed in the pane by then: what was typed since may stand at the prompt.
+    pub typed: u32,
     /// Its command line: the History says for up to two seconds more that it runs.
     argv: Vec<String>,
 }
@@ -259,7 +264,8 @@ impl STerm {
                         run: last.as_ref().map(|c| c.n),
                         code: last.as_ref().and_then(|c| c.code),
                         at: crate::history::now(),
-                        again: live.and_then(|l| crate::history::resume_line(l.agent.as_ref()?, &l.command)).or_else(|| last.as_ref().and_then(|c| c.text.clone())),
+                        again: w.resume.as_ref().map(|r| r.1.clone()).or_else(|| last.as_ref().and_then(|c| c.text.clone()).filter(|t| crate::commands::whole(t))),
+                        typed: p.typed(),
                         argv: live.map(|l| l.command.clone()).unwrap_or_default(),
                     }),
                     (None, Some(e)) if still_ended(e, last.as_ref().map(|c| c.n), last.as_ref().map_or(running.is_some_and(|c| *c != e.argv), |c| c.running())) => {
@@ -271,6 +277,8 @@ impl STerm {
                 },
                 _ => None,
             };
+            let known = |a: &crate::usage_ui::AgentPane| live.and_then(|l| crate::history::resume_line(l.agent.as_ref()?, &l.command)).map(|line| (a.pgid, line));
+            let resume = agent.and_then(|a| known(a).or_else(|| was.and_then(|w| w.resume.clone()).filter(|r| r.0 == a.pgid)));
             // (One that was put aside with Ctrl+Z hasn't ended: `fg` brings it back, and starting it again would make two.)
             let ended = ended.filter(|e| !e.code.is_some_and(crate::commands::suspended));
             // A pane the History hasn't read yet (it reads every 2 s) is asked once a frame until it has.
@@ -305,6 +313,7 @@ impl STerm {
                     None => a.msg.clone(),
                 }),
                 cost: agent.and_then(|a| self.sidebar.agent_cost(usage.as_deref(), a)),
+                resume,
                 ended,
             });
             places.push(at);
@@ -460,7 +469,7 @@ mod tests {
 
     #[test]
     fn a_pane_stays_its_agents_until_something_else_runs_there() {
-        let e = Ended { tool: "claude", hue: Color32::WHITE, name: "Fix the login".into(), run: Some(4), code: Some(1), at: 0, again: None, argv: vec![] };
+        let e = Ended { tool: "claude", hue: Color32::WHITE, name: "Fix the login".into(), run: Some(4), code: Some(1), at: 0, typed: 0, again: None, argv: vec![] };
         assert!(still_ended(&e, Some(4), false));
         assert!(!still_ended(&e, Some(5), false), "another command ran");
         assert!(!still_ended(&e, Some(4), true), "something runs");

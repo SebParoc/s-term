@@ -493,15 +493,17 @@ impl Pane {
 
     /// Bash draws prompt `n` again when it hears of a new width, from as many rows above the cursor as there were in the old one
     /// (`rows`): with fewer now it would write over the output above, with more it would leave its beginning there. So the
-    /// place is made as bash takes it to be: nothing from the prompt's first row on, and the cursor `rows` under that.
+    /// place is made as bash takes it to be: nothing from the prompt's first row on, and the cursor `rows` under that. On a full
+    /// screen what stands above goes up for it, into the scrollback.
     fn room_for_prompt(&self, n: u64, rows: i32) {
         let mut term = self.term.lock();
         let lines = term.grid().screen_lines() as i32;
         let Some(top) = crate::commands::prompts(&term, 0, lines, false).into_iter().rev().find(|p| p.n == n && p.col == 0).map(|p| p.top) else { return };
-        if top + rows >= lines {
+        if rows >= lines {
             return;
         }
-        let text = format!("\x1b[{};1H\x1b[J\x1b[{};1H", top + 1, top + rows + 1);
+        let up = (top + rows + 1 - lines).max(0);
+        let text = format!("\x1b[{};1H\x1b[J\x1b[{lines};1H{}\x1b[{};1H", top + 1, "\n".repeat(up as usize), top - up + rows + 1);
         let mut proc: alacritty_terminal::vte::ansi::Processor = Default::default();
         for &b in text.as_bytes() {
             proc.advance(&mut *term, b);
@@ -1253,6 +1255,37 @@ mod tests {
             // (Bash needs a moment to draw it again; then it stays so.)
             std::thread::sleep(std::time::Duration::from_millis(120));
             assert!(wait(&mut p, &|p| seen(p) == (2, true, true)), "{cols} wide: {:?}\n{}", seen(&p), text_tail_of(&p.term.lock(), 14));
+        }
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_line_on_a_full_screen_takes_no_output_with_it_when_the_pane_gets_wider() {
+        let dir = std::env::temp_dir().join(format!("s-term-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("rc");
+        std::fs::write(&rc, format!("PS1='❯ '\n. '{}/scripts/s-term-prompt.sh'\n", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let size = |cols| GridSize { cols, rows: 14 };
+        let mut p = Pane::spawn(77_004, tx, egui::Context::default(), Some(dir.clone()), size(22), egui::vec2(8.0, 16.0), &format!("bash --noprofile --rcfile {} -i", rc.display()), 1000, Default::default(), false).unwrap();
+        let wait = |p: &mut Pane, ok: &dyn Fn(&Pane) -> bool| (0..1000).any(|_| ok(p) || { std::thread::sleep(std::time::Duration::from_millis(10)); p.output += 1; p.read_commands(); false });
+        assert!(wait(&mut p, &|p| p.status.log().last() == 1 && p.at_empty_prompt()));
+        p.write(b"seq 101 130\r".to_vec());
+        assert!(wait(&mut p, &|p| p.status.log().last() == 2 && p.at_empty_prompt()));
+        let long = format!("echo {}", "y".repeat(45));
+        p.write(long.clone().into_bytes());
+        // Every line that was printed, once, and what is typed, once and whole.
+        let whole = |p: &Pane| {
+            let t = text_tail_of(&p.term.lock(), 200);
+            let typed: String = t.rsplit('❯').next().unwrap_or_default().split_whitespace().collect();
+            (101..=130).all(|n| t.lines().filter(|l| l.trim() == n.to_string()).count() == 1) && typed == long.replace(' ', "")
+        };
+        assert!(wait(&mut p, &whole));
+        for cols in [90, 24, 60, 22, 90] {
+            p.resize(size(cols), egui::vec2(8.0, 16.0));
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            assert!(wait(&mut p, &whole), "{cols} wide:\n{}", text_tail_of(&p.term.lock(), 40));
         }
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);

@@ -2156,6 +2156,16 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_under_its_repository_knows_its_own_changes() {
+        let mut s = snap("/srv/web/api", &[]);
+        let c = |rel: &str| Change { rel: rel.into(), from: None, kind: ChangeKind::Modified, staged: false, unstaged: true, adds: None, dels: None, mtime: None };
+        let by_path = ["/srv/web/main.rs", "/srv/web/api/main.rs"].map(|p| (PathBuf::from(p), ChangeKind::Modified)).into();
+        s.git = Some(GitInfo { root: "/srv/web".into(), branch: "main".into(), upstream: None, ahead: 0, behind: 0, remote: false, worktrees: 0, changes: vec![c("main.rs"), c("api/main.rs")], truncated: false, commits: vec![], ignored: Default::default(), by_path, dirty: Default::default() });
+        assert_eq!(file_news(&s, Path::new("/srv/web/api/main.rs")).map(|c| &c.rel[..]), Some("api/main.rs"));
+        assert!(file_news(&s, Path::new("/srv/web/api/other.rs")).is_none());
+    }
+
+    #[test]
     fn the_empty_space_under_each_tree_is_its_own() {
         let mut r = Rig::new("below", &["a.txt", "other/b.txt"]);
         let (dir, other) = (r.dir.clone(), r.dir.join("other"));
