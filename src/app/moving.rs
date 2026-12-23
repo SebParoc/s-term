@@ -52,7 +52,7 @@ impl STerm {
     pub(super) fn moving_ui(&mut self, ctx: &egui::Context) {
         let Some(mut m) = self.moving.take() else { return };
         let from = self.rects.iter().find(|r| r.0 == m.id).map(|r| r.1);
-        let Some(from) = from.filter(|_| !self.stage.review && !self.modal_open()) else { return };
+        let Some(from) = from.filter(|_| !self.strips() && !self.modal_open()) else { return };
         let own = m.id;
         let others = || self.rects.iter().filter(move |r| r.0 != own).copied();
         let pos = match m.demo {
@@ -127,15 +127,20 @@ impl STerm {
         self.moving = Some(m);
     }
 
+    /// One pane shows beside Review or a file, and the others are strips: there are no places to move to.
+    fn strips(&self) -> bool {
+        self.stage.review && !self.stage.whole
+    }
+
     /// The focused pane changes places with its neighbour that way; with none there, it goes along that whole edge of the tab.
     pub(super) fn move_pane(&mut self, dir: Dir) {
         if self.unseen() {
             return self.say_unseen();
         }
-        // (Nobody would see it: beside Review, and maximized, one pane shows.)
-        let only = if self.stage.review { "Beside Review" } else { "Maximized" };
-        if self.stage.review || self.tab().is_some_and(|t| t.zoomed.is_some()) {
-            self.zoom_hud = Some((format!("{only}: the other panes are out of sight"), std::time::Instant::now()));
+        // (Nobody would see it: the panes aren't in their places.)
+        if self.strips() || self.tab().is_some_and(|t| t.zoomed.is_some()) {
+            let why = if self.strips() { "Beside Review or a file the panes aren't in their places" } else { "Maximized: the other panes are out of sight" };
+            self.zoom_hud = Some((why.into(), std::time::Instant::now()));
             return;
         }
         let next = self.neighbor(dir);

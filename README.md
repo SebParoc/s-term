@@ -343,6 +343,9 @@ window it has the stage to itself, and `Esc` goes back.
 - The button is for working on it: **Edit** opens your editor (the one in Settings → Files, or else `$VISUAL` or `$EDITOR`; one
   that runs in a terminal gets a pane beside the focused one), and for Markdown it is the program your desktop uses for it, by
   name (*Open in S-docs*). The rest is in **⋯**: its folder, its path, a copy, the folder's previous and next file.
+- **Formatted Markdown** is for a quick look. A mermaid diagram is a card with the way to the program that draws it (when yours
+  for Markdown is more than a text editor) and its source, folded. A picture that isn't there says its name and *not found*, and
+  one on the web is a link: S-term fetches nothing. Tasks show what is done.
 - Click a folder of the path under the name to see it in Files.
 - The switch changes between the file (Markdown: formatted or source) and *Changes*, which shows what changed in it in [Review](#review).
 - Click in it, and `PageUp` and `PageDown` scroll it and `Ctrl+Shift+F` finds in it, until you type in the pane again. With the
@@ -457,7 +460,7 @@ a new tab, or press `Ctrl+Shift+R` to reopen the newest. A closed shell can't co
 new shells from what was saved:
 
 - **The layout, folders and scrollback:** a tab with splits comes back with the same splits, each pane in its old
-  folder with its recent scrollback restored dimmed above the fresh prompt.
+  folder, with what it printed last, in its colours, above the fresh prompt.
 - **Claude Code, Codex and Antigravity conversations resume:** S-term types `claude --resume <id>` (keeping `--model`,
   `--permission-mode` and `--dangerously-skip-permissions`), `codex resume <id>`, or `agy --resume <id>` (keeping
   `--model`, `--mode`, `--effort` and `--dangerously-skip-permissions`). It finds the id while the agent runs, from
@@ -834,6 +837,7 @@ glibc as new as yours.
 | `src/sidebar/branches.rs` | The Branches page and the clean-up list |
 | `src/sidebar/explorer.rs` | Files: the trees, picking and dragging, names typed in place, the search |
 | `src/sidebar/review.rs` | Review: every change in one scroll beside the panes, and the remarks for the agents |
+| `src/sidebar/formatted.rs` | Markdown, formatted: cut into blocks, and drawn |
 | `src/sidebar/viewer.rs` | The viewer for files, Markdown and images; it reads Review's diffs too |
 | `src/sidebar/parts.rs` | The buttons, switches and clickable paths the two share |
 | `vendor/alacritty_terminal/` | The terminal emulation crate, with emoji made of several characters kept in one cell (its README says why) |

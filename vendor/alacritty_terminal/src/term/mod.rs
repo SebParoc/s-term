@@ -1929,6 +1929,15 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
         trace!("Setting hyperlink: {:?}", hyperlink);
+        // S-term: a prompt begins a line of its own. What was printed without an end of line was filled up with spaces before it,
+        // and those must not join the two when the window gets wider.
+        if self.grid.cursor.point.column.0 == 0 && hyperlink.as_ref().is_some_and(|h| h.uri.starts_with("s-term-prompt:")) {
+            let above: Line = self.grid.cursor.point.line - 1i32;
+            if above >= self.grid.topmost_line() {
+                let last = self.last_column();
+                self.grid[above][last].flags.remove(Flags::WRAPLINE);
+            }
+        }
         self.grid.cursor.template.set_hyperlink(hyperlink.map(|e| e.into()));
     }
 

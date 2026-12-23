@@ -46,7 +46,7 @@ impl HistState {
 
 /// Maximum lines and bytes of scrollback stored per closed pane in `history.json`, and per open one in the session file.
 const MAX_SAVED_SCROLL_LINES: usize = 200;
-const MAX_SAVED_SCROLL_BYTES: usize = 16 * 1024;
+const MAX_SAVED_SCROLL_BYTES: usize = 32 * 1024;
 
 fn clamp_tail(s: String, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
@@ -63,9 +63,9 @@ fn clamp_tail(s: String, max_bytes: usize) -> String {
     s[start..].to_string()
 }
 
-/// The end of a terminal's text, as an entry keeps it. Only those lines are read, not the whole scrollback.
+/// The end of a terminal's text with its colours, as an entry keeps it. Only those lines are read, not the whole scrollback.
 fn kept_text<T>(term: &Term<T>) -> String {
-    let lines = crate::pane::lines_from(term, -(term.grid().history_size().min(MAX_SAVED_SCROLL_LINES) as i32));
+    let lines = crate::pane::styled_lines_from(term, -(term.grid().history_size().min(MAX_SAVED_SCROLL_LINES) as i32));
     clamp_tail(lines[lines.len().saturating_sub(MAX_SAVED_SCROLL_LINES)..].join("\n"), MAX_SAVED_SCROLL_BYTES)
 }
 

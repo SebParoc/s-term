@@ -661,28 +661,20 @@ impl Pane {
         text_tail_of(&self.term.lock(), max_lines)
     }
 
-    /// Feeds saved plain-text scrollback lines into the terminal grid (dimmed) with a subtle
-    /// separator, without touching the PTY. Used when reopening closed panes from History.
+    /// Feeds saved scrollback lines into the terminal grid, in the colours they had, with a subtle separator, without touching
+    /// the PTY. Used when reopening closed panes from History.
     pub fn seed_scrollback(&self, text: &str) {
         if text.trim().is_empty() {
             return;
         }
         let mut term = self.term.lock();
         let mut proc: alacritty_terminal::vte::ansi::Processor = Default::default();
-        let feed = |term: &mut Term<Listener>, proc: &mut alacritty_terminal::vte::ansi::Processor, s: &str| {
-            for &b in s.as_bytes() {
-                proc.advance(term, b);
-            }
-        };
-        feed(&mut term, &mut proc, "\x1b[2m");
-        for line in text.lines() {
-            feed(&mut term, &mut proc, line);
-            feed(&mut term, &mut proc, "\r\n");
+        let text = format!("{}\x1b[0;2m─── restored from history ───\x1b[0m\r\n", text.lines().flat_map(|l| [l, "\r\n"]).collect::<String>());
+        for &b in text.as_bytes() {
+            proc.advance(&mut *term, b);
         }
-        feed(&mut term, &mut proc, "─── restored from history ───\x1b[0m\r\n");
         if let Some(r) = &self.ring {
-            let text = text.lines().flat_map(|l| [l, "\r\n"]).collect::<String>();
-            r.lock().unwrap_or_else(|e| e.into_inner()).append(format!("\x1b[2m{text}─── restored from history ───\x1b[0m\r\n").as_bytes());
+            r.lock().unwrap_or_else(|e| e.into_inner()).append(text.as_bytes());
         }
     }
 
@@ -885,6 +877,39 @@ pub fn lines_from<T>(term: &Term<T>, from: i32) -> Vec<String> {
 /// a row is trimmed only where a line really ends: a row that wraps keeps its last spaces, which are
 /// part of the line ("aaaa bbbb cccc" wrapped after "bbbb " must not come back as "aaaa bbbbcccc").
 pub fn lines_between<T>(term: &Term<T>, from: i32, to: i32) -> Vec<String> {
+    lines_in(term, from, to, false)
+}
+
+/// `lines_from` with the colours and styles as the escape codes that print them; each row stands by itself.
+pub fn styled_lines_from<T>(term: &Term<T>, from: i32) -> Vec<String> {
+    lines_in(term, from, term.grid().screen_lines() as i32, true)
+}
+
+/// What turns a cell's colours and style on, after a reset: "31;1", or nothing for plain text.
+fn sgr(cell: &alacritty_terminal::term::cell::Cell) -> String {
+    use alacritty_terminal::term::cell::Flags;
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    let mut codes: Vec<String> = [(Flags::BOLD, "1"), (Flags::DIM, "2"), (Flags::ITALIC, "3"), (Flags::UNDERLINE, "4"), (Flags::INVERSE, "7"), (Flags::HIDDEN, "8"), (Flags::STRIKEOUT, "9")]
+        .iter()
+        .filter(|(f, _)| cell.flags.contains(*f))
+        .map(|(_, code)| code.to_string())
+        .collect();
+    for (color, plain, base) in [(cell.fg, NamedColor::Foreground, 30), (cell.bg, NamedColor::Background, 40)] {
+        match color {
+            Color::Named(n) if n == plain => {}
+            Color::Named(n) => match n as usize {
+                i @ 0..=7 => codes.push((base + i).to_string()),
+                i @ 8..=15 => codes.push((base + 60 + i - 8).to_string()),
+                _ => {}
+            },
+            Color::Indexed(i) => codes.push(format!("{};5;{i}", base + 8)),
+            Color::Spec(c) => codes.push(format!("{};2;{};{};{}", base + 8, c.r, c.g, c.b)),
+        }
+    }
+    codes.join(";")
+}
+
+fn lines_in<T>(term: &Term<T>, from: i32, to: i32, styled: bool) -> Vec<String> {
     use alacritty_terminal::index::{Column, Line};
     use alacritty_terminal::term::cell::Flags;
     let grid = term.grid();
@@ -892,19 +917,36 @@ pub fn lines_between<T>(term: &Term<T>, from: i32, to: i32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for l in from..to {
         let row = &grid[Line(l)];
-        let mut s = String::with_capacity(cols);
-        for c in 0..cols {
+        let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        let end = if wrapped { cols } else { (0..cols).rev().find(|&c| !row[Column(c)].c.is_whitespace()).map_or(0, |c| c + 1) };
+        let mut s = String::with_capacity(end);
+        let mut on = String::new();
+        let mut c = 0;
+        while c < end {
             let cell = &row[Column(c)];
+            c += 1;
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
+            }
+            if styled {
+                let now = sgr(cell);
+                if now != on {
+                    s.push_str(&if now.is_empty() { "\x1b[0m".to_string() } else { format!("\x1b[0;{now}m") });
+                    on = now;
+                }
             }
             s.push(cell.c);
             if let Some(zw) = cell.zerowidth() {
                 s.extend(zw);
             }
+            // (A tab is in the first of the cells it went over: the blanks after it are the tab's.)
+            while cell.c == '\t' && c < end && c % 8 != 0 && row[Column(c)].c == ' ' {
+                c += 1;
+            }
         }
-        let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-        let s = if wrapped { s } else { s.trim_end().to_string() };
+        if !on.is_empty() {
+            s.push_str("\x1b[0m");
+        }
         match lines.last_mut() {
             Some(prev) if prev.ends_with('\u{0}') => {
                 prev.pop();
@@ -1156,6 +1198,22 @@ mod tests {
         // A word cut by the wrap joins without a space, and a line that ends in spaces is still trimmed.
         let t = term(10, 4, "abcdefghijklm  \r\n");
         assert_eq!(lines_between(&t, 0, 4), vec!["abcdefghijklm"]);
+    }
+
+    #[test]
+    fn what_was_printed_comes_back_as_it_was() {
+        let printed = "real\t0m0.584s\r\nsys\t0m0.275s\r\na\tb\tc\r\n\x1b[1;31mfailed\x1b[0m in \x1b[38;5;208mmodel.py\x1b[0m \x1b[38;2;1;2;3;44mx\x1b[0m";
+        let t = term(40, 6, printed);
+        assert_eq!(lines_between(&t, 0, 4), vec!["real\t0m0.584s", "sys\t0m0.275s", "a\tb\tc", "failed in model.py x"]);
+        let kept = styled_lines_from(&t, 0).join("\r\n");
+        let again = term(40, 6, &kept);
+        use alacritty_terminal::index::{Column, Line};
+        for l in 0..4 {
+            for c in 0..40 {
+                let (a, b) = (&t.grid()[Line(l)][Column(c)], &again.grid()[Line(l)][Column(c)]);
+                assert_eq!((a.c, a.fg, a.bg, a.flags), (b.c, b.fg, b.bg, b.flags), "line {l}, column {c}");
+            }
+        }
     }
 
     #[test]

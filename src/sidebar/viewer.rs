@@ -23,6 +23,11 @@ const LONG_LINE: usize = 2000;
 const MAX_HITS: usize = 10_000;
 const FILE_CHECK: Duration = Duration::from_millis(600);
 
+/// The viewer can show this picture.
+pub(super) fn shows(path: &Path) -> bool {
+    ext_in(path, DECODABLE_EXTS)
+}
+
 /// The images the viewer can decode.
 const DECODABLE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"];
 const MARKDOWN_EXTS: &[&str] = &["md", "markdown", "mdx"];
@@ -55,8 +60,12 @@ pub struct FileView {
     dims: (u32, u32),
     /// Markdown source, for `.md` files (shown formatted when the switch says so).
     pub markdown: Option<String>,
+    /// The same cut into blocks, which is what is drawn.
+    blocks: Vec<formatted::Block>,
     /// The program the desktop opens it with, by name (Markdown only).
     opens_in: Option<String>,
+    /// It is for more than plain text: it can be expected to draw a diagram.
+    opens_drawn: bool,
     /// Nothing in it can be shown: a card says what it is.
     binary: bool,
     size: u64,
@@ -274,7 +283,13 @@ pub(super) fn load_preview(abs: &Path) -> FileView {
                 let mut v = classify(t.lines().map(String::from), false);
                 v.note = cut.then(|| format!("Only the first {} lines are shown.", v.lines.len()));
                 v.markdown = ext_in(abs, MARKDOWN_EXTS).then_some(t);
-                v.opens_in = v.markdown.as_ref().and_then(|_| crate::files::default_app(&["text/markdown", "text/plain"]));
+                if let Some(md) = &v.markdown {
+                    let plain = crate::files::default_app(&["text/plain"]);
+                    v.opens_in = crate::files::default_app(&["text/markdown"]);
+                    v.opens_drawn = v.opens_in.is_some() && v.opens_in != plain;
+                    v.opens_in = v.opens_in.take().or(plain);
+                    v.blocks = formatted::blocks(md, abs.parent().unwrap_or(Path::new("/")));
+                }
                 v
             }
             Ok(Content::Binary) => FileView { binary: true, ..Default::default() },
@@ -1416,11 +1431,15 @@ impl Viewer {
             return self.image(ui, theme);
         }
         match (&v.markdown, formatted) {
-            (Some(md), true) => {
+            (Some(_), true) => {
                 let go = self.go.take();
-                let (link, offset, page) = markdown(ui, theme, &mut self.md, md, &v.abs, go.map(|y| if y.is_nan() { 0.0 } else { y }));
+                let opens_in = v.opens_in.as_deref().filter(|_| v.opens_drawn);
+                let (click, offset, page) = markdown(ui, theme, &mut self.md, &v.blocks, &v.abs, opens_in, go.map(|y| if y.is_nan() { 0.0 } else { y }));
                 (self.offset, self.page) = (offset, page);
-                todo.extend(link.map(Do::Link));
+                todo.extend(click.map(|c| match c {
+                    formatted::Click::Link(l) => Do::Link(l),
+                    formatted::Click::Open => Do::Act(UiAction::OpenExternal(v.abs.clone())),
+                }));
             }
             _ if v.lines.is_empty() => {
                 ui.add_space(24.0);
@@ -1806,11 +1825,10 @@ fn card(ui: &mut egui::Ui, theme: &Theme, v: &FileView, todo: &mut Vec<Do>) {
 }
 
 /// Formatted Markdown in a readable centered column; its text is selectable like any label.
-/// A code line or table row wider than the column scrolls sideways inside the viewer instead of widening it.
-/// Returns the link clicked, as written, and how far it is scrolled with how much in view.
-pub(super) fn markdown(ui: &mut egui::Ui, theme: &Theme, cache: &mut egui_commonmark::CommonMarkCache, md: &str, file: &Path, go: Option<f32>) -> (Option<String>, f32, f32) {
-    // (The fonts have no glyph for the mark that asks for an emoji's coloured form.)
-    let md = &if md.contains('\u{fe0f}') { std::borrow::Cow::Owned(md.replace('\u{fe0f}', "")) } else { md.into() };
+/// What is wider than the column scrolls sideways inside the viewer instead of widening it.
+/// `opens_in`: the program that draws its diagrams, if there is one. Returns what was clicked, and how far it is scrolled with
+/// how much in view.
+pub(super) fn markdown(ui: &mut egui::Ui, theme: &Theme, cache: &mut egui_commonmark::CommonMarkCache, blocks: &[formatted::Block], file: &Path, opens_in: Option<&str>, go: Option<f32>) -> (Option<formatted::Click>, f32, f32) {
     let opened = ui.ctx().output(|o| o.open_url.is_some());
     let mut scroll = egui::ScrollArea::both().id_salt(("s-term-viewer-md", file)).auto_shrink(false);
     if let Some(y) = go {
@@ -1819,7 +1837,8 @@ pub(super) fn markdown(ui: &mut egui::Ui, theme: &Theme, cache: &mut egui_common
     }
     let out = scroll.show(ui, |ui| {
         let avail = ui.available_width();
-        let w = avail.min(920.0);
+        // (Some 100 characters of text a line: more is hard to read.)
+        let w = avail.min(780.0);
         ui.horizontal_top(|ui| {
             ui.add_space(((avail - w) / 2.0).max(0.0));
             ui.vertical(|ui| {
@@ -1831,16 +1850,17 @@ pub(super) fn markdown(ui: &mut egui::Ui, theme: &Theme, cache: &mut egui_common
                 style.visuals.widgets.noninteractive.fg_stroke.color = lerp_color(theme.ink.primary, theme.ink.secondary, 0.55);
                 style.visuals.widgets.active.fg_stroke.color = theme.ink.primary;
                 style.visuals.hyperlink_color = theme.accent;
-                // Pictures are named from the file's folder.
-                let dir = file.parent().map(|d| format!("file://{}/", d.display())).unwrap_or_else(|| "file://".into());
-                egui_commonmark::CommonMarkViewer::new().default_implicit_uri_scheme(dir).max_image_width(Some(w as usize)).show(ui, cache, md);
-                ui.add_space(24.0);
-            });
-        });
+                style.text_styles.insert(egui::TextStyle::Body, FontId::new(14.0, egui::FontFamily::Name(s_style::fonts::REGULAR.into())));
+                ui.add_space(8.0);
+                let click = formatted::show(ui, theme, cache, blocks, opens_in);
+                ui.add_space(32.0);
+                click
+            }).inner
+        }).inner
     });
     // A link is for the viewer to follow: egui would hand `docs/setup.md` to the browser.
     let link = if opened { None } else { ui.ctx().output_mut(|o| o.open_url.take()).map(|o| o.url) };
-    (link, out.state.offset.y, out.inner_rect.height())
+    (out.inner.or(link.map(formatted::Click::Link)), out.state.offset.y, out.inner_rect.height())
 }
 
 /// Puts the keyboard in a text field, all of it selected.

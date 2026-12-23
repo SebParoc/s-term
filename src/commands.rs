@@ -867,6 +867,20 @@ mod tests {
         assert_eq!(m.prompts().iter().map(|p| (p.n, typed(&r.term, p))).collect::<Vec<_>>(), [(1, Some("printf foo".into())), (2, Some("ls".into())), (3, None)]);
     }
 
+    /// The script fills the line up with spaces before the prompt: a wider window doesn't join the two.
+    #[test]
+    fn output_without_an_end_of_line_stays_apart_from_the_prompt() {
+        let mut r = Reader::new(20, 8, SHELL);
+        r.print(&format!("{}printf foo\r\n\x1b]133;C;s=7\x07foo{:20}\r\x1b]133;D;0;s=7\x07{}ls", prompt(), "", prompt()));
+        r.resize(50, 8);
+        let rows = |r: &Reader| crate::pane::lines_between(&r.term, 0, 4);
+        assert_eq!(rows(&r), ["❯ printf foo", "foo", "❯ ls"]);
+        // Output that filled its line exactly, too; and what the user types over the edge is still one line.
+        r.print(&format!("\r\n\x1b]133;C;s=7\x07{}{:50}\r\x1b]133;D;0;s=7\x07{}{}", "x".repeat(50), "", prompt(), "y".repeat(60)));
+        r.resize(80, 8);
+        assert_eq!(crate::pane::lines_between(&r.term, 0, 8)[3..], ["x".repeat(50), format!("❯ {}", "y".repeat(60))]);
+    }
+
     /// The marks of a shell started inside the pane's shell are that command's output; a shell that doesn't say who it
     /// is (fish) is taken at its word, unless the pane's own has spoken.
     #[test]

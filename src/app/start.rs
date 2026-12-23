@@ -228,7 +228,7 @@ impl STerm {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let fresh: Vec<(PaneId, PathBuf)> = fresh.iter().filter_map(|id| Some((*id, self.panes.get(id)?.cwd()?))).collect();
         // The conversations that go on in a pane are gone to, not opened twice.
-        let mut live: Vec<(PaneId, &PaneRec, &hist::Agent)> = self.hist.live.iter().filter(|(id, _)| self.panes.contains_key(id)).filter_map(|(id, p)| Some((*id, p, p.agent.as_ref()?))).collect();
+        let mut live: Vec<(PaneId, &PaneRec, &hist::Agent)> = self.hist.live.iter().filter(|(id, _)| self.panes.contains_key(*id)).filter_map(|(id, p)| Some((*id, p, p.agent.as_ref()?))).collect();
         live.sort_by_key(|l| l.0);
         let open: HashSet<String> = live.iter().map(|l| l.2.session.clone()).collect();
         let projects = &mut self.projects;
@@ -297,7 +297,7 @@ impl STerm {
         vec![
             t(Icon::Sparkle, "Give an agent a task", "Say what should be done: it works on a branch in a folder of its own, and you review what it did.", "new-branch", Action::NewBranch),
             t(Icon::Search, "Find anything", "One box for files, panes, branches, past commands, settings and what was printed.", "palette", Action::OpenPalette),
-            t(Icon::SplitRight, "Put two shells side by side", "A pane beside this one, in the same folder. Alt and the arrows go from one to the other.", "split-right", Action::SplitSideBySide),
+            t(Icon::SplitRight, "Split the pane", "Two shells side by side, in the same folder. Alt and the arrows go from one to the other.", "split-right", Action::SplitSideBySide),
         ]
     }
 

@@ -85,6 +85,7 @@ impl STerm {
         let theme = &self.theme;
         let bg = c32(theme.bg);
         let (mut go, mut all, mut turning) = (None, false, false);
+        let here = self.tab().map(|t| t.focus).and_then(|f| self.idents.by_pane.get(&f)).and_then(|w| w.where_());
         for (i, &(id, r)) in peeks.iter().enumerate() {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
             let resp = ui.interact(r, Id::new(("s-term-peek", id)), CLICK);
@@ -135,7 +136,11 @@ impl STerm {
                 right -= 18.0;
             }
             let name = who.map_or("shell", |w| w.name.as_str());
-            look::text_cut(&p, pos2(r.min.x + 40.0, y), name, look::ui(13.0, W::Medium), lerp_color(look.ink2, look.ink1, hot), right - r.min.x - 40.0);
+            let end = look::text_cut(&p, pos2(r.min.x + 40.0, y), name, look::ui(13.0, W::Medium), lerp_color(look.ink2, look.ink1, hot), right - r.min.x - 40.0).max.x + 9.0;
+            // (Where it works, when that is another place than the head says.)
+            if let Some(place) = who.and_then(|w| w.where_()).filter(|p| Some(p) != here.as_ref() && right - end > 28.0) {
+                look::place_cut(&p, pos2(end, y), &place, look::ui(12.5, W::Regular), look.ink3, right - end);
+            }
             // ---- the last lines on its screen, in its own size
             let body = Rect::from_min_max(pos2(r.min.x + 12.0, head.max.y + 2.0), pos2(r.max.x - 12.0, r.max.y - FOOT + 2.0));
             let newest = pane.status.log().last();

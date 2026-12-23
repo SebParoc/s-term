@@ -89,7 +89,7 @@ pub struct PaneRec {
     /// The foreground program's command line; empty when the shell was at its prompt.
     pub command: Vec<String>,
     pub agent: Option<Agent>,
-    /// Recent scrollback lines saved when the pane closed (restored dimmed above the new prompt).
+    /// Recent scrollback lines saved when the pane closed (restored above the new prompt), with escape codes for their colours.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub scrollback: String,
 }

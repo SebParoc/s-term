@@ -40,6 +40,8 @@ unicode-properties = { version = "0.1", default-features = false, features = ["e
 flate2 = "1"
 ureq = { version = "2", features = ["json"] }
 egui_commonmark = "0.18"
+# What egui_commonmark reads Markdown with: the viewer draws most of it itself (src/sidebar/formatted.rs).
+pulldown-cmark = { version = "0.12", default-features = false }
 # Already in the tree through eframe/winit: Wayland xdg_activation_v1 window raising when a notification is clicked.
 raw-window-handle = "0.6"
 # Already in the tree through egui-winit: the Wayland clipboard, here with drag and drop added (dnd.rs, [patch] below).

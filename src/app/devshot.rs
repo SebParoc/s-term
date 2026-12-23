@@ -402,10 +402,13 @@ impl STerm {
                         }
                     }
                     // A file in the viewer, at a line after the last colon (`view=src/app.rs:120`).
-                    s if s.starts_with("view=") => match s[5..].rsplit_once(':').and_then(|(p, n)| Some((p, n.parse().ok()?))) {
-                        Some((p, n)) => self.sidebar.open_preview_at(PathBuf::from(p), Some(n)),
-                        None => self.sidebar.open_preview(PathBuf::from(&s[5..])),
-                    },
+                    s if s.starts_with("view=") => {
+                        let whole = |p: &str| std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));
+                        match s[5..].rsplit_once(':').and_then(|(p, n)| Some((p, n.parse().ok()?))) {
+                            Some((p, n)) => self.sidebar.open_preview_at(whole(p), Some(n)),
+                            None => self.sidebar.open_preview(whole(&s[5..])),
+                        }
+                    }
                     s if s.starts_with("viewfind=") => self.sidebar.viewer_find(&s[9..]),
                     s if s.starts_with("filter=") || s.starts_with("reveal=") || s == "filenotice" => self.sidebar.explorer_demo(s),
                     s if s.starts_with("folder=") => crate::sidebar::Sidebar::add_folder(&mut self.config, PathBuf::from(&s[7..])),
