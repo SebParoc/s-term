@@ -18,8 +18,13 @@ const BRANCH_FOR: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Ident {
-    /// What the pane is called: an agent's conversation (its title), else the program in front, else the shell.
+    /// What the pane is called: an agent's conversation (its title), else the command that runs, else the last one that
+    /// did, else the shell.
     pub name: String,
+    /// The command a shell's name is of, when the shell marks its commands: how long it runs, or how it ended.
+    pub run: Option<crate::commands::Command>,
+    /// A shell that waits at its prompt.
+    pub idle: bool,
     /// The repository's folder name, or the folder's own outside one.
     pub project: Option<String>,
     pub branch: Option<String>,
@@ -40,11 +45,6 @@ pub(super) struct Ident {
 }
 
 impl Ident {
-    /// The letter on its disc.
-    pub fn initial(&self) -> String {
-        self.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_lowercase().to_string()).unwrap_or_default()
-    }
-
     /// "s-term ⎇ fix-meter", or the folder outside a repository.
     #[allow(dead_code)]
     pub fn where_(&self) -> Option<String> {
@@ -75,7 +75,7 @@ pub(super) struct Idents {
 }
 
 impl Idents {
-    /// The pane's colour (one of `agent_color`'s four), given once and kept while the pane lives: the first no
+    /// The pane's colour (one of `agent_hue`'s four), given once and kept while the pane lives: the first no
     /// live agent wears, in this window or in `others` (other windows' agents' slots), else the one worn least.
     pub(super) fn slot(&mut self, id: PaneId, others: impl IntoIterator<Item = usize>) -> usize {
         if let Some(&s) = self.hues.get(&id) {
@@ -96,6 +96,10 @@ impl STerm {
     pub(super) fn idents(&mut self) {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let shell = std::env::var("SHELL").ok().and_then(|s| Path::new(&s).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "shell".into());
+        for p in self.panes.values_mut() {
+            p.read_commands();
+        }
+        self.note_focus();
         let ids = &mut self.idents;
         ids.hues.retain(|id, _| self.panes.contains_key(id));
         ids.repos.retain(|_, (_, at)| at.elapsed() < BRANCH_FOR * 30);
@@ -106,10 +110,14 @@ impl STerm {
             let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id);
             let tool = agent.map(|a| a.tool);
             // An agent is named as `track_agents` named it (screenshot mode's samples have their own titles).
-            let name = match (agent, live.and_then(|l| l.command.first())) {
-                (Some(a), _) => a.name.clone(),
-                (None, Some(cmd)) => Path::new(cmd).file_name().map_or_else(|| cmd.clone(), |n| n.to_string_lossy().into_owned()),
-                (None, None) => shell.clone(),
+            let run = if agent.is_some() { None } else { p.status.log().latest().cloned() };
+            let running = live.map(|l| &l.command[..]).filter(|c| !c.is_empty());
+            let idle = agent.is_none() && run.as_ref().map_or(running.is_none(), |c| !c.running());
+            let name = match (agent, run.as_ref().and_then(|c| c.text.clone()), running) {
+                (Some(a), ..) => a.name.clone(),
+                (None, Some(text), _) => text,
+                (None, None, Some(cmd)) => command_line(cmd),
+                (None, None, None) => shell.clone(),
             };
             // A pane the History hasn't read yet (it reads every 2 s) is asked once a frame until it has.
             let cwd = live.map_or_else(|| p.cwd(), |l| l.cwd.clone());
@@ -120,11 +128,12 @@ impl STerm {
                 }
                 found.clone()
             });
-            // Agents take the theme's four agent colours in turn, as s-style gives them to every app.
-            let hue = agent.map(|a| s_style::sidebar::agent_color(&self.theme, a.hue.unwrap_or_else(|| ids.slot(id, []))));
+            let hue = agent.map(|a| crate::theme::agent_hue(&self.theme, a.hue.unwrap_or_else(|| ids.slot(id, []))));
             let folder = cwd.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
             by_pane.insert(id, Ident {
                 name,
+                run,
+                idle,
                 project: repo.as_ref().map(|r| r.0.clone()).or(folder),
                 branch: repo.and_then(|r| r.1),
                 place: cwd.as_deref().map(|d| tilde(d, home.as_deref())),
@@ -150,6 +159,13 @@ pub(super) fn tool_name(tool: &str) -> &'static str {
         "codex" => "Codex",
         _ => "Antigravity",
     }
+}
+
+/// A program's command line as it would be typed: its name without its folder, then its arguments.
+fn command_line(cmd: &[String]) -> String {
+    let name = cmd.first().map(|c| Path::new(c).file_name().map_or_else(|| c.clone(), |n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    let line = std::iter::once(name.as_str()).chain(cmd[1.min(cmd.len())..].iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+    line.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect::<String>().trim_end().to_string()
 }
 
 /// `/home/me/code` as `~/code`.
@@ -230,9 +246,15 @@ mod tests {
     }
 
     #[test]
+    fn a_program_is_named_by_its_command_line() {
+        let l = |a: &[&str]| command_line(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!((l(&["/usr/bin/cargo", "test", "--release"]), l(&["vim"]), l(&[])), ("cargo test --release".into(), "vim".into(), String::new()));
+    }
+
+    #[test]
     fn a_pane_reads_as_who_and_where() {
         let id = Ident { name: "Fix the login redirect".into(), project: Some("s-term".into()), branch: Some("fix-meter".into()), ..Default::default() };
-        assert_eq!((id.initial().as_str(), id.where_().as_deref()), ("f", Some("s-term ⎇ fix-meter")));
+        assert_eq!(id.where_().as_deref(), Some("s-term ⎇ fix-meter"));
         let shell = Ident { name: "bash".into(), place: Some("~/notes".into()), ..Default::default() };
         assert_eq!(shell.where_().as_deref(), Some("~/notes"));
         assert_eq!(tilde(Path::new("/h/me/code"), Some(Path::new("/h/me"))), "~/code");

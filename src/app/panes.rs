@@ -1,13 +1,14 @@
 //! Terminal panes: animated layout, mouse handling and painting.
 
-use alacritty_terminal::grid::{Dimensions as _, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
-use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Rounding, Stroke, Vec2};
+use egui::{pos2, vec2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Rounding, Stroke, Vec2};
 
+use super::blocks::BlockAct;
 use super::{STerm, CLICK_DRAG, DRAG};
+use crate::commands::{self, View};
 use crate::config::{CursorStyle, PaneHeaders};
 use crate::icons::{self, Icon};
 use crate::input;
@@ -36,13 +37,13 @@ const EDGE_SCROLL_MIN: f32 = 10.0;
 const EDGE_SCROLL_PER_CELL: f32 = 6.0;
 const EDGE_SCROLL_MAX: f32 = 200.0;
 
-fn grid_point(pos: Pos2, origin: Pos2, cell: Vec2, size: GridSize, offset: usize) -> (Point, Side) {
+fn grid_point(pos: Pos2, origin: Pos2, cell: Vec2, size: GridSize, view: &View) -> (Point, Side) {
     let x = ((pos.x - origin.x) / cell.x).max(0.0);
     let y = ((pos.y - origin.y) / cell.y).max(0.0);
     let col = (x as usize).min(size.cols.saturating_sub(1));
     let row = (y as usize).min(size.rows.saturating_sub(1));
     let side = if x.fract() > 0.5 { Side::Right } else { Side::Left };
-    (Point::new(Line(row as i32 - offset as i32), Column(col)), side)
+    (Point::new(Line(view.line(row)), Column(col)), side)
 }
 
 /// The (column, row) on screen under `pos`, clamped to the grid so a drag past the pane's edge stays on it.
@@ -50,6 +51,11 @@ fn cell_at(pos: Pos2, origin: Pos2, cell: Vec2, size: GridSize) -> (usize, usize
     let col = (((pos.x - origin.x) / cell.x).max(0.0) as usize).min(size.cols.saturating_sub(1));
     let row = (((pos.y - origin.y) / cell.y).max(0.0) as usize).min(size.rows.saturating_sub(1));
     (col, row)
+}
+
+/// `s` cut with "…" after `max` characters.
+pub(super) fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max).chain(['…']).collect() }
 }
 
 /// Splits a pane rect into (header, body, terminal text area).
@@ -154,6 +160,10 @@ impl STerm {
         let mut link_hint: Option<(Rect, String)> = None;
         let mut ctx_action: Option<(crate::pane::PaneId, &'static str)> = None;
         let mut link_acts: Vec<crate::sidebar::UiAction> = vec![];
+        let mut block: Option<(crate::pane::PaneId, BlockAct)> = None;
+        let mut started: Option<(crate::pane::PaneId, super::start::StartAct)> = None;
+        let mut fresh = false;
+        let (box_keys, dialog) = (self.keys_for("palette"), self.hist.offer.is_some());
         let modal = self.modal_open();
         let ctrl_held = ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt);
         if !ctrl_held || modal {
@@ -175,6 +185,9 @@ impl STerm {
                 rows: ((target_inner.height() / cell.y).floor() as usize).max(1),
             };
             pane.resize(size, cell);
+            // Which lines are in which rows: with folded outputs, not simply the last ones.
+            let newest = pane.status.log().last();
+            pane.marks.read(&pane.term.lock(), pane.output, newest, false);
 
             let (header, body, inner) = pane_parts(r, header_h);
             let origin = snap_px(inner.min);
@@ -185,8 +198,8 @@ impl STerm {
             if ctrl_held && !modal && pane.press.is_none_or(|p| matches!(p, Press::Link)) {
                 if let Some(pos) = resp.hover_pos().or(resp.interact_pointer_pos()).filter(|p| body.contains(*p)) {
                     let term = pane.term.lock();
-                    let offset = term.grid().display_offset();
-                    let (pt, _) = grid_point(pos, origin, cell, size, offset);
+                    let view = View::of(&term, pane.marks.folds());
+                    let (pt, _) = grid_point(pos, origin, cell, size, &view);
                     let cached = self.hover_link.as_ref().filter(|(pid, cpt, _)| *pid == id && *cpt == pt);
                     hovered_link = match cached {
                         Some((_, _, m)) => m.clone(),
@@ -219,8 +232,8 @@ impl STerm {
                 let mods = ui.input(|i| i.modifiers);
                 let sgr = input::MouseEnc::of(mode);
                 let app_mouse = mode.intersects(TermMode::MOUSE_MODE);
-                let offset = term.grid().display_offset();
-                let at = |pos| grid_point(pos, origin, cell, size, offset);
+                let view = View::of(&term, pane.marks.folds());
+                let at = |pos| grid_point(pos, origin, cell, size, &view);
                 // Bytes for the program, written once the terminal is unlocked.
                 let mut out = Vec::new();
                 let down = resp.is_pointer_button_down_on();
@@ -231,6 +244,12 @@ impl STerm {
                 if resp.secondary_clicked() {
                     let at = resp.interact_pointer_pos().filter(|p| body.contains(*p)).map(|p| at(p).0);
                     self.menu_link = at.and_then(|pt| crate::links::link_at(&term, pt, pane.cwd().as_deref())).map(|l| (id, l.target));
+                    self.menu_command = at.filter(|_| !mode.contains(TermMode::ALT_SCREEN)).and_then(|pt| {
+                        pane.marks.read_now(&term, pane.output, newest);
+                        let p = pane.marks.at(pt.line.0)?;
+                        let c = pane.status.log().get(p.n).cloned().filter(|c| c.started.is_some() || c.done())?;
+                        Some((id, c, pane.marks.is_folded(p.n)))
+                    });
                 }
                 drop(term);
                 if allow_ctx_menu {
@@ -244,6 +263,19 @@ impl STerm {
                         };
                         if let Some((_, link)) = self.menu_link.as_ref().filter(|(p, _)| *p == id) {
                             link_menu(ui, link, &mut link_acts);
+                            ui.separator();
+                        }
+                        if let Some((_, c, folded)) = self.menu_command.as_ref().filter(|(p, ..)| *p == id) {
+                            let name = c.text.as_deref().map_or_else(|| "this command".to_string(), |t| format!("“{}”", short(t, 28)));
+                            if item(ui, true, &format!("Copy the output of {name}")) {
+                                block = Some((id, BlockAct::Copy(c.n)));
+                            }
+                            if item(ui, true, if *folded { "Show its output" } else { "Fold its output" }) {
+                                block = Some((id, BlockAct::Fold(c.n, !folded)));
+                            }
+                            if c.text.as_deref().is_some_and(commands::whole) && item(ui, true, "Type it again at the prompt") {
+                                block = Some((id, BlockAct::Again(c.n)));
+                            }
                             ui.separator();
                         }
                         if item(ui, has_sel, "Copy  (Ctrl+Shift+C)") {
@@ -382,7 +414,7 @@ impl STerm {
                         if selecting && !mode.contains(TermMode::ALT_SCREEN) {
                             // The wheel with the button held selects through the scrollback, from where it went
                             // down, even before the pointer has moved.
-                            term.scroll_display(Scroll::Delta(lines));
+                            commands::scroll_by(&mut term, pane.marks.folds(), lines);
                             if let Some(Press::Select { anchor, side, started }) = &mut pane.press {
                                 if !*started {
                                     term.selection = Some(Selection::new(SelectionType::Simple, *anchor, *side));
@@ -390,7 +422,7 @@ impl STerm {
                                 }
                             }
                             if let Some(pos) = resp.interact_pointer_pos() {
-                                let (pt, side) = grid_point(pos, origin, cell, size, term.grid().display_offset());
+                                let (pt, side) = grid_point(pos, origin, cell, size, &View::of(&term, pane.marks.folds()));
                                 if let Some(sel) = term.selection.as_mut() {
                                     sel.update(pt, side);
                                 }
@@ -415,7 +447,7 @@ impl STerm {
                             };
                             out.extend(seq.repeat(count));
                         } else {
-                            term.scroll_display(Scroll::Delta(lines));
+                            commands::scroll_by(&mut term, pane.marks.folds(), lines);
                         }
                     }
                 }
@@ -435,10 +467,10 @@ impl STerm {
                     let lines = pane.edge_scroll.trunc() as i32;
                     pane.edge_scroll -= lines as f32;
                     if lines != 0 {
-                        term.scroll_display(Scroll::Delta(if out_by < 0.0 { lines } else { -lines }));
-                        let off = term.grid().display_offset();
+                        commands::scroll_by(&mut term, pane.marks.folds(), if out_by < 0.0 { lines } else { -lines });
+                        let view = View::of(&term, pane.marks.folds());
                         if let (Some(pos), Some(sel)) = (resp.interact_pointer_pos(), term.selection.as_mut()) {
-                            let (pt, side) = grid_point(pos, origin, cell, size, off);
+                            let (pt, side) = grid_point(pos, origin, cell, size, &view);
                             sel.update(pt, side);
                         }
                     }
@@ -458,22 +490,19 @@ impl STerm {
             let corners = corners_of(target, area);
             painter.rect_filled(r, corners, crate::theme::c32(theme.bg));
             let term = pane.term.lock();
-            let offset = term.grid().display_offset();
+            let alt = term.mode().contains(TermMode::ALT_SCREEN);
+            // Scrolled back, the command that printed the top row stays in view, so all the prompts have to be known.
+            pane.marks.read(&term, pane.output, newest, term.grid().display_offset() > 0 && !alt);
+            let view = View::of(&term, pane.marks.folds());
+            let offset = view.offset.max(0) as usize;
             if header_h > 0.0 {
                 let att = (!focused).then_some(pane.attention.as_ref()).flatten().map(|a| crate::app::chrome::attention_color(a, theme));
                 let who = self.idents.by_pane.get(&id);
                 let cost = who.filter(|w| w.tool.is_some()).and_then(|_| self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id)).and_then(|a| crate::usage_ui::cost_of(usage.as_deref(), &self.sidebar.usage_ui, a));
-                let head = Head { who, focused: t, broadcast, offset, attention: att, cost, now, anim };
+                let head = Head { who, focused: t, broadcast, attention: att, cost, now, anim };
                 if head.paint(&painter.with_clip_rect(header), header, corners, theme, &self.look) {
                     next_frame = next_frame.min(0.05);
                 }
-            } else if offset > 0 {
-                // Scrolled-back badge when there is no header.
-                let badge = format!("↑ {offset}");
-                let g = painter.layout_no_wrap(badge, FontId::monospace(11.0), theme.text);
-                let br = Rect::from_min_size(pos2(r.max.x - g.size().x - 22.0, r.min.y + 8.0), g.size() + vec2(12.0, 6.0));
-                painter.rect_filled(br, 6.0, theme.elevated);
-                painter.galley(br.min + vec2(6.0, 3.0), g, theme.text);
             }
 
             let tp = painter.with_clip_rect(body.shrink(1.0));
@@ -481,6 +510,7 @@ impl STerm {
             let frame = render::Frame {
                 painter: &tp,
                 origin,
+                view: &view,
                 theme,
                 cell,
                 focused,
@@ -494,7 +524,26 @@ impl STerm {
                 link: hovered_link.as_ref(),
             };
             next_frame = next_frame.min(render::paint_terminal(&frame, &term, &mut self.glyphs, &mut pane.cursor_anim));
+            let strips = if self.config.command_marks && !alt { super::blocks::strips(&term, &pane.marks, &pane.status.log(), &view, pane.ai_tool().is_some()) } else { Default::default() };
             drop(term);
+            let place = super::blocks::Place { id, origin, cell, body, right: body.max.x - 12.0, font: self.config.font_size };
+            if let Some(a) = super::blocks::paint(ui, &self.look, &place, &strips) {
+                block = Some((id, a));
+            }
+            // Scrolled back: how much is below, and the way there.
+            if offset > 0 && super::blocks::word(ui, &self.look, pos2(body.max.x - 16.0, body.max.y - 18.0), &format!("↓ {offset} more line{}", if offset == 1 { "" } else { "s" }), "Back to the end", egui::Id::new(("s-term-to-end", id))).1 {
+                block = Some((id, BlockAct::End));
+            }
+            if self.config.start_page && !alt && offset == 0 && !dialog && pane.untouched() {
+                let under = { let t = pane.term.lock(); origin.y + (t.grid().cursor.point.line.0 as f32 + 2.6) * cell.y };
+                fresh = true;
+                if let Some(a) = super::start::paint(ui, &self.look, &place, under, box_keys.as_deref(), &self.start) {
+                    started = Some((id, a));
+                }
+            }
+            if strips.running {
+                next_frame = next_frame.min(1.0);
+            }
 
             if multi && self.config.dim_inactive {
                 let bottom = if header_h > 0.0 { Rounding { nw: 0.0, ne: 0.0, ..corners } } else { corners };
@@ -504,9 +553,9 @@ impl STerm {
             // ---- scrollbar: a thin floating handle over the right padding, like the side panel's.
             {
                 let mut term = pane.term.lock();
-                let history = term.grid().history_size();
-                let alt = term.mode().contains(TermMode::ALT_SCREEN);
-                let offset = term.grid().display_offset();
+                // In shown lines: folded outputs take no room on the track.
+                let view = View::of(&term, pane.marks.folds());
+                let (history, offset) = (view.max.max(0) as usize, view.offset.max(0) as usize);
                 let track = Rect::from_min_max(pos2(body.max.x - 9.0, inner.min.y), pos2(body.max.x - 1.0, inner.max.y));
                 let bar_id = Id::new(("s-term-pane-bar", id));
                 if history > 0 && !alt && track.height() > 20.0 {
@@ -519,8 +568,7 @@ impl STerm {
                     let set_top = |term: &mut alacritty_terminal::Term<_>, top: f32| {
                         let frac = if travel > 0.0 { ((top - track.min.y) / travel).clamp(0.0, 1.0) } else { 1.0 };
                         let want = history - (frac * history as f32).round() as usize;
-                        let now = term.grid().display_offset();
-                        term.scroll_display(Scroll::Delta(want as i32 - now as i32));
+                        commands::scroll_to(term, pane.marks.folds(), want as i32);
                     };
                     let grab_id = bar_id.with("grab");
                     if bar.drag_started() {
@@ -537,7 +585,7 @@ impl STerm {
                             new_focus = Some(id);
                         }
                     }
-                    let offset = term.grid().display_offset();
+                    let offset = View::of(&term, pane.marks.folds()).offset.max(0) as usize;
                     let handle_y = track.min.y + travel * (history - offset) as f32 / history as f32;
                     let hot = bar.hovered() || bar.dragged();
                     let show = ctx.animate_bool_with_time(bar_id.with("show"), hot || resp.hovered() || offset > 0, 0.2);
@@ -643,6 +691,16 @@ impl STerm {
         }
         self.rects = targets;
         self.run_sidebar_actions(&ctx, link_acts);
+        if let Some((pid, act)) = started {
+            self.start_act(pid, act);
+        }
+        // (Read for the next frame, once there is a new pane to show it.)
+        if fresh {
+            self.read_start();
+        }
+        if let Some((pid, act)) = block {
+            self.block_act(&ctx, pid, act);
+        }
         if let Some((pid, act)) = ctx_action {
             if let Some(tab) = self.tabs.get_mut(self.active) {
                 tab.focus = pid;
@@ -715,7 +773,6 @@ struct Head<'a> {
     focused: f32,
     broadcast: bool,
     /// Lines scrolled back.
-    offset: usize,
     /// The mark of something that happened in a pane out of focus.
     attention: Option<Color32>,
     /// What an agent's conversation has cost.
@@ -725,10 +782,10 @@ struct Head<'a> {
 }
 
 impl Head<'_> {
-    /// Paints the header: a disc in the agent's colour with its initial (a terminal icon for a shell), its name, and
-    /// "project ⎇ branch"; on the right what it does (a pill) and what it cost. An agent that waits fills the whole
-    /// header with the warning tone and says what it asks, in dark ink; the focused pane's header is raised, with an
-    /// accent line under it. Returns true while something on it turns (a working agent's arc).
+    /// Paints the header: its tool's icon for an agent (a terminal icon for a shell), its name, and "project ⎇ branch";
+    /// on the right what it does (a pill) and what it cost. An agent that waits says what it asks in place of where it
+    /// works, over a warning line (its card in the roster is the loud one); the focused pane's header is raised, with
+    /// an accent line under it. Returns true while something on it turns (a working agent's arc).
     fn paint(&self, p: &egui::Painter, h: Rect, corners: Rounding, theme: &crate::theme::Theme, look: &super::look::Look) -> bool {
         use crate::status::State;
         use crate::theme::c32;
@@ -737,27 +794,19 @@ impl Head<'_> {
         let state = self.who.and_then(|w| w.state);
         let waits = state == Some(State::Blocked);
         let top = Rounding { sw: 0.0, se: 0.0, ..corners };
-        let (ink1, ink2, ink3) = if waits {
-            (look.on_warn, look.on_warn.gamma_multiply(0.85), look.on_warn.gamma_multiply(0.7))
-        } else {
-            (lerp_color(look.ink2, look.ink1, t), lerp_color(look.ink3, look.ink2, t), look.ink3)
-        };
-        if waits {
-            p.rect_filled(h, top, look.warn);
-        } else {
-            p.rect_filled(h, top, lerp_color(c32(theme.bg), look.raised, t));
-            p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 1.0), h.max), 0.0, look.hair);
-            if t > 0.01 {
-                p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 2.0), h.max), 0.0, theme.accent.gamma_multiply(t));
-            }
+        let (ink1, ink2, ink3) = (lerp_color(look.ink2, look.ink1, t), lerp_color(look.ink3, look.ink2, t), look.ink3);
+        p.rect_filled(h, top, lerp_color(c32(theme.bg), look.raised, t));
+        p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 1.0), h.max), 0.0, look.hair);
+        let under = if waits { look.warn } else { theme.accent.gamma_multiply(t) };
+        if waits || t > 0.01 {
+            p.rect_filled(Rect::from_min_max(pos2(h.min.x, h.max.y - 2.0), h.max), 0.0, under);
         }
         let y = h.center().y;
         let mut x = h.min.x + 12.0;
-        // Who: an agent's disc, else the shell's icon.
-        match self.who.and_then(|w| w.hue.map(|c| (c, w.initial()))) {
-            Some((hue, letter)) if !self.broadcast => {
-                p.circle_filled(pos2(x + 10.0, y), 10.0, hue);
-                p.text(pos2(x + 10.0, y), Align2::CENTER_CENTER, letter, semibold(10.0), Color32::from_rgb(0x0F, 0x10, 0x20));
+        // Who: an agent's tool, else the shell's icon.
+        match self.who.and_then(|w| w.tool) {
+            Some(tool) if !self.broadcast => {
+                crate::usage_ui::tool_glyph(tool, p, pos2(x + 10.0, y), 6.0, ink2, 0.35 + 0.65 * t);
             }
             _ => icons::draw(p, if self.broadcast { Icon::Broadcast } else { Icon::Terminal }, icons::center_rect(pos2(x + 10.0, y), 16.0), if self.broadcast { theme.accent } else { ink2 }),
         }
@@ -772,46 +821,45 @@ impl Head<'_> {
         if let Some(cost) = &self.cost {
             at_right(p.layout_no_wrap(cost.clone(), FontId::monospace(12.0), ink3), ink3, &mut right);
         }
-        if self.offset > 0 {
-            at_right(p.layout_no_wrap(format!("↑{}", self.offset), FontId::monospace(11.0), ink3), ink3, &mut right);
-        }
         if let Some(dot) = self.attention {
             p.circle_filled(pos2(right - 4.0, y), 4.0, dot);
             right -= 18.0;
         }
         let since = self.who.and_then(|w| w.since).map(|s| clock(self.now - s));
-        if !waits {
-            // The state as a pill: working (with its turning arc), done, failed.
-            let pill = match state {
-                Some(State::Working) => Some((format!("Working {}", since.clone().unwrap_or_default()).trim_end().to_string(), look.raised2, look.ink1, true)),
-                Some(State::Done) => Some(("Done".to_string(), theme.tone.good.soft, theme.tone.good.fg, false)),
-                Some(State::Error) => Some(("Failed".to_string(), theme.tone.bad.soft, theme.tone.bad.fg, false)),
-                _ => None,
-            };
-            if let Some((label, fill, ink, arc)) = pill {
-                let g = p.layout_no_wrap(label, FontId::proportional(12.0), ink);
-                let w = g.size().x + 18.0 + 18.0;
-                let pr = Rect::from_min_size(pos2(right - w, y - 11.0), vec2(w, 22.0));
-                p.rect_filled(pr, 11.0, fill);
-                let c = pos2(pr.min.x + 15.0, y);
-                if arc {
-                    let hue = self.who.and_then(|w| w.hue).unwrap_or(theme.accent);
-                    let spin = if self.anim { p.ctx().input(|i| i.time) as f32 * 4.0 } else { 0.0 };
-                    p.circle_stroke(c, 5.5, Stroke::new(1.5_f32, ink.gamma_multiply(0.15)));
-                    let pts: Vec<Pos2> = (0..=12).map(|k| c + Vec2::angled(spin + k as f32 * 0.2) * 5.5).collect();
-                    p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, hue)));
-                    turning = self.anim;
-                } else if state == Some(State::Done) {
-                    p.add(egui::Shape::line(vec![c + vec2(-3.5, 0.0), c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], Stroke::new(1.5_f32, ink)));
-                } else {
-                    p.circle_filled(c, 3.0, ink);
-                }
-                p.galley(pos2(pr.min.x + 26.0, y - g.size().y / 2.0), g, ink);
-                right = pr.min.x - 10.0;
-            }
+        // The state as a pill: working (with its turning arc), waiting, done, failed.
+        let pill = match state {
+            Some(State::Blocked) => Some((format!("Waiting {}", since.clone().unwrap_or_default()).trim_end().to_string(), theme.tone.warning.soft, theme.tone.warning.fg, false)),
+            Some(State::Working) => Some((format!("Working {}", since.clone().unwrap_or_default()).trim_end().to_string(), look.raised2, look.ink1, true)),
+            Some(State::Done) => Some(("Done".to_string(), theme.tone.good.soft, theme.tone.good.fg, false)),
+            Some(State::Error) => Some(("Failed".to_string(), theme.tone.bad.soft, theme.tone.bad.fg, false)),
+            _ => None,
+        };
+        // A shell's command: how long it runs, or how it ended, quietly.
+        if let Some((text, ink)) = self.who.and_then(|w| w.run.as_ref()).and_then(|c| super::blocks::verdict(look, c, false)) {
+            at_right(p.layout_no_wrap(text, FontId::monospace(12.0), ink), ink, &mut right);
         }
-        // Who, then where it works ("s-term ⎇ fix-meter", a shell's folder outside a repository); an agent that waits
-        // says instead how long it has waited and what it asks.
+        if let Some((label, fill, ink, arc)) = pill {
+            let g = p.layout_no_wrap(label, FontId::proportional(12.0), ink);
+            let w = g.size().x + 18.0 + 18.0;
+            let pr = Rect::from_min_size(pos2(right - w, y - 11.0), vec2(w, 22.0));
+            p.rect_filled(pr, 11.0, fill);
+            let c = pos2(pr.min.x + 15.0, y);
+            if arc {
+                let hue = self.who.and_then(|w| w.hue).unwrap_or(theme.accent);
+                let spin = if self.anim { p.ctx().input(|i| i.time) as f32 * 4.0 } else { 0.0 };
+                p.circle_stroke(c, 5.5, Stroke::new(1.5_f32, ink.gamma_multiply(0.15)));
+                let pts: Vec<Pos2> = (0..=12).map(|k| c + Vec2::angled(spin + k as f32 * 0.2) * 5.5).collect();
+                p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, hue)));
+                turning = self.anim;
+            } else if state == Some(State::Done) {
+                p.add(egui::Shape::line(vec![c + vec2(-3.5, 0.0), c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], Stroke::new(1.5_f32, ink)));
+            } else {
+                p.circle_filled(c, 3.0, ink);
+            }
+            p.galley(pos2(pr.min.x + 26.0, y - g.size().y / 2.0), g, ink);
+            right = pr.min.x - 10.0;
+        }
+        // Who, then where it works ("s-term ⎇ fix-meter", a shell's folder outside a repository), or what it asks.
         let text = |s: &str, font: FontId, color: Color32, room: f32| {
             let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), font, color);
             job.wrap = egui::text::TextWrapping { max_width: room.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -823,17 +871,13 @@ impl Head<'_> {
             *x += w + gap;
         };
         let name = self.who.map_or_else(|| "shell".to_string(), |w| w.name.clone());
-        put(text(&name, semibold(13.0), ink1, right - x), &mut x, 8.0);
+        // What an idle shell did last, in the quieter ink.
+        let name_ink = if self.who.is_some_and(|w| w.idle && w.run.is_some()) { ink2 } else { ink1 };
+        put(text(&name, semibold(13.0), name_ink, right - x), &mut x, 8.0);
         let small = || FontId::proportional(12.5);
-        if waits {
-            let asks = self.who.and_then(|w| w.msg.clone()).unwrap_or_default();
-            let line = match since {
-                Some(s) if asks.is_empty() => format!("·  waiting {s}"),
-                Some(s) => format!("·  waiting {s}  ·  {asks}"),
-                None if asks.is_empty() => "·  waiting for you".into(),
-                None => format!("·  {asks}"),
-            };
-            put(text(&line, small(), ink1, right - x), &mut x, 0.0);
+        let asks = self.who.filter(|_| waits).and_then(|w| w.msg.as_deref()).unwrap_or_default();
+        if !asks.is_empty() {
+            put(text(asks, small(), ink2, right - x), &mut x, 0.0);
         } else if let Some(w) = self.who {
             match (&w.project, &w.branch) {
                 (Some(project), Some(branch)) => {

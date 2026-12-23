@@ -61,6 +61,8 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("appearance", "Appearance", "Cursor blink", ""),
     ("appearance", "Appearance", "Pane title bars", "headers"),
     ("appearance", "Appearance", "Dim inactive panes", "focus"),
+    ("appearance", "Appearance", "Offers in a new pane", "start page empty welcome resume folders launchers"),
+    ("appearance", "Appearance", "Mark each command", "separator exit time fold output prompt sticky"),
     ("appearance", "Appearance", "Usage in the roster", "status bar plan cost foot bottom"),
     ("appearance", "Appearance", "System title bar", "decorations window"),
     ("appearance", "Appearance", "Minimize and maximize buttons", "window"),
@@ -73,6 +75,7 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("terminal", "Terminal", "Copy on select", "clipboard"),
     ("terminal", "Terminal", "Remember closed tabs", "history reopen restore"),
     ("terminal", "Terminal", "Reopen last session at startup", "history restore session tabs"),
+    ("terminal", "Terminal", "What an agent did meanwhile", "away note since you left summary"),
     ("terminal", "Terminal", "Desktop notifications", "bell finished agent alert notify"),
     ("terminal", "Terminal", "Notification sound", "chime audio bell sound"),
     ("terminal", "Terminal", "Sound preset", "bubble steam blip triad flourish rhodes audio"),
@@ -80,6 +83,7 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("explorer", "Explorer", "Show hidden files", "dotfiles"),
     ("explorer", "Explorer", "Hide ignored files", "gitignore"),
     ("explorer", "Explorer", "Editor", "edit files vim nano code open"),
+    ("explorer", "Explorer", "Offer to clean up worktrees", "git branch remove leftover"),
     ("explorer", "Explorer", "Open panel at startup", "sidebar"),
     ("assistant", "Assistant", "Provider and key", "api key anthropic openai"),
     ("assistant", "Assistant", "Model", "assistant ai"),
@@ -91,6 +95,7 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("ai", "AI tools", "Activity heatmap", "usage"),
     ("ai", "AI tools", "Let agents message each other", "send read panes talk communicate claude codex antigravity agy"),
     ("keys", "Keybindings", "Keybindings", "shortcuts keyboard"),
+    ("keys", "Keybindings", "Show the shortcuts", "hold ctrl shift hints help"),
     ("about", "About", "Version", "about s-term build"),
     ("about", "About", "What's inside", "features tour overview"),
     ("about", "About", "Your data", "config folder files json keys history privacy path"),
@@ -448,6 +453,12 @@ impl STerm {
                 row(ui, theme, "Dim inactive panes", "Darken panes that don't have focus.", |ui| {
                     form::switch(ui, theme, "Dim inactive panes", &mut cfg.dim_inactive);
                 });
+                row(ui, theme, "Offers in a new pane", "Agents, conversations, folders and launchers, until you type.", |ui| {
+                    form::switch(ui, theme, "Offers in a new pane", &mut cfg.start_page);
+                });
+                row(ui, theme, "Mark each command", "A line above it, how it ended and how long it took, and its output to copy or fold.", |ui| {
+                    form::switch(ui, theme, "Mark each command", &mut cfg.command_marks);
+                });
                 row(ui, theme, "Usage in the roster", "The plan's use and today's cost at the foot of the roster.", |ui| {
                     form::switch(ui, theme, "Usage in the roster", &mut cfg.status_bar);
                 });
@@ -524,6 +535,9 @@ impl STerm {
                     });
                 });
                 group(ui, theme, "Notifications");
+                row(ui, theme, "What an agent did meanwhile", "Back at its pane after a while, a note says how it stands, what it cost and which files it edited.", |ui| {
+                    form::switch(ui, theme, "What an agent did meanwhile", &mut cfg.away_notes);
+                });
                 row(ui, theme, "Desktop notifications", "Show a desktop notification when a bell rings, an agent is ready, or a command finishes in a background tab or while S-term isn't focused. Click it to jump straight to that pane.", |ui| {
                     form::switch(ui, theme, "Desktop notifications", &mut cfg.desktop_notifications);
                 });
@@ -614,6 +628,9 @@ impl STerm {
                 let used = if cfg.editor.trim().is_empty() { format!("What Edit opens files with. Empty: your shell's $EDITOR, now {}.", crate::files::editor("")) } else { "What Edit opens files with. One that runs in a terminal gets a pane beside the focused one.".into() };
                 row(ui, theme, "Editor", &used, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut cfg.editor).hint_text("code, nvim, zed…").desired_width(180.0));
+                });
+                row(ui, theme, "Offer to clean up worktrees", "When the last pane in a git worktree closes, ask whether its folder should go.", |ui| {
+                    form::switch(ui, theme, "Offer to clean up worktrees", &mut cfg.offer_cleanup);
                 });
                 group(ui, theme, "Panel");
                 row(ui, theme, "Open panel at startup", "Show the side panel when S-term starts.", |ui| {
@@ -746,6 +763,9 @@ impl STerm {
             }
             Section::Keys => {
                 heading(ui, theme, "Keybindings", "Click any shortcut below to rebind it (Esc cancels, Backspace unbinds).");
+                row(ui, theme, "Show the shortcuts", "Hold Ctrl+Shift for a moment to see what each key does with them.", |ui| {
+                    form::switch(ui, theme, "Show the shortcuts", &mut cfg.key_hints);
+                });
                 if let Some(cap_id) = self.settings.capturing_key {
                     let captured = ui.input(|i| {
                         i.events.iter().find_map(|ev| match ev {
@@ -885,21 +905,15 @@ impl STerm {
                 self.settings_open = false;
             }
             Some(Go::Ask) if self.ask.has_key(cfg.ai_provider) || !self.ask.history.is_empty() || self.ask.busy() => {
-                // Same as clicking the box in the title bar.
                 self.settings_open = false;
-                if self.ask.history.is_empty() && !self.ask.busy() {
-                    self.palette.open_commands();
-                    self.palette.ask_first = true;
-                } else {
-                    self.palette.open_ask();
-                    self.ask.focus_input = true;
-                }
+                self.palette.open_ask();
+                self.ask.focus_input = true;
             }
             // No key yet: the assistant needs one first.
             Some(Go::Ask) => self.settings.section = Section::Assistant,
             Some(Go::Palette) => {
                 self.settings_open = false;
-                self.palette.open_commands();
+                self.open_finder();
             }
             Some(Go::Section(s)) => self.settings.section = s,
             None => {}

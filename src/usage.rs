@@ -94,6 +94,8 @@ pub struct Live {
     pub here: bool,
     /// The files it edited or wrote (its subagents' too), the latest first.
     pub changed: Vec<String>,
+    /// When it edited each of them last (unix seconds).
+    pub changed_at: Vec<i64>,
 }
 
 /// An AI CLI in a pane of any S-term window, as the UI reports it: the tool (`claude`, `codex` or
@@ -818,11 +820,7 @@ impl ClaudeScanner {
             let name = c["name"].as_str().unwrap_or("");
             let path = &c["input"][if name == "NotebookEdit" { "notebook_path" } else { "file_path" }];
             if let (true, Some(path)) = (["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(&name), path.as_str()) {
-                f.changed.retain(|(p, _)| p != path);
-                f.changed.push((path.to_string(), rec.ts));
-                if f.changed.len() > MAX_CHANGED {
-                    f.changed.remove(0);
-                }
+                changed_file(&mut f.changed, path.to_string(), rec.ts);
             }
         }
         let key = format!("{}:{}", msg["id"].as_str().unwrap_or(""), v["requestId"].as_str().unwrap_or(""));
@@ -890,6 +888,7 @@ impl ClaudeScanner {
             totals: aggregate(f.recs.iter()),
             here,
             changed: f.changed.iter().rev().map(|(p, _)| p.clone()).collect(),
+            changed_at: f.changed.iter().rev().map(|(_, t)| *t).collect(),
         })
     }
 
@@ -904,7 +903,7 @@ impl ClaudeScanner {
         if changed.len() > f.changed.len() {
             changed.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
             let mut seen = HashSet::new();
-            live.changed = changed.into_iter().filter(|(p, _)| seen.insert(p.as_str())).map(|(p, _)| p.clone()).take(MAX_CHANGED).collect();
+            (live.changed, live.changed_at) = changed.into_iter().filter(|(p, _)| seen.insert(p.as_str())).take(MAX_CHANGED).cloned().unzip();
         }
         Some(live)
     }
@@ -1284,6 +1283,7 @@ impl AgyScanner {
             totals: aggregate(c.recs.iter()),
             here,
             changed: Vec::new(),
+            changed_at: Vec::new(),
         })
     }
 
@@ -1396,6 +1396,32 @@ fn parse_agy_quota(out: &str, now: i64) -> Option<AgyQuota> {
 // ------------------------------------------------------------------------------------------- Codex
 
 /// One Codex rollout file (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
+/// Puts a file a session edited last in its list: the same file again moves there.
+fn changed_file(list: &mut Vec<(String, i64)>, path: String, ts: i64) {
+    list.retain(|(p, _)| *p != path);
+    list.push((path, ts));
+    if list.len() > MAX_CHANGED {
+        list.remove(0);
+    }
+}
+
+/// The files a patch in Codex's format names (`*** Update File: src/a.rs`), wherever in `v` it is: the tool's input, or
+/// one argument of a shell command, which comes as JSON in a string.
+fn patched(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if s.contains("*** Begin Patch") => match serde_json::from_str::<Value>(s) {
+            Ok(inner) if !inner.is_string() => patched(&inner, out),
+            _ => {
+                let names = s.lines().filter_map(|l| ["Update", "Add", "Delete"].iter().find_map(|k| l.strip_prefix(&format!("*** {k} File: "))).or_else(|| l.strip_prefix("*** Move to: ")));
+                out.extend(names.map(|n| n.trim().to_string()));
+            }
+        },
+        Value::Array(a) => a.iter().for_each(|v| patched(v, out)),
+        Value::Object(o) => o.values().for_each(|v| patched(v, out)),
+        _ => {}
+    }
+}
+
 #[derive(Default)]
 struct CodexFile {
     offset: u64,
@@ -1405,6 +1431,8 @@ struct CodexFile {
     /// Running total from the last token_count event (repeats of it are skipped).
     last_total: u64,
     context_window: Option<u64>,
+    /// The files it edited and when, latest last.
+    changed: Vec<(String, i64)>,
 }
 
 #[derive(Default)]
@@ -1477,6 +1505,18 @@ impl CodexScanner {
                     f.cwd = p["cwd"].as_str().map(String::from);
                 }
             }
+            // (`apply_patch` is a tool of its own, or a command given to the shell tool.)
+            "response_item" | "custom_tool_call" | "function_call" if p["type"] == "custom_tool_call" || p["type"] == "function_call" => {
+                let mut names = vec![];
+                patched(&p["input"], &mut names);
+                patched(&p["arguments"], &mut names);
+                let ts = v["timestamp"].as_str().and_then(parse_ts).unwrap_or(0);
+                for n in names {
+                    // (Relative to its folder; an absolute path stays as it is.)
+                    let path = f.cwd.as_deref().map_or_else(|| PathBuf::from(&n), |c| Path::new(c).join(&n));
+                    changed_file(&mut f.changed, path.to_string_lossy().into_owned(), ts);
+                }
+            }
             "event_msg" if p["type"] == "token_count" => {
                 let info = &p["info"];
                 if info.is_null() {
@@ -1545,7 +1585,8 @@ impl CodexScanner {
             requests: f.recs.len() as u32,
             totals: aggregate(f.recs.iter()),
             here,
-            changed: Vec::new(),
+            changed: f.changed.iter().rev().map(|(p, _)| p.clone()).collect(),
+            changed_at: f.changed.iter().rev().map(|(_, t)| *t).collect(),
         })
     }
 
@@ -1872,6 +1913,26 @@ mod tests {
         assert_eq!(r.context(), 1000);
         assert_eq!(f.context_window, Some(272000));
         assert_eq!(f.cwd.as_deref(), Some("/home/u/proj"));
+    }
+
+    #[test]
+    fn codex_sessions_list_the_files_they_patched() {
+        let patch = |body: &str| format!("*** Begin Patch\n{body}\n*** End Patch\n");
+        let item = |p: Value| serde_json::json!({"timestamp": "2026-11-23T10:00:05Z", "type": "response_item", "payload": p}).to_string();
+        let shell = serde_json::json!({"command": ["apply_patch", patch("*** Add File: /srv/new.rs\n+x")]}).to_string();
+        let lines = [
+            serde_json::json!({"type": "session_meta", "payload": {"cwd": "/home/u/proj"}}).to_string(),
+            item(serde_json::json!({"type": "custom_tool_call", "name": "apply_patch", "input": patch("*** Update File: src/a.rs\n@@\n-*** Update File: not this\n+b\n*** Delete File: old.rs")})),
+            item(serde_json::json!({"type": "function_call", "name": "shell", "arguments": shell})),
+            item(serde_json::json!({"type": "custom_tool_call", "name": "apply_patch", "input": patch("*** Update File: src/a.rs\n*** Move to: src/b.rs")})),
+            item(serde_json::json!({"type": "function_call", "name": "shell", "arguments": "{\"command\":[\"ls\"]}"})),
+        ];
+        let (mut models, mut f) = (HashMap::new(), CodexFile::default());
+        for l in &lines {
+            CodexScanner::line(&mut models, &mut f, l.as_bytes());
+        }
+        let files: Vec<&str> = f.changed.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(files, ["/home/u/proj/old.rs", "/srv/new.rs", "/home/u/proj/src/a.rs", "/home/u/proj/src/b.rs"]);
     }
 
     #[test]

@@ -44,8 +44,11 @@ pub enum Found {
     Probe,
     /// `OSC 7501 ; <body>`: a report (the body after `7501;`).
     Report(String),
-    /// `OSC 133 ; A`: a new shell prompt begins.
-    Prompt,
+    /// `OSC 133`: the shell marks a prompt, what is typed at it, or a command's start or end (see `commands.rs`), with
+    /// the shell's pid when it says it.
+    Mark(crate::commands::Mark, Option<u32>),
+    /// The first line of a prompt ended, from a shell that never said where its prompt does.
+    PromptShown,
     /// `ESC c`: a full reset.
     Reset,
     /// OSC 4, 10, 11, 12, 104, 110, 111 or 112: a program sets, resets or asks for a colour (the OSC's body).
@@ -70,20 +73,51 @@ enum St {
 pub struct Scanner {
     st: St,
     buf: Vec<u8>,
+    /// In a prompt: between its `A` and its `B` (or, when the shell never says `B`, the end of its first line with
+    /// something on it).
+    prompt: bool,
+    printed: bool,
+    says_end: bool,
 }
 
 impl Scanner {
-    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Found>) {
-        let mut i = 0;
-        while i < bytes.len() {
+    /// Finds them in `bytes`. Each comes with the place in `bytes` right after its sequence, where other output can be
+    /// slipped in: never inside a sequence (an OSC ended by `ESC \\` is only over after the `\\`). Returns how many of
+    /// `out` have their place; the last ones' may be in the next piece, so leave them in `out` for it.
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<(usize, Found)>) -> usize {
+        let (mut i, mut placed) = (0, 0);
+        loop {
             if self.st == St::Ground {
+                for f in &mut out[placed..] {
+                    f.0 = i;
+                }
+                placed = out.len();
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if self.st == St::Ground {
+                if self.prompt && !self.says_end {
+                    let b = bytes[i];
+                    self.printed |= b > b' ';
+                    if b == b'\n' && self.printed {
+                        self.prompt = false;
+                        out.push((i, Found::PromptShown));
+                        placed = out.len();
+                    }
+                    if b == 0x1b {
+                        self.st = St::Esc;
+                    }
+                    i += 1;
+                    continue;
+                }
                 // Most output has no escape at all: jump to the next one.
                 match bytes[i..].iter().position(|&b| b == 0x1b) {
                     Some(n) => {
                         i += n + 1;
                         self.st = St::Esc;
                     }
-                    None => return,
+                    None => break,
                 }
                 continue;
             }
@@ -98,7 +132,7 @@ impl Scanner {
                     }
                     b'P' | b'X' | b'^' | b'_' => St::Skip { bel_ends: false },
                     b'c' => {
-                        out.push(Found::Reset);
+                        out.push((i, Found::Reset));
                         St::Ground
                     }
                     0x1b => St::Esc,
@@ -143,20 +177,24 @@ impl Scanner {
                 }
             };
         }
+        placed
     }
 
-    /// The kept OSC can still be one we want: `7501;…` or `133;A…`, within the size cap.
+    /// The kept OSC can still be one we want: `7501;…` or `133;…`, within the size cap.
     fn wanted(&self) -> bool {
         let b = &self.buf[..];
         if b.len() > MAX_SEQUENCE - 4 {
             return false;
         }
         let prefix = |p: &[u8]| b.len() <= p.len() && p.starts_with(b) || b.starts_with(p);
-        prefix(b"7501;") || (prefix(b"133;A") && b.len() <= 64) || COLOR_OSCS.iter().any(|c| prefix(c))
+        prefix(b"7501;") || prefix(b"133;") || COLOR_OSCS.iter().any(|c| prefix(c))
     }
 
-    fn finish(&mut self, out: &mut Vec<Found>) {
+    fn finish(&mut self, list: &mut Vec<(usize, Found)>) {
+        use crate::commands::{parse, Mark};
         let body = std::mem::take(&mut self.buf);
+        let mut found = Vec::new();
+        let out = &mut found;
         if let Some(rest) = body.strip_prefix(b"7501;") {
             if rest == b"?" {
                 out.push(Found::Probe);
@@ -165,11 +203,17 @@ impl Scanner {
             } else if let Ok(s) = String::from_utf8(rest.to_vec()) {
                 out.push(Found::Report(s));
             }
-        } else if body.starts_with(b"133;A") && matches!(body.get(5), None | Some(b';')) {
-            out.push(Found::Prompt);
+        } else if let Some((mark, pid)) = body.strip_prefix(b"133;").and_then(parse) {
+            match mark {
+                Mark::Prompt { .. } => (self.prompt, self.printed) = (true, false),
+                Mark::Typed => (self.prompt, self.says_end) = (false, true),
+                _ => self.prompt = false,
+            }
+            out.push(Found::Mark(mark, pid));
         } else if matches!(body.split(|&b| b == b';').next(), Some(b"4" | b"10" | b"11" | b"12" | b"104" | b"110" | b"111" | b"112")) {
             out.push(Found::Colors(body));
         }
+        list.extend(found.into_iter().map(|f| (0, f)));
     }
 }
 
@@ -609,6 +653,8 @@ pub struct Shared {
     colors: Mutex<Colors>,
     /// The pane's size, for the answer to CSI 14 t.
     size: Mutex<Option<WindowSize>>,
+    /// The commands run in the pane.
+    log: Mutex<crate::commands::Log>,
 }
 
 /// The most notifications the I/O thread sends for a pane the user hasn't looked at since: a program can
@@ -630,7 +676,13 @@ impl Shared {
             unseen_notices: Default::default(),
             colors: Mutex::default(),
             size: Mutex::default(),
+            log: Mutex::default(),
         })
+    }
+
+    /// The commands run in the pane.
+    pub fn log(&self) -> std::sync::MutexGuard<'_, crate::commands::Log> {
+        self.log.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The answer to alacritty's request for colour `i` (see `Colors`), or None to leave it to the UI.
@@ -741,8 +793,10 @@ impl Shared {
         }
     }
 
-    /// Takes what the scanner found; true when the records changed.
-    fn handle(&self, found: Found) -> bool {
+    /// Takes what the scanner found: whether the records changed, and what to slip in after it (round a prompt).
+    fn handle(&self, found: Found) -> (bool, Option<crate::commands::Tag>) {
+        use crate::commands::{Mark, Tag};
+        let mut tag = None;
         let changed = match found {
             Found::Probe => {
                 if let Some(s) = self.reply.get() {
@@ -751,11 +805,20 @@ impl Shared {
                 false
             }
             Found::Report(body) => self.with(|r| r.apply(&body)),
-            Found::Prompt => self.with(|r| {
-                // The next program must report again before its state is trusted.
-                r.used = false;
-                r.program_ended()
-            }),
+            Found::Mark(mark, pid) => {
+                let prompt = mark == Mark::Prompt { more: false };
+                tag = self.log().mark(mark, pid, self.shell.get().copied(), Instant::now());
+                self.ctx.request_repaint();
+                prompt && self.with(|r| {
+                    // The next program must report again before its state is trusted.
+                    r.used = false;
+                    r.program_ended()
+                })
+            }
+            Found::PromptShown => {
+                tag = Some(Tag::Close);
+                false
+            }
             Found::Reset => {
                 // A full reset gives back the theme's colours, in alacritty too.
                 self.colors.lock().unwrap_or_else(|e| e.into_inner()).set.clear();
@@ -770,25 +833,70 @@ impl Shared {
         if changed {
             self.ctx.request_repaint();
         }
-        changed
+        (changed, tag)
     }
 }
 
-/// Reads what a pane's program prints and hands every byte on unchanged, after the scanner has seen it.
+/// The most that is slipped into one read (a link round each prompt: some 60 bytes).
+const TAGS_ROOM: usize = 4096;
+
+/// Reads what a pane's program prints and hands every byte on, after the scanner has seen it, with a link round each
+/// prompt so that its place in the grid is known (`commands.rs`).
 pub struct ScanReader<R> {
     inner: R,
     scanner: Scanner,
-    found: Vec<Found>,
+    found: Vec<(usize, Found)>,
     shared: Arc<Shared>,
+    /// A link round a prompt is open.
+    tagged: bool,
+}
+
+impl<R> ScanReader<R> {
+    fn new(inner: R, shared: Arc<Shared>) -> Self {
+        Self { inner, scanner: Scanner::default(), found: Vec::new(), shared, tagged: false }
+    }
 }
 
 impl<R: Read> Read for ScanReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.scanner.feed(&buf[..n], &mut self.found);
+        use crate::commands::Tag;
+        // Room is kept for the links, so that none waits here for a next read that may not come.
+        let room = (buf.len() / 2).min(TAGS_ROOM);
+        let cap = buf.len() - room;
+        let mut n = self.inner.read(&mut buf[..cap])?;
+        let placed = self.scanner.feed(&buf[..n], &mut self.found);
+        // A mark whose sequence ends in the next bytes waits for them; the rest is known now (a colour query has to be,
+        // before alacritty asks).
+        let mut early = self.found.split_off(placed);
+        let wait = early.iter().position(|(_, f)| matches!(f, Found::Mark(..))).unwrap_or(early.len());
+        let late = early.split_off(wait);
         let mut changed = false;
-        for f in self.found.drain(..) {
-            changed |= self.shared.handle(f);
+        let (mut put, mut extra): (Vec<(usize, Vec<u8>)>, usize) = (Vec::new(), 0);
+        for (at, f) in std::mem::replace(&mut self.found, late).into_iter().chain(early) {
+            let (c, tag) = self.shared.handle(f);
+            changed |= c;
+            let close = Tag::Close.bytes().len();
+            match tag {
+                Some(t @ Tag::Open(_)) => {
+                    let b = t.bytes();
+                    if extra + b.len() + close <= room {
+                        extra += b.len();
+                        put.push((at, b));
+                        self.tagged = true;
+                    }
+                }
+                Some(Tag::Close) if self.tagged && extra + close <= room => {
+                    extra += close;
+                    put.push((at, Tag::Close.bytes()));
+                    self.tagged = false;
+                }
+                _ => {}
+            }
+        }
+        for (at, b) in put.into_iter().rev() {
+            buf.copy_within(at..n, at + b.len());
+            buf[at..at + b.len()].copy_from_slice(&b);
+            n += b.len();
         }
         if changed {
             Shared::watch(&self.shared);
@@ -809,7 +917,7 @@ impl ScanPty {
     pub fn new(pty: tty::Pty, shared: Arc<Shared>) -> io::Result<Self> {
         // The same open file (and so the same non-blocking mode) as the one the event loop polls.
         let file = pty.file().try_clone()?;
-        Ok(Self { pty, reader: ScanReader { inner: file, scanner: Scanner::default(), found: Vec::new(), shared } })
+        Ok(Self { pty, reader: ScanReader::new(file, shared) })
     }
 }
 
@@ -853,8 +961,50 @@ impl EventedPty for ScanPty {
 // -------------------------------------------------------------------------------------------- tests
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::commands::Mark;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::Term;
+
+    /// A terminal fed what a pane's program prints, through the reader its pane has.
+    pub struct Reader {
+        pub term: Term<VoidListener>,
+        parser: alacritty_terminal::vte::ansi::Processor,
+        reader: ScanReader<std::collections::VecDeque<u8>>,
+    }
+
+    impl Reader {
+        pub fn new(cols: usize, rows: usize, shell: u32) -> Self {
+            let shared = Shared::new(egui::Context::default(), 1, Arc::new(Desk::default()));
+            shared.set_shell(shell);
+            Self { term: Term::new(Default::default(), &crate::pane::GridSize { cols, rows }, VoidListener), parser: Default::default(), reader: ScanReader::new(Default::default(), shared) }
+        }
+
+        /// Prints `s`, read in pieces of `piece` bytes.
+        pub fn print_in(&mut self, s: &str, piece: usize) {
+            self.reader.inner.extend(s.as_bytes());
+            let mut buf = vec![0; piece * 2];
+            while !self.reader.inner.is_empty() {
+                let n = self.reader.read(&mut buf).unwrap();
+                for &b in &buf[..n] {
+                    self.parser.advance(&mut self.term, b);
+                }
+            }
+        }
+
+        pub fn print(&mut self, s: &str) {
+            self.print_in(s, 8192);
+        }
+
+        pub fn resize(&mut self, cols: usize, rows: usize) {
+            self.term.resize(crate::pane::GridSize { cols, rows });
+        }
+
+        pub fn log(&self) -> std::sync::MutexGuard<'_, crate::commands::Log> {
+            self.reader.shared.log()
+        }
+    }
 
     fn b64(s: &str) -> String {
         const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -870,17 +1020,19 @@ mod tests {
 
     fn scan(chunks: &[&[u8]]) -> Vec<Found> {
         let mut s = Scanner::default();
-        let mut out = Vec::new();
+        let (mut all, mut out) = (Vec::new(), Vec::new());
         for c in chunks {
-            s.feed(c, &mut out);
+            let placed = s.feed(c, &mut out);
+            all.extend(out.drain(..placed).map(|(_, f)| f));
         }
-        out
+        all.extend(out.into_iter().map(|(_, f)| f));
+        all
     }
 
     #[test]
     fn finds_probes_reports_prompts_and_resets_in_any_pieces() {
         let stream = b"hello \x1b[1mbold\x1b[0m \x1b]7501;?\x1b\\\x1b[c\x1b]7501;state=working:app=claude-code\x07text\x1b]133;A\x07$ \x1b]0;title\x07\x1bc";
-        let want = vec![Found::Probe, Found::Report("state=working:app=claude-code".into()), Found::Prompt, Found::Reset];
+        let want = vec![Found::Probe, Found::Report("state=working:app=claude-code".into()), Found::Mark(Mark::Prompt { more: false }, None), Found::Reset];
         assert_eq!(scan(&[stream]), want);
         // Byte by byte, as a slow PTY could hand it over.
         let bytes: Vec<&[u8]> = stream.chunks(1).collect();
@@ -893,14 +1045,42 @@ mod tests {
 
     #[test]
     fn other_sequences_are_left_alone() {
-        // OSC 52 with a large body, OSC 133;B/C/D, a DCS and an APC string holding report-like text, and a
+        // OSC 52 with a large body, an OSC 133 of another kind, a DCS and an APC string holding report-like text, and a
         // report cancelled by CAN.
         let big = format!("\x1b]52;c;{}\x07", "A".repeat(100_000));
-        let s = format!("{big}\x1b]133;B\x07\x1b]133;D;0\x07\x1bP7501;state=done\x07\x1b\\\x1b_]7501;state=done\x1b\\\x1b]7501;state=done\x18");
+        let s = format!("{big}\x1b]133;L\x07\x1bP7501;state=done\x07\x1b\\\x1b_]7501;state=done\x1b\\\x1b]7501;state=done\x18");
         assert_eq!(scan(&[s.as_bytes()]), vec![]);
         // Too long: dropped whole.
         let long = format!("\x1b]7501;state=working:msg={}\x07", "A".repeat(5000));
         assert_eq!(scan(&[long.as_bytes()]), vec![]);
+    }
+
+    /// The links round prompts go where they belong however the output is cut into pieces, the rest of it reaches the
+    /// terminal as printed, and a shell that never says where its prompt ends has only its first line linked.
+    #[test]
+    fn prompts_are_linked_in_any_pieces_and_nothing_else_changes() {
+        let s = "\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\\x1b[1m❯\x1b[0m \x1b]133;B\x1b\\echo é\r\n\x1b]133;C\x1b\\é\r\n\x1b]133;D;3\x07\x1b]133;A\x07❯ \x1b]133;B\x07";
+        let grid = |r: &Reader| {
+            use alacritty_terminal::index::{Column, Line};
+            (0..4).map(|l| (0..10).map(|c| { let x = &r.term.grid()[Line(l)][Column(c)]; (x.c, crate::commands::tag_of(x)) }).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let mut whole = Reader::new(10, 4, 1);
+        whole.print(s);
+        let got = grid(&whole);
+        let line = |l: usize| got[l].iter().map(|c| c.0).collect::<String>();
+        assert_eq!([line(0), line(1), line(2)].map(|l| l.trim_end().to_string()), ["❯ echo é", "é", "❯"]);
+        let tags = |l: usize| got[l].iter().map(|c| c.1).collect::<Vec<_>>();
+        assert_eq!((&tags(0)[..3], &tags(1)[..2], &tags(2)[..3]), (&[Some(1), Some(1), None][..], &[None, None][..], &[Some(2), Some(2), None][..]));
+        // (Pieces under 128 bytes have no room for the links; real reads are up to a megabyte.)
+        for piece in [64, 65, 71, 80, 97, 128] {
+            let mut r = Reader::new(10, 4, 1);
+            r.print_in(s, piece);
+            assert_eq!(grid(&r), got, "pieces of {piece}");
+        }
+        let mut r = Reader::new(10, 4, 1);
+        r.print("\x1b]133;A\x07$ ls\r\nx\r\n");
+        assert_eq!(grid(&r)[0].iter().map(|c| c.1).collect::<Vec<_>>()[..5], [Some(1), Some(1), Some(1), Some(1), None]);
+        assert!(grid(&r)[1].iter().all(|c| c.1.is_none()));
     }
 
     #[test]
@@ -1019,7 +1199,7 @@ mod tests {
     fn the_reader_hands_on_every_byte_and_keeps_the_state() {
         let shared = Shared::new(egui::Context::default(), 1, Arc::default());
         let stream = format!("out\x1b]7501;state=blocked:kind=question:msg={}\x07more\x1b]133;A\x07$ ", b64("Which branch?"));
-        let mut r = ScanReader { inner: io::Cursor::new(stream.clone().into_bytes()), scanner: Scanner::default(), found: Vec::new(), shared: shared.clone() };
+        let mut r = ScanReader::new(io::Cursor::new(stream.clone().into_bytes()), shared.clone());
         let (mut got, mut checked) = (Vec::new(), false);
         let mut buf = [0u8; 7];
         let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);

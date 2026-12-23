@@ -46,6 +46,13 @@ struct Notice {
     since: Instant,
 }
 
+impl Explorer {
+    /// There is something to say (not only something going on).
+    pub(super) fn notice_shows(&self) -> bool {
+        self.notice.is_some()
+    }
+}
+
 /// A file that matches the search, best first.
 pub(super) struct Hit {
     path: PathBuf,
@@ -62,8 +69,9 @@ pub(super) struct Explorer {
     edit: Option<Edit>,
     notice: Option<Notice>,
     done: Arc<Mutex<Vec<Done>>>,
-    /// Operations going on.
-    busy: usize,
+    /// Operations going on, and what the last one says it is doing.
+    pub(super) busy: usize,
+    doing: Arc<Mutex<String>>,
     /// A row to scroll to and light up, since when.
     reveal: Option<(PathBuf, Instant)>,
     lit: Option<(PathBuf, Instant)>,
@@ -72,6 +80,8 @@ pub(super) struct Explorer {
     /// The folder a drag rests on, since when.
     spring: Option<(PathBuf, Instant)>,
     filter_focus: bool,
+    /// Its search is in use, so the files are listed.
+    searching: bool,
     /// The matches of `filter`, for that query and those lists of files.
     hits: Vec<Hit>,
     hits_for: Option<(String, Vec<usize>)>,
@@ -204,13 +214,32 @@ impl Sidebar {
     // ----------------------------------------------------------------------------- operations
 
     pub(super) fn run(&mut self, op: Op) {
+        let what = match &op {
+            Op::Undo(Undo::Trees(_) | Undo::Change(_)) => "Undoing…",
+            _ => "Working on the files…",
+        };
+        self.work(what, move |_| crate::files::run(op));
+    }
+
+    /// Does something the user asked for on a thread of its own, one after the other (git locks its index, so two at once
+    /// would fail). `job` can tell how far it is; what comes of it is shown in the notice.
+    pub(super) fn work(&mut self, what: &str, job: impl FnOnce(&dyn Fn(String)) -> Done + Send + 'static) {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         self.ex.busy += 1;
-        let (done, ctx, tx) = (self.ex.done.clone(), self.ctx.clone(), self.tx.clone());
+        self.ex.notice = None;
+        *lock(&self.ex.doing) = what.into();
+        let (done, doing, ctx, tx, trees) = (self.ex.done.clone(), self.ex.doing.clone(), self.ctx.clone(), self.tx.clone(), self.trees.poke());
         let work = move || {
+            let _turn = lock(&ONE_AT_A_TIME);
+            let say = |s: String| {
+                *lock(&doing) = s;
+                ctx.request_repaint();
+            };
             // (Whatever happens there, the panel hears of it.)
-            let res = std::panic::catch_unwind(|| crate::files::run(op)).unwrap_or_else(|_| Done { text: "That didn't work".into(), failed: true, ..Default::default() });
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&say))).unwrap_or_else(|_| Done { text: "That didn't work".into(), failed: true, ..Default::default() });
             lock(&done).push(res);
             let _ = tx.send(Req::Refresh);
+            trees();
             ctx.request_repaint();
         };
         if std::thread::Builder::new().name("s-term-files".into()).spawn(work).is_err() {
@@ -218,9 +247,20 @@ impl Sidebar {
         }
     }
 
+    /// Shows what came of something done outside the panel, with its Undo.
+    pub fn tell(&mut self, done: Done) {
+        lock(&self.ex.done).push(done);
+        self.ex.busy += 1;
+    }
+
     /// Every frame: what finished, on the notice under the trees. What was renamed or moved keeps its place in the
     /// tree and in the viewer.
     pub(super) fn take_done(&mut self) {
+        if let Some(r) = self.view.take_told() {
+            let failed = r.is_err();
+            let (Ok(text) | Err(text)) = r;
+            self.tell(Done { text, failed, ..Default::default() });
+        }
         let all = std::mem::take(&mut *lock(&self.ex.done));
         for d in all {
             self.ex.busy = self.ex.busy.saturating_sub(1);
@@ -241,6 +281,11 @@ impl Sidebar {
                 self.expand_to(&first);
                 self.ex.reveal = Some((first, Instant::now()));
             }
+            if let Some(Undo::Change(crate::changes::Undo::Commit { root, message, .. })) = &d.undo {
+                self.draft(&root.clone(), &message.clone(), false);
+            }
+            self.next.extend(d.next.clone());
+            self.view.again();
             if !d.text.is_empty() {
                 self.ex.notice = Some(Notice { done: d, since: Instant::now() });
             }
@@ -419,8 +464,8 @@ impl Sidebar {
             ui.add_space(6.0);
         }
         // The notice's place, under everything.
-        let notice_h = if self.ex.notice.is_some() || self.ex.busy > 0 { 40.0 } else { 0.0 };
         let all = ui.available_rect_before_wrap();
+        let notice_h = self.notice_height(ui, all.width());
         let mut area = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(all.min, pos2(all.max.x, all.max.y - notice_h))));
         if self.filter.trim().is_empty() {
             self.ex.hits_for = None;
@@ -530,7 +575,8 @@ impl Sidebar {
             });
         });
         // The lists of files are only read while they are searched.
-        let files = ui.memory(|m| m.has_focus(id)) || !self.filter.is_empty();
+        self.ex.searching = ui.memory(|m| m.has_focus(id)) || !self.filter.is_empty();
+        let files = self.ex.searching || self.box_files;
         if files != self.sent.files {
             self.sent.files = files;
             self.send_watch();
@@ -972,26 +1018,46 @@ impl Sidebar {
         want.extend(acts.into_iter().map(Want::Act));
     }
 
+    /// The text of the notice in a panel this wide: a failure can take several lines, as git's and its hooks' words do.
+    fn notice_text(&self, ui: &egui::Ui, n: &Notice, width: f32) -> Arc<egui::Galley> {
+        let undo = if n.done.undo.is_some() { 80.0 } else { 0.0 };
+        let mut job = egui::text::LayoutJob::simple(n.done.text.clone(), FontId::proportional(12.5), ui.visuals().text_color(), (width - 50.0 - undo).max(40.0));
+        (job.wrap.max_rows, job.wrap.overflow_character) = (if n.done.failed { 10 } else { 3 }, Some('…'));
+        ui.painter().layout_job(job)
+    }
+
+    /// The height the notice needs under a view, with the gap above it; 0 for none.
+    pub(super) fn notice_height(&self, ui: &egui::Ui, width: f32) -> f32 {
+        match &self.ex.notice {
+            Some(n) => (self.notice_text(ui, n, width).size().y + 18.0).max(34.0) + 6.0,
+            None if self.ex.busy > 0 => 40.0,
+            None => 0.0,
+        }
+    }
+
     /// What was last done, with Undo; or that something is going on.
-    fn notice(&mut self, ui: &mut egui::Ui, theme: &Theme, r: Rect) {
+    pub(super) fn notice(&mut self, ui: &mut egui::Ui, theme: &Theme, r: Rect) {
         let hovered = ui.rect_contains_pointer(r);
-        let Some(n) = &mut self.ex.notice else {
+        let Some(text) = self.ex.notice.as_ref().map(|n| self.notice_text(ui, n, r.width())) else {
             ui.painter().rect_filled(r, 8.0, theme.header);
             let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
             bar.add(egui::Spinner::new().size(14.0).color(theme.accent));
-            bar.label(RichText::new("Working on the files…").size(12.5).color(theme.ink.secondary));
+            let what = lock(&self.ex.doing).clone();
+            bar.add(egui::Label::new(RichText::new(what).size(12.5).color(theme.ink.secondary)).truncate());
             return;
         };
+        let Some(n) = &mut self.ex.notice else { return };
         if hovered {
             n.since = Instant::now();
         }
-        let stay = if n.done.failed { 15 } else { 8 };
+        // (A long one takes a while to read.)
+        let stay = if n.done.failed { 15 + text.rows.len() as u64 * 5 } else if n.done.undo.is_some() { 12 } else { 8 };
         let left = Duration::from_secs(stay).saturating_sub(n.since.elapsed());
         ui.ctx().request_repaint_after(left + Duration::from_millis(30));
         let tone = if n.done.failed { c32(theme.palette[1]) } else { c32(theme.palette[2]) };
         ui.painter().rect_filled(r, 8.0, theme.header);
         ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(0.0, 8.0), vec2(2.5, r.height() - 16.0)), 1.0, tone);
-        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(r.min, vec2(r.width(), 34.0)).shrink2(vec2(6.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
         bar.spacing_mut().item_spacing.x = 4.0;
         let mut gone = left.is_zero();
         gone |= tool(&mut bar, theme, Pic::I(Icon::Close), "Dismiss", (true, false)).clicked();
@@ -999,16 +1065,22 @@ impl Sidebar {
         if n.done.undo.is_some() && super::parts::labelled(&mut bar, theme, Pic::I(Icon::Undo), "Undo", "put it back as it was", false) {
             undo = n.done.undo.take();
         }
-        let text = Rect::from_min_max(pos2(r.min.x + 10.0, r.min.y), pos2(bar.min_rect().min.x - 6.0, r.max.y));
-        let mut job = egui::text::LayoutJob::simple_singleline(n.done.text.clone(), FontId::proportional(12.5), theme.ink.primary);
-        job.wrap = egui::text::TextWrapping { max_width: text.width().max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        let g = ui.painter().layout_job(job);
-        ui.painter().galley(pos2(text.min.x, text.center().y - g.size().y / 2.0), g, theme.ink.primary);
-        ui.interact(text, Id::new("s-term-notice"), Sense::hover()).on_hover_text(&n.done.text);
+        let at = Rect::from_min_size(pos2(r.min.x + 10.0, r.center().y - text.size().y / 2.0), text.size());
+        ui.painter().galley(at.min, text, theme.ink.primary);
+        let mut resp = ui.interact(at, ui.id().with("s-term-notice"), CLICK).on_hover_text(&n.done.text);
+        if n.done.failed {
+            resp = resp.on_hover_text("Click to copy it");
+            if resp.clicked() {
+                self.later.push(UiAction::Copy(n.done.text.clone()));
+            }
+        }
         if undo.is_some() || gone {
             self.ex.notice = None;
         }
         if let Some(u) = undo {
+            if let Undo::Change(crate::changes::Undo::Commit { root, message, .. }) = &u {
+                self.draft(&root.clone(), &message.clone(), true);
+            }
             self.run(Op::Undo(u));
         }
     }
@@ -1242,6 +1314,53 @@ pub(super) fn empty_note(total: usize, shown: usize) -> Option<&'static str> {
 }
 
 // ------------------------------------------------------------------------------------------ search
+
+/// How many files looked at are kept.
+const RECENT: usize = 30;
+
+impl Sidebar {
+    /// The box searches the project's files too while it is open: have them listed.
+    pub fn list_files(&mut self, on: bool) {
+        self.box_files = on;
+        let files = on || (self.ex.searching && self.open && self.tab == super::Tab::Files);
+        if files != self.sent.files {
+            self.sent.files = files;
+            self.send_watch();
+        }
+    }
+
+    /// The files of the project and of the folders beside it that match, the best first: each with its path from the
+    /// project's folder and the characters that match.
+    pub fn find_files(&self, query: &str) -> Vec<(PathBuf, String, Vec<usize>)> {
+        let snap = self.snapshot();
+        let extras = lock(&self.extra_snaps).clone();
+        let lists: Vec<&Snapshot> = snap.iter().chain(&extras).map(|s| &**s).filter(|s| !s.all_files.is_empty()).collect();
+        search(query, &lists).into_iter().map(|h| (h.path, h.rel, h.at)).collect()
+    }
+
+    /// The files last looked at, then the project's that changed last.
+    pub fn recent_files(&self, max: usize) -> Vec<(PathBuf, String)> {
+        let snap = self.snapshot();
+        let mut changed: Vec<&super::Change> = snap.iter().filter_map(|s| s.git.as_ref()).flat_map(|g| &g.changes).filter(|c| c.mtime.is_some() && !c.rel.ends_with('/')).collect();
+        changed.sort_by_key(|c| std::cmp::Reverse(c.mtime));
+        let root = snap.as_ref().map(|s| s.root.clone()).unwrap_or_default();
+        let mut out: Vec<PathBuf> = Vec::new();
+        for p in self.viewed.iter().cloned().chain(changed.iter().map(|c| root.join(&c.rel))) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out.truncate(max);
+        out.into_iter().map(|p| { let rel = p.strip_prefix(&root).map_or_else(|_| crate::launchpad::tilde(&p), |r| r.display().to_string()); (p, rel) }).collect()
+    }
+
+    /// Remembers that the file was looked at.
+    pub(super) fn note_viewed(&mut self, path: &Path) {
+        self.viewed.retain(|p| p != path);
+        self.viewed.insert(0, path.to_path_buf());
+        self.viewed.truncate(RECENT);
+    }
+}
 
 /// The files that match `query`, the best first. Each word of it has to be in the path.
 pub(super) fn search(query: &str, lists: &[&Snapshot]) -> Vec<Hit> {

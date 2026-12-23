@@ -136,23 +136,29 @@ impl STerm {
         self.type_tick(ctx);
         self.history_tick(ctx);
         self.restore_offer(ctx, terminal);
+        self.leftover_offer(ctx, terminal);
+        self.scripts_offer(ctx, terminal);
+        self.away_ui(ctx);
         if self.settings_open {
             self.settings_page(ctx);
         }
         // Not a region either: the Ask's worker and its tool calls, which the palette's Ask view shows.
         self.ask_tick(ctx);
         self.ask_keep_size(ctx);
+        self.sidebar.list_files(self.palette.open && self.palette.mode == super::palette::Mode::Commands);
         if self.palette.open {
             self.palette_ui(ctx);
         } else {
             self.palette.ask_shown = false;
             self.palette.ask_windowed = false;
         }
+        self.new_branch_ui(ctx);
         if self.setup.is_some() {
             self.setup_ui(ctx);
         }
         self.toasts_ui(ctx, terminal);
         self.zoom_hud(ctx, terminal);
+        self.hints_ui(ctx, terminal);
         // ---- the window's rim, over everything
         self.window_border(ctx);
         true

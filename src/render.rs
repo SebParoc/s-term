@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::CursorShape;
@@ -139,6 +140,8 @@ pub struct SearchHighlight<'a> {
 pub struct Frame<'a> {
     pub painter: &'a Painter,
     pub origin: Pos2,
+    /// The line of the grid in each row (`commands::View`: folded outputs aren't shown).
+    pub view: &'a crate::commands::View,
     pub theme: &'a Theme,
     pub cell: Vec2,
     pub focused: bool,
@@ -219,8 +222,6 @@ pub fn paint_terminal(
 ) -> f32 {
     let (p, theme, cell) = (f.painter, f.theme, f.cell);
     let content = term.renderable_content();
-    let offset = content.display_offset as i32;
-    let rows = term.grid().screen_lines() as i32;
     let selection = content.selection;
     let mut cursor = content.cursor;
     if let Some(shape) = f.cursor_shape.filter(|_| cursor.shape != CursorShape::Hidden) {
@@ -233,13 +234,12 @@ pub fn paint_terminal(
     let mut cursor_cell: Option<(Rect, Option<usize>, Color32)> = None;
     let mut match_idx = 0usize;
 
-    for indexed in content.display_iter {
-        let point = indexed.point;
-        let row = point.line.0 + offset;
-        if row < 0 || row >= rows {
-            continue;
-        }
-        let c = indexed.cell;
+    let (grid, cols) = (term.grid(), term.grid().columns());
+    let cells = f.view.rows.iter().enumerate().flat_map(|(row, &l)| {
+        let line = &grid[Line(l)];
+        (0..cols).map(move |c| (row, Point::new(Line(l), Column(c)), &line[Column(c)]))
+    });
+    for (row, point, c) in cells {
         let flags = c.flags;
         if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
             continue;

@@ -146,6 +146,8 @@ impl STerm {
 
         // ---- the title: the tab's name, and how many panes, or the field that renames it
         let caption = match n {
+            // One pane has no header of its own: the shell's command says which tab this is.
+            Some(1) if self.tab().and_then(|t| self.idents.by_pane.get(&t.focus)).is_some_and(|w| w.tool.is_some() || w.run.is_some()) => self.tab().and_then(|t| self.idents.by_pane.get(&t.focus)).map(|w| super::panes::short(&w.name, 40)).unwrap_or_default(),
             Some(1) | None => "1 pane".to_string(),
             Some(n) => format!("{n} panes"),
         };
@@ -206,15 +208,12 @@ impl STerm {
         // What floats over the head band: s-style's float (its shadow, and with glass the band's light through it,
         // the sheen and the rim).
         crate::glass::float(p, r, round, crate::theme::lerp_color(look.raised2, look.line, 0.35 * hot), &self.theme);
-        let can_ask = self.ask.has_key(self.config.ai_provider) || !self.ask.history.is_empty() || self.ask.busy();
         let (said, ink) = if self.ask.needs_attention() {
             ("S-term is waiting for your OK", look.warn)
         } else if self.ask.busy() {
             ("S-term is working…", look.ink2)
-        } else if can_ask {
-            ("Search, run or ask S-term…", look.ink3)
         } else {
-            ("Search commands and settings…", look.ink3)
+            (super::finder::prompt_words(self.can_ask()), look.ink3)
         };
         let ic = pos2(r.min.x + 20.0, r.center().y);
         if self.ask.needs_attention() {
@@ -241,7 +240,7 @@ impl STerm {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let tip = if can_ask { "Ask S-term, or search commands" } else { "Search commands and settings" };
+        let tip = "Panes, files, commands, settings and what your panes printed, in one search";
         let tip = match self.keys_for("palette") {
             Some(k) => format!("{tip} ({k})"),
             None => tip.to_string(),

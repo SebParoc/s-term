@@ -497,7 +497,7 @@ impl STerm {
                     self.ask.new_chat();
                 }
                 if icons::button(ui, Icon::Search, 26.0, theme.muted, theme.header_focused, false, Id::new("s-term-ask-cmds")).on_hover_text("Search commands instead").clicked() {
-                    self.palette.open_commands();
+                    self.open_finder();
                 }
                 ui.add_space(4.0);
                 model_picker(ui, theme, &mut self.config, &mut self.ask);

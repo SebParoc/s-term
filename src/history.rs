@@ -48,6 +48,15 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
+    /// As the rest of S-term calls it: its program.
+    pub fn id(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Antigravity => "agy",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             AgentKind::Claude => "Claude Code",
@@ -910,7 +919,7 @@ fn entry_icon(e: &Entry, theme: &Theme) -> (Icon, Color32) {
     }
 }
 
-fn ago(closed: i64) -> String {
+pub fn ago(closed: i64) -> String {
     match (now() - closed).max(0) {
         0..=59 => "now".into(),
         s @ 60..=3599 => format!("{}m", s / 60),

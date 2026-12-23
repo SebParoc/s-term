@@ -2,9 +2,10 @@
 //! frameless window's edge: resizing from it, its corners and its hairline. The roster and the stage head draw the
 //! clicks (`roster.rs`, `stage.rs`); their containers are in `regions.rs`.
 
-use egui::{Color32, Stroke};
+use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Stroke};
 
 use super::STerm;
+use crate::icons::{self, Icon};
 use crate::sidebar::Tab as View;
 use crate::theme::c32;
 
@@ -15,6 +16,7 @@ pub(super) enum Act {
     Settings,
     Ask,
     NewTab,
+    NewBranch,
     Select(usize),
     CloseTab(usize),
     CloseOtherTabs(usize),
@@ -53,6 +55,45 @@ pub(super) fn tab_title(title: &str) -> &str {
     match title.split_once(':') {
         Some((who, rest)) if !rest.is_empty() && who.contains('@') && !who.contains(char::is_whitespace) => rest,
         _ => title,
+    }
+}
+
+/// An offer at the bottom of the terminal area: what is on offer, the button that takes it, and an x.
+pub(super) struct Offer<'a> {
+    pub id: &'a str,
+    pub icon: Icon,
+    pub tint: Color32,
+    pub title: &'a str,
+    pub detail: &'a str,
+    pub button: &'a str,
+    pub tip: &'a str,
+    /// What the x means.
+    pub no: &'a str,
+}
+
+impl Offer<'_> {
+    /// Shows it over `area`; returns whether it was taken, and whether it was sent away.
+    pub fn show(&self, ctx: &egui::Context, theme: &crate::theme::Theme, area: Rect) -> (bool, bool) {
+        let (mut yes, mut no) = (false, false);
+        egui::Area::new(Id::new(self.id)).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(pos2(area.center().x, area.max.y - 18.0)).show(ctx, |ui| {
+            crate::glass::frame(ui, theme, 16.0, theme.elevated, crate::glass::Lift::High, egui::Margin { left: 14.0, right: 10.0, top: 10.0, bottom: 10.0 }, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 15.0, self.tint.gamma_multiply(0.16));
+                    icons::draw(ui.painter(), self.icon, icons::center_rect(r.center(), 15.0), self.tint);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        let title = s_style::chrome::elide_title(ui.painter(), self.title, &FontId::proportional(13.0), 300.0);
+                        ui.label(egui::RichText::new(title).size(13.0).strong().color(theme.text));
+                        ui.label(egui::RichText::new(self.detail).size(11.0).color(theme.muted));
+                    });
+                    ui.add_space(10.0);
+                    yes = ui.add(egui::Button::new(egui::RichText::new(self.button).color(theme.bar)).fill(theme.accent).sense(super::CLICK)).on_hover_text(self.tip).clicked();
+                    no = icons::button(ui, Icon::Close, 22.0, theme.muted, theme.header, false, Id::new((self.id, "x"))).on_hover_text(self.no).clicked();
+                });
+            });
+        });
+        (yes, no)
     }
 }
 
@@ -102,14 +143,14 @@ impl STerm {
                     if self.palette.open {
                         self.palette.open = false;
                     } else if self.ask.history.is_empty() && !self.ask.busy() {
-                        self.palette.open_commands();
-                        self.palette.ask_first = self.ask.has_key(self.config.ai_provider);
+                        self.open_finder();
                     } else {
                         self.palette.open_ask();
                         self.ask.focus_input = true;
                     }
                 }
                 Act::NewTab => self.new_tab(),
+                Act::NewBranch => self.new_branch(None),
                 Act::Select(i) => self.active = i.min(self.tabs.len().saturating_sub(1)),
                 Act::CloseTab(i) => self.close_tab(i),
                 Act::CloseOtherTabs(keep) => {

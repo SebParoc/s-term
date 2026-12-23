@@ -68,6 +68,17 @@ impl STerm {
         self.search_refresh(true);
     }
 
+    /// Opens the search on `query` at the match in grid line `line` of the focused pane.
+    pub(super) fn find_at(&mut self, query: &str, line: i32) {
+        self.open_search();
+        self.search.query = query.to_string();
+        self.search_refresh(false);
+        if let Some(i) = self.search.matches.iter().position(|m| m.start.line.0 == line) {
+            self.search.current = i;
+            self.scroll_to_match();
+        }
+    }
+
     /// Recomputes search matches on the active pane. When `jump` is true, picks the match nearest
     /// to the current viewport and scrolls to it.
     pub(super) fn search_refresh(&mut self, jump: bool) {
@@ -112,17 +123,25 @@ impl STerm {
         self.scroll_to_match();
     }
 
-    fn scroll_to_match(&self) {
+    fn scroll_to_match(&mut self) {
         let Some(id) = self.search.pane else { return };
-        let Some(pane) = self.panes.get(&id) else { return };
+        let Some(pane) = self.panes.get_mut(&id) else { return };
         let Some(m) = self.search.matches.get(self.search.current) else { return };
+        // A match in a folded output shows it again.
+        pane.read_marks();
+        if let Some(n) = pane.marks.folded_at(m.start.line.0) {
+            pane.marks.fold(n, false);
+            pane.read_marks();
+        }
         let mut term = pane.term.lock();
         let history = term.grid().history_size();
         let screen = term.grid().screen_lines();
         let want = search::scroll_offset_for(m.start.line, history, screen);
-        let now = term.grid().display_offset();
-        if want != now {
+        if pane.marks.folds().is_empty() {
+            let now = term.grid().display_offset();
             term.scroll_display(Scroll::Delta(want as i32 - now as i32));
+        } else {
+            crate::commands::scroll_line_to(&mut term, pane.marks.folds(), m.start.line.0, screen as i32 / 2);
         }
     }
 

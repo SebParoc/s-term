@@ -209,6 +209,13 @@ pub struct Pane {
     pub status: Arc<crate::status::Shared>,
     /// The status report `poll_activity` last looked at.
     status_seq: u64,
+    /// Where the commands run here are in the grid, and which outputs are folded.
+    pub marks: crate::commands::Marks,
+    /// How often the program has printed, and what of the log and the output `read_commands` last looked at.
+    pub output: u64,
+    /// How often something was typed here (`typed`).
+    used: std::cell::Cell<u32>,
+    commands_read: (u64, u64),
 }
 
 impl Pane {
@@ -287,17 +294,37 @@ impl Pane {
             last_notified: None,
             status,
             status_seq: 0,
+            marks: Default::default(),
+            output: 0,
+            used: Default::default(),
+            commands_read: (0, 0),
         })
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
+        self.used.set(self.used.get() + 1);
         self.notifier.notify(bytes);
+    }
+
+    /// Writes what the program asked the terminal for, which nobody typed.
+    pub fn answer(&self, bytes: Vec<u8>) {
+        self.notifier.notify(bytes);
+    }
+
+    /// How often something was typed here: it tells whether something was since.
+    pub fn typed(&self) -> u32 {
+        self.used.get()
+    }
+
+    /// Nothing was ever typed here, and the shell waits at its first prompt.
+    pub fn untouched(&self) -> bool {
+        self.used.get() == 0 && self.status.log().last() <= 1 && self.term.lock().grid().history_size() == 0 && self.at_empty_prompt()
     }
 
     /// Tells the program it got or lost the keyboard (CSI I / CSI O), if it asked to know (mode 1004).
     pub fn focus_changed(&self, focused: bool) {
         if self.term.lock().mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT) {
-            self.write(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
+            self.answer(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
         }
     }
 
@@ -319,6 +346,10 @@ impl Pane {
         self.status.set_size(window_size(size, cell));
         self.term.lock().resize(size);
         self.notifier.on_resize(window_size(size, cell));
+    }
+
+    pub fn shell_pid(&self) -> u32 {
+        self.child_pid
     }
 
     /// Current working directory of the shell (used so new splits/tabs open in the same place).
@@ -346,6 +377,7 @@ impl Pane {
 
     /// Records PTY output (`TermEvent::Wakeup`) for agent turn-completion detection.
     pub fn note_output(&mut self) {
+        self.output += 1;
         let now = std::time::Instant::now();
         let fresh = self.out_last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(AGENT_QUIET_MS + 500));
         if fresh {
@@ -539,8 +571,96 @@ impl Pane {
         std::fs::read_to_string(p).ok()?.trim().parse::<i32>().ok()
     }
 
+    /// Reads the lines of the commands that began since the last call off the grid, into the log.
+    pub fn read_commands(&mut self) {
+        let want = {
+            let log = self.status.log();
+            if self.commands_read == (log.changes, self.output) {
+                return;
+            }
+            self.commands_read = (log.changes, self.output);
+            log.unread()
+        };
+        if want.is_empty() {
+            return;
+        }
+        let found: Vec<(u64, String)> = {
+            let term = self.term.lock();
+            let bottom = term.grid().screen_lines() as i32;
+            let from = -(term.grid().history_size() as i32).min(2000);
+            // Enter has been printed once the cursor is under the line (the marks are read before the grid takes them).
+            let below = term.grid().cursor.point.line.0;
+            crate::commands::prompts(&term, from, bottom, false).iter().filter(|p| want.contains(&p.n) && below > p.end).filter_map(|p| Some((p.n, crate::commands::typed(&term, p)?))).collect()
+        };
+        let mut log = self.status.log();
+        for (n, text) in found {
+            log.set_text(n, text);
+        }
+    }
+
+    /// Finds the pane's commands in its grid, as it is now.
+    pub fn read_marks(&mut self) {
+        let last = self.status.log().last();
+        self.marks.read_now(&self.term.lock(), self.output, last);
+    }
+
+    /// Scrolls by `lines` of what is shown (folded outputs aren't), up when positive.
+    pub fn scroll(&mut self, lines: i32) {
+        let last = self.status.log().last();
+        let mut term = self.term.lock();
+        self.marks.read(&term, self.output, last, false);
+        crate::commands::scroll_by(&mut term, self.marks.folds(), lines);
+    }
+
+    /// Folds the output of command `n`, or shows it again; the command stays in its row when it can.
+    pub fn fold(&mut self, n: u64, on: bool) {
+        self.read_marks();
+        let last = self.status.log().last();
+        let mut term = self.term.lock();
+        let Some(top) = self.marks.prompts().iter().find(|p| p.n == n).map(|p| p.top) else { return };
+        let row = crate::commands::View::of(&term, self.marks.folds()).row_of(top).unwrap_or(0);
+        self.marks.fold(n, on);
+        self.marks.read_now(&term, self.output, last);
+        crate::commands::scroll_line_to(&mut term, self.marks.folds(), top, row as i32);
+    }
+
+    /// Folds every finished command's output, or shows all of it again.
+    pub fn fold_all(&mut self, on: bool) {
+        self.read_marks();
+        if on {
+            let done: Vec<u64> = { let log = self.status.log(); self.marks.prompts().iter().map(|p| p.n).filter(|&n| log.get(n).is_some_and(|c| c.done())).collect() };
+            done.into_iter().for_each(|n| self.marks.fold(n, true));
+        } else {
+            self.marks.unfold_all();
+        }
+        self.read_marks();
+        self.term.lock().scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+    }
+
+    /// Scrolls to command `n`.
+    pub fn show_command(&mut self, n: u64) {
+        self.read_marks();
+        let mut term = self.term.lock();
+        if let Some(p) = self.marks.prompts().iter().find(|p| p.n == n) {
+            crate::commands::scroll_line_to(&mut term, self.marks.folds(), p.top, 0);
+        }
+    }
+
+    /// The output of command `n` as plain text.
+    pub fn command_output(&mut self, n: u64) -> Option<String> {
+        self.read_marks();
+        let term = self.term.lock();
+        self.marks.output_text(&term, n)
+    }
+
+    /// The lines of the pane's prompts, oldest first: by the shell's marks, or by how they look without any.
+    pub fn prompt_lines(&mut self) -> Vec<i32> {
+        self.read_marks();
+        if self.marks.prompts().is_empty() { self.prompts_by_look() } else { self.marks.prompts().iter().map(|p| p.top).collect() }
+    }
+
     /// Grid line numbers (`-history..screen`) that look like shell prompts, ordered oldest to newest.
-    pub fn prompt_lines(&self) -> Vec<i32> {
+    fn prompts_by_look(&self) -> Vec<i32> {
         use alacritty_terminal::index::{Column, Line};
         use alacritty_terminal::term::cell::Flags;
         let term = self.term.lock();
@@ -571,7 +691,14 @@ impl Pane {
 
     /// Extracts the plain text output of the most recent completed command (between the last two
     /// shell prompts), or `None` if fewer than two prompts exist.
-    pub fn last_command_output(&self) -> Option<String> {
+    pub fn last_command_output(&mut self) -> Option<String> {
+        self.read_marks();
+        if let Some(n) = {
+            let log = self.status.log();
+            self.marks.prompts().iter().rev().map(|p| p.n).find(|&n| log.get(n).is_some_and(|c| c.started.is_some() || c.done()))
+        } {
+            return self.command_output(n);
+        }
         let prompts = self.prompt_lines();
         if prompts.len() < 2 {
             return None;
@@ -628,7 +755,7 @@ pub fn lines_from<T>(term: &Term<T>, from: i32) -> Vec<String> {
 /// Grid lines `from..to` as plain text: wrapped lines joined, trailing blank lines removed. The end of
 /// a row is trimmed only where a line really ends: a row that wraps keeps its last spaces, which are
 /// part of the line ("aaaa bbbb cccc" wrapped after "bbbb " must not come back as "aaaa bbbbcccc").
-fn lines_between<T>(term: &Term<T>, from: i32, to: i32) -> Vec<String> {
+pub fn lines_between<T>(term: &Term<T>, from: i32, to: i32) -> Vec<String> {
     use alacritty_terminal::index::{Column, Line};
     use alacritty_terminal::term::cell::Flags;
     let grid = term.grid();
@@ -798,6 +925,48 @@ mod tests {
             proc.advance(&mut term, b);
         }
         term
+    }
+
+    /// A real bash with S-term's prompt script in a real PTY: what ran, how it ended, its output, and folding it.
+    #[test]
+    fn a_shells_commands_are_read_back() {
+        let dir = std::env::temp_dir().join(format!("s-term-commands-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("rc");
+        std::fs::write(&rc, format!("PS1='$ '\nTERM_PROGRAM=s-term\nHISTFILE=\nsource {}/scripts/s-term-prompt.sh\n", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let shell = format!("bash --noprofile --rcfile {} -i", rc.display());
+        let mut p = Pane::spawn(77_001, tx, egui::Context::default(), Some(dir.clone()), GridSize { cols: 60, rows: 12 }, egui::vec2(8.0, 16.0), &shell, 1000, Default::default()).unwrap();
+        let wait = |p: &mut Pane, what: &str, ok: &dyn Fn(&mut Pane) -> bool| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ok(p) {
+                assert!(std::time::Instant::now() < until, "no {what}: {:?}", p.status.log().latest());
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                p.output += 1;
+                p.read_commands();
+            }
+        };
+        wait(&mut p, "prompt", &|p| p.status.log().last() == 1 && p.at_empty_prompt());
+        for (i, line) in ["seq 1 30", "ls /no/such/file", "printf 'a\\nb'"].iter().enumerate() {
+            p.write(format!("{line}\r").into_bytes());
+            wait(&mut p, line, &|p| { let l = p.status.log(); l.get(i as u64 + 1).is_some_and(|c| c.done() && c.text.is_some()) && l.last() == i as u64 + 2 });
+        }
+        wait(&mut p, "next prompt", &|p| p.at_empty_prompt());
+        let said: Vec<(String, Option<i32>, bool)> = (1..=3).map(|n| { let l = p.status.log(); let c = l.get(n).unwrap(); (c.text.clone().unwrap(), c.code, c.failed()) }).collect();
+        assert_eq!(said, [("seq 1 30".into(), Some(0), false), ("ls /no/such/file".into(), Some(2), true), ("printf 'a\\nb'".into(), Some(0), false)]);
+        assert_eq!(p.command_output(1).unwrap().lines().count(), 30);
+        assert!(p.command_output(2).unwrap().contains("No such file"));
+        assert_eq!(p.command_output(3).as_deref(), Some("a\nb"), "what it printed before the prompt on the same line is there too");
+        assert_eq!(p.last_command_output(), p.command_output(3));
+        // Folded, the thirty lines take no room: everything fits on the screen.
+        p.fold(1, true);
+        let hist = crate::commands::View::of(&p.term.lock(), p.marks.folds()).max;
+        assert_eq!(hist, 0);
+        assert_eq!(p.command_output(1).unwrap().lines().count(), 30, "it can still be copied");
+        p.fold_all(false);
+        assert!(crate::commands::View::of(&p.term.lock(), p.marks.folds()).max > 0);
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

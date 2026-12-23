@@ -6,7 +6,7 @@ if [[ "$TERM_PROGRAM" == "s-term" && -o interactive ]]; then
         if [[ -n "${S_TERM_EXIT_FILE:-}" ]]; then
             printf '%d\n' "$s" >| "$S_TERM_EXIT_FILE" 2>/dev/null || true
         fi
-        printf '\e]133;D;%d\a\e]133;A\a' "$s"
+        printf '\e]133;D;%d;s=%d\a' "$s" "$$"
         if [[ -e "$cfg/prompt-user" ]]; then
             pre='%B%F{green}%n@%m%f%b'
             [[ -e "$cfg/prompt-dir" ]] && pre+=':' || pre+=' '
@@ -15,9 +15,12 @@ if [[ "$TERM_PROGRAM" == "s-term" && -o interactive ]]; then
             pre+='%B%F{blue}%~%f%b '
         fi
         local col=$(( s ? 1 : 5 ))
-        PROMPT="${pre}%B%F{${col}}❯%f%b %{$(printf '\e]133;B\a')%}"
+        PROMPT="%{$(printf '\e]133;A;s=%d\a' "$$")%}${pre}%B%F{${col}}❯%f%b %{$(printf '\e]133;B\a')%}"
         return $s
     }
+    __s_term_preexec() { printf '\e]133;C;s=%d\a' "$$"; }
+    [[ "$PROMPT2" == '%_> ' ]] && PROMPT2="%{$(printf '\e]133;A;k=s;s=%d\a' "$$")%}%_> %{$(printf '\e]133;B\a')%}"
     autoload -Uz add-zsh-hook
+    add-zsh-hook preexec __s_term_preexec
     add-zsh-hook precmd __s_term_precmd
 fi

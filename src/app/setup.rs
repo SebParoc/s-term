@@ -31,7 +31,7 @@ fn found(dir: std::path::PathBuf) -> bool {
 }
 
 /// (Claude Code, Codex, Antigravity) data folders present on this machine.
-fn installed() -> (bool, bool, bool) {
+pub(super) fn installed() -> (bool, bool, bool) {
     let claude = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| home().join(".claude"));
     let codex = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| home().join(".codex"));
     (found(claude), found(codex), found(home().join(".gemini/antigravity-cli")))

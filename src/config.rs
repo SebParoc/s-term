@@ -178,6 +178,16 @@ pub struct Config {
     pub glass: Glass,
     pub pane_headers: PaneHeaders,
     pub dim_inactive: bool,
+    /// Each command in a pane gets a line above it, how it ended and how long it took, and buttons for its output.
+    pub command_marks: bool,
+    /// A new pane offers agents, conversations, folders and launchers until something is typed (`app/start.rs`).
+    pub start_page: bool,
+    /// Back at an agent after a while, its pane says what it did meanwhile (`app/away.rs`).
+    pub away_notes: bool,
+    /// Holding Ctrl+Shift shows what each key does with them (`app/hints.rs`).
+    pub key_hints: bool,
+    /// The last version of the prompt scripts the user didn't want (`app/blocks.rs`).
+    pub prompt_update_skipped: u32,
     pub system_titlebar: bool,
     /// Minimize and maximize buttons next to close in the stage's head.
     pub window_buttons: bool,
@@ -210,6 +220,8 @@ pub struct Config {
     pub hide_ignored: bool,
     /// Command that "Edit" opens files with; empty: $VISUAL, $EDITOR or the first of nano and vim there is.
     pub editor: String,
+    /// When the last pane in a git worktree closes, ask whether to remove it.
+    pub offer_cleanup: bool,
     /// Open the side panel when S-term starts.
     pub panel_on_start: bool,
     /// The first-run setup screen has been completed (or skipped).
@@ -263,6 +275,11 @@ impl Default for Config {
             glass: Glass::Middle,
             pane_headers: PaneHeaders::Splits,
             dim_inactive: true,
+            command_marks: true,
+            start_page: true,
+            away_notes: true,
+            key_hints: true,
+            prompt_update_skipped: 0,
             system_titlebar: false,
             window_buttons: true,
             status_bar: true,
@@ -282,6 +299,7 @@ impl Default for Config {
             explorer_folders: Vec::new(),
             show_hidden: true,
             hide_ignored: false,
+            offer_cleanup: true,
             editor: String::new(),
             panel_on_start: false,
             setup_done: false,

@@ -5,11 +5,10 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Scroll;
-use egui::{pos2, Align2, Id, RichText};
 
-use super::{STerm, Tab, CLICK};
+use super::{STerm, Tab};
 use crate::history::{self as hist, Entry, History, Kind, Layout, Op, PaneRec, TabRec};
-use crate::icons::{self, Icon};
+use crate::icons::Icon;
 use crate::layout::Orientation;
 use crate::pane::PaneId;
 
@@ -28,7 +27,7 @@ pub(super) struct HistState {
     pub(super) live: HashMap<PaneId, PaneRec>,
     probed: Option<Instant>,
     /// The session the startup popup offers (an entry id).
-    offer: Option<u64>,
+    pub(super) offer: Option<u64>,
     /// The window's first pane, until something is typed into it: reopening a session replaces it.
     pristine: Option<PaneId>,
     /// Lines to type into reopened panes once their prompt is up: pane, line, run it, since when.
@@ -90,6 +89,11 @@ impl STerm {
     }
 
     /// A pane as it is now, or as last read when it can't be read any more (its shell has exited).
+    /// The folder a pane is in, or was in last when its shell has ended.
+    pub(super) fn pane_dir(&self, id: PaneId) -> Option<std::path::PathBuf> {
+        self.panes.get(&id).and_then(|p| p.cwd()).or_else(|| self.hist.live.get(&id)?.cwd.clone())
+    }
+
     fn pane_rec(&self, id: PaneId, with_scrollback: bool) -> PaneRec {
         self.read_pane(id, with_scrollback).or_else(|| self.hist.live.get(&id).cloned()).unwrap_or_default()
     }
@@ -288,29 +292,8 @@ impl STerm {
         let theme = &self.theme;
         let n = e.tabs.len();
         let detail = format!("{n} tab{} · {}", if n == 1 { "" } else { "s" }, e.describe().1);
-        let (mut restore, mut dismiss) = (false, false);
-        egui::Area::new(Id::new("s-term-restore-offer"))
-            .order(egui::Order::Foreground)
-            .pivot(Align2::CENTER_BOTTOM)
-            .fixed_pos(pos2(area.center().x, area.max.y - 18.0))
-            .show(ctx, |ui| {
-                crate::glass::frame(ui, theme, 16.0, theme.elevated, crate::glass::Lift::High, egui::Margin { left: 14.0, right: 10.0, top: 10.0, bottom: 10.0 }, |ui| {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                        ui.painter().circle_filled(r.center(), 15.0, theme.accent.gamma_multiply(0.16));
-                        icons::draw(ui.painter(), Icon::History, icons::center_rect(r.center(), 15.0), theme.accent);
-                        ui.add_space(4.0);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Reopen your last session?").size(13.0).strong().color(theme.text));
-                            ui.label(RichText::new(detail).size(11.0).color(theme.muted));
-                        });
-                        ui.add_space(10.0);
-                        let btn = egui::Button::new(RichText::new("Reopen").color(theme.bar)).fill(theme.accent).sense(CLICK);
-                        restore = ui.add(btn).on_hover_text("Reopen its tabs (Ctrl+Shift+R)").clicked();
-                        dismiss = icons::button(ui, Icon::Close, 22.0, theme.muted, theme.header, false, Id::new("s-term-restore-offer-x")).on_hover_text("Not now (it stays in History)").clicked();
-                    });
-                });
-            });
+        let card = super::chrome::Offer { id: "s-term-restore-offer", icon: Icon::History, tint: theme.accent, title: "Reopen your last session?", detail: &detail, button: "Reopen", tip: "Reopen its tabs (Ctrl+Shift+R)", no: "Not now (it stays in History)" };
+        let (restore, dismiss) = card.show(ctx, theme, area);
         if restore {
             self.restore(id, false);
         } else if dismiss {

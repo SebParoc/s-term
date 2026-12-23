@@ -60,7 +60,7 @@ pub struct AgentPane {
     pub since: Option<i64>,
     /// It finished or failed and the user hasn't looked at its pane since.
     pub unseen: bool,
-    /// Its colour slot in its own window (`s_style::sidebar::agent_color`), so it has the same colour wherever it
+    /// Its colour slot in its own window (`theme::agent_hue`), so it has the same colour wherever it
     /// shows. None until its window gives it one, and from an older S-term.
     pub hue: Option<usize>,
     /// Its name as its own window shows it: the conversation's title, else the tool's name. Empty when unknown.
@@ -284,7 +284,8 @@ fn trim(s: String) -> String {
 
 /// `$0.42`, `$140.58`, `$1,234`, `$1.23M`; `<$0.01` for less than a cent.
 pub fn usd(x: f64) -> String {
-    match x {
+    // (The sum of nothing is -0.0.)
+    match x + 0.0 {
         x if x > 0.0 && x < 0.005 => "<$0.01".into(),
         x if x < 1000.0 => format!("${x:.2}"),
         x if x < 1e6 => {
@@ -611,7 +612,8 @@ fn said(a: &AgentPane, st: State, theme: &Theme) -> (String, Color32) {
                 Some(Wait::Auth) => "Asks you to sign in",
                 None => "Waits for you",
             };
-            (or(ask), theme.tone.warning.fg)
+            // (Its mark says in amber that it waits, and the card in the roster says it loudest.)
+            (or(ask), theme.ink.primary)
         }
         // Under "Working", "Working" says nothing: only what the program says it does.
         State::Working => (msg.clone().unwrap_or_default(), theme.ink.secondary),
@@ -636,6 +638,11 @@ fn elapsed(a: &AgentPane, st: State, live: Option<&Live>, now: i64) -> Option<St
 pub fn cost_of(snap: Option<&Snapshot>, ui: &UsageUi, a: &AgentPane) -> Option<String> {
     let data = ui.demo.as_ref().or(snap.map(|s| &s.agents))?;
     entry(data, a).and_then(|d| d.live.as_ref()).and_then(spent).map(|(c, _)| c)
+}
+
+/// An agent's conversation, from the snapshot (or the samples, as in `cost_of`).
+pub fn live_of<'a>(snap: Option<&'a Snapshot>, ui: &'a UsageUi, a: &AgentPane) -> Option<&'a Live> {
+    entry(ui.demo.as_ref().or(snap.map(|s| &s.agents))?, a)?.live.as_ref()
 }
 
 /// What an agent's conversation has cost so far at API list prices, or its tokens when none of its
@@ -774,7 +781,8 @@ fn agent_row(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, st: State, d: Opti
         segs.push((m, theme.ink.secondary));
     }
     // As many whole parts as fit, the least needed going first; the place alone is cut with `…`.
-    let max = (w - tx - if idle { when_w } else { 0.0 } - 4.0).max(10.0);
+    // The time is at this line's right end when there is nothing said above it.
+    let max = (w - tx - if said_g.is_none() { when_w } else { 0.0 } - 4.0).max(10.0);
     let job = |k: usize, wrap: f32| {
         let mut job = egui::text::LayoutJob::default();
         let fmt = |c: Color32| egui::TextFormat::simple(FontId::proportional(text_size::CAPTION), c);
@@ -803,25 +811,12 @@ fn agent_row(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, st: State, d: Opti
     let mut y = r.min.y + pad;
     // The tool's icon, beside the first line, with its state's mark.
     let c = pos2(r.min.x + 17.0, y + title.size().y / 2.0);
-    // The agent's disc, in the colour it has in the roster and its pane's header; the tool's icon for one from an
-    // older window, which gives it no colour.
-    match a.hue {
-        Some(h) => {
-            let fill = s_style::sidebar::agent_color(theme, h);
-            let fill = if idle { lerp_color(fill, theme.ink.tertiary, 0.5) } else { fill };
-            p.circle_filled(c, 8.5, fill);
-            let initial = a.name.chars().find(|ch| ch.is_alphanumeric()).map(|ch| ch.to_lowercase().to_string()).unwrap_or_default();
-            p.text(c, Align2::CENTER_CENTER, initial, FontId::proportional(10.5), s_style::sidebar::ink_on(theme, fill));
-        }
-        None => {
-            tool_glyph(a.tool, p, c, 4.6, theme.ink.tertiary, if idle { 0.0 } else { 1.0 });
-        }
-    }
+    tool_glyph(a.tool, p, c, 5.0, theme.ink.tertiary, if idle { 0.3 } else { 1.0 });
     match st {
         State::Working => {
             let spin = if animate { ui.input(|i| i.time) as f32 * 4.0 } else { 0.0 };
-            p.circle_stroke(c, 10.5, Stroke::new(1.5_f32, theme.ink.tertiary.gamma_multiply(0.35)));
-            let arc: Vec<Pos2> = (0..=10).map(|k| c + egui::Vec2::angled(spin + k as f32 * 0.17) * 10.5).collect();
+            p.circle_stroke(c, 12.5, Stroke::new(1.5_f32, theme.ink.tertiary.gamma_multiply(0.35)));
+            let arc: Vec<Pos2> = (0..=10).map(|k| c + egui::Vec2::angled(spin + k as f32 * 0.17) * 12.5).collect();
             p.add(Shape::line(arc, Stroke::new(1.5_f32, theme.accent)));
             if animate {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
@@ -833,7 +828,7 @@ fn agent_row(ui: &mut egui::Ui, theme: &Theme, a: &AgentPane, st: State, d: Opti
                 State::Error => theme.tone.bad.fill,
                 _ => theme.tone.good.fill,
             };
-            let at = pos2(c.x + 8.0, c.y - 6.0);
+            let at = pos2(c.x + 10.0, c.y - 7.0);
             p.circle_filled(at, 4.2, theme.bar);
             p.circle_filled(at, 3.2, col);
         }
@@ -1348,7 +1343,7 @@ mod tests {
 
     /// Its conversation, last replied to at `last_ts`.
     fn replied(a: &AgentPane, last_ts: i64) -> (u32, PaneAgent) {
-        let live = Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts, requests: 1, totals: Vec::new(), here: false, changed: Vec::new() };
+        let live = Live { label: String::new(), model: "claude-opus-5-5".into(), context_tokens: 0, context_size: None, context_pct: None, last_ts, requests: 1, totals: Vec::new(), here: false, changed: Vec::new(), changed_at: Vec::new() };
         (a.pgid, PaneAgent { tool: a.tool, folder: None, live: Some(live) })
     }
 
@@ -1441,6 +1436,7 @@ mod tests {
 
     #[test]
     fn usd_format() {
+        assert_eq!(usd(Vec::<f64>::new().iter().sum()), "$0.00");
         assert_eq!(usd(0.0), "$0.00");
         assert_eq!(usd(0.0039), "<$0.01");
         assert_eq!(usd(0.72), "$0.72");

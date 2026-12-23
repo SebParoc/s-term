@@ -1,8 +1,9 @@
 //! The viewer: a file, a diff, an image or formatted Markdown over the panes. A thread of its own loads what is asked
 //! for and, while it shows, loads it again when the file changes. Keys are its own while it is open (`modal_open`).
 
-use super::parts::{crumbs, labelled, switch, tool, Pic};
+use super::parts::{button, crumbs, labelled, switch, tool, Pic, Tone};
 use super::*;
+use crate::changes::{How, Hunk, Side};
 use crate::icons::{self, Icon};
 use crate::links::LinkTarget;
 
@@ -76,6 +77,8 @@ pub struct FileView {
     what: Option<What>,
     /// Its characters past ASCII, each once: the fonts may lack some.
     odd: String,
+    /// In a diff: the lines that begin a part of it that can be staged or thrown away by itself.
+    hunks: Vec<(usize, Side)>,
 }
 
 /// Text selection in the viewer: anchor and cursor, each `(line, column)` in chars.
@@ -84,8 +87,8 @@ type Sel = ((usize, usize), (usize, usize));
 /// A link in a line: its first character, the one after its last, and where it goes.
 type Span = (usize, usize, LinkTarget);
 
-/// What tells that a file changed: when it was written and its length.
-type Stamp = (Option<SystemTime>, u64);
+/// What tells that a file changed: when it was written and its length; and for a diff, when the index was.
+type Stamp = (Option<(Option<SystemTime>, u64)>, Option<SystemTime>);
 
 // ---------------------------------------------------------------------------------------- loading
 
@@ -176,13 +179,29 @@ pub(super) fn load_diff(root: &Path, rel: &str, untracked: bool) -> FileView {
             Err(e) => FileView { is_diff: true, note: Some(e), ..Default::default() },
         }
     } else {
-        let text = [&["diff", "--no-color", "HEAD", "--", rel][..], &["diff", "--no-color", "--cached", "--", rel], &["diff", "--no-color", "--", rel]]
-            .iter()
-            .filter_map(|args| git(root, args))
-            .map(|o| String::from_utf8_lossy(&o).into_owned())
-            .find(|s| !s.trim().is_empty())
-            .unwrap_or_default();
-        let mut v = classify(text.lines().map(String::from), true);
+        // What is staged and what isn't, one after the other, as each can be changed by itself.
+        let mut halves = vec![];
+        for (side, title) in [(Side::Staged, "Staged, for the next commit"), (Side::Unstaged, "Not staged")] {
+            let out = crate::changes::diff(root, rel, side).unwrap_or_default();
+            let half = classify(out.split_inclusive(|&b| b == b'\n').map(crate::changes::shown), true);
+            if !half.lines.is_empty() {
+                halves.push((half, side, title));
+            }
+        }
+        let both = halves.len() > 1;
+        let mut v = FileView { is_diff: true, ..Default::default() };
+        for (half, side, title) in halves {
+            if both {
+                v.lines.push((LineKind::Meta, title.into()));
+                v.lens.push(title.len() as u32);
+                v.nums.push(0);
+            }
+            v.hunks.extend((0..half.lines.len()).filter(|&i| half.lines[i].0 == LineKind::Hunk && half.lines[i].1.starts_with("@@ ")).map(|i| (v.lines.len() + i, side)));
+            (v.adds, v.dels, v.max_len) = (v.adds + half.adds, v.dels + half.dels, v.max_len.max(half.max_len).max(title.len()));
+            v.lines.extend(half.lines);
+            v.lens.extend(half.lens);
+            v.nums.extend(half.nums);
+        }
         if v.lines.is_empty() {
             v.note = Some("Nothing to compare: the change was committed or undone, or only the file's mode changed.".into());
         }
@@ -253,6 +272,13 @@ impl FileView {
         self.dims
     }
 
+    /// The part of the diff that begins at line `at`.
+    fn hunk(&self, at: usize) -> Option<Hunk> {
+        let side = self.hunks.iter().find(|h| h.0 == at)?.1;
+        let inside = |l: &&(LineKind, String)| !matches!(l.0, LineKind::Hunk | LineKind::Meta) || l.1.starts_with('\\');
+        Some(Hunk { side, lines: self.lines[at..=at].iter().chain(self.lines[at + 1..].iter().take_while(inside)).map(|l| l.1.clone()).collect() })
+    }
+
     fn text(&self) -> String {
         self.markdown.clone().unwrap_or_else(|| self.lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"))
     }
@@ -270,6 +296,7 @@ enum Req {
     Show(What, Option<usize>),
     /// The file before (-1) or after (1) this one in its folder.
     Step(PathBuf, i32),
+    Again,
     Close,
 }
 
@@ -294,8 +321,13 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>, out: Arc<Mutex<Option<Loaded>>>, c
         What::File(p) => load_preview(p),
         What::Diff { root, rel, untracked } => load_diff(root, rel, *untracked),
     };
-    let stamp = |w: &What| std::fs::metadata(w.abs()).ok().map(|m| (m.modified().ok(), m.len()));
-    let mut cur: Option<(What, Option<Stamp>)> = None;
+    // (Staging and committing change the index, not the file.)
+    let index = |w: &What| match w {
+        What::Diff { root, .. } => std::fs::metadata(crate::git::git_dir(root)?.join("index")).ok()?.modified().ok(),
+        What::File(_) => None,
+    };
+    let stamp = |w: &What| (std::fs::metadata(w.abs()).ok().map(|m| (m.modified().ok(), m.len())), index(w));
+    let mut cur: Option<(What, Stamp)> = None;
     loop {
         let req = match &cur {
             Some(_) => rx.recv_timeout(FILE_CHECK),
@@ -303,10 +335,14 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>, out: Arc<Mutex<Option<Loaded>>>, c
         };
         let (what, line, again) = match req {
             // (Only the last of several.)
-            Ok(r) => match std::iter::once(r).chain(rx.try_iter()).last() {
+            Ok(r) => match std::iter::once(r).chain(rx.try_iter()).reduce(|a, b| if matches!(b, Req::Again) { a } else { b }) {
                 Some(Req::Show(w, l)) => (w, l, false),
                 Some(Req::Step(p, by)) => match sibling(&p, by) {
                     Some(p) => (What::File(p), None, false),
+                    None => continue,
+                },
+                Some(Req::Again) => match &cur {
+                    Some((w, _)) => (w.clone(), None, true),
                     None => continue,
                 },
                 _ => {
@@ -438,6 +474,21 @@ pub(super) struct Viewer {
     /// The link under the pointer with Ctrl held, by line and column.
     link: Option<((usize, usize), Option<Span>)>,
     copied: Option<Instant>,
+    /// A comment on the selected lines, for an agent; whom it is for; and how sending it went.
+    comment: String,
+    to: Option<crate::pane::PaneId>,
+    told: Arc<Mutex<Option<Result<String, String>>>>,
+    sending: bool,
+    /// The comment has the keyboard.
+    commenting: bool,
+}
+
+/// An agent a comment can go to.
+struct Reader {
+    pane: crate::pane::PaneId,
+    name: String,
+    color: Color32,
+    dir: PathBuf,
 }
 
 /// What a click in the viewer asks for, done once it is drawn.
@@ -452,6 +503,8 @@ enum Do {
     Link(String),
     /// Show this folder or file in the Explorer.
     Reveal(PathBuf),
+    /// Stage, unstage or throw away the part of the diff that begins at this line.
+    Part(usize, How),
     Act(UiAction),
 }
 
@@ -464,6 +517,7 @@ impl Viewer {
         Self {
             tx, loaded, doc: None, loading: false, back: vec![], forward: vec![], tex: None, sel: None, jump: None, mark: None, rendered: true, md: Default::default(),
             wrap: false, rows: None, find: None, offset: 0.0, page: 0.0, go: None, zoom: None, pan: egui::Vec2::ZERO, link: None, copied: None,
+            comment: String::new(), to: None, told: Arc::default(), sending: false, commenting: false,
         }
     }
 
@@ -528,6 +582,11 @@ impl Viewer {
         self.doc = Some(l.view);
     }
 
+    /// Reads what shows once more: the index may have changed, which the file doesn't tell.
+    pub(super) fn again(&self) {
+        let _ = self.tx.send(Req::Again);
+    }
+
     pub(super) fn close(&mut self) {
         let _ = self.tx.send(Req::Close);
         let _ = lock(&self.loaded).take();
@@ -563,7 +622,16 @@ impl Sidebar {
 
     /// Opens the viewer on `path`, optionally scrolling to and highlighting a 1-based `line`.
     pub fn open_preview_at(&mut self, path: PathBuf, line: Option<usize>) {
+        self.note_viewed(&path);
         self.view.show(What::File(path), line);
+    }
+
+    /// Screenshot mode: the diff of a changed file of the project. False: the project wasn't read yet.
+    pub fn diff_demo(&mut self, rel: &str) -> bool {
+        let Some(s) = self.snapshot() else { return false };
+        let Some(c) = s.git.as_ref().and_then(|g| g.changes.iter().find(|c| c.rel == rel)) else { return false };
+        self.open_diff(&s.root, c);
+        true
     }
 
     pub(super) fn open_diff(&mut self, root: &Path, c: &Change) {
@@ -576,9 +644,31 @@ impl Sidebar {
 
     /// Esc: closes the search in the file first, then the viewer.
     pub fn viewer_escape(&mut self) {
-        if self.view.find.take().is_none() {
+        // (A comment being written keeps its text; the next Esc closes.)
+        if !std::mem::take(&mut self.view.commenting) && self.view.find.take().is_none() {
             self.view.close();
         }
+    }
+
+    /// Where the app says how sending a comment went.
+    pub fn told(&self) -> impl FnOnce(Result<String, String>) + Send + 'static {
+        let (told, ctx) = (self.view.told.clone(), self.ctx.clone());
+        move |r| {
+            *lock(&told) = Some(r);
+            ctx.request_repaint();
+        }
+    }
+
+    /// The agents in this window that work in the project `abs` is in, those that edited it first.
+    fn readers(&self, theme: &Theme, abs: &Path) -> Vec<Reader> {
+        let root = |p: &Path| p.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf);
+        let Some(here) = abs.parent().and_then(root) else { return vec![] };
+        let usage = self.usage.snapshot();
+        let data = self.usage_ui.demo.as_ref().or(usage.as_deref().map(|u| &u.agents));
+        let edited = |a: &crate::usage_ui::AgentPane| data.and_then(|d| d.get(&a.pgid)).and_then(|d| d.live.as_ref()).is_some_and(|l| l.changed.iter().any(|c| Path::new(c) == abs));
+        let mut all: Vec<_> = self.agents.iter().filter(|a| a.window.is_none()).filter_map(|a| Some((a, self.agent_dirs.0.get(&a.pgid).filter(|d| root(d).as_ref() == Some(&here))?))).collect();
+        all.sort_by_key(|(a, _)| !edited(a));
+        all.into_iter().map(|(a, d)| Reader { pane: a.pane, name: if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() }, color: crate::theme::agent_hue(theme, a.hue.unwrap_or(0)), dir: d.clone() }).collect()
     }
 
     pub fn viewer_active(&self) -> bool {
@@ -631,7 +721,24 @@ impl Sidebar {
         self.view.head(ui, theme, change, &base, &mut todo);
         self.view.find_bar(ui, theme);
         ui.add_space(6.0);
-        self.view.body(ui, theme, &mut todo);
+        // ---- under it: what was last done, and the comment on the selected lines
+        let all = ui.available_rect_before_wrap();
+        let notice_h = if self.ex.notice_shows() { self.notice_height(ui, all.width()) } else { 0.0 };
+        let quote = self.view.quote();
+        let readers = if quote.is_some() { self.view.doc.as_ref().map(|d| self.readers(theme, &d.abs)).unwrap_or_default() } else { vec![] };
+        let bar_h = if readers.is_empty() { 0.0 } else { 42.0 };
+        let split = |a: f32, b: f32| Rect::from_min_max(pos2(all.min.x, a), pos2(all.max.x, b));
+        let end = all.max.y - notice_h - bar_h;
+        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(split(all.min.y, end)));
+        self.view.body(&mut body, theme, &mut todo);
+        match quote.filter(|_| !readers.is_empty()) {
+            Some(q) => self.view.comment_bar(ui, theme, split(end + 6.0, end + bar_h), q, &readers, &mut todo),
+            None => self.view.commenting = false,
+        }
+        if notice_h > 0.0 {
+            self.notice(ui, theme, split(all.max.y - notice_h + 6.0, all.max.y));
+        }
+        ui.allocate_rect(all, Sense::hover());
         let mut close = false;
         for d in todo {
             match d {
@@ -660,6 +767,12 @@ impl Sidebar {
                     None => {}
                 },
                 Do::Reveal(p) => self.reveal(&p),
+                Do::Part(at, how) => {
+                    let part = self.view.doc.as_ref().and_then(|d| Some((d.what.clone()?, d.hunk(at)?)));
+                    if let Some((What::Diff { root, rel, .. }, hunk)) = part {
+                        self.change(crate::changes::Job::Hunk { root, rel, hunk, how });
+                    }
+                }
                 Do::Act(a) => {
                     close |= matches!(a, UiAction::Insert(_) | UiAction::Edit(..));
                     actions.push(a);
@@ -674,7 +787,71 @@ impl Sidebar {
 
 impl Viewer {
     fn typing(&self, ui: &egui::Ui) -> bool {
-        self.find.is_some() && ui.memory(|m| m.has_focus(Id::new("s-term-viewer-find")))
+        ui.memory(|m| (self.find.is_some() && m.has_focus(Id::new("s-term-viewer-find"))) || m.has_focus(Id::new("s-term-viewer-comment")))
+    }
+
+    /// The selected lines, whole: from where to where in the file (0 when they are all removed ones), and their text.
+    fn quote(&self) -> Option<((u32, u32), Vec<String>)> {
+        let v = self.doc.as_ref().filter(|_| !self.formatted())?;
+        let (a, b) = self.sel.filter(|(a, b)| a != b)?;
+        let (a, mut b) = if a <= b { (a, b) } else { (b, a) };
+        if b.1 == 0 && b.0 > a.0 {
+            b.0 -= 1;
+        }
+        let lines = v.lines.get(a.0..=b.0)?;
+        let mut nums = (a.0..=b.0).filter(|&i| v.lines[i].0 != LineKind::Del).map(|i| v.nums[i]).filter(|&n| n > 0);
+        let first = nums.next().unwrap_or(0);
+        Some(((first, nums.next_back().unwrap_or(first)), lines.iter().map(|l| l.1.clone()).collect()))
+    }
+
+    /// Sending a comment came to something: words for the notice.
+    pub(super) fn take_told(&mut self) -> Option<Result<String, String>> {
+        let r = lock(&self.told).take()?;
+        self.sending = false;
+        if r.is_ok() {
+            self.comment.clear();
+            self.sel = None;
+        }
+        Some(r)
+    }
+
+    /// Under the file while lines of it are selected: a comment on them, sent to the agent that works on the file.
+    fn comment_bar(&mut self, ui: &mut egui::Ui, theme: &Theme, r: Rect, (at, lines): ((u32, u32), Vec<String>), readers: &[Reader], todo: &mut Vec<Do>) {
+        let Some(v) = &self.doc else { return };
+        let who = readers.iter().find(|r| Some(r.pane) == self.to).unwrap_or(&readers[0]);
+        ui.painter().rect(r, 9.0, theme.bar, egui::Stroke::new(1.0_f32, if self.commenting { theme.accent } else { theme.border }));
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        bar.spacing_mut().item_spacing.x = 8.0;
+        let ready = !self.comment.trim().is_empty() && !self.sending;
+        let mut go = button(&mut bar, theme, if self.sending { "Sending…" } else { "Send" }, "Types it into the agent's input box, with the lines it is about (Enter)", Tone::Main, ready);
+        let left = Rect::from_min_max(r.min + vec2(10.0, 0.0), pos2(bar.min_rect().min.x - 8.0, r.max.y));
+        let mut row = ui.new_child(egui::UiBuilder::new().id_salt("s-term-comment").max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        row.spacing_mut().item_spacing.x = 8.0;
+        // ---- for whom; a click goes to the next one
+        let font = FontId::proportional(12.5);
+        let name = s_style::chrome::elide_title(row.painter(), &who.name, &font, (left.width() * 0.3).min(180.0));
+        let g = row.painter().layout_no_wrap(name, font, theme.ink.primary);
+        let (wr, resp) = row.allocate_exact_size(vec2(g.size().x + 14.0, 24.0), if readers.len() > 1 { CLICK } else { Sense::hover() });
+        row.painter().circle_filled(pos2(wr.min.x + 4.0, wr.center().y), 3.5, who.color);
+        row.painter().galley(pos2(wr.min.x + 13.0, wr.center().y - g.size().y / 2.0), g, theme.ink.primary);
+        let resp = resp.on_hover_text(if readers.len() > 1 { "Click to write to another agent in this project" } else { "The agent in this project" });
+        let to = if resp.clicked() { readers.iter().cycle().skip_while(|r| r.pane != who.pane).nth(1).map(|r| r.pane) } else { Some(who.pane) };
+        // ---- the comment
+        let id = Id::new("s-term-viewer-comment");
+        let hint = match at {
+            (0, _) => "Write to it about these lines".to_string(),
+            (a, b) if a == b => format!("Write to it about line {a}"),
+            (a, b) => format!("Write to it about lines {}–{}", a.min(b), a.max(b)),
+        };
+        let field = row.add(egui::TextEdit::singleline(&mut self.comment).id(id).hint_text(RichText::new(hint).color(theme.ink.tertiary)).frame(false).desired_width(row.available_width()).font(FontId::proportional(13.0)));
+        go |= ready && field.lost_focus() && row.input(|i| i.key_pressed(egui::Key::Enter));
+        self.commenting = field.has_focus();
+        self.to = to;
+        if go {
+            let path = v.abs.strip_prefix(&who.dir).unwrap_or(&v.abs).to_string_lossy().into_owned();
+            self.sending = true;
+            todo.push(Do::Act(UiAction::Tell(who.pane, crate::changes::comment(&path, at, &lines, &self.comment))));
+        }
     }
 
     fn keys(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
@@ -1100,7 +1277,7 @@ impl Viewer {
         let Some(rows) = &self.rows else { return };
         let content_w = if self.wrap { ui.available_width() } else { (gutter + v.max_len as f32 * cw + 24.0).max(ui.available_width()) };
 
-        let typing = self.find.is_some() && ui.memory(|m| m.has_focus(Id::new("s-term-viewer-find")));
+        let typing = self.typing(ui);
         let (copy_ev, all, mods) = ui.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::Copy)), i.modifiers.command && i.key_pressed(egui::Key::A), i.modifiers));
         if all && !typing {
             self.sel = Some(((0, 0), (n - 1, len(n - 1))));
@@ -1268,6 +1445,30 @@ impl Viewer {
                 }
                 if let Some((_, (a, b, _))) = target.filter(|t| t.0 == i) {
                     spans(i, *a as f32, *b as f32, &mut |r| { p.hline(r.x_range(), r.max.y - 2.0, egui::Stroke::new(1.0_f32, theme.accent)); });
+                }
+            }
+            // ---- what can be done with one part of a diff, at the right end of its first line
+            for &(at, side) in v.hunks.iter().filter(|h| (first..last).contains(&(rows.starts[h.0] as usize))) {
+                let y = origin.y + rows.starts[at] as f32 * ROW;
+                let mut x = origin.x + viewport.max.x - 8.0;
+                let all: &[(&str, How, &str)] = match side {
+                    Side::Unstaged => &[("Discard", How::Discard, "Throws away this part of the changes"), ("Stage", How::Stage, "Puts this part in the next commit")],
+                    Side::Staged => &[("Unstage", How::Unstage, "Takes this part out of the next commit")],
+                };
+                for (label, how, tip) in all {
+                    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), theme.ink.primary);
+                    let r = Rect::from_min_max(pos2(x - g.size().x - 14.0, y + 0.5), pos2(x, y + ROW - 0.5));
+                    x = r.min.x - 5.0;
+                    let b = ui.interact(r, ui.id().with(("s-term-hunk", at, label)), CLICK);
+                    b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *label));
+                    ui.painter().rect_filled(r, 5.0, if b.hovered() { lerp_color(theme.header_focused, theme.ink.primary, 0.12) } else { theme.header_focused });
+                    ui.painter().galley(pos2(r.min.x + 7.0, r.center().y - g.size().y / 2.0), g, if *how == How::Discard { lerp_color(red, theme.ink.primary, 0.35) } else { theme.ink.primary });
+                    if b.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if b.on_hover_text(*tip).clicked() {
+                        todo.push(Do::Part(at, *how));
+                    }
                 }
             }
             let text = sel_text(v, *sel);

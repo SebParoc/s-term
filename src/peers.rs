@@ -1,7 +1,8 @@
 //! The other S-term windows. Each window is its own process. It publishes the AI agents running in
 //! its panes to `<dir>/<pid>.json` (`dir` is `$XDG_RUNTIME_DIR/s-term/windows`), so every window's
-//! AI view lists the agents of all of them, and listens on `<dir>/<pid>.sock` for `focus <pane>`,
-//! sent by a window whose list was clicked. A thread rewrites this window's file when its agents
+//! AI view lists the agents of all of them, and listens on `<dir>/<pid>.sock` for `focus <pane>`
+//! and `raise <token>`, sent by a window whose list was clicked: the pane to show, and what lets this
+//! window come to the front on Wayland, where only the program the user is in can allow that. A thread rewrites this window's file when its agents
 //! change, reads the others' every 400 ms, and deletes the files of windows that are gone.
 //!
 //! The socket also answers `read <pane> <lines>` and `send <pane>` (the text follows on the next
@@ -19,6 +20,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::ctl::{self, Handle};
+use crate::notify::WaylandActivator;
 use crate::usage_ui::AgentPane;
 
 const POLL: Duration = Duration::from_millis(400);
@@ -80,6 +82,8 @@ pub struct Peers {
     others: Arc<Mutex<Arc<Vec<AgentPane>>>>,
     focus: Receiver<u64>,
     handles: Handles,
+    /// None on X11, where a window may raise itself.
+    activator: Option<WaylandActivator>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -106,7 +110,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 impl Peers {
     /// `on` is false in screenshot mode: then nothing is published, read or listened to.
-    pub fn new(ctx: egui::Context, on: bool) -> Self {
+    pub fn new(ctx: egui::Context, on: bool, activator: Option<WaylandActivator>) -> Self {
         let (tx, focus) = channel();
         let mine: Arc<Mutex<Vec<Wire>>> = Arc::default();
         let others: Arc<Mutex<Arc<Vec<AgentPane>>>> = Arc::default();
@@ -118,19 +122,19 @@ impl Peers {
             // A file left by an earlier process with this pid.
             let _ = std::fs::remove_file(&sock);
             if let Ok(listener) = UnixListener::bind(&sock) {
-                let (ctx, handles) = (ctx.clone(), handles.clone());
+                let (ctx, handles, activator) = (ctx.clone(), handles.clone(), activator.clone());
                 let _ = std::thread::Builder::new().name("s-term-peers-listen".into()).spawn(move || {
                     for stream in listener.incoming().flatten() {
                         // Sending a message takes a moment, and must not hold up the next request.
-                        let (tx, ctx, handles) = (tx.clone(), ctx.clone(), handles.clone());
-                        let _ = std::thread::Builder::new().name("s-term-peers-serve".into()).spawn(move || serve(stream, &tx, &ctx, &handles));
+                        let (tx, ctx, handles, activator) = (tx.clone(), ctx.clone(), handles.clone(), activator.clone());
+                        let _ = std::thread::Builder::new().name("s-term-peers-serve".into()).spawn(move || serve(stream, &tx, &ctx, &handles, activator.as_ref()));
                     }
                 });
             }
             let (d, m, o) = (d.clone(), mine.clone(), others.clone());
             let _ = std::thread::Builder::new().name("s-term-peers".into()).spawn(move || poll(d, me, m, o, ctx));
         }
-        Self { dir, mine, others, focus, handles }
+        Self { dir, mine, others, focus, handles, activator }
     }
 
     /// Makes a new pane reachable by agents in other panes.
@@ -157,13 +161,21 @@ impl Peers {
         self.focus.try_recv().ok()
     }
 
-    /// Asks window `pid` to show its pane `pane`.
+    /// Asks window `pid` to show its pane `pane` and come to the front. The user just clicked or pressed a key in this one.
     pub fn focus(&self, pid: u32, pane: u64) {
         let Some(sock) = self.dir.as_ref().map(|d| d.join(format!("{pid}.sock"))) else { return };
+        let activator = self.activator.clone();
         let _ = std::thread::Builder::new().name("s-term-peers-send".into()).spawn(move || {
-            if let Ok(mut s) = UnixStream::connect(sock) {
-                let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-                let _ = s.write_all(format!("focus {pane}\n").as_bytes());
+            let send = |req: String| {
+                if let Ok(mut s) = UnixStream::connect(&sock) {
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+                    let _ = s.write_all(req.as_bytes());
+                }
+            };
+            // Two requests: a window of an older version knows only the first.
+            send(format!("focus {pane}\n"));
+            if let Some(token) = activator.and_then(|a| a.token()) {
+                send(format!("raise {token}\n"));
             }
         });
     }
@@ -182,17 +194,25 @@ impl Drop for Peers {
 #[derive(Debug, PartialEq)]
 enum Request {
     Focus(u64),
+    Raise(String),
     Read { pane: u64, lines: usize },
     Send { pane: u64, text: String },
 }
 
-/// Answers one connection: `focus` gets no reply, the others `ok` and their output or `error` and why.
-fn serve(mut s: UnixStream, focus: &Sender<u64>, ctx: &egui::Context, handles: &Handles) {
+/// Answers one connection: `focus` and `raise` get no reply, the others `ok` and their output or `error` and why.
+fn serve(mut s: UnixStream, focus: &Sender<u64>, ctx: &egui::Context, handles: &Handles, activator: Option<&WaylandActivator>) {
     let Some(req) = read_request(&mut s) else { return };
     let pane = match req {
         Request::Focus(pane) => {
             if focus.send(pane).is_ok() {
                 ctx.request_repaint();
+            }
+            return;
+        }
+        // Not left to the UI thread: a hidden window draws no frames, and it is being shown that starts them.
+        Request::Raise(token) => {
+            if let Some(a) = activator {
+                a.activate(&token);
             }
             return;
         }
@@ -232,6 +252,7 @@ fn parse_request(s: &str) -> Option<Request> {
         "send" => Some(Request::Send { pane: args.parse().ok()?, text: rest.to_string() }),
         _ if !rest.is_empty() => None,
         "focus" => Some(Request::Focus(args.parse().ok()?)),
+        "raise" => (!args.is_empty() && args.len() <= 256 && args.bytes().all(|b| b.is_ascii_graphic())).then(|| Request::Raise(args.to_string())),
         "read" => {
             let (pane, lines) = args.split_once(' ')?;
             Some(Request::Read { pane: pane.parse().ok()?, lines: lines.parse().ok()? })
@@ -332,6 +353,8 @@ mod tests {
     fn requests_and_files() {
         assert_eq!(parse_request("focus 12\n"), Some(Request::Focus(12)));
         assert_eq!(parse_request("focus 12"), Some(Request::Focus(12)));
+        assert_eq!(parse_request("raise 6f1a-2_TIME99\n"), Some(Request::Raise("6f1a-2_TIME99".into())));
+        assert_eq!([parse_request("raise \n"), parse_request("raise a b\n"), parse_request(&format!("raise {}\n", "a".repeat(300)))], [None, None, None]);
         assert_eq!(parse_request("focus -1\n"), None);
         assert_eq!(parse_request("focus 1; rm -rf\n"), None);
         assert_eq!(parse_request("focus 1\nfocus 2\n"), None);

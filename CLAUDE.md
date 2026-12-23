@@ -41,15 +41,21 @@ It never saves the user's config:
 S_TERM_SCREENSHOT=target/shots/x.png S_TERM_DEMO=split,ai ./target/release/s-term
 ```
 
-Steps, comma-separated: `ai` `changes` `files` `settings` `section=<name>` `palette` `commands` `ask` (a sample
-conversation waiting for approval) `asktyped=<text>` `setup` `setup=<n>` `split` `splitdown` `tab` `zoom`
+Steps, comma-separated: `ai` `changes` `files` `settings` `section=<name>` `palette` `ask` (a sample
+conversation waiting for approval) `setup` `setup=<n>` `split` `splitdown` `tab` `zoom`
 `theme=<id>` `glass=<off|touch|middle|rich>` `folder=<dir>` `view=<file>` (or
 `view=<file>:<line>`) `viewfind=<text>` (find in it) `filter=<text>` (the Explorer's search) `reveal=<path>` (its row in the
-tree) `filenotice` (the notice with Undo) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
+tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches page) `cleanup` (its clean-up list)
+`removetree=<path>` (the question before that worktree goes) `newbranch` or `newbranch=<name>` (the new-branch dialog)
+`diff=<file>` (a changed file's diff, its path from the project's folder) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
 action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `agents` (six sample agents in the AI view's Now list, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
-`launchdemo`) `history` (the History view) `historydemo` (sample History entries) `restoreoffer` (the startup
+`launchdemo`) `history` (the History view) `historydemo` (sample History entries)
+`away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card) `scriptsoffer` (the
+offer to update the prompt script) `fold=<n>` (fold the output of command n) `scroll=<n>` (scroll back n lines) `find=<query>` (the
+box with this typed), those three after the `S_TERM_RUN` lines; `point=<x>x<y>` (the pointer rests there) `until=<file>` (prints
+`s-term: ready`, then shoots once that file exists, for a script that drives real input) `restoreoffer` (the startup
 "reopen your last session?" popup) `search=<text>` (open scrollback search bar with query) `attention` (mark an
 inactive tab/pane with an attention dot) `key=<name>` (a real key press and release, as egui-winit sends them, one
 every 10 frames from frame 10 and after the `S_TERM_RUN` lines, through `raw_input_hook`: `key=Tab`,
@@ -69,8 +75,8 @@ painting; p50/p95/p99/max) and the memory (VmRSS, VmHWM): `S_TERM_RUN='cat big.l
 All app state is one struct, `STerm` in `src/app.rs`. `eframe::App::update` is the whole per-frame pipeline, in
 this order: apply config changes, cell metrics, drain terminal events, keyboard, then `regions` (title bar, status
 bar, rail, side panel, panes, viewer, settings, assistant tick, palette, setup, overlays), then the window title and
-the focus rules. Each file in `src/app/` (`chrome`, `regions`, `panes`, `palette`, `ask`, `settings`, `setup`,
-`devshot`) is another `impl STerm` block for one area of the UI, with `pub(super)` methods. They aren't separate
+the focus rules. Each file in `src/app/` (`chrome`, `regions`, `panes`, `palette`, `ask`, `branches`, `settings`, `setup`,
+`devshot`, and the rest) is another `impl STerm` block for one area of the UI, with `pub(super)` methods. They aren't separate
 components with their own state.
 
 ### Regions (`src/app/regions.rs`)
@@ -85,7 +91,7 @@ on the left (who is in each pane, what waits for you, the plan) and one lighter 
 head across the top, the inspector (the side panel's views) at its right when open, and the panes in what is left.
 Colours are `look::Look`, derived from the theme once per theme (frame 12 % darker than the terminal ground, stage
 +4.5 % toward the ink, raised +8.5 %, raised 2 +13 %, sunk 30 % darker; `ink3` made to read at 4.5:1); agents'
-colours are `s_style::sidebar::agent_color` of the slot `Idents::slot` picks (free of other windows' too); `look::display` is the one place the display face (Red Hat Display, later) is chosen.
+colours are `theme::agent_hue` (none near the amber, red and green that say waiting, failed and done) of the slot `Idents::slot` picks (free of other windows' too); `look::display` is the one place the display face (Red Hat Display, later) is chosen.
 The chrome's glass is s-style's, never S-term's own: `glass::backdrop` under everything, `s_style::stage::paint` for
 the stage (handed a theme whose `surface.stage` is `Look::stage`), `glass::float` for the island and toasts,
 `glass::frame` for the other floats; its strength is `Config::glass`, given to s-style with `glass::set_level`
@@ -94,7 +100,7 @@ before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the
 | Region | Container today | Draws it | Reads | Gives back |
 |---|---|---|---|---|
 | Window | `frame_resize` (edge resizing) and `glass::backdrop` (the frame colour, and with glass its light and grain) on the background layer, first | | `config.system_titlebar` | `frame_resizing`, which the heads read so a resize from the top edge isn't also a window drag |
-| Roster | `SidePanel::left("s-term-roster")`, `ROSTER_W` (272), or `RAIL_W` (56) when the window is under `NARROW` (1180) | `roster(ui)` / `roster_rail(ui)` (`roster.rs`): head (a drag surface), Needs you cards with the answer buttons, a group per tab and a row per pane, other windows' agents, New session, the foot (plan, today's cost, gear) | tabs, `idents.by_pane`, `sidebar.agents` (every window), launchers, attention, usage, `foot_demo` | `Vec<Act>`; sets `plus_rect` (New session) |
+| Roster | `SidePanel::left("s-term-roster")`, `ROSTER_W` (272), or `RAIL_W` (56) when the window is under `NARROW` (1180) | `roster(ui)` / `roster_rail(ui)` (`roster.rs`): head (a drag surface), Needs you cards with the answer buttons, a group per tab and a row per pane (the tool's icon; a shell by its command), other windows' agents, New session, New branch, the foot (plan, today's cost, gear) | tabs, `idents.by_pane`, `sidebar.agents` (every window), launchers, attention, usage, `foot_demo` | `Vec<Act>`; sets `plus_rect` (New session) |
 | Stage | `CentralPanel` with no frame; the sheet is painted inset `INSET` from the window, its left edge at the roster | | | |
 | Stage head | the stage's top `HEAD_H` (56) | `stage_head(ui, head)` (`stage.rs`): window drag, the tab's name (or the rename field), the island (the palette and Ask), the segmented views, window buttons | the tab, the Ask's state, `palette.open`, changes and launches for the segment marks, `renaming_tab` | `Vec<Act>`; sets `tab_typing` |
 | Inspector | `SidePanel::right("s-term-sidebar")` shown inside the stage's body (`show_animated_inside` on `sidebar.open`), 360 at first, resizable 280 to 900 (egui keeps the width under its id), raised, 8 px from the panes | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |
@@ -102,8 +108,12 @@ before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the
 | Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
 | Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)` (`sidebar/viewer.rs`), after `take_loaded` | the loaded file or diff, the snapshot for its diff and Insert path | `UiAction`s, and true to close |
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
-| Settings, setup | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)` | `config` | |
-| Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`, `ask.rs`) | | |
+| Leftover offer | bottom centre of the terminal area, when the restore offer isn't there | `leftover_offer(ctx, area)` (`branches.rs`) | `leftovers` | opens the Branches page on that worktree |
+| Settings, setup, new branch | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)`, `new_branch_ui(ctx)` (`branches.rs`) | `config`; `Sidebar::repo` | |
+| Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`), which shows the box (`finder_ui`, `finder.rs`) or the Ask (`ask.rs`) | everything the box searches | a `Go`, carried out by `STerm::go` |
+| Script offer | bottom centre of the terminal area, when no other offer is there | `scripts_offer(ctx, area)` (`blocks.rs`) | the installed prompt scripts, read once at the start | |
+| Away notes | top right of each pane on screen | `away_ui(ctx)` (`away.rs`) | `sidebar.agents`, the usage snapshot | `ViewAt`, or Source control filtered to the agent |
+| Key hints | bottom centre of the terminal area, not interactive | `hints_ui(ctx, area)` (`hints.rs`) | the held modifiers, the bindings | |
 | Toasts, zoom HUD | bottom right and centre of the terminal area | `toasts_ui(ctx, area)`, `zoom_hud(ctx, area)` (`app.rs`) | `toasts`, `zoom_hud` | |
 | Window edge | the whole window, `Order::Foreground` | `window_border(ctx)`: a hairline, no rim light | | |
 
@@ -133,7 +143,7 @@ To move or replace one:
   Keep them after the `CentralPanel` and in that order.
 - Keyboard: a text field in a region must set a flag that `handle_keyboard` checks (`Sidebar::typing()`,
   `tab_typing`, `search.typing`), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
-  id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`), and `modal_open` lists what takes the keyboard. The
+  id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`, `"s-term-new-branch"`), and `modal_open` lists what takes the keyboard. The
   viewer is in that list: docked beside the panes instead of over them, it would still take every key from the shell.
   Everything clickable in the roster and the stage head uses `CLICK` (`look::button` too), never a focusable sense.
 - With a frameless window, the empty space of the stage's head and of the roster's head moves and maximizes it
@@ -159,6 +169,14 @@ To move or replace one:
 - `STerm.panes: HashMap<PaneId, Pane>` owns the sessions. Each `Tab` holds a `layout::Node` split tree whose leaves
   are `PaneId`s. `app/panes.rs` lays out the tree, animates rects toward their targets, and calls `pane.resize`
   from the resulting rect.
+- **Commands** (`commands.rs`): shells print OSC 133 (A/B/C/D, with `s=<pid>` so a nested shell's count apart). The
+  scanner on the I/O thread records them in the pane's `commands::Log` and puts an OSC 8 link `s-term-prompt:<n>` round
+  each prompt before alacritty parses it, so the prompt's cells carry the command's number through reflow and scrolling;
+  `commands::Marks` finds them again. Those links are not for opening: `links.rs` must keep skipping them.
+  `Folds` and `View` map screen rows to grid lines. Painting, the mouse, the wheel, the scrollbar and the search all go
+  through the pane's view: never compute a line from `display_offset` yourself. `blocks.rs` draws it.
+- `Pane::write` is for what the user (or S-term for them) types: it counts (`typed`, `untouched`), and the new pane's
+  offers and the away note go by that. What a program asked for (focus reports, `PtyWrite`) goes through `Pane::answer`.
 - The working folder and the foreground program come from `/proc/<pid>/cwd` and `/proc/<pid>/stat` (tpgid).
   `Pane::at_empty_prompt` is a heuristic that looks for a prompt character before the cursor. Several features
   depend on these, so the app is Linux-only.
@@ -177,7 +195,7 @@ shell.
   `Sense::click()` for anything that sits in the main window. A `context_menu` adds it anyway (egui 0.29), so at the
   end of each frame outside dialogs `drop_stray_focus` takes egui's focus from anything but a text field; otherwise
   Tab in the shell focused the tab chip and s-style drew its focus ring there.
-- Dialogs (Settings, setup) are the other way round: their controls are s-style's `form` ones, which take focus, and
+- Dialogs (Settings, setup, new branch) are the other way round: their controls are s-style's `form` ones, which take focus, and
   `tab_in_dialog` (from `raw_input_hook`) sends Tab and Shift+Tab round the controls of the layer `dialog_layer`
   names, because egui 0.29 has no modal layers and gives Tab to the first control of the frame, behind the dialog.
   A new dialog needs its layer there, and its `ScrollArea` output passed to `dialog_scroll` so the bars aren't stops.
@@ -197,7 +215,10 @@ never written over. `Config::from_json` reads each setting
 on its own, so one bad value costs only itself, and a file that isn't JSON, or isn't an object, is moved aside as
 `config.json.bad-<time>-<pid>`. All of this is tested in `config.rs` through the same calls `app.rs` makes. `Config` is `#[serde(default)]`, so a new field needs a sensible `Default` value, and old
 config files still load. The prompt setting reaches bash through flag
-files (`~/.config/s-term/prompt-dir`, `prompt-user`), which `scripts/s-term-prompt.sh` checks at every prompt.
+files (`~/.config/s-term/prompt-dir`, `prompt-user`), which `scripts/s-term-prompt.sh` checks at every prompt. That script
+is built in too (`blocks::SCRIPTS`): an installed copy that starts like ours and differs is offered an update, so raise
+`SCRIPTS_VERSION` when you change one, or who said no won't be asked again. It prints a line's width of spaces before the
+prompt: bash draws a coloured prompt twice with `\r`, which wiped output without a final newline.
 
 ### Background threads
 
@@ -206,9 +227,11 @@ or sends on a channel, then calls `ctx.request_repaint()`:
 
 - **Sidebar** (`sidebar.rs`, thread `s-term-sidebar`; the inspector shows its views): a git and file-tree snapshot of the focused pane's folder
   about every 1.2 s, and at once after a file operation (`Req::Refresh`). Every file is listed only while the
-  Explorer's search is in use (`Watch::files`). The UI sends `follow(cwd)` every 500 ms. Every
-  git call sets `GIT_OPTIONAL_LOCKS=0` so it never takes `index.lock` while an agent runs git in a pane. Keep that
-  setting.
+  Explorer's search is in use (`Watch::files`). The UI sends `follow(cwd)` every 500 ms. It reads through `git::git`,
+  which sets `GIT_OPTIONAL_LOCKS=0` so it never takes `index.lock` while an agent runs git in a pane, and turns off what a
+  repository could make git run. Keep both.
+- **Worktrees** (`worktrees::Trees`, thread `s-term-worktrees`): scans the repository only while something shows it
+  (`follow_trees`, `Sidebar::want_trees`), then weighs each worktree's folder. What is known of commits is kept in `Known`.
 - **Viewer** (`sidebar/viewer.rs`, thread `s-term-viewer`): loads what is shown and, every 600 ms, loads it again if it
   changed. It opens only regular files (a pipe would never end) and reads at most 4 MB.
 - **File operations** (`files.rs`, a thread `s-term-files` each, through `Sidebar::run`): they never overwrite
@@ -232,8 +255,10 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   `usage_ui.rs` draws the AI view and the status-bar meter.
 - **Peers** (`peers.rs`, thread `s-term-peers`): each window is its own process. It writes its agent panes (from
   `track_agents`, every 500 ms) to `$XDG_RUNTIME_DIR/s-term/windows/<pid>.json`, reads the other windows' files every
-  400 ms, and deletes those of windows that are gone. Each window listens on `<pid>.sock` for `focus <pane>`, `read` and
-  `send` (nothing else is accepted). Screenshot mode stays out of it.
+  400 ms, and deletes those of windows that are gone. Each window listens on `<pid>.sock` for `focus <pane>`, `raise <token>`,
+  `read` and `send` (nothing else is accepted). On Wayland only the window the user is in can let another come to the front:
+  `Peers::focus` gets an `xdg_activation_v1` token for the click or key and sends it with `raise`, which the other window's
+  socket thread uses itself, because a hidden window runs no `update()`. Screenshot mode stays out of it.
 - **Agent messages** (`ctl.rs`): `read` and `send` are answered on the socket's own threads through a `ctl::Handle` per
   pane (registered in `spawn_pane`, dropped in `drop_pane`), not by the UI thread, so hidden windows answer too. Keep the
   guards: `Config::agent_messages` is off by default and read from the file on each request, the pane must be running an
@@ -243,6 +268,9 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   font has (`GlyphCache::missing`); the thread finds a system font for it with `fc-match` and `STerm::font_fallbacks`
   installs it. egui panics on a font file it can't parse, so every system font is checked with `ab_glyph` first.
   `set_fonts` takes effect a frame later: set `fonts_changed` rather than resetting the glyph cache at once.
+- **The box** (`finder.rs`): `s-term-find` searches the panes' text, `s-term-shell-history` reads the shells' history files
+  (never in screenshot mode). `STerm::find` makes the other groups on the UI thread from what is in memory.
+- **Source control's actions** (`Sidebar::work`): one at a time, a thread each; see Git below.
 - **Assistant**: see below.
 
 ### Launchpad (`src/launchpad.rs` + `src/app/launch.rs`)
@@ -257,6 +285,25 @@ reads in a row before a run counts as finished.
 While a text field in the side panel has focus, `Sidebar::typing()` is true and `handle_keyboard` keeps keys away
 from the shell. Any new panel text field must set it (read the focus from `ui.memory`, so focus requested in the same
 frame counts).
+
+### Git (`src/git.rs`, `src/changes.rs`, `src/worktrees.rs`)
+
+- Two runners. `git::git` is for looking, which S-term does by itself in any folder a pane goes to: no hooks, filters, fsmonitor
+  or external diff of the repository may run. `git::act` is for what the user clicked: hooks, filters and signing run, in a
+  session of their own with no terminal to ask in, for at most 15 minutes. Nothing the user didn't click may go through `act`.
+- `changes::run` and `worktrees::run` take a `Job` and give a `files::Done`: words for the notice, maybe an `Undo`, maybe a
+  `Next` that only the app can do (open a pane, close those in a folder). Both work without the UI and are tested on real
+  repositories (`git::tests::Repo`); `sidebar/source.rs` has tests that click through the panel and the viewer.
+- A part of a diff (`changes::Hunk`) is cut again from a fresh `git diff` when it is clicked, and only if its lines are still
+  what the viewer showed. Paths are always literal (`GIT_LITERAL_PATHSPECS`).
+- Removing worktrees: never `--force`. What isn't committed goes to the stash first; a worktree that is locked, in the middle of
+  a merge, or where a process runs that isn't one of this window's panes (`Finish::mine`) is refused. A branch goes only when
+  its work is in the base (`Branch::landed` sees squash and rebase merges through `merge-tree`) or the user said so. What
+  can't be had back (ignored files that aren't builds, `Weight::ignored`) is named before, and needs a second click in the
+  clean-up list. `CACHES` is what counts as builds: add only names that are always made again.
+- Panes in a worktree are closed last, by `Next::CloseThen`, after all that can fail. The new folder is a sibling
+  (`folder_for`), because projects here use `../` path dependencies.
+- Who edited a file comes from the agents' logs (`Live::changed`): Claude Code's and Codex's; Antigravity's don't say.
 
 ### Dragging files (`src/sidebar/explorer.rs`, `src/dnd.rs`, `vendor/smithay-clipboard`)
 

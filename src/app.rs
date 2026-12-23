@@ -13,8 +13,13 @@
 //! - `history`  : records closed tabs and the session, reopens them
 
 mod ask;
+mod away;
+mod blocks;
+mod branches;
 mod chrome;
 mod devshot;
+mod finder;
+mod hints;
 mod history;
 mod ident;
 mod launch;
@@ -27,6 +32,7 @@ mod search;
 mod settings;
 mod setup;
 mod stage;
+mod start;
 
 pub(crate) use settings::segmented;
 
@@ -36,7 +42,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
-use alacritty_terminal::grid::{Dimensions as _, Scroll};
+use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use egui::{vec2, Color32, FontId, Key, Rect, Vec2, ViewportCommand};
 
@@ -119,6 +125,10 @@ pub struct STerm {
     ask: ask::Ask,
     /// First-run setup screen.
     setup: Option<setup::Setup>,
+    /// The dialog for a new branch, and what was started in the last one.
+    branching: Option<branches::NewBranch>,
+    branch_starts: Option<usize>,
+    leftovers: branches::Leftovers,
     settings_open: bool,
     settings: settings::SettingsUi,
     last_follow: Instant,
@@ -159,6 +169,19 @@ pub struct STerm {
     to_type: Vec<(PaneId, String, Instant)>,
     /// The link a pane's right-click menu was opened on.
     menu_link: Option<(PaneId, crate::links::LinkTarget)>,
+    /// The command the right-click menu of a pane was opened on, and whether its output is folded.
+    menu_command: Option<(PaneId, crate::commands::Command, bool)>,
+    /// The box, and the panes in the order they were last used.
+    finder: finder::Finder,
+    /// What a new pane offers.
+    start: start::Start,
+    /// What the agents did while they were out of sight.
+    away: away::Away,
+    /// The shortcuts shown while Ctrl+Shift is held.
+    hints: hints::Hints,
+    used: Vec<PaneId>,
+    /// Installed prompt scripts of an older version, and this version's text for each.
+    old_scripts: Vec<(PathBuf, &'static str)>,
     /// The primary selection: set by selecting in a pane, pasted by middle-click and Shift+Insert.
     primary: crate::primary::Primary,
     /// The pane last told it has the keyboard (focus reporting, mode 1004); None while the window hasn't it.
@@ -231,12 +254,15 @@ impl STerm {
             palette: Default::default(),
             ask: Default::default(),
             setup: None,
+            branching: None,
+            branch_starts: None,
+            leftovers: Default::default(),
             settings_open: false,
             settings: Default::default(),
             last_follow: Instant::now() - Duration::from_secs(10),
             frame_resizing: false,
             // Screenshots stay out of the other windows' lists.
-            peers: crate::peers::Peers::new(ctx.clone(), std::env::var_os("S_TERM_SCREENSHOT").is_none()),
+            peers: crate::peers::Peers::new(ctx.clone(), std::env::var_os("S_TERM_SCREENSHOT").is_none(), activator.clone()),
             devshot: devshot::DevShot::from_env(),
             logo: ctx.load_texture(
                 "s-term-logo",
@@ -259,6 +285,13 @@ impl STerm {
             dnd,
             to_type: Vec::new(),
             menu_link: None,
+            menu_command: None,
+            finder: Default::default(),
+            start: Default::default(),
+            away: Default::default(),
+            hints: Default::default(),
+            used: Vec::new(),
+            old_scripts: Vec::new(),
             primary: crate::primary::Primary::new(ctx.clone(), {
                 use raw_window_handle::HasDisplayHandle;
                 cc.display_handle().ok().map(|d| d.as_raw())
@@ -284,6 +317,7 @@ impl STerm {
         }
         app.new_tab();
         app.history_start();
+        app.find_old_scripts();
         app
     }
 
@@ -478,7 +512,9 @@ impl STerm {
     /// Closes a pane (its tab too when it's the last one there), keeping it in the History.
     fn close_pane(&mut self, id: PaneId) {
         self.remember_pane(id);
+        let dir = self.pane_dir(id);
         self.drop_pane(id);
+        self.left(dir);
     }
 
     /// Closes a pane without keeping it in the History.
@@ -516,8 +552,12 @@ impl STerm {
             t.root.leaves(&mut ids);
         }
         self.remember_tab(ti);
+        let dirs: Vec<_> = ids.iter().map(|id| self.pane_dir(*id)).collect();
         for id in ids {
             self.drop_pane(id);
+        }
+        for dir in dirs {
+            self.left(dir);
         }
     }
 
@@ -625,9 +665,13 @@ impl STerm {
         }
     }
 
-    fn scroll_focused(&self, scroll: Scroll) {
-        if let Some(p) = self.focused() {
-            p.term.lock().scroll_display(scroll);
+    fn scroll_focused(&mut self, scroll: Scroll) {
+        let Some(p) = self.tabs.get(self.active).and_then(|t| self.panes.get_mut(&t.focus)) else { return };
+        let page = p.size.rows as i32;
+        match scroll {
+            Scroll::PageUp => p.scroll(page),
+            Scroll::PageDown => p.scroll(-page),
+            other => p.term.lock().scroll_display(other),
         }
     }
 
@@ -639,34 +683,33 @@ impl STerm {
 
     /// Scrolls the focused pane to the previous (`delta < 0`) or next (`delta > 0`) shell prompt.
     fn jump_prompt(&mut self, delta: isize) {
-        let Some(p) = self.focused() else { return };
+        let Some(p) = self.tabs.get(self.active).and_then(|t| self.panes.get_mut(&t.focus)) else { return };
         let prompts = p.prompt_lines();
         if prompts.is_empty() {
             return;
         }
         let mut term = p.term.lock();
-        let history = term.grid().history_size();
-        let offset = term.grid().display_offset() as i32;
-        let top_line = -offset;
+        let top_line = crate::commands::View::of(&term, p.marks.folds()).line(0);
         let target = if delta < 0 {
             prompts.iter().copied().rev().find(|&l| l < top_line)
         } else {
             prompts.iter().copied().find(|&l| l > top_line + 1)
         };
-        let want = match target {
-            Some(l) => (-l).clamp(0, history as i32) as usize,
-            None if delta > 0 => 0,
-            None => return,
-        };
-        let now = term.grid().display_offset();
-        if want != now {
-            term.scroll_display(Scroll::Delta(want as i32 - now as i32));
+        match target {
+            Some(l) => crate::commands::scroll_line_to(&mut term, p.marks.folds(), l, 0),
+            None if delta > 0 => term.scroll_display(Scroll::Bottom),
+            None => {}
         }
     }
 
     /// Copies the output of the most recent completed command in the focused pane.
     fn copy_last_output(&mut self, ctx: &egui::Context) {
-        let Some(text) = self.focused().and_then(|p| p.last_command_output()) else {
+        let text = self.tabs.get(self.active).and_then(|t| self.panes.get_mut(&t.focus)).and_then(|p| p.last_command_output());
+        self.copy_output(ctx, text);
+    }
+
+    fn copy_output(&mut self, ctx: &egui::Context, text: Option<String>) {
+        let Some(text) = text else {
             self.zoom_hud = Some(("No command output found".into(), Instant::now()));
             return;
         };
@@ -770,10 +813,11 @@ impl STerm {
             Action::ReopenClosed => self.reopen_last(),
             Action::NextWaiting => self.next_waiting(),
             Action::GoToFile => self.sidebar.go_to_file(),
+            Action::NewBranch => self.new_branch(None),
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
             Action::Find => self.open_search(),
             Action::AskSelection => self.ask_about_selection(),
-            Action::OpenPalette => self.palette.toggle(),
+            Action::OpenPalette => self.toggle_finder(),
             Action::OpenSettings => self.settings_open = !self.settings_open,
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
@@ -960,6 +1004,8 @@ impl STerm {
     fn dialog_layer(&self) -> Option<egui::LayerId> {
         let id = if self.setup.is_some() {
             "s-term-setup"
+        } else if self.branching.is_some() {
+            "s-term-new-branch"
         } else if self.settings_open && self.settings.capturing_key.is_none() {
             "s-term-settings"
         } else {
@@ -971,7 +1017,7 @@ impl STerm {
     fn modal_open(&self) -> bool {
         // The Ask popup in its own window leaves the terminal usable.
         let ask_floating = self.palette.mode == palette::Mode::Ask && self.palette.ask_windowed;
-        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.sidebar.viewer_active()
+        (self.palette.open && !ask_floating) || self.settings_open || self.setup.is_some() || self.branching.is_some() || self.sidebar.viewer_active()
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
@@ -998,7 +1044,7 @@ impl STerm {
                         continue;
                     }
                     match input::action_for_with(key, modifiers, &self.config.keybindings) {
-                        Some(Action::OpenPalette) => self.palette.toggle(),
+                        Some(Action::OpenPalette) => self.toggle_finder(),
                         Some(Action::OpenSettings) => {
                             self.palette.open = false;
                             self.settings_open = !self.settings_open;
@@ -1007,6 +1053,11 @@ impl STerm {
                         Some(Action::GoToFile) if !self.palette.open && !self.settings_open => self.sidebar.go_to_file(),
                         _ if key == Key::Escape => {
                             if self.sidebar.cancel_drag() {
+                            } else if self.branching.is_some() {
+                                // (Esc closes a list that is open in it first.)
+                                if !ctx.memory(|m| m.any_popup_open()) {
+                                    self.close_new_branch();
+                                }
                             } else if self.palette.open {
                                 self.palette.open = false;
                             } else if self.sidebar.typing() {
@@ -1055,15 +1106,15 @@ impl STerm {
                     pane.title = t;
                 }
                 TermEvent::ResetTitle => pane.title = "shell".into(),
-                TermEvent::PtyWrite(s) => pane.write(s.into_bytes()),
+                TermEvent::PtyWrite(s) => pane.answer(s.into_bytes()),
                 TermEvent::ClipboardStore(_, s) => ctx.output_mut(|o| o.copied_text = s),
                 TermEvent::ColorRequest(i, fmt) => {
                     let c = self.theme.index(i, pane.term.lock().colors());
-                    pane.write(fmt(alacritty_terminal::vte::ansi::Rgb { r: c.r, g: c.g, b: c.b }).into_bytes());
+                    pane.answer(fmt(alacritty_terminal::vte::ansi::Rgb { r: c.r, g: c.g, b: c.b }).into_bytes());
                 }
                 TermEvent::TextAreaSizeRequest(fmt) => {
                     let s = fmt(pane.window_size());
-                    pane.write(s.into_bytes());
+                    pane.answer(s.into_bytes());
                 }
                 TermEvent::Wakeup => {
                     pane.note_output();
@@ -1171,6 +1222,11 @@ impl STerm {
                 UiAction::ViewAt(path, line) => self.sidebar.open_preview_at(path, line),
                 UiAction::Reveal(path) => self.sidebar.reveal(&path),
                 UiAction::Edit(path, line) => self.edit_file(&path, line),
+                UiAction::NewBranch(name) => self.new_branch(name),
+                UiAction::OpenTree(path) => self.open_tree(path, None),
+                UiAction::Finish(f) => self.finish_tree(f),
+                UiAction::Next(next) => self.next_step(next),
+                UiAction::Tell(pane, text) => self.tell_agent(pane, text),
                 UiAction::Terminal(dir) => drop(self.split_at(Orientation::SideBySide, Some(dir))),
                 UiAction::Drop(paths, pos) => self.drop_paths(&paths, pos),
                 UiAction::Launcher(id, op) => self.launch_op(id, op),

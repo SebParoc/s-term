@@ -3,7 +3,7 @@
 //! known); the sessions, a group per tab in tab order, a row per pane (an agent as a live row with its colour, what
 //! it does and for how long, and what it has cost; a shell as a short row with its folder); the agents in other
 //! windows; "New session", which files dropped on open tabs at; and a foot with the plan, today's cost and the gear.
-//! Under `NARROW` it is a rail of discs and icons. Its container is in `regions.rs`.
+//! Under `NARROW` it is a rail of icons. Its container is in `regions.rs`.
 
 use egui::{pos2, vec2, Align2, Color32, Id, Pos2, Rect, Stroke};
 
@@ -15,6 +15,7 @@ use crate::icons::{self, Icon};
 use crate::pane::PaneId;
 use crate::sidebar::Tab as View;
 use crate::status::State;
+use crate::usage_ui::tool_glyph;
 
 /// The roster's width, and the rail's under `NARROW`.
 pub(super) const ROSTER_W: f32 = 272.0;
@@ -27,17 +28,22 @@ const TEXT: f32 = 24.0;
 const LIVE_H: f32 = 52.0;
 const ROW_H: f32 = 34.0;
 const FOOT_H: f32 = 116.0;
+/// An agent's icon (its tool's, `tool_glyph`'s `r`).
+const ICON: f32 = 9.0;
 
 /// One pane (or an agent in another window), as a row.
 struct Row {
     window: Option<u32>,
     pane: PaneId,
     name: String,
-    /// An agent: its colour and initial, what it does.
+    /// An agent: its tool and colour, what it does.
     agent: Option<Live>,
     /// A shell: its folder ("~/code"), and the icon (a launcher's run, a broadcasting tab).
     place: Option<String>,
     icon: Icon,
+    /// A shell whose command has run for a moment, and one that waits at its prompt: its name is of what it did last.
+    running: bool,
+    idle: bool,
     focused: bool,
     /// An unseen event there (a bell, a command that ended): its colour.
     attention: Option<Color32>,
@@ -46,8 +52,8 @@ struct Row {
 }
 
 struct Live {
+    tool: &'static str,
     hue: Color32,
-    initial: String,
     state: Option<State>,
     caption: String,
     ink: Color32,
@@ -57,8 +63,8 @@ struct Live {
 struct Card {
     window: Option<u32>,
     pane: PaneId,
+    tool: &'static str,
     hue: Color32,
-    initial: String,
     name: String,
     place: Option<String>,
     said: String,
@@ -123,7 +129,8 @@ fn caption(look: &Look, tool: Option<&str>, state: Option<State>, msg: Option<&s
     let msg = msg.map(str::trim).filter(|m| !m.is_empty());
     let held = since.map(|t| now - t);
     let (head, ink) = match state {
-        Some(State::Blocked) => (format!("Waiting {}", held.map(clock).unwrap_or_default()).trim().to_string(), look.warn),
+        // Its card above says it out loud; its row only says so.
+        Some(State::Blocked) => (format!("Waiting {}", held.map(clock).unwrap_or_default()).trim().to_string(), look.ink2),
         Some(State::Working) => {
             let what = msg.unwrap_or("Working");
             (held.map_or_else(|| what.to_string(), |h| format!("{what} · {}", clock(h))), look.ink2)
@@ -136,6 +143,21 @@ fn caption(look: &Look, tool: Option<&str>, state: Option<State>, msg: Option<&s
         Some(c) if state != Some(State::Blocked) => (format!("{head} · {c}"), ink),
         _ => (head, ink),
     }
+}
+
+/// What tells the rail's agents apart when several run the same tool: each one's initial, or its number among them
+/// when two begin alike. `who` is each agent's tool and name, in order.
+fn rail_tags(who: &[(&str, &str)]) -> Vec<Option<String>> {
+    let initial = |name: &str| name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+    who.iter().enumerate().map(|(i, (tool, name))| {
+        let same: Vec<usize> = (0..who.len()).filter(|&j| who[j].0 == *tool).collect();
+        let mine = initial(name);
+        match same.len() {
+            1 => None,
+            _ if !mine.is_empty() && same.iter().all(|&j| j == i || initial(who[j].1) != mine) => Some(mine),
+            _ => same.iter().position(|&j| j == i).map(|n| (n + 1).to_string()),
+        }
+    }).collect()
 }
 
 impl STerm {
@@ -156,7 +178,7 @@ impl STerm {
                     let who = self.idents.by_pane.get(&id)?;
                     let agent = who.tool.map(|tool| {
                         let (caption, ink) = caption(look, Some(tool), who.state, who.msg.as_deref(), who.since, who.cost.as_deref(), now);
-                        Live { hue: who.hue.unwrap_or(look.accent), initial: who.initial(), state: who.state, caption, ink }
+                        Live { tool, hue: who.hue.unwrap_or(look.accent), state: who.state, caption, ink }
                     });
                     let focused = ti == self.active && t.focus == id;
                     let icon = if t.broadcast {
@@ -173,6 +195,8 @@ impl STerm {
                         agent,
                         place: who.place.clone(),
                         icon,
+                        running: who.run.as_ref().is_some_and(|c| c.running() && c.started.is_some_and(|t| t.elapsed().as_millis() > 900)),
+                        idle: who.idle && who.run.is_some(),
                         focused,
                         attention: p.attention.as_ref().filter(|_| !focused).map(|a| super::chrome::attention_color(a, &self.theme)),
                         hidden: t.zoomed.is_some_and(|z| z != id),
@@ -187,9 +211,8 @@ impl STerm {
             let mine = a.window.is_none();
             let who = if mine { self.idents.by_pane.get(&a.pane) } else { None };
             // Another window's agent has the colour and name its window gives it.
-            let hue = who.and_then(|w| w.hue).unwrap_or_else(|| s_style::sidebar::agent_color(&self.theme, a.hue.unwrap_or(a.pane as usize + j)));
+            let hue = who.and_then(|w| w.hue).unwrap_or_else(|| crate::theme::agent_hue(&self.theme, a.hue.unwrap_or(a.pane as usize + j)));
             let name = who.map(|w| w.name.clone()).or_else(|| (!a.name.is_empty()).then(|| a.name.clone())).or_else(|| crate::history::clean_title(&a.title).filter(|t| !["claude", "codex", "agy"].contains(&t.to_lowercase().as_str()))).unwrap_or_else(|| tool_name(a.tool).to_string());
-            let initial = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_lowercase().to_string()).unwrap_or_default();
             let place = match who {
                 Some(w) => w.where_(),
                 None => Some(format!("other window · tab {}", a.tab + 1)),
@@ -214,7 +237,7 @@ impl STerm {
                     }
                 });
                 let waited = a.since.map(|t| if failed { ago(now - t) } else { clock(now - t) });
-                cards.push((rank, a.since.unwrap_or(i64::MAX), Card { window: a.window, pane: a.pane, hue, initial: initial.clone(), name: name.clone(), place: place.clone(), said, failed, menu, waited }));
+                cards.push((rank, a.since.unwrap_or(i64::MAX), Card { window: a.window, pane: a.pane, tool: a.tool, hue, name: name.clone(), place: place.clone(), said, failed, menu, waited }));
             }
             if !mine {
                 let cost = self.sidebar.agent_cost(usage.as_deref(), a);
@@ -223,9 +246,11 @@ impl STerm {
                     window: a.window,
                     pane: a.pane,
                     name,
-                    agent: Some(Live { hue, initial, state: a.state, caption, ink }),
+                    agent: Some(Live { tool: a.tool, hue, state: a.state, caption, ink }),
                     place,
                     icon: Icon::Terminal,
+                    running: false,
+                    idle: false,
                     focused: false,
                     attention: None,
                     hidden: false,
@@ -269,7 +294,7 @@ impl STerm {
         let full = ui.max_rect();
         let (cards, groups) = self.roster_model(&look);
         let turn = self.config.animations.then(|| ui.input(|i| i.time));
-        if turn.is_some() && groups.iter().flat_map(|g| &g.rows).any(|r| r.agent.as_ref().is_some_and(|a| a.state == Some(State::Working))) {
+        if turn.is_some() && groups.iter().flat_map(|g| &g.rows).any(|r| r.running || r.agent.as_ref().is_some_and(|a| a.state == Some(State::Working))) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
 
@@ -302,6 +327,9 @@ impl STerm {
                 ui.add_space(16.0);
             }
             self.new_session_row(ui, &look, &mut acts);
+            if self.sidebar.snapshot().is_some_and(|s| s.git.is_some()) {
+                self.new_branch_row(ui, &look, &mut acts);
+            }
             ui.add_space(8.0);
         });
         acts
@@ -326,7 +354,7 @@ impl STerm {
         }
     }
 
-    /// One agent that needs the user: its disc, name and where it works; its question (or failure) in the warning
+    /// One agent that needs the user: its tool's icon, its name and where it works; its question (or failure) in the warning
     /// ink; the answers its menu offers, when known; how long it has waited. A click beside the buttons shows it.
     fn card(&mut self, ui: &mut egui::Ui, look: &Look, c: &Card, acts: &mut Vec<Act>) {
         let id = Id::new(("s-term-card", c.window, c.pane));
@@ -409,7 +437,7 @@ impl STerm {
         p.rect_filled(r, 10.0, Look::tint(tone).gamma_multiply(1.0 + 0.4 * hot));
         p.rect_stroke(r.shrink(0.5), 10.0, Stroke::new(1.0_f32, tone.gamma_multiply(0.6)));
         let top = r.min.y + 10.0 + 12.0;
-        look::disc(&p, pos2(r.min.x + 10.0 + 12.0, top), 24.0, c.hue, &c.initial);
+        tool_glyph(c.tool, &p, pos2(r.min.x + 10.0 + 12.0, top), ICON, look.ink2, 1.0);
         let nr = look::text_cut(&p, pos2(r.min.x + text_x, top), &c.name, look::ui(13.0, W::SemiBold), look.ink1, r.max.x - 36.0 - (r.min.x + text_x));
         // Where it works, when there is room for more than a few letters of it.
         let room = r.max.x - 36.0 - nr.max.x - 8.0;
@@ -561,11 +589,15 @@ impl STerm {
         match &row.agent {
             Some(a) => {
                 let cy = r.center().y;
-                look::disc(&p, pos2(r.min.x + 10.0 + 12.0, cy), 24.0, a.hue, &a.initial);
+                tool_glyph(a.tool, &p, pos2(r.min.x + 10.0 + 12.0, cy), ICON, look.ink2, 1.0);
                 let mark = pos2(right, r.min.y + 18.0);
                 look::text_cut(&p, pos2(r.min.x + 44.0, r.min.y + 17.5), &row.name, look::ui(13.0, W::SemiBold), look.ink1, mark.x - 14.0 - (r.min.x + 44.0));
                 look::text_cut(&p, pos2(r.min.x + 44.0, r.min.y + 35.0), &a.caption, look::ui(12.0, W::Regular), a.ink, r.max.x - 10.0 - (r.min.x + 44.0));
-                look::state_mark(&p, look, mark, a.state, a.hue, turn);
+                if a.state == Some(State::Blocked) {
+                    p.circle_filled(mark, 4.0, look.warn);
+                } else {
+                    look::state_mark(&p, look, mark, a.state, a.hue, turn);
+                }
                 if a.state.is_none() || a.state == Some(State::Idle) {
                     if let Some(c) = row.attention {
                         p.circle_filled(mark, 4.0, c);
@@ -576,7 +608,7 @@ impl STerm {
                 let cy = r.center().y;
                 let ink = if row.focused { look.ink1 } else { look.ink3 };
                 icons::draw(&p, row.icon, icons::center_rect(pos2(r.min.x + 20.0, cy), 16.0), if row.icon == Icon::Broadcast { look.accent } else { ink });
-                let nr = look::text_cut(&p, pos2(r.min.x + 38.0, cy), &row.name, look::ui(13.0, W::Medium), look.ink1, 120.0);
+                let nr = look::text_cut(&p, pos2(r.min.x + 38.0, cy), &row.name, look::ui(13.0, W::Medium), if row.idle { look.ink2 } else { look.ink1 }, 130.0);
                 if let Some(pl) = &row.place {
                     let (font, room) = (look::ui(12.5, W::Regular), right - 12.0 - nr.max.x - 6.0);
                     let dot = look::text(&p, pos2(nr.max.x + 6.0, cy + 0.5), Align2::LEFT_CENTER, "· ", font.clone(), look.ink3, 0.0);
@@ -584,6 +616,8 @@ impl STerm {
                 }
                 if let Some(c) = row.attention {
                     p.circle_filled(pos2(right, cy), 4.0, c);
+                } else if row.running {
+                    look::arc(&p, pos2(right, cy), 13.0, look.ink2, turn);
                 }
             }
         }
@@ -591,7 +625,7 @@ impl STerm {
             // Behind the maximized pane: still there, quieter.
             p.rect_filled(r, 8.0, look.frame.gamma_multiply(0.45));
         }
-        let mut tip = row.name.clone();
+        let mut tip = if row.idle { format!("Last: {}", row.name) } else { row.name.clone() };
         if let Some(pl) = &row.place {
             tip.push_str(&format!("  ·  {pl}"));
         }
@@ -649,6 +683,27 @@ impl STerm {
         let tip = if dragging { "Drop to open a new tab here".to_string() } else { format!("New tab{}", self.keys_for("new-tab").map(|k| format!(" ({k})")).unwrap_or_default()) };
         if resp.on_hover_text(tip).clicked() {
             acts.push(Act::NewTab);
+        }
+    }
+
+    /// "New branch", under "New session" while the focused pane is in a repository: an agent in a worktree of its own.
+    fn new_branch_row(&mut self, ui: &mut egui::Ui, look: &Look, acts: &mut Vec<Act>) {
+        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), egui::Sense::hover());
+        let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(ROSTER_W - 2.0 * EDGE, ROW_H));
+        let id = Id::new("s-term-new-branch-row");
+        let resp = ui.interact(r, id, CLICK);
+        let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
+        let p = ui.painter();
+        p.rect_filled(r, 8.0, look.stage.gamma_multiply(hot));
+        let ink = crate::theme::lerp_color(look.ink3, look.ink1, hot);
+        let cy = r.center().y;
+        icons::draw(p, Icon::Git, icons::center_rect(pos2(r.min.x + 20.0, cy), 15.0), ink);
+        p.text(pos2(r.min.x + 38.0, cy), Align2::LEFT_CENTER, "New branch", look::ui(13.0, W::Medium), ink);
+        if let Some(k) = self.keys_for("new-branch") {
+            p.text(pos2(r.max.x - 10.0, cy), Align2::RIGHT_CENTER, k, look::mono(10.5), look.off);
+        }
+        if resp.on_hover_text("An agent on a branch of its own, in a folder of its own (a git worktree)").clicked() {
+            acts.push(Act::NewBranch);
         }
     }
 
@@ -723,7 +778,8 @@ impl STerm {
         }
     }
 
-    /// The rail, under `NARROW`: the mark; a disc per agent and an icon per shell, a group per tab; "+"; the AI view
+    /// The rail, under `NARROW`: the mark; an icon per agent (its tool's, with a letter beside it when several run the
+    /// same one, `rail_tags`) and per shell, a group per tab; "+"; the AI view
     /// with a count of the agents that need the user; the gear. Every name is in a tooltip.
     pub(super) fn roster_rail(&mut self, ui: &mut egui::Ui) -> Vec<Act> {
         let mut acts = Vec::new();
@@ -741,12 +797,15 @@ impl STerm {
         let mut y = full.min.y + 72.0;
         let cell = |y: f32| Rect::from_center_size(pos2(cx, y + 20.0), vec2(40.0, 40.0));
         let bottom = full.max.y - 104.0;
+        let who: Vec<(&str, &str)> = groups.iter().flat_map(|g| &g.rows).filter_map(|r| r.agent.as_ref().map(|a| (a.tool, r.name.as_str()))).collect();
+        let mut tags = rail_tags(&who).into_iter();
         for (gi, g) in groups.iter().enumerate() {
             if gi > 0 {
                 p.hline(cx - 12.0..=cx + 12.0, y + 4.0, Stroke::new(1.0_f32, look.hair));
                 y += 9.0;
             }
             for row in &g.rows {
+                let tag = row.agent.as_ref().and_then(|_| tags.next()).flatten();
                 if y + 40.0 > bottom {
                     break;
                 }
@@ -763,7 +822,10 @@ impl STerm {
                 }
                 match &row.agent {
                     Some(a) => {
-                        look::disc(&p, r.center(), 24.0, a.hue, &a.initial);
+                        tool_glyph(a.tool, &p, r.center() - vec2(0.0, if tag.is_some() { 5.0 } else { 0.0 }), 6.0, look.ink2, 1.0);
+                        if let Some(t) = tag {
+                            p.text(r.center() + vec2(0.0, 8.0), Align2::CENTER_CENTER, t, look::ui(10.0, W::SemiBold), if row.focused { look.ink1 } else { look.ink2 });
+                        }
                         let corner = r.center() + vec2(10.0, -10.0);
                         match a.state {
                             Some(State::Blocked) => {
@@ -868,10 +930,18 @@ mod tests {
     }
 
     #[test]
+    fn the_rail_tells_agents_of_one_tool_apart() {
+        let t = |who: &[(&str, &str)]| rail_tags(who).into_iter().map(|t| t.unwrap_or_default()).collect::<Vec<_>>().join(",");
+        assert_eq!(t(&[("claude", "Fix it"), ("codex", "Codex")]), ",", "one of each needs no letter");
+        assert_eq!(t(&[("claude", "Fix it"), ("codex", "Codex"), ("claude", "write docs")]), "F,,W");
+        assert_eq!(t(&[("claude", "Claude Code"), ("claude", "Claude Code"), ("claude", "Tests")]), "1,2,T");
+    }
+
+    #[test]
     fn a_waiting_agent_says_how_long_and_a_working_one_what_and_what_it_cost() {
         let look = Look::default();
         let (c, ink) = caption(&look, Some("claude"), Some(State::Blocked), Some("Allow Bash(ls)?"), Some(100), Some("$0.31"), 180);
-        assert_eq!((c.as_str(), ink), ("Waiting 1:20", look.warn));
+        assert_eq!((c.as_str(), ink), ("Waiting 1:20", look.ink2), "its card is the loud one");
         let (c, _) = caption(&look, Some("claude"), Some(State::Working), Some("Editing src/tokens.rs"), Some(0), Some("$0.31"), 252);
         assert_eq!(c, "Editing src/tokens.rs · 4:12 · $0.31");
         let (c, ink) = caption(&look, Some("agy"), Some(State::Error), Some("Model overloaded"), None, None, 0);

@@ -46,6 +46,8 @@ pub enum Action {
     ShowHistory,
     /// The Explorer, with the keyboard in its search.
     GoToFile,
+    /// The dialog for a branch in a worktree of its own, with an agent in it.
+    NewBranch,
     Find,
     AskSelection,
     OpenPalette,
@@ -166,6 +168,7 @@ pub const BINDABLE_ACTIONS: &[(&str, &str, &str, Action)] = &[
     ("palette", "Command palette", "Ctrl+Shift+P", Action::OpenPalette),
     ("settings", "Settings", "Ctrl+,", Action::OpenSettings),
     ("new-tab", "New tab", "Ctrl+Shift+T", Action::NewTab),
+    ("new-branch", "New branch with an agent", "Ctrl+Shift+Y", Action::NewBranch),
     ("split-right", "Split right", "Ctrl+Shift+E", Action::SplitSideBySide),
     ("split-down", "Split down", "Ctrl+Shift+O", Action::SplitStacked),
     ("close-pane", "Close pane", "Ctrl+Shift+W", Action::ClosePane),
@@ -254,6 +257,7 @@ pub fn action_for(key: Key, m: Modifiers) -> Option<Action> {
             Key::R => Some(ReopenClosed),
             Key::H => Some(ShowHistory),
             Key::G => Some(GoToFile),
+            Key::Y => Some(NewBranch),
             Key::F => Some(Find),
             Key::A => Some(AskSelection),
             Key::L => Some(CopyLastOutput),

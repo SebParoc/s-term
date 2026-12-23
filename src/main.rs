@@ -4,6 +4,9 @@
 //! - `app`    : window, tabs, pane tree, input dispatch (+ chrome, panes, palette, ask, settings, setup)
 //! - `assistant`: "Ask S-term" (providers, API keys, the tool-calling loop)
 //! - `ctl`    : `s-term agents`, `read` and `send`: agents in different panes messaging each other
+//! - `git`    : running git, to look and to act
+//! - `changes`: stage, commit, push, discard (Source control)
+//! - `worktrees`: branches in folders of their own: making, listing, merging, cleaning up
 //! - `config` : user settings (~/.config/s-term/config.json)
 //! - `history`: closed tabs and last sessions (~/.local/share/s-term/history.json) + the History view
 //! - `icons`  : vector line icons
@@ -18,11 +21,14 @@
 
 mod app;
 mod assistant;
+mod changes;
+mod commands;
 mod config;
 mod ctl;
 mod dnd;
 mod files;
 mod fonts;
+mod git;
 mod glass;
 mod history;
 mod icons;
@@ -43,6 +49,7 @@ mod syntax;
 mod theme;
 mod usage;
 mod usage_ui;
+mod worktrees;
 
 fn main() -> eframe::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("statusline") {

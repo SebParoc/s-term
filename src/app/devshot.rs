@@ -35,6 +35,16 @@ pub struct DevShot {
     /// click on its card's button would, once it does; and the frame it was sent at.
     answer: Option<usize>,
     answered_at: u32,
+    /// Steps for the end of what `S_TERM_RUN` typed (`fold`, `scroll`), taken one every 20 frames, and the frame of the
+    /// last one.
+    after: std::collections::VecDeque<String>,
+    after_at: u32,
+    /// `point=<x>x<y>`: where the pointer rests.
+    point: Option<egui::Pos2>,
+    /// `until=<file>`: once the window is ready (which is printed), the shot waits for this file, up to two minutes, so that a
+    /// script can press keys and click in between.
+    until: Option<PathBuf>,
+    ready: bool,
 }
 
 #[derive(Default)]
@@ -69,7 +79,10 @@ impl DevShot {
         let keys = demo.iter().filter_map(|s| s.strip_prefix("key=")).filter_map(parse_key).collect();
         let stats = std::env::var_os("S_TERM_STATS").map(|_| Stats::default());
         let answer = demo.iter().find_map(|s| s.strip_prefix("answer=")?.parse::<usize>().ok()).filter(|&n| n > 0);
-        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0, keys, key_at: 0, held: None, stats, answer, answered_at: 0 })
+        let after = demo.iter().filter(|s| ["fold=", "scroll=", "find="].iter().any(|k| s.starts_with(k))).cloned().collect();
+        let point = demo.iter().find_map(|s| s.strip_prefix("point=")?.split_once('x')).and_then(|(x, y)| Some(egui::pos2(x.parse().ok()?, y.parse().ok()?)));
+        let demo_until = demo.iter().find_map(|s| s.strip_prefix("until=")).map(PathBuf::from);
+        Some(Self { path: path.into(), demo, frame: 0, shot_at, requested: false, run, typed_at: 0, keys, key_at: 0, held: None, stats, answer, answered_at: 0, after, after_at: 0, point, until: demo_until, ready: false })
     }
 
     /// Puts the next `key=` press, or the release of the last, into this frame's input, as egui-winit
@@ -78,6 +91,10 @@ impl DevShot {
     pub fn feed(&mut self, raw: &mut egui::RawInput) {
         if let Some(s) = &mut self.stats {
             s.began = Some(std::time::Instant::now());
+        }
+        if let Some(p) = self.point.filter(|_| self.frame > 5) {
+            raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone));
+            raw.events.push(egui::Event::PointerMoved(p));
         }
         let (key, modifiers, pressed) = if let Some((key, modifiers)) = self.held.take() {
             (key, modifiers, false)
@@ -237,8 +254,9 @@ impl STerm {
                 ("claude", 1) => &["src/usage_ui.rs"],
                 _ => &[],
             };
+            let changed_at = changed.iter().map(|_| now - 200).collect();
             let changed = changed.iter().map(|f| format!("/home/user/s-term/{f}")).collect();
-            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed });
+            let live = (!model.is_empty()).then(|| Live { label, model: model.into(), context_tokens: used, context_size: Some(size), context_pct: None, last_ts: now - reply, requests: 12, totals, here: false, changed, changed_at });
             data.insert(pgid, PaneAgent { tool, folder: Some("s-term".into()), live });
         }
         // This window's samples take their colours as `track_agents` gives them: free of the other windows' ones.
@@ -258,6 +276,12 @@ impl STerm {
         let Some(mut d) = self.devshot.take() else { return };
         d.frame += 1;
         ctx.request_repaint();
+        // (It needs the project's changes, which are read in the background.)
+        if let Some(i) = d.demo.iter().position(|s| s.starts_with("diff=")).filter(|_| d.frame > 3) {
+            if self.sidebar.diff_demo(&d.demo[i][5..]) {
+                d.demo.remove(i);
+            }
+        }
         if d.frame == 3 {
             for step in d.demo.clone() {
                 match step.as_str() {
@@ -265,6 +289,10 @@ impl STerm {
                     s if s == "agents" || s.starts_with("agents=") => self.agents_demo(d.agents().unwrap_or(6)),
                     "changes" => self.sidebar.show_view(View::Changes),
                     "files" => self.sidebar.show_view(View::Files),
+                    "branches" => self.sidebar.show_branches(false, None),
+                    "cleanup" => self.sidebar.show_branches(true, None),
+                    s if s.starts_with("removetree=") => self.sidebar.show_branches(false, Some(s[11..].into())),
+                    s if s == "newbranch" || s.starts_with("newbranch=") => self.new_branch(s.strip_prefix("newbranch=").map(String::from)),
                     "launch" => self.sidebar.show_view(View::Launch),
                     "history" => self.sidebar.show_view(View::History),
                     // Sample History entries (in memory), and the startup popup with `restoreoffer`.
@@ -273,6 +301,12 @@ impl STerm {
                         self.sidebar.show_view(View::History);
                     }
                     "restoreoffer" => self.history_demo(true),
+                    // The note of what the first sample agent did meanwhile (after `agents`).
+                    "away" => self.away_demo(),
+                    // The card of shortcuts, as if Ctrl+Shift were held.
+                    "keyhints" => self.hints.demo = true,
+                    // The offer to update the shell's prompt script (its button would write nothing: there is no such file).
+                    "scriptsoffer" => self.old_scripts = vec![(PathBuf::from("/nonexistent/.bashrc.d/s-term-prompt.sh"), "")],
                     "launchdemo" => {
                         self.config.launchers = demo_launchers();
                         self.sidebar.show_view(View::Launch);
@@ -284,18 +318,12 @@ impl STerm {
                     // Runs the harmless sample launcher (a ping in a split); needs `launchdemo` first.
                     "launchrun" => self.launch_op(3, crate::launchpad::Op::Run),
                     "settings" => self.settings_open = true,
-                    "palette" => self.palette.toggle(),
+                    "palette" => self.open_finder(),
                     "setup" => self.setup = Some(Default::default()),
                     s if s.starts_with("setup=") => self.setup = Some(super::setup::Setup::at(s[6..].parse().unwrap_or(0))),
                     "ask" => {
                         self.ask_demo();
                         self.palette.open_ask();
-                    }
-                    "commands" => self.palette.show_commands(),
-                    s if s.starts_with("asktyped=") => {
-                        self.palette.open_commands();
-                        self.palette.ask_first = true;
-                        self.palette.set_query(&s[9..]);
                     }
                     "split" => self.do_action(Action::SplitSideBySide, ctx),
                     "splitdown" => self.do_action(Action::SplitStacked, ctx),
@@ -379,6 +407,21 @@ impl STerm {
                 }
             }
         }
+        // `fold=<n>` folds the focused pane's nth command, `scroll=<n>` scrolls it up by n lines.
+        if d.run.is_empty() && d.frame >= d.typed_at + 45 && d.frame >= d.after_at + 20 {
+            if let (Some(step), Some(p)) = (d.after.pop_front(), self.tabs.get(self.active).and_then(|t| self.panes.get_mut(&t.focus))) {
+                match step.split_once('=').map(|(k, v)| (k, v.parse::<i32>().unwrap_or(0))) {
+                    Some(("fold", n)) => p.fold(n as u64, true),
+                    Some(("scroll", n)) => p.scroll(n),
+                    Some(("find", _)) => {
+                        self.open_finder();
+                        self.finder.query = step[5..].to_string();
+                    }
+                    _ => {}
+                }
+                d.after_at = d.frame;
+            }
+        }
         // `answer=<n>`: the agent's menu is read off its screen (`track_agents`) and answered through the same action a
         // click on the card sends, so the keys are pressed by `Handle::choose` as in use.
         if let Some(n) = d.answer {
@@ -390,8 +433,19 @@ impl STerm {
             }
         }
         let answering = d.answer.is_some() || (d.answered_at > 0 && d.frame < d.answered_at + 90);
-        if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60 || !d.keys.is_empty() || d.frame < d.key_at + 30 || answering) && d.frame < 1800 {
+        if d.frame + 1 == d.shot_at && (!d.run.is_empty() || d.frame < d.typed_at + 60 || !d.keys.is_empty() || d.frame < d.key_at + 30 || !d.after.is_empty() || d.frame < d.after_at + 30 || answering) && d.frame < 1800 {
             d.shot_at += 1;
+        }
+        if d.until.is_some() && d.run.is_empty() && d.after.is_empty() && d.frame >= d.typed_at.max(d.after_at) + 40 && !d.requested {
+            if !d.ready {
+                d.ready = true;
+                eprintln!("s-term: ready");
+            }
+            let there = d.until.as_ref().is_some_and(|f| f.exists());
+            d.shot_at = if there { (d.frame + 10).min(d.shot_at) } else if d.frame < 9000 { d.frame + 20 } else { d.shot_at };
+            if there {
+                d.until = None;
+            }
         }
         // Where each key left the focus: the tab, and the pane as `@N` counts them.
         if d.stats.is_some() && d.key_at > 0 && d.frame == d.key_at + 5 {

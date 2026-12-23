@@ -1,13 +1,14 @@
-//! Command palette (Ctrl+Shift+P): fuzzy-search every action, view, theme and toggle.
+//! The commands the box finds (`finder.rs`): every action, view, theme, toggle and setting, and what each does. And the
+//! Ask S-term popup, in the window or as one of its own.
 
-use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Rect, RichText, Sense, Stroke};
+use egui::{pos2, vec2, Color32, Id, Key, Rect, Sense};
 
 use super::STerm;
 use crate::config::{PaneHeaders, PromptPrefix};
-use crate::icons::{self, Icon};
+use crate::icons::Icon;
 use crate::input::{Action, Dir};
 use crate::sidebar::Tab as View;
-use crate::theme::{lerp_color, PRESETS};
+use crate::theme::PRESETS;
 
 /// The Ask panel's default and smallest sizes (the glass, without its shadow margin).
 const ASK_DEFAULT: egui::Vec2 = vec2(760.0, 500.0);
@@ -31,7 +32,7 @@ fn edge_dir(r: Rect, p: egui::Pos2) -> egui::ResizeDirection {
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Fuzzy command search, with "Ask S-term" as one of the results.
+    /// The box: `finder.rs`.
     #[default]
     Commands,
     /// The conversation with the assistant.
@@ -42,14 +43,6 @@ pub enum Mode {
 pub struct Palette {
     pub open: bool,
     pub mode: Mode,
-    query: String,
-    selected: usize,
-    just_opened: bool,
-    /// Opened from the "Ask S-term" box: asking is the first result for any query, and the
-    /// commands sit in a dropdown under the text field.
-    pub ask_first: bool,
-    /// That dropdown is open.
-    commands_open: bool,
     /// How far the Ask popup was dragged from its default spot.
     pub ask_offset: egui::Vec2,
     /// The Ask panel's size after the user resized it this session (zero = `config.ask_size`, else
@@ -78,35 +71,10 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Ctrl+Shift+P: command search.
-    pub fn toggle(&mut self) {
-        if self.open && self.mode == Mode::Ask {
-            self.open_commands();
-            return;
-        }
-        self.open = !self.open;
-        if self.open {
-            self.open_commands();
-        }
-    }
-
+    /// The box, by `STerm::open_finder`.
     pub fn open_commands(&mut self) {
         self.open = true;
         self.mode = Mode::Commands;
-        self.ask_first = false;
-        self.commands_open = false;
-        self.query.clear();
-        self.selected = 0;
-        self.just_opened = true;
-    }
-
-    /// Opens the commands dropdown (screenshots).
-    pub fn show_commands(&mut self) {
-        self.commands_open = true;
-    }
-
-    pub fn set_query(&mut self, q: &str) {
-        self.query = q.to_string();
     }
 
     /// Puts the Ask popup back in its default spot over S-term (it reopens there).
@@ -126,10 +94,8 @@ impl Palette {
     }
 }
 
-#[derive(Clone)]
-enum Cmd {
-    /// Send the query to the assistant.
-    Ask,
+#[derive(Clone, PartialEq)]
+pub(super) enum Cmd {
     Act(Action),
     View(View),
     Settings,
@@ -143,8 +109,12 @@ enum Cmd {
     ToggleCursorBlink,
     CycleHeaders,
     ToggleDim,
+    ToggleCommandMarks,
+    FoldAll(bool),
     ClearScrollback,
     AddFolder,
+    /// The Branches page; with the clean-up list.
+    Branches(bool),
     CyclePrompt,
     ToggleHidden,
     ToggleNotifications,
@@ -154,14 +124,14 @@ enum Cmd {
     NewLauncher,
 }
 
-struct Entry {
-    label: String,
-    group: &'static str,
-    keys: &'static str,
-    icon: Icon,
-    cmd: Cmd,
+pub(super) struct Entry {
+    pub label: String,
+    pub group: &'static str,
+    pub keys: &'static str,
+    pub icon: Icon,
+    pub cmd: Cmd,
     /// Extra words the search matches but doesn't show.
-    search: &'static str,
+    pub search: &'static str,
 }
 
 /// Subsequence fuzzy match. Higher is better; None = no match.
@@ -204,7 +174,7 @@ pub fn fuzzy(query: &str, text: &str) -> Option<i32> {
     Some(score - t.len() as i32 / 8)
 }
 
-fn entries(app: &STerm) -> Vec<Entry> {
+pub(super) fn entries(app: &STerm) -> Vec<Entry> {
     let e = |label: &str, group: &'static str, keys: &'static str, icon: Icon, cmd: Cmd| Entry { label: label.into(), group, keys, icon, cmd, search: "" };
     let on_off = |b: bool| if b { "on → off" } else { "off → on" };
     let c = &app.config;
@@ -239,6 +209,9 @@ fn entries(app: &STerm) -> Vec<Entry> {
         e("Explorer: add folder…", "View", "", Icon::Folder, Cmd::AddFolder),
         e(&format!("Explorer: toggle hidden files ({})", on_off(c.show_hidden)), "View", "", Icon::Files, Cmd::ToggleHidden),
         e("Show Source Control", "View", "", Icon::Git, Cmd::View(View::Changes)),
+        e("New branch with an agent…", "Branches", "Ctrl+Shift+Y", Icon::Git, Cmd::Act(Action::NewBranch)),
+        e("Show branches and worktrees", "Branches", "", Icon::Git, Cmd::Branches(false)),
+        e("Clean up worktrees and branches…", "Branches", "", Icon::Trash, Cmd::Branches(true)),
         e("Show Launchpad", "View", "", Icon::Play, Cmd::View(View::Launch)),
         e("Launchpad: new launcher…", "Launchpad", "", Icon::Plus, Cmd::NewLauncher),
         e("Show History", "View", "Ctrl+Shift+H", Icon::History, Cmd::View(View::History)),
@@ -250,9 +223,12 @@ fn entries(app: &STerm) -> Vec<Entry> {
         e(&format!("Toggle animations ({})", on_off(c.animations)), "Preferences", "", Icon::Sparkle, Cmd::ToggleAnimations),
         e(&format!("Toggle cursor glide ({})", on_off(c.cursor_glide)), "Preferences", "", Icon::Text, Cmd::ToggleCursorGlide),
         e(&format!("Toggle cursor blink ({})", on_off(c.cursor_blink)), "Preferences", "", Icon::Text, Cmd::ToggleCursorBlink),
-        e(&format!("Toggle usage in the roster ({})", on_off(c.status_bar)), "Preferences", "status bar plan cost foot", Icon::Panel, Cmd::ToggleStatusBar),
+        Entry { label: format!("Toggle usage in the roster ({})", on_off(c.status_bar)), group: "Preferences", keys: "", icon: Icon::Panel, cmd: Cmd::ToggleStatusBar, search: "status bar plan cost foot" },
         e(&format!("Toggle system title bar ({})", on_off(c.system_titlebar)), "Preferences", "", Icon::Maximize, Cmd::ToggleTitlebar),
         e(&format!("Toggle dim inactive panes ({})", on_off(c.dim_inactive)), "Preferences", "", Icon::SplitRight, Cmd::ToggleDim),
+        e(&format!("Toggle marks on commands ({})", on_off(c.command_marks)), "Preferences", "", Icon::Terminal, Cmd::ToggleCommandMarks),
+        e("Fold every command's output in this pane", "Terminal", "", Icon::ChevronRight, Cmd::FoldAll(true)),
+        e("Show every folded output in this pane", "Terminal", "", Icon::ChevronDown, Cmd::FoldAll(false)),
         e(&format!("Toggle desktop notifications ({})", on_off(c.desktop_notifications)), "Preferences", "", Icon::Info, Cmd::ToggleNotifications),
         e(&format!("Toggle notification sound ({})", on_off(c.notification_sound)), "Preferences", "", Icon::Info, Cmd::ToggleNotificationSound),
         e("Cycle shell prompt (arrow / folder / user@host + folder)", "Preferences", "", Icon::Terminal, Cmd::CyclePrompt),
@@ -290,9 +266,8 @@ fn section_group(section: &str) -> &'static str {
 }
 
 impl STerm {
-    fn run_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
+    pub(super) fn run_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
         match cmd {
-            Cmd::Ask => {}
             Cmd::Act(a) => self.do_action(a, ctx),
             Cmd::View(v) => self.sidebar.show_view(v),
             Cmd::Settings => self.settings_open = true,
@@ -307,6 +282,12 @@ impl STerm {
             Cmd::ToggleCursorGlide => self.config.cursor_glide ^= true,
             Cmd::ToggleCursorBlink => self.config.cursor_blink ^= true,
             Cmd::ToggleDim => self.config.dim_inactive ^= true,
+            Cmd::ToggleCommandMarks => self.config.command_marks ^= true,
+            Cmd::FoldAll(on) => {
+                if let Some(p) = self.tabs.get(self.active).and_then(|t| self.panes.get_mut(&t.focus)) {
+                    p.fold_all(on);
+                }
+            }
             Cmd::CycleHeaders => {
                 self.config.pane_headers = match self.config.pane_headers {
                     PaneHeaders::Always => PaneHeaders::Splits,
@@ -316,6 +297,7 @@ impl STerm {
             }
             Cmd::ClearScrollback => self.clear_scrollback(),
             Cmd::AddFolder => self.sidebar.start_adding(),
+            Cmd::Branches(clean) => self.sidebar.show_branches(clean, None),
             Cmd::CyclePrompt => {
                 self.config.prompt = match self.config.prompt {
                     PromptPrefix::None => PromptPrefix::Folder,
@@ -525,7 +507,7 @@ impl STerm {
 
     /// Where a popup `width` wide opens: the island grown, its search row over the island's (centred on it, kept on
     /// screen); without an island, near the top of the window.
-    fn island_pos(&self, screen: Rect, width: f32) -> egui::Pos2 {
+    pub(super) fn island_pos(&self, screen: Rect, width: f32) -> egui::Pos2 {
         let x = |c: f32| (c - width / 2.0).clamp(screen.min.x + 20.0, (screen.max.x - 20.0 - width).max(screen.min.x + 20.0));
         if self.island_rect.is_positive() && screen.contains_rect(self.island_rect) {
             pos2(x(self.island_rect.center().x), (self.island_rect.center().y - 24.0).max(screen.min.y + 4.0))
@@ -542,194 +524,8 @@ impl STerm {
         }
         self.palette.ask_windowed = false;
         self.palette.ask_shown = false;
-        let all = entries(self);
-        let mut list: Vec<(i32, &Entry)> = all
-            .iter()
-            .filter_map(|e| fuzzy(&self.palette.query, &format!("{} {} {}", e.label, e.group, e.search)).map(|s| (s, e)))
-            .collect();
-        list.sort_by_key(|e| std::cmp::Reverse(e.0));
-        // "Ask S-term" comes first for questions and sentences, second for short queries.
-        let q = self.palette.query.trim().to_string();
-        let ask_entry = Entry { label: format!("Ask S-term: “{q}”"), group: "Assistant", keys: "", icon: Icon::Sparkle, cmd: Cmd::Ask, search: "" };
-        // From the Ask box, commands live in a dropdown under the text field (closed at first).
-        let dropdown = self.palette.ask_first;
-        let matches = list.len();
-        if dropdown && !self.palette.commands_open {
-            list.clear();
-        }
-        if !q.is_empty() {
-            let first = dropdown || list.is_empty() || q.ends_with('?') || q.split_whitespace().count() >= 3;
-            list.insert(if first { 0 } else { 1.min(list.len()) }, (0, &ask_entry));
-        }
-        // Where the dropdown header goes: after the Ask row, if there is one.
-        let header_at = usize::from(!q.is_empty());
-        let n = list.len();
-        if n > 0 {
-            self.palette.selected = self.palette.selected.min(n - 1);
-        }
-        let (down, up, enter) = ctx.input_mut(|i| {
-            (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::Enter))
-        });
-        // ↓ past the last row opens the dropdown.
-        if down && dropdown && !self.palette.commands_open && self.palette.selected + 1 >= n {
-            self.palette.commands_open = true;
-            if n > 0 {
-                self.palette.selected = n;
-            }
-        } else if n > 0 {
-            if down {
-                self.palette.selected = (self.palette.selected + 1) % n;
-            }
-            if up {
-                self.palette.selected = (self.palette.selected + n - 1) % n;
-            }
-        }
-        let mut run: Option<Cmd> = (enter && self.palette.selected < n).then(|| list[self.palette.selected].1.cmd.clone());
-        let mut toggle_commands = false;
-        let theme = &self.theme;
-        let screen = ctx.screen_rect();
-        let width = (screen.width() - 40.0).min(620.0);
-        let pos = self.island_pos(screen, width);
-        let mut close = false;
-
-        egui::Area::new(Id::new("s-term-palette-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(90));
-            if resp.clicked() {
-                close = true;
-            }
-        });
-        egui::Area::new(Id::new("s-term-palette")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-            crate::glass::frame(ui, theme, 18.0, theme.elevated, crate::glass::Lift::High, 10.0, |ui| {
-                    ui.set_width(width - 20.0);
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(22.0, 28.0), Sense::hover());
-                        icons::draw(ui.painter(), Icon::Search, icons::center_rect(r.center(), 15.0), theme.accent);
-                        let edit = egui::TextEdit::singleline(&mut self.palette.query)
-                            .hint_text(if self.palette.ask_first { "Ask S-term anything, or search commands/settings…" } else { "Search commands/settings, or ask S-term…" })
-                            .frame(false)
-                            .font(FontId::proportional(15.0))
-                            .desired_width(f32::INFINITY);
-                        let resp = ui.add(edit);
-                        if self.palette.just_opened {
-                            resp.request_focus();
-                            self.palette.just_opened = false;
-                        }
-                        if resp.changed() {
-                            self.palette.selected = 0;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.separator();
-                    egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
-                        if list.is_empty() && !dropdown {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("No matching commands/settings").color(theme.muted));
-                        }
-                        for (i, (_, e)) in list.iter().enumerate() {
-                            if dropdown && i == header_at {
-                                toggle_commands |= commands_header(ui, theme, self.palette.commands_open, matches, q.is_empty());
-                            }
-                            let sel = i == self.palette.selected;
-                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                            if resp.hovered() && ui.input(|i| i.pointer.delta().length() > 0.0) {
-                                self.palette.selected = i;
-                            }
-                            let t = ui.ctx().animate_bool_with_time(Id::new(("s-term-pal-sel", i)), sel, 0.08);
-                            let p = ui.painter();
-                            if t > 0.0 {
-                                p.rect_filled(r, 8.0, theme.header_focused.gamma_multiply(t));
-                            }
-                            if sel {
-                                ui.scroll_to_rect(r, None);
-                            }
-                            let ic = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(26.0, 26.0));
-                            p.rect_filled(ic, 7.0, theme.header);
-                            let ink = lerp_color(theme.muted, theme.accent, t);
-                            if matches!(e.cmd, Cmd::Ask) {
-                                super::chrome::paint_glyph(p, self.logo.id(), icons::center_rect(ic.center(), 18.0), ink);
-                            } else {
-                                icons::draw(p, e.icon, icons::center_rect(ic.center(), 14.0), ink);
-                            }
-                            p.text(pos2(r.min.x + 42.0, r.center().y), Align2::LEFT_CENTER, &e.label, FontId::proportional(13.5), lerp_color(theme.text.gamma_multiply(0.85), theme.text, t));
-                            let mut x = r.max.x - 10.0;
-                            if !e.keys.is_empty() {
-                                let g = p.layout_no_wrap(e.keys.to_string(), FontId::monospace(10.5), theme.muted);
-                                let kr = Rect::from_min_size(pos2(x - g.size().x - 10.0, r.center().y - 10.0), vec2(g.size().x + 10.0, 20.0));
-                                p.rect_filled(kr, 5.0, theme.bar);
-                                p.rect_stroke(kr.shrink(0.5), 5.0, Stroke::new(1.0_f32, theme.border));
-                                p.galley(pos2(kr.min.x + 5.0, kr.center().y - g.size().y / 2.0), g, theme.muted);
-                                x = kr.min.x - 10.0;
-                            }
-                            p.text(pos2(x, r.center().y), Align2::RIGHT_CENTER, e.group, FontId::proportional(11.0), theme.muted.gamma_multiply(0.8));
-                            if resp.clicked() {
-                                run = Some(e.cmd.clone());
-                            }
-                        }
-                        if dropdown && list.len() <= header_at {
-                            toggle_commands |= commands_header(ui, theme, self.palette.commands_open, matches, q.is_empty());
-                        }
-                        if dropdown && self.palette.commands_open && matches == 0 {
-                            ui.label(RichText::new("   No matching commands/settings").size(12.0).color(theme.muted));
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let hint = if dropdown && q.is_empty() { "type a question   ⏎ ask   esc close" } else { "↑↓ navigate   ⏎ run   esc close" };
-                        ui.label(RichText::new(hint).size(10.5).color(theme.muted));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{} commands/settings", all.len())).size(10.5).color(theme.muted));
-                        });
-                    });
-                });
-        });
-
-        if toggle_commands {
-            self.palette.commands_open ^= true;
-            self.palette.just_opened = true; // keep typing in the field
-        }
-        if let Some(cmd) = run {
-            if matches!(cmd, Cmd::Ask) {
-                let q = std::mem::take(&mut self.palette.query);
-                self.palette.open_ask();
-                if !self.ask.busy() {
-                    self.ask_send(q);
-                } else {
-                    self.ask.input = q;
-                }
-                return;
-            }
-            self.palette.open = false;
-            self.run_cmd(cmd, ctx);
-        } else if close {
-            self.palette.open = false;
-        }
+        self.finder_ui(ctx);
     }
-}
-
-/// The "Commands" dropdown header under the text field. Returns true when clicked.
-fn commands_header(ui: &mut egui::Ui, theme: &crate::theme::Theme, open: bool, matches: usize, all: bool) -> bool {
-    ui.add_space(2.0);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-    let hover = ui.ctx().animate_bool_with_time(Id::new("s-term-pal-cmds"), resp.hovered(), 0.1);
-    let p = ui.painter();
-    if hover > 0.0 {
-        p.rect_filled(r, 7.0, theme.header.gamma_multiply(hover));
-    }
-    let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
-    icons::draw(p, icon, icons::center_rect(pos2(r.min.x + 14.0, r.center().y), 11.0), theme.muted);
-    let label = match (all, matches) {
-        (true, _) => "Commands/Settings".to_string(),
-        (false, 1) => "1 match".to_string(),
-        (false, n) => format!("{n} matches"),
-    };
-    let col = lerp_color(theme.muted, theme.text, hover);
-    p.text(pos2(r.min.x + 26.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.0), col);
-    if !all || !open {
-        p.text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, if open { "hide" } else { "show" }, FontId::proportional(11.0), theme.muted.gamma_multiply(0.8));
-    }
-    ui.add_space(2.0);
-    resp.clicked()
 }
 
 #[cfg(test)]

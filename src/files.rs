@@ -31,9 +31,12 @@ pub enum Undo {
     Discard(Vec<PathBuf>),
     /// Sent to the trash from these places.
     Restore(Vec<PathBuf>),
+    /// What Source control did, or the Branches view.
+    Change(crate::changes::Undo),
+    Trees(Box<crate::worktrees::Undo>),
 }
 
-/// What came of an operation, for the Explorer's notice.
+/// What came of an operation, for the side panel's notice.
 #[derive(Clone, Debug, Default)]
 pub struct Done {
     pub text: String,
@@ -43,6 +46,8 @@ pub struct Done {
     pub now: Vec<PathBuf>,
     /// Where files went from and to, so that the viewer can follow the one it shows.
     pub moved: Vec<(PathBuf, PathBuf)>,
+    /// What the app does next: a pane opened in a new work tree, or closed before one goes.
+    pub next: Option<crate::worktrees::Next>,
 }
 
 impl Done {
@@ -170,6 +175,8 @@ fn trash(paths: Vec<PathBuf>) -> Done {
 fn undo(u: Undo) -> Done {
     let (mut now, mut moved, mut errors) = (vec![], vec![], vec![]);
     match u {
+        Undo::Change(u) => return crate::changes::run(crate::changes::Job::Undo(u), &|_| {}),
+        Undo::Trees(u) => return crate::worktrees::run(crate::worktrees::Job::Undo(*u), &|_| {}),
         Undo::MoveBack(list) => {
             for (from, to) in list.into_iter().rev() {
                 let res = rename_new(&to, &from).or_else(|e| if e.raw_os_error() == Some(libc::EXDEV) { copy_new(&to, &from).and_then(|()| trash_one(&to).map_err(std::io::Error::other)) } else { Err(e) });
@@ -214,10 +221,10 @@ fn undo(u: Undo) -> Done {
 /// The notice of an operation on several files, some of which may have failed.
 fn finish(text: String, verb: &str, errors: Vec<String>, undo: Option<Undo>, now: Vec<PathBuf>, moved: Vec<(PathBuf, PathBuf)>) -> Done {
     if errors.is_empty() {
-        return Done { text, failed: false, undo, now, moved };
+        return Done { text, undo, now, moved, ..Default::default() };
     }
     let more = if errors.len() > 1 { format!(" (and {} more)", errors.len() - 1) } else { String::new() };
-    Done { text: format!("Couldn't {verb} {}{more}", errors[0]), failed: true, undo, now, moved }
+    Done { text: format!("Couldn't {verb} {}{more}", errors[0]), failed: true, undo, now, moved, next: None }
 }
 
 fn shown(p: &Path) -> String {

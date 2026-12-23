@@ -5,8 +5,10 @@
 //! All filesystem and git work happens on background threads: one refreshes the snapshot about once a second, the
 //! viewer has its own, and each file operation runs on one. The UI only reads what they leave, so it never waits.
 
+mod branches;
 mod explorer;
 mod parts;
+mod source;
 mod viewer;
 
 use std::collections::{HashMap, HashSet};
@@ -18,6 +20,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense};
 
+use crate::git::{git, nul_split};
+#[cfg(test)]
+use crate::git::{git_cmd, run_for};
 use crate::theme::{c32, lerp_color, Theme};
 
 pub use explorer::chip_label;
@@ -155,6 +160,8 @@ impl ChangeKind {
 pub struct Change {
     /// Repo-relative path.
     pub rel: String,
+    /// The old path of a renamed file.
+    pub from: Option<String>,
     pub kind: ChangeKind,
     /// Has staged changes in the index.
     pub staged: bool,
@@ -201,8 +208,14 @@ impl Commit {
 
 pub struct GitInfo {
     pub branch: String,
+    /// The remote branch it follows.
+    pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    /// There is a remote to push to.
+    pub remote: bool,
+    /// Worktrees besides the repository's own folder.
+    pub worktrees: usize,
     pub changes: Vec<Change>,
     pub truncated: bool,
     pub commits: Vec<Commit>,
@@ -252,107 +265,8 @@ struct Watch {
 
 enum Req {
     Watch(Watch),
-    /// Look again now: files were changed from the Explorer.
+    /// Look again now: something was changed from the panel.
     Refresh,
-    /// Stage (`stage = true`) or unstage (`stage = false`) a file in `root`.
-    GitStage { root: PathBuf, rel: String, stage: bool },
-}
-
-/// Git, kept from running a repository's own programs. The sidebar runs git in whatever folder the focused
-/// pane is in, often a repository just cloned or unpacked: its config may name an fsmonitor, hooks or
-/// signature checks, and a bare repository buried in a clone (its files are plain tracked files) brings its
-/// config along. Settings given here win over the repository's.
-fn git_cmd(dir: &Path) -> Command {
-    let mut c = Command::new("git");
-    c.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "safe.bareRepository=explicit", "-c", "log.showSignature=false"])
-        .arg("-C")
-        .arg(dir)
-        // Never take index.lock: don't fight with git commands the agent runs.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    c
-}
-
-fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut cmd = git_cmd(dir);
-    let (sub, rest) = args.split_first()?;
-    // status and diff read work-tree files through the clean filters .gitattributes names: those the
-    // repository's own config defines are switched off (the user's own, git-lfs say, stay), and diff runs
-    // no external diff or textconv program.
-    if matches!(*sub, "status" | "diff") {
-        let local = local_filters(dir);
-        cmd.env("GIT_CONFIG_COUNT", local.len().to_string());
-        for (i, key) in local.iter().enumerate() {
-            let off = if std::os::unix::ffi::OsStrExt::as_bytes(key.as_os_str()).ends_with(b".required") { "false" } else { "" };
-            cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), off);
-        }
-    }
-    cmd.arg(sub);
-    if *sub == "diff" {
-        cmd.args(["--no-ext-diff", "--no-textconv"]);
-    }
-    // A submodule's own work tree is checked by a git inside it, which reads that submodule's config (and
-    // its filters): only a submodule moved to another commit shows.
-    if matches!(*sub, "status" | "diff") {
-        cmd.arg("--ignore-submodules=dirty");
-    }
-    run_for(cmd.args(rest), GIT_TIMEOUT)
-}
-
-/// The longest a sidebar git call may take. Git has no timeout of its own, and one folder can make it wait
-/// forever (a FIFO where `.git/info/exclude` should be): the sidebar thread would stop for good.
-const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// Runs `cmd` and returns its output if it succeeds within `limit`; otherwise kills it.
-fn run_for(cmd: &mut Command, limit: std::time::Duration) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut child = cmd.stdout(Stdio::piped()).spawn().ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::Builder::new().name("s-term-git-out".into()).spawn(move || {
-        let mut v = Vec::new();
-        let _ = out.read_to_end(&mut v);
-        v
-    });
-    let start = std::time::Instant::now();
-    let mut nap = std::time::Duration::from_micros(500);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if start.elapsed() < limit => {
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(std::time::Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None; // the reader ends once whatever holds the pipe goes
-            }
-        }
-    };
-    let out = reader.ok()?.join().ok()?;
-    status.success().then_some(out)
-}
-
-/// The filter settings (`filter.<name>.clean`, `smudge`, `process`, `required`) that the repository's own
-/// config sets, or a file it includes.
-fn local_filters(dir: &Path) -> Vec<std::ffi::OsString> {
-    use std::os::unix::ffi::OsStrExt;
-    let args = ["config", "--includes", "--show-scope", "--name-only", "-z", "--get-regexp", r"^filter\..*\.(clean|smudge|process|required)$"];
-    // (`git config` exits 1 when nothing matches: the output is read either way.)
-    let out = run_for(git_cmd(dir).args(args), GIT_TIMEOUT).unwrap_or_default();
-    let mut parts = out.split(|&b| b == 0);
-    let mut keys = vec![];
-    while let (Some(scope), Some(key)) = (parts.next(), parts.next()) {
-        if !matches!(scope, b"global" | b"system") && !key.is_empty() {
-            keys.push(std::ffi::OsStr::from_bytes(key).to_os_string());
-        }
-    }
-    keys
-}
-
-fn nul_split(raw: &[u8]) -> Vec<String> {
-    raw.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect()
 }
 
 fn parse_branch(h: &str) -> (String, u32, u32) {
@@ -412,22 +326,27 @@ fn count_lines(p: &Path) -> Option<u32> {
 fn git_info(root: &Path) -> Option<GitInfo> {
     let raw = git(root, &["status", "--porcelain=v1", "-z", "-b", "--untracked-files=all"])?;
     let items = nul_split(&raw);
-    let (mut branch, mut ahead, mut behind) = (String::from("?"), 0, 0);
+    let (mut branch, mut ahead, mut behind, mut upstream) = (String::from("?"), 0, 0, None);
     let mut entries = Vec::new();
     let mut i = 0;
     while i < items.len() {
         let s = &items[i];
         if let Some(h) = s.strip_prefix("## ") {
             (branch, ahead, behind) = parse_branch(h);
+            // (A branch the remote deleted is followed no more: it can be published again.)
+            upstream = h.split_once("...").map(|(_, u)| u.split(" [").next().unwrap_or(u).to_string()).filter(|_| !h.ends_with("[gone]"));
         } else if s.len() > 3 {
             let mut cs = s.chars();
             let (x, y) = (cs.next().unwrap_or(' '), cs.next().unwrap_or(' '));
             let staged = x != ' ' && x != '?';
             let unstaged = y != ' ' || x == '?';
-            entries.push((ChangeKind::from_xy(x, y), staged, unstaged, s[3..].to_string()));
-            if x == 'R' || x == 'C' {
-                i += 1; // skip the old path
+            let mut from = None;
+            let rel = s[3..].to_string();
+            if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+                i += 1; // the old path
+                from = items.get(i).filter(|_| x == 'R' || y == 'R').cloned();
             }
+            entries.push((ChangeKind::from_xy(x, y), staged, unstaged, rel, from));
         }
         i += 1;
     }
@@ -443,7 +362,7 @@ fn git_info(root: &Path) -> Option<GitInfo> {
     let mut changes: Vec<Change> = entries
         .into_iter()
         .take(MAX_CHANGES)
-        .map(|(kind, staged, unstaged, rel)| {
+        .map(|(kind, staged, unstaged, rel, from)| {
             let abs = root.join(&rel);
             by_path.insert(abs.clone(), kind);
             let (adds, dels) = match stats.get(&rel) {
@@ -452,7 +371,7 @@ fn git_info(root: &Path) -> Option<GitInfo> {
                 None => (None, None),
             };
             let mtime = std::fs::metadata(&abs).and_then(|m| m.modified()).ok();
-            Change { rel, kind, staged, unstaged, adds, dels, mtime }
+            Change { rel, from, kind, staged, unstaged, adds, dels, mtime }
         })
         .collect();
     // Most recently touched first: that's what you want to see while an agent works.
@@ -468,7 +387,10 @@ fn git_info(root: &Path) -> Option<GitInfo> {
         .unwrap_or_default();
 
     let dirty = by_path.keys().flat_map(|p| p.ancestors().skip(1).take_while(|a| *a != root)).map(Path::to_path_buf).collect();
-    Some(GitInfo { branch, ahead, behind, changes, truncated, commits, ignored, by_path, dirty })
+    let remote = upstream.is_some() || git(root, &["remote"]).is_some_and(|o| !o.is_empty());
+    let common = crate::git::git_dir(root).map(|g| if g.join("commondir").is_file() { g.join("../..") } else { g });
+    let worktrees = common.and_then(|c| std::fs::read_dir(c.join("worktrees")).ok()).map_or(0, |d| d.count());
+    Some(GitInfo { branch, upstream, ahead, behind, remote, worktrees, changes, truncated, commits, ignored, by_path, dirty })
 }
 
 fn parse_commit(c: &str) -> Option<Commit> {
@@ -637,6 +559,16 @@ pub enum UiAction {
     FocusPane(Option<u32>, crate::pane::PaneId),
     /// Answer the question an agent in this window waits on: pick this option of its menu.
     Answer(crate::pane::PaneId, crate::ctl::Menu, usize),
+    /// Show the dialog for a new branch with an agent, with this name in it.
+    NewBranch(Option<String>),
+    /// Go to a pane in this worktree, or open a tab there.
+    OpenTree(PathBuf),
+    /// Merge and remove, or remove, a worktree: the panes in it are known to the app.
+    Finish(crate::worktrees::Finish),
+    /// What an operation leaves to do: open a tab in a new worktree, close the panes in one that goes.
+    Next(crate::worktrees::Next),
+    /// Send a message to the agent in a pane of this window, for the viewer to say how that went.
+    Tell(crate::pane::PaneId, String),
 }
 
 pub struct Sidebar {
@@ -674,11 +606,25 @@ pub struct Sidebar {
     snap: Arc<Mutex<Option<Arc<Snapshot>>>>,
     /// The Explorer's own: what is picked, typed, searched and done there.
     ex: explorer::Explorer,
+    /// Source control's: the message being written, whose changes show, what is open in Branches.
+    source: source::Source,
+    /// The repository's branches and worktrees, looked at while something shows them.
+    trees: crate::worktrees::Trees,
+    /// Something outside the panel wants them: the dialog for a new branch.
+    pub want_trees: bool,
+    /// The box is open and searches the files (`list_files`).
+    box_files: bool,
+    /// The files last looked at, the last first.
+    viewed: Vec<PathBuf>,
+    /// The folder each agent in a pane runs in, and when that was looked up.
+    agent_dirs: (HashMap<u32, PathBuf>, Option<Instant>),
     view: viewer::Viewer,
     /// Files being dragged out of the panel (towards a pane, a folder, or another window).
     drag: Option<explorer::Drag>,
     /// Clicks in the panel's heading, for `panel_ui` to hand on.
     later: Vec<UiAction>,
+    /// What finished operations leave for the app to do.
+    next: Vec<crate::worktrees::Next>,
     pub usage: crate::usage::Usage,
     pub usage_ui: crate::usage_ui::UsageUi,
     /// The AI CLIs in S-term's panes, this window's first, for the AI view (kept up to date by the app).
@@ -765,7 +711,7 @@ impl Sidebar {
         let usage = crate::usage::Usage::new(ctx.clone());
         let extra_snaps: Arc<Mutex<Vec<Arc<Snapshot>>>> = Arc::default();
         let (snap2, extra2, view) = (snap.clone(), extra_snaps.clone(), viewer::Viewer::new(ctx.clone()));
-        let ctx2 = ctx.clone();
+        let (ctx2, trees) = (ctx.clone(), crate::worktrees::Trees::new(ctx.clone()));
         std::thread::Builder::new()
             .name("s-term-sidebar".into())
             .spawn(move || {
@@ -774,12 +720,6 @@ impl Sidebar {
                     match rx.recv_timeout(Duration::from_millis(1200)) {
                         Ok(Req::Watch(new)) => w = new,
                         Ok(Req::Refresh) => {}
-                        Ok(Req::GitStage { root, rel, stage }) => {
-                            let args: &[&str] = if stage { &["add", "--", &rel] } else { &["restore", "--staged", "--", &rel] };
-                            // The user's own `git add`: the repository's filters run, as they would in the shell.
-                            let _ = run_for(git_cmd(&root).args(args), GIT_TIMEOUT);
-                            // Fall through to immediately rebuild the snapshot so the UI reflects the change.
-                        }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
@@ -826,9 +766,16 @@ impl Sidebar {
             tx,
             snap,
             ex: Default::default(),
+            source: Default::default(),
+            trees,
+            want_trees: false,
+            box_files: false,
+            viewed: vec![],
+            agent_dirs: Default::default(),
             view,
             drag: None,
             later: Vec::new(),
+            next: Vec::new(),
             usage,
             usage_ui: Default::default(),
             agents: Vec::new(),
@@ -986,6 +933,7 @@ impl Sidebar {
         self.ex.drop_dir = None;
         self.sync_settings(cfg);
         self.shown = self.snapshot();
+        self.follow_trees();
         if let Some(s) = &self.shown {
             if self.watched_root.as_ref() != Some(&s.root) {
                 // New project: start with a collapsed tree.
@@ -1077,81 +1025,16 @@ impl Sidebar {
             ui.vertical_centered(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
             return;
         };
-        self.header(ui, theme, &snap);
-        ui.add_space(10.0);
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.changes(ui, theme, &snap, actions));
+        self.source(ui, theme, &snap, actions);
     }
 
     /// Every frame, after the panel's contents: a drag that was let go goes where it was let go, whether or not the row
     /// it began on is still there.
     pub fn end(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         self.settle_drag(ctx, actions);
+        actions.extend(std::mem::take(&mut self.next).into_iter().map(UiAction::Next));
     }
 
-    /// Project card: folder icon, name, branch chip, path.
-    fn header(&self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot) {
-        let name = snap.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
-        let home = std::env::var("HOME").unwrap_or_default();
-        let mut shown = snap.dir.to_string_lossy().into_owned();
-        if !home.is_empty() && shown.starts_with(&home) {
-            shown = format!("~{}", &shown[home.len()..]);
-        }
-        crate::usage_ui::card(ui, theme, |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                ui.painter().rect_filled(r, 8.0, theme.header_focused);
-                crate::icons::draw(ui.painter(), crate::icons::Icon::Folder, crate::icons::center_rect(r.center(), 16.0), theme.accent);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(name).size(14.0).strong().color(theme.text));
-                    ui.label(RichText::new(shown).monospace().size(10.5).color(theme.muted));
-                });
-            });
-            if let Some(g) = &snap.git {
-                ui.add_space(6.0);
-                Self::branch_line(ui, theme, g);
-            }
-        });
-    }
-
-    /// The branch, how far it is from its remote, and how many files changed.
-    fn branch_line(ui: &mut egui::Ui, theme: &Theme, g: &GitInfo) {
-        // Right side (change count, ahead/behind) is placed first; the branch gets the space that's
-        // left and ends in "…" when it doesn't fit, so a long branch name never runs into it.
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-        let p = ui.painter();
-        let cy = r.center().y;
-        let n = g.changes.len();
-        let (txt, col) = if n == 0 { ("clean".to_string(), c32(theme.palette[2])) } else { (format!("{n} changed"), c32(theme.palette[3])) };
-        let rg = p.layout_no_wrap(txt, FontId::proportional(11.0), col);
-        let mut x = r.max.x - rg.size().x;
-        p.galley(pos2(x, cy - rg.size().y / 2.0), rg, col);
-        let mut ab = Vec::new();
-        if g.ahead > 0 {
-            ab.push(format!("↑{}", g.ahead));
-        }
-        if g.behind > 0 {
-            ab.push(format!("↓{}", g.behind));
-        }
-        if !ab.is_empty() {
-            let ag = p.layout_no_wrap(ab.join(" "), FontId::monospace(11.5), theme.muted);
-            x -= ag.size().x + 8.0;
-            p.galley(pos2(x, cy - ag.size().y / 2.0), ag, theme.muted);
-        }
-        crate::icons::draw(p, crate::icons::Icon::Git, crate::icons::center_rect(pos2(r.min.x + 7.0, cy), 14.0), theme.accent2);
-        let mut job = egui::text::LayoutJob::simple_singleline(g.branch.clone(), FontId::monospace(12.0), theme.accent2);
-        job.wrap = egui::text::TextWrapping { max_width: (x - 12.0 - (r.min.x + 20.0)).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        let bg = p.layout_job(job);
-        p.galley(pos2(r.min.x + 20.0, cy - bg.size().y / 2.0), bg, theme.accent2);
-        resp.on_hover_text(&g.branch);
-    }
-
-    fn section(ui: &mut egui::Ui, theme: &Theme, text: &str) {
-        ui.add_space(8.0);
-        ui.label(RichText::new(text).monospace().size(10.5).color(theme.muted));
-        ui.add_space(2.0);
-    }
-
-    /// One list row; returns its response. `paint` draws the content inside the row rect.
     fn row(ui: &mut egui::Ui, theme: &Theme, id: Id, on: bool, paint: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
         let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
         Self::row_at(ui, theme, rect, id, on, paint)
@@ -1170,184 +1053,6 @@ impl Sidebar {
         let clip = rect.intersect(ui.clip_rect());
         paint(&ui.painter().with_clip_rect(clip), rect);
         resp
-    }
-
-    fn changes(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, actions: &mut Vec<UiAction>) {
-        let Some(g) = &snap.git else {
-            ui.add_space(12.0);
-            ui.label(RichText::new("Not a git repository.\nThe Files tab still works.").color(theme.muted));
-            return;
-        };
-        if g.changes.is_empty() {
-            ui.add_space(12.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("✓ Working tree clean").color(c32(theme.palette[2]))));
-        }
-        // Names in the interface's face; the badges, counts and ages stay monospace, as figures.
-        let font = FontId::proportional(13.0);
-        let small = FontId::monospace(11.0);
-        let mut open = None;
-        let mut stage_req: Option<(String, bool)> = None;
-        for c in &g.changes {
-            let (when, age) = ago(c.mtime);
-            let recent = (1.0 - age / RECENT_SECS).clamp(0.0, 1.0);
-            let (dir, name) = match c.rel.rsplit_once('/') {
-                Some((d, n)) => (format!("{d}/"), n.to_string()),
-                None => (String::new(), c.rel.clone()),
-            };
-            let resp = Self::row(ui, theme, Id::new(("s-term-ch", &c.rel)), self.view.doc.as_ref().is_some_and(|d| d.abs == snap.root.join(&c.rel)), |p, r| {
-                let kc = c.kind.color(theme);
-                let badge = Rect::from_min_size(pos2(r.min.x + 6.0, r.center().y - 8.0), vec2(16.0, 16.0));
-                p.rect_filled(badge, 4.0, kc.gamma_multiply(0.18));
-                p.text(badge.center(), Align2::CENTER_CENTER, c.kind.badge(), small.clone(), kc);
-                if c.staged {
-                    p.circle_filled(pos2(badge.max.x, badge.min.y + 1.0), 2.5, c32(theme.palette[2]));
-                }
-
-                // Right side: +adds −dels and age.
-                let mut x = r.max.x - 6.0;
-                let rr = p.text(pos2(x, r.center().y), Align2::RIGHT_CENTER, &when, small.clone(), lerp_color(theme.muted, theme.accent, recent));
-                x = rr.min.x - 8.0;
-                if let Some(d) = c.dels.filter(|&d| d > 0) {
-                    let rr = p.text(pos2(x, r.center().y), Align2::RIGHT_CENTER, format!("−{d}"), small.clone(), c32(theme.palette[1]));
-                    x = rr.min.x - 4.0;
-                }
-                if let Some(a) = c.adds.filter(|&a| a > 0) {
-                    let rr = p.text(pos2(x, r.center().y), Align2::RIGHT_CENTER, format!("+{a}"), small.clone(), c32(theme.palette[2]));
-                    x = rr.min.x - 4.0;
-                }
-
-                let text_clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(x - 4.0, r.max.y)));
-                // The name keeps what room there is, cut with "…"; its folder takes what is left, losing its start.
-                let room = x - 4.0 - (badge.max.x + 8.0);
-                let name = s_style::chrome::elide_title(p, &name, &font, room);
-                let nr = text_clip.text(pos2(badge.max.x + 8.0, r.center().y), Align2::LEFT_CENTER, name, font.clone(), theme.text);
-                if !dir.is_empty() && x - 4.0 - (nr.max.x + 6.0) > 24.0 {
-                    let dir = s_style::chrome::elide_title(p, &format!("/{dir}"), &small, x - 4.0 - (nr.max.x + 6.0));
-                    text_clip.text(pos2(nr.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, dir.strip_prefix('/').unwrap_or(&dir), small.clone(), theme.muted);
-                }
-                if recent > 0.0 {
-                    p.circle_filled(pos2(r.min.x + 2.0, r.center().y), 2.5, theme.accent.gamma_multiply(recent));
-                }
-            });
-            let tip = if c.staged && c.unstaged {
-                format!("{}  ·  staged + unstaged  ·  right-click to stage/unstage", c.rel)
-            } else if c.staged {
-                format!("{}  ·  staged  ·  right-click to unstage", c.rel)
-            } else {
-                format!("{}  ·  right-click to stage", c.rel)
-            };
-            let resp = resp.on_hover_text(tip);
-            if resp.clicked() {
-                open = Some(c);
-            }
-            if resp.middle_clicked() {
-                actions.push(UiAction::Insert(Self::insert_text(&snap.dir, &snap.root.join(&c.rel))));
-            }
-            self.drag_source(&resp, &snap.root.join(&c.rel));
-            resp.context_menu(|ui| {
-                if c.unstaged && ui.button("Stage file  (git add)").clicked() {
-                    stage_req = Some((c.rel.clone(), true));
-                    ui.close_menu();
-                }
-                if c.staged && ui.button("Unstage file").clicked() {
-                    stage_req = Some((c.rel.clone(), false));
-                    ui.close_menu();
-                }
-                ui.separator();
-                Self::path_menu(ui, &snap.dir, None, &snap.root.join(&c.rel), false, actions);
-            });
-        }
-        if let Some((rel, stage)) = stage_req {
-            let _ = self.tx.send(Req::GitStage { root: snap.root.clone(), rel, stage });
-        }
-        if let Some(c) = open {
-            self.open_diff(&snap.root, c);
-        }
-        if g.truncated {
-            ui.label(RichText::new(format!("… showing first {MAX_CHANGES}")).color(theme.muted));
-        }
-
-        if !g.commits.is_empty() {
-            Self::section(ui, theme, "RECENT COMMITS");
-            for c in &g.commits {
-                Self::commit_row(ui, theme, c, actions);
-            }
-        }
-    }
-
-    /// Two-line commit row: avatar, subject, then author · hash · age, with an AI badge.
-    fn commit_row(ui: &mut egui::Ui, theme: &Theme, c: &Commit, actions: &mut Vec<UiAction>) {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), CLICK);
-        let hover = ui.ctx().animate_bool_with_time(Id::new(("s-term-commit", &c.hash)), resp.hovered(), 0.1);
-        if hover > 0.0 {
-            ui.painter().rect_filled(r, 5.0, lerp_color(Color32::TRANSPARENT, theme.header, hover));
-        }
-        let p = ui.painter().with_clip_rect(r);
-        let small = FontId::monospace(11.0);
-        let col = author_color(&c.author);
-
-        let ac = pos2(r.min.x + 16.0, r.center().y);
-        p.circle_filled(ac, 11.0, col.gamma_multiply(0.25));
-        p.circle_stroke(ac, 11.0, egui::Stroke::new(1.0_f32, col.gamma_multiply(0.7)));
-        p.text(ac, Align2::CENTER_CENTER, initials(&c.author), FontId::proportional(10.5), col);
-        if let Some(agent) = c.agent() {
-            // Badge on the avatar's corner (Clawd is wider than tall).
-            match agent {
-                Agent::Claude => {
-                    let bc = ac + vec2(10.0, 8.0);
-                    p.rect_filled(Rect::from_center_size(bc, vec2(20.0, 14.0)), 4.0, theme.bar);
-                    crate::usage_ui::claude_icon(&p, bc, 4.0);
-                }
-                Agent::Gemini => {
-                    let bc = ac + vec2(8.5, 8.0);
-                    p.circle_filled(bc, 6.0, theme.bar);
-                    crate::usage_ui::gemini_icon(&p, bc, 5.0);
-                }
-            }
-        }
-
-        let x = r.min.x + 34.0;
-        let top = r.min.y + 11.0;
-        let bottom = r.min.y + 27.0;
-        let wr = p.text(pos2(r.max.x - 6.0, top), Align2::RIGHT_CENTER, short_age(&c.when), small.clone(), theme.muted);
-        // The subject is prose: the interface's face, cut with "…" before the age.
-        let font = FontId::proportional(13.0);
-        let subject = s_style::chrome::elide_title(&p, &c.subject, &font, wr.min.x - 8.0 - x);
-        p.with_clip_rect(Rect::from_min_max(r.min, pos2(wr.min.x - 6.0, r.max.y))).text(pos2(x, top), Align2::LEFT_CENTER, subject, font, theme.text);
-        let ar = p.text(pos2(x, bottom), Align2::LEFT_CENTER, &c.author, FontId::proportional(11.5), col);
-        let mut tail = format!("  {}", c.hash);
-        if !c.coauthors.is_empty() {
-            let names: Vec<&str> = c.coauthors.iter().map(|a| a.split(" <").next().unwrap_or(a)).collect();
-            tail = format!(" + {}{tail}", names.join(", "));
-        }
-        p.text(pos2(ar.max.x, bottom), Align2::LEFT_CENTER, tail, small, theme.muted);
-
-        let resp = resp.on_hover_ui(|ui| {
-            ui.label(RichText::new(&c.subject).strong());
-            ui.label(RichText::new(format!("{} <{}>", c.author, c.email)).color(col));
-            for a in &c.coauthors {
-                ui.label(RichText::new(format!("Co-authored-by: {a}")).color(theme.muted));
-            }
-            ui.label(RichText::new(format!("{} · {} ({})", c.hash, c.date, c.when)).monospace().color(theme.muted));
-            ui.label(RichText::new("Middle-click: insert hash · right-click: copy").size(10.5).color(theme.muted));
-        });
-        if resp.middle_clicked() {
-            actions.push(UiAction::Insert(format!("{} ", c.hash)));
-        }
-        resp.context_menu(|ui| {
-            if ui.button("Insert hash into terminal").clicked() {
-                actions.push(UiAction::Insert(format!("{} ", c.hash)));
-                ui.close_menu();
-            }
-            if ui.button("Copy hash").clicked() {
-                actions.push(UiAction::Copy(c.hash.clone()));
-                ui.close_menu();
-            }
-            if ui.button("Copy author").clicked() {
-                actions.push(UiAction::Copy(format!("{} <{}>", c.author, c.email)));
-                ui.close_menu();
-            }
-        });
     }
 }
 

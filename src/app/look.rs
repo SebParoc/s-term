@@ -1,5 +1,5 @@
 //! Roster's look: the surfaces, inks and type of the frame, derived from the theme so that every theme keeps its
-//! ground, ink and accent, and the small things the roster and the stage draw with (discs, key hints, badges,
+//! ground, ink and accent, and the small things the roster and the stage draw with (key hints, badges,
 //! buttons, the state marks). Moves to s-style when it has Roster's tokens.
 
 use egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke};
@@ -184,14 +184,6 @@ pub(super) fn overline(p: &Painter, at: Pos2, s: &str, color: Color32, max_w: f3
 }
 
 // ---------------------------------------------------------------------------------------------------- marks
-
-/// A session's disc: its colour, its initial in dark ink.
-pub(super) fn disc(p: &Painter, c: Pos2, d: f32, hue: Color32, initial: &str) {
-    p.circle_filled(c, d / 2.0, hue);
-    if !initial.is_empty() {
-        p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, initial, ui((d * 0.46).round(), W::SemiBold), Color32::from_rgb(0x0F, 0x10, 0x20));
-    }
-}
 
 /// A key hint ("Ctrl+Shift+P"): sunk, a hairline, mono. Placed with its right end at `right` (vertically centred).
 /// Returns its rect.
