@@ -622,6 +622,10 @@ pub struct Sidebar {
     /// The folder each agent in a pane runs in, and when that was looked up.
     agent_dirs: (HashMap<u32, PathBuf>, Option<Instant>),
     view: viewer::Viewer,
+    /// The file on show is in the place of what else is open here (`viewer_place`).
+    covered: bool,
+    /// The file was asked for after the view: it has the room when there is none for both.
+    file_last: bool,
     review: review::Review,
     /// Files being dragged out of the panel (towards a pane, a folder, or another window).
     drag: Option<explorer::Drag>,
@@ -775,6 +779,8 @@ impl Sidebar {
             viewed: vec![],
             agent_dirs: Default::default(),
             view,
+            covered: false,
+            file_last: false,
             review,
             drag: None,
             later: Vec::new(),
@@ -787,9 +793,12 @@ impl Sidebar {
         }
     }
 
-    /// The side panel's key: closes whatever is open there, Review too, or opens Files.
+    /// The side panel's key: closes whatever is open there, Review too, or opens Files. What a file stands in the place of
+    /// shows again.
     pub fn toggle(&mut self) {
-        if self.open {
+        if self.open && self.covered {
+            self.file_last = false;
+        } else if self.open {
             self.open = false;
         } else {
             self.show_view(Tab::Files);
@@ -802,9 +811,12 @@ impl Sidebar {
 
     /// Rail click: open on `tab`, or close if it is already showing.
     pub fn toggle_view(&mut self, tab: Tab) {
-        if self.open && self.tab == tab {
+        if self.open && self.covered && self.tab == tab {
+            self.file_last = false;
+        } else if self.open && self.tab == tab {
             self.open = false;
         } else {
+            self.file_last = false;
             // (Review opened by itself is about everything that isn't committed.)
             self.source.only = None;
             self.review.next = Some(Default::default());
@@ -814,6 +826,7 @@ impl Sidebar {
     }
 
     pub fn show_view(&mut self, tab: Tab) {
+        self.file_last = false;
         self.open = true;
         self.tab = tab;
     }

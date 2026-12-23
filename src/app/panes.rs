@@ -742,7 +742,7 @@ impl STerm {
         }
         self.rects = targets;
         if unhide {
-            self.sidebar.open = false;
+            self.sidebar.undock();
         }
         self.run_sidebar_actions(&ctx, link_acts);
         if let Some((pid, act)) = started {

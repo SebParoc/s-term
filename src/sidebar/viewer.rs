@@ -1,6 +1,8 @@
-//! The viewer: a file, an image or formatted Markdown over the panes (what changed is Review's: `review.rs`, which reads
-//! its diffs here). A thread of its own loads what is asked
-//! for and, while it shows, loads it again when the file changes. Keys are its own while it is open (`modal_open`).
+//! The viewer: a file, an image or formatted Markdown beside the panes, in Review's place (what changed is Review's: `review.rs`,
+//! which reads its diffs here). A thread of its own loads what is asked for and, while it shows, loads it again when the file
+//! changes. The pane beside it keeps the keyboard, Esc too: only its text fields take that. While it was clicked last (`held`)
+//! PageUp, PageDown and F3 are its own, until something is typed; with the stage to itself (`alone`) it has all of its keys
+//! (`takes`).
 
 use super::parts::{button, crumbs, labelled, switch, tool, Pic, Tone};
 use super::*;
@@ -525,7 +527,16 @@ pub(super) struct Viewer {
     pan: egui::Vec2,
     /// The link under the pointer with Ctrl held, by line and column.
     link: Option<((usize, usize), Option<Span>)>,
-    copied: Option<Instant>,
+    /// It was clicked last, and nothing was typed in a pane since: the keys that scroll it are its own.
+    pub(super) held: bool,
+    /// No pane is beside it: it has the stage to itself.
+    pub(super) alone: bool,
+    /// Something else has the keyboard: the box, a dialog, a field.
+    pub(super) quiet: bool,
+    /// The keys that close it, as they are bound.
+    pub(super) close_keys: String,
+    /// Formatted text was copied from it: the next Ctrl+C is the program's again.
+    copied: bool,
     /// A comment on the selected lines, for an agent; whom it is for; and how sending it went.
     comment: String,
     to: Option<crate::pane::PaneId>,
@@ -545,7 +556,10 @@ pub(super) struct Reader {
 
 /// What a click in the viewer asks for, done once it is drawn.
 enum Do {
+    /// Back to the panes.
     Close,
+    /// Back to what it stands in the place of (Review, the Files view).
+    Out,
     Back,
     Forward,
     Step(i32),
@@ -567,7 +581,7 @@ impl Viewer {
         std::thread::Builder::new().name("s-term-viewer".into()).spawn(move || worker(rx, out, ctx)).expect("spawn viewer thread");
         Self {
             tx, loaded, doc: None, loading: false, back: vec![], forward: vec![], tex: None, sel: None, jump: None, mark: None, rendered: true, md: Default::default(),
-            wrap: false, rows: None, find: None, offset: 0.0, page: 0.0, go: None, zoom: None, pan: egui::Vec2::ZERO, link: None, copied: None,
+            wrap: false, rows: None, find: None, offset: 0.0, page: 0.0, go: None, zoom: None, pan: egui::Vec2::ZERO, link: None, held: false, alone: false, quiet: false, close_keys: String::new(), copied: false,
             comment: String::new(), to: None, told: Arc::default(), sending: false, commenting: false,
         }
     }
@@ -583,6 +597,9 @@ impl Viewer {
             self.back.push(h);
             self.back.drain(..self.back.len().saturating_sub(50));
             self.forward.clear();
+        } else if self.doc.is_none() && self.back.last().is_some_and(|b| b.0 == what) {
+            // (The one that was closed last, opened again.)
+            self.back.pop();
         }
         self.load(what, line);
     }
@@ -632,12 +649,38 @@ impl Viewer {
         self.doc = Some(l.view);
     }
 
+    /// Shows the file that was closed last again. False: there was none.
+    fn reopen(&mut self) -> bool {
+        let there = !self.back.is_empty();
+        self.travel(true);
+        there
+    }
+
+    /// Whether it takes this key from the panes. With the stage to itself, every key it knows; beside a pane only while it was
+    /// clicked last, and then none that a prompt, or a question an agent asks there, is waiting for.
+    fn takes(&self, key: egui::Key, m: egui::Modifiers) -> bool {
+        use egui::Key;
+        let plain = !m.ctrl && !m.alt && !m.command;
+        let anywhere = plain && (key == Key::F3 || !m.shift && matches!(key, Key::PageUp | Key::PageDown));
+        if !self.alone {
+            return self.held && self.active() && anywhere;
+        }
+        let (alt, ctrl) = (m.alt && !m.ctrl && !m.shift, m.ctrl && !m.alt && !m.shift);
+        anywhere
+            || plain && (key == Key::Space || !m.shift && matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End))
+            || alt && matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Z)
+            || ctrl && matches!(key, Key::F | Key::A)
+    }
+
+    /// Closes it. It is remembered: Back finds it from the next one, and `reopen`.
     pub(super) fn close(&mut self) {
+        self.back.extend(self.here());
+        self.back.drain(..self.back.len().saturating_sub(50));
         let _ = self.tx.send(Req::Close);
         let _ = lock(&self.loaded).take();
         (self.doc, self.loading, self.tex, self.sel, self.jump, self.mark, self.find, self.rows) = (None, false, None, None, None, None, None, None);
-        self.back.clear();
         self.forward.clear();
+        self.held = false;
     }
 
     pub(super) fn active(&self) -> bool {
@@ -660,15 +703,26 @@ impl Viewer {
 }
 
 impl Sidebar {
-    /// Opens the viewer on `path` (used by the dev screenshot tool).
+    /// Shows `path` in the viewer.
     pub fn open_preview(&mut self, path: PathBuf) {
         self.open_preview_at(path, None);
     }
 
-    /// Opens the viewer on `path`, optionally scrolling to and highlighting a 1-based `line`.
+    /// Shows `path` in the viewer, optionally scrolling to and highlighting a 1-based `line`.
     pub fn open_preview_at(&mut self, path: PathBuf, line: Option<usize>) {
         self.note_viewed(&path);
         self.view.show(path, line);
+        self.file_last = true;
+    }
+
+    /// The key for it: closes the file on show, or shows the last one again. False: none was opened yet.
+    pub fn toggle_file(&mut self) -> bool {
+        if self.view.active() {
+            self.view.close();
+            return true;
+        }
+        self.file_last = true;
+        self.view.reopen()
     }
 
     /// Screenshot mode: the diff of a changed file of the project. False: the project wasn't read yet.
@@ -684,12 +738,115 @@ impl Sidebar {
         self.view.close();
     }
 
-    /// Esc: closes the search in the file first, then the viewer.
+    /// Esc: closes the search in the file first, then the file.
     pub fn viewer_escape(&mut self) {
         // (A comment being written keeps its text; the next Esc closes.)
         if !std::mem::take(&mut self.view.commenting) && self.view.find.take().is_none() {
             self.view.close();
         }
+    }
+
+    /// Whether Esc is for the file on show: only with no pane in sight. Beside one, Esc is what stops the agent there.
+    pub fn viewer_has_esc(&self) -> bool {
+        self.view.active() && self.view.alone
+    }
+
+    /// Where it is this frame: with the stage to itself or not, in the place of what else was open (`covered`) or beside it,
+    /// and whether something else has the keyboard.
+    pub fn viewer_place(&mut self, alone: bool, covered: bool, quiet: bool) {
+        (self.view.alone, self.covered, self.view.quiet) = (alone, covered, quiet);
+    }
+
+    /// The keys that close it, as the user has them, for its × to say.
+    pub fn set_close_keys(&mut self, keys: String) {
+        self.view.close_keys = keys;
+    }
+
+    /// Whether a file, asked for after the view in the inspector, is to have the room when there is none for both.
+    pub fn file_last(&self) -> bool {
+        self.file_last
+    }
+
+    /// Gives the stage back to the panes: the file on show closes, and what is under it, or Review.
+    pub fn undock(&mut self) {
+        if self.reviewing() || self.covered {
+            self.open = false;
+        }
+        self.covered = false;
+        if self.view.active() {
+            self.view.close();
+        }
+    }
+
+    /// A frame's events with those of the file on show blanked (it takes them itself, once it is drawn): each keeps its place, by
+    /// which the rest of the frame is found (`input::keys_after`).
+    pub fn viewer_keys(&self, events: Vec<egui::Event>) -> Vec<egui::Event> {
+        if !self.view.active() {
+            return events;
+        }
+        let mut typed = false;
+        let mut mine = |e: &egui::Event| match e {
+            egui::Event::Key { key, modifiers, pressed, .. } => {
+                let mine = self.view.takes(*key, *modifiers);
+                // (A key's own character comes right after it.)
+                typed = mine && *pressed && matches!(key, egui::Key::Space | egui::Key::Z);
+                mine
+            }
+            egui::Event::Text(_) => std::mem::take(&mut typed),
+            _ => {
+                typed = false;
+                false
+            }
+        };
+        events.into_iter().map(|e| if mine(&e) { egui::Event::PointerGone } else { e }).collect()
+    }
+
+    /// Opens the search in the file, if the file was clicked last (or no pane is beside it) and is text.
+    pub fn viewer_search(&mut self) -> bool {
+        let text = self.view.doc.as_ref().is_some_and(|d| d.image.is_none() && !d.binary);
+        if !text || !(self.view.held || self.view.alone) {
+            return false;
+        }
+        self.view.search();
+        true
+    }
+
+    /// The search in the file is open.
+    pub fn viewer_finding(&self) -> bool {
+        self.view.find.is_some()
+    }
+
+    /// The text selected in the file on show, or in Review.
+    pub fn selection(&self) -> Option<String> {
+        self.view.doc.as_ref().filter(|_| !self.view.formatted()).and_then(|d| sel_text(d, self.view.sel)).or_else(|| self.review_selection())
+    }
+
+    /// The same, let go of.
+    pub fn take_selection(&mut self) -> Option<String> {
+        let t = self.selection();
+        self.view.sel = None;
+        self.take_review_selection();
+        t
+    }
+
+    /// Ctrl+C with formatted text selected in the file: egui, whose labels those are, copies it. True: it isn't the program's.
+    pub fn viewer_copies(&mut self, ctx: &egui::Context) -> bool {
+        self.view.copied = self.view.active() && self.view.formatted() && egui::text_selection::LabelSelectionState::load(ctx).has_selection();
+        self.view.copied
+    }
+
+    /// At the start of a frame: lets go of what was copied in the last one.
+    pub fn viewer_copied(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.view.copied) {
+            let mut s = egui::text_selection::LabelSelectionState::load(ctx);
+            s.clear_selection();
+            s.store(ctx);
+        }
+    }
+
+    /// The keys are all the pane's again.
+    pub fn viewer_let_go(&mut self) {
+        self.view.held = false;
     }
 
     /// Where the app says how sending a comment went.
@@ -739,10 +896,27 @@ impl Sidebar {
         Some((c.rel.clone(), c.kind))
     }
 
+    /// What the file on show stands in the place of, which its head has the way back to.
+    fn under(&self) -> Option<&'static str> {
+        self.covered.then_some(match self.tab {
+            Tab::Changes if self.source.branches => "Branches",
+            Tab::Changes if self.review.open => "Review",
+            Tab::Changes => "Changes",
+            Tab::Files => "Files",
+            Tab::Launch => "Launchpad",
+            Tab::History => "History",
+            Tab::Ai => "AI usage",
+        })
+    }
+
     /// The viewer's contents in `ui`, sized by its container: what is shown, where it is and what can be done with it, then
-    /// the file, image or Markdown. Clicks the app carries out go to `actions`. Returns true when it asks to
-    /// be closed.
+    /// the file, image or Markdown. Clicks the app carries out go to `actions`. Returns true when it is to give the stage back
+    /// to the panes (`undock`).
     pub fn viewer_ui(&mut self, ui: &mut egui::Ui, theme: &Theme, actions: &mut Vec<UiAction>) -> bool {
+        // What was pressed last has the keys that scroll: the file, or a pane.
+        if let Some(at) = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed())) {
+            self.view.held = ui.clip_rect().contains(at);
+        }
         if self.view.doc.is_none() {
             ui.centered_and_justified(|ui| ui.label(RichText::new("Loading…").color(theme.muted)));
             return false;
@@ -751,12 +925,14 @@ impl Sidebar {
         self.view.keys(ui, &mut todo);
         let change = self.view.doc.as_ref().and_then(|d| self.change_of(&d.abs));
         let base = self.cwd.clone().unwrap_or_default();
-        self.view.head(ui, theme, change, &base, &mut todo);
+        self.view.head(ui, theme, change, &base, self.under(), &mut todo);
         self.view.find_bar(ui, theme);
         ui.add_space(6.0);
         // ---- under it: what was last done, and the comment on the selected lines
         let all = ui.available_rect_before_wrap();
-        let notice_h = if self.ex.notice_shows() { self.notice_height(ui, all.width()) } else { 0.0 };
+        // (The Files view and Source control have it when they show beside the file.)
+        let told = self.open && !self.covered && matches!(self.tab, Tab::Files | Tab::Changes);
+        let notice_h = if self.ex.notice_shows() && !told { self.notice_height(ui, all.width()) } else { 0.0 };
         let quote = self.view.quote();
         let readers = if quote.is_some() { self.view.doc.as_ref().map(|d| self.readers(theme, &d.abs)).unwrap_or_default() } else { vec![] };
         let bar_h = if readers.is_empty() { 0.0 } else { 42.0 };
@@ -776,12 +952,10 @@ impl Sidebar {
         for d in todo {
             match d {
                 Do::Close => close = true,
+                Do::Out => self.view.close(),
                 Do::Back => self.view.travel(true),
                 Do::Forward => self.view.travel(false),
-                Do::Changes(rel) => {
-                    self.show_review(Some(rel));
-                    close = true;
-                }
+                Do::Changes(rel) => self.show_review(Some(rel)),
                 Do::Step(by) => {
                     if let Some(p) = self.view.doc.as_ref().map(|d| d.abs.clone()) {
                         let _ = self.view.tx.send(Req::Step(p, by));
@@ -799,12 +973,11 @@ impl Sidebar {
                     None => {}
                 },
                 Do::Reveal(p) => self.reveal(&p),
-                Do::Act(a) => {
-                    close |= matches!(a, UiAction::Insert(_) | UiAction::Edit(..));
-                    actions.push(a);
-                }
+                Do::Act(a) => actions.push(a),
             }
         }
+        // (Its fields keep their keys from the shell.)
+        self.typing |= self.view.active() && self.view.typing(ui);
         close
     }
 }
@@ -878,32 +1051,44 @@ impl Viewer {
         }
     }
 
+    /// Opens the search in the file, on what is selected if that is a word or a few, or puts the keyboard back in it.
+    fn search(&mut self) {
+        let seed = self.doc.as_ref().and_then(|v| sel_text(v, self.sel)).filter(|s| !s.contains('\n') && s.len() < 200);
+        let f = self.find.get_or_insert_with(Find::default);
+        f.focus = true;
+        if let Some(s) = seed {
+            f.query = s;
+        }
+    }
+
+    /// Its keys, those `takes` says: the panes got none of them.
     fn keys(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
         use egui::{Key, Modifiers};
         let typing = self.typing(ui);
-        let hit = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
-        if hit(Modifiers::CTRL, Key::F) {
-            let seed = self.doc.as_ref().and_then(|v| sel_text(v, self.sel)).filter(|s| !s.contains('\n') && s.len() < 200);
-            let f = self.find.get_or_insert_with(Find::default);
-            f.focus = true;
-            if let Some(s) = seed {
-                f.query = s;
+        if !(typing || !self.quiet && (self.alone || self.held)) {
+            return;
+        }
+        // (`consume_key` minds no Shift too many, and Shift+PageUp scrolls the pane.)
+        let hit = |m: Modifiers, k: Key| ui.input_mut(|i| i.modifiers.matches_exact(m) && i.consume_key(m, k));
+        if typing || self.alone {
+            if hit(Modifiers::CTRL, Key::F) {
+                self.search();
             }
-        }
-        if hit(Modifiers::ALT, Key::ArrowLeft) {
-            todo.push(Do::Back);
-        }
-        if hit(Modifiers::ALT, Key::ArrowRight) {
-            todo.push(Do::Forward);
-        }
-        if hit(Modifiers::ALT, Key::ArrowUp) {
-            todo.push(Do::Step(-1));
-        }
-        if hit(Modifiers::ALT, Key::ArrowDown) {
-            todo.push(Do::Step(1));
-        }
-        if hit(Modifiers::ALT, Key::Z) {
-            self.wrap ^= true;
+            if hit(Modifiers::ALT, Key::ArrowLeft) {
+                todo.push(Do::Back);
+            }
+            if hit(Modifiers::ALT, Key::ArrowRight) {
+                todo.push(Do::Forward);
+            }
+            if hit(Modifiers::ALT, Key::ArrowUp) {
+                todo.push(Do::Step(-1));
+            }
+            if hit(Modifiers::ALT, Key::ArrowDown) {
+                todo.push(Do::Step(1));
+            }
+            if hit(Modifiers::ALT, Key::Z) {
+                self.wrap ^= true;
+            }
         }
         if self.find.is_some() {
             let back = hit(Modifiers::SHIFT, Key::F3) || (typing && hit(Modifiers::SHIFT, Key::Enter));
@@ -920,7 +1105,7 @@ impl Viewer {
         if hit(Modifiers::NONE, Key::PageUp) {
             to = Some(self.offset - page);
         }
-        if !typing {
+        if self.alone && !typing {
             if hit(Modifiers::SHIFT, Key::Space) {
                 to = Some(self.offset - page);
             }
@@ -956,97 +1141,122 @@ impl Viewer {
         }
     }
 
-    fn head(&mut self, ui: &mut egui::Ui, theme: &Theme, change: Option<(String, ChangeKind)>, base: &Path, todo: &mut Vec<Do>) {
+    /// What is shown, and the one thing most done with such a file: Markdown is worked on in a program of its own, by that
+    /// program's name, code in the editor, and a picture opens. All else is in the menu. `over`: what it stands in the place of,
+    /// which it leads back to.
+    fn head(&mut self, ui: &mut egui::Ui, theme: &Theme, change: Option<(String, ChangeKind)>, base: &Path, over: Option<&'static str>, todo: &mut Vec<Do>) {
         let Some(v) = &self.doc else { return };
         let width = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
-        let short = width < 860.0;
-        let tiny = width < 520.0;
-        // ---- the ways to look at it; in a narrow viewer they go under its name
-        let low = width < 720.0;
+        // In a narrow one, the button and the ways to look at it go under the name.
+        let wide = width >= 640.0;
         let md = ext_in(&v.abs, MARKDOWN_EXTS);
-        let diff = change.as_ref().map(|c| c.0.clone()).filter(|_| v.image.is_none() && !v.binary);
+        let (image, text) = (v.image.is_some(), v.image.is_none() && !v.binary);
+        let diff = change.as_ref().map(|c| c.0.clone()).filter(|_| text);
         let mut labels = if md { vec![("Preview", "The Markdown, formatted"), ("Source", "The Markdown as it is written")] } else { vec![("File", "The file as it is now")] };
         if diff.is_some() {
             labels.push(("Changes", "What changed since the last commit, in Review"));
         }
         let cur = usize::from(md && !self.rendered);
         let views = (labels.len() > 1).then_some((labels, cur));
-        let mut picked = None;
-        // ---- what can be done with it, from the right; the name gets the rest
+        // (The line to edit at: the one in view, where lines are to be seen.)
+        let line = if self.rendered && v.markdown.is_some() { None } else { self.line_in_view() };
+        let main = |ui: &mut egui::Ui, todo: &mut Vec<Do>| {
+            if md {
+                let there = v.opens_in.as_ref().map_or_else(|| "Open".to_string(), |n| format!("Open in {n}"));
+                if button(ui, theme, &there, "To work on it, with the program your desktop uses for Markdown", Tone::Main, true) {
+                    todo.push(Do::Act(UiAction::OpenExternal(v.abs.clone())));
+                }
+            } else if text {
+                if button(ui, theme, "Edit", "In your editor, in a pane beside the one you are in (Settings → Files)", Tone::Main, true) {
+                    todo.push(Do::Act(UiAction::Edit(v.abs.clone(), line)));
+                }
+            } else if image && button(ui, theme, "Open", "With the program your desktop uses for it", Tone::Main, true) {
+                todo.push(Do::Act(UiAction::OpenExternal(v.abs.clone())));
+            }
+        };
+        let kind = if image { "image" } else { "file" };
+        // ---- from the right: the way out, the menu, the search, the button; the name gets the rest
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
         {
             let ui = &mut bar;
             ui.spacing_mut().item_spacing.x = 4.0;
-            if tool(ui, theme, Pic::I(Icon::Close), "Close (Esc)", (true, false)).clicked() {
+            let close = if self.close_keys.is_empty() { "Close".to_string() } else { format!("Close ({}, which shows it again too)", self.close_keys) };
+            if tool(ui, theme, Pic::I(Icon::Close), &close, (true, false)).clicked() {
                 todo.push(Do::Close);
             }
-            if !md && labelled(ui, theme, Pic::External, "Open", "with the program your desktop uses for it", short) {
-                todo.push(Do::Act(UiAction::OpenExternal(v.abs.clone())));
+            // (Beside a pane, Esc is the pane's.)
+            if self.alone {
+                let g = ui.painter().layout_no_wrap("Esc".into(), FontId::monospace(10.5), theme.ink.secondary);
+                let (k, resp) = ui.allocate_exact_size(vec2(g.size().x + 10.0, 18.0), Sense::hover());
+                ui.painter().rect_filled(k, 4.0, theme.header);
+                ui.painter().galley(k.center() - g.size() / 2.0, g, theme.ink.secondary);
+                let back = over.map_or("closes it".to_string(), |o| format!("goes back to {o}"));
+                resp.on_hover_text(format!("Esc {back}"));
             }
-            if labelled(ui, theme, Pic::I(Icon::FolderOpen), "Open folder", "in the file manager, with this file selected", tiny) {
-                todo.push(Do::Act(UiAction::ShowInFolder(v.abs.clone())));
+            let menu = Id::new("s-term-viewer-menu");
+            let dots = tool(ui, theme, Pic::Dots, "More", (true, ui.memory(|m| m.is_popup_open(menu))));
+            if dots.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(menu));
             }
-            let text = v.image.is_none() && !v.binary;
-            if text && labelled(ui, theme, Pic::I(Icon::Pencil), "Edit", "in your editor, in a pane beside this one (Settings → Files)", short) {
-                todo.push(Do::Act(UiAction::Edit(v.abs.clone(), (!self.rendered || v.markdown.is_none()).then(|| self.line_in_view()).flatten())));
-            }
-            if !tiny {
-                if tool(ui, theme, Pic::I(Icon::Terminal), "Type the path into the terminal", (true, false)).clicked() {
-                    todo.push(Do::Act(UiAction::Insert(Sidebar::insert_text(base, &v.abs))));
+            // (Its right end under the button's, inside the window.)
+            let mut under = dots.clone();
+            under.rect = Rect::from_min_max(pos2(dots.rect.max.x - 246.0, dots.rect.min.y), dots.rect.max + vec2(0.0, 3.0));
+            egui::popup::popup_below_widget(ui, menu, &under, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                ui.set_min_width(232.0);
+                let mut item = |ui: &mut egui::Ui, label: &str, act: &dyn Fn() -> Do| {
+                    if ui.button(label).clicked() {
+                        todo.push(act());
+                    }
+                };
+                if md {
+                    item(ui, "Edit in a pane", &|| Do::Act(UiAction::Edit(v.abs.clone(), line)));
+                } else if text {
+                    item(ui, "Open with its program", &|| Do::Act(UiAction::OpenExternal(v.abs.clone())));
                 }
+                item(ui, "Open its folder in the file manager", &|| Do::Act(UiAction::ShowInFolder(v.abs.clone())));
+                item(ui, "Show in Files", &|| Do::Reveal(v.abs.clone()));
+                ui.separator();
+                item(ui, "Type its path into the terminal", &|| Do::Act(UiAction::Insert(Sidebar::insert_text(base, &v.abs))));
+                item(ui, "Copy its path", &|| Do::Act(UiAction::Copy(v.abs.to_string_lossy().into_owned())));
                 if text {
-                    let sel = if self.formatted() { None } else { sel_text(v, self.sel) };
-                    let done = self.copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
-                    if done {
-                        ui.ctx().request_repaint_after(Duration::from_millis(200));
-                    }
-                    let tip = if sel.is_some() { "Copy the selection (Ctrl+C)" } else { "Copy the whole text" };
-                    if tool(ui, theme, if done { Pic::I(Icon::Check) } else { Pic::Copy }, tip, (true, done)).clicked() {
-                        todo.push(Do::Act(UiAction::Copy(sel.unwrap_or_else(|| v.text()))));
-                        self.copied = Some(Instant::now());
-                    }
-                    if !self.formatted() && tool(ui, theme, Pic::Wrap, "Wrap long lines (Alt+Z)", (true, self.wrap)).clicked() {
-                        self.wrap ^= true;
-                    }
-                    if tool(ui, theme, Pic::I(Icon::Search), "Find in this file (Ctrl+F)", (true, self.find.is_some())).clicked() {
-                        self.find = if self.find.is_some() { None } else { Some(Find { focus: true, ..Default::default() }) };
-                    }
+                    item(ui, "Copy all of it", &|| Do::Act(UiAction::Copy(v.text())));
+                }
+                ui.separator();
+                item(ui, &format!("Previous {kind} in its folder"), &|| Do::Step(-1));
+                item(ui, &format!("Next {kind} in its folder"), &|| Do::Step(1));
+            });
+            if text {
+                if tool(ui, theme, Pic::I(Icon::Search), "Find in this file (Ctrl+Shift+F, when it was clicked last)", (true, self.find.is_some())).clicked() {
+                    self.find = if self.find.is_some() { None } else { Some(Find { focus: true, ..Default::default() }) };
+                }
+                let formatted = self.rendered && v.markdown.is_some();
+                if !formatted && tool(ui, theme, Pic::Wrap, "Wrap long lines", (true, self.wrap)).clicked() {
+                    self.wrap ^= true;
                 }
             }
-            // Markdown is worked on in a program of its own: the way there is the first button, by that program's name.
-            let there = v.opens_in.as_ref().map_or_else(|| "Open".to_string(), |n| format!("Open in {n}"));
-            let tip = "with the program your desktop uses for Markdown";
-            if md && if tiny { labelled(ui, theme, Pic::External, &there, tip, true) } else { button(ui, theme, &there, tip, Tone::Main, true) } {
-                todo.push(Do::Act(UiAction::OpenExternal(v.abs.clone())));
-            }
-            ui.add_space(4.0);
-            if !low {
-                picked = views.as_ref().and_then(|(labels, cur)| switch(ui, theme, labels, *cur));
+            if wide {
+                ui.add_space(4.0);
+                main(ui, todo);
             }
         }
+        // ---- from the left: the way back, and what it is
         let left = Rect::from_min_max(r.min, pos2((bar.min_rect().min.x - 10.0).max(r.min.x + 40.0), r.max.y));
-        // ---- what it is
-        let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let mut ui2 = ui.new_child(egui::UiBuilder::new().id_salt("s-term-viewer-name").max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)));
         ui2.set_clip_rect(left.intersect(ui.clip_rect()));
         ui2.spacing_mut().item_spacing.x = 4.0;
-        if !self.back.is_empty() || !self.forward.is_empty() {
-            if tool(&mut ui2, theme, Pic::I(Icon::ArrowLeft), "Back (Alt+←)", (!self.back.is_empty(), false)).clicked() {
-                todo.push(Do::Back);
+        if let Some(o) = over {
+            if labelled(&mut ui2, theme, Pic::I(Icon::ArrowLeft), o, "back to it", false) {
+                todo.push(Do::Out);
             }
-            if tool(&mut ui2, theme, Pic::I(Icon::ArrowRight), "Forward (Alt+→)", (!self.forward.is_empty(), false)).clicked() {
-                todo.push(Do::Forward);
-            }
+            ui2.add_space(4.0);
         }
         let (ir, _) = ui2.allocate_exact_size(vec2(18.0, 20.0), Sense::hover());
         let (icon, ic) = file_icon(&v.abs, false, false, theme);
         icons::draw(ui2.painter(), icon, icons::center_rect(ir.center(), 16.0), ic);
         let font = FontId::new(15.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
         let badge = change.as_ref().map(|(_, k)| *k);
-        let room = left.max.x - ui2.cursor().min.x - if badge.is_some() { 24.0 } else { 0.0 };
-        // (The arrows give way to a name that would hardly be there.)
-        let steps = room >= 130.0;
-        let room = if steps { room - 60.0 } else { room - 4.0 };
+        let room = left.max.x - ui2.cursor().min.x - if badge.is_some() { 26.0 } else { 4.0 };
         let mut job = egui::text::LayoutJob::simple_singleline(v.title.clone(), font, theme.ink.primary);
         job.wrap = egui::text::TextWrapping { max_width: room.max(30.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let name = ui2.painter().layout_job(job);
@@ -1059,25 +1269,36 @@ impl Viewer {
             ui2.painter().text(b.center(), Align2::CENTER_CENTER, k.badge(), FontId::monospace(11.0), k.color(theme));
             resp.on_hover_text(k.word());
         }
-        let word = if v.image.is_some() { "image in the folder" } else { "file in the folder" };
-        if steps && tool(&mut ui2, theme, Pic::I(Icon::ArrowUp), &format!("Previous {word} (Alt+↑)"), (true, false)).clicked() {
-            todo.push(Do::Step(-1));
-        }
-        if steps && tool(&mut ui2, theme, Pic::I(Icon::ArrowDown), &format!("Next {word} (Alt+↓)"), (true, false)).clicked() {
-            todo.push(Do::Step(1));
-        }
-        // ---- where it is: each folder shows itself in the Explorer
-        let (below, _) = ui.allocate_exact_size(vec2(width, if low && views.is_some() { 26.0 } else { 18.0 }), Sense::hover());
+        // ---- under it: where it is, each folder of which shows itself in the Files view, and the ways to look at it
+        let mut picked = None;
+        let low = !wide && (md || text || image);
+        let (below, _) = ui.allocate_exact_size(vec2(width, if low || views.is_some() { 28.0 } else { 20.0 }), Sense::hover());
         let mut end = below.max.x;
-        if let Some((labels, cur)) = views.as_ref().filter(|_| low) {
-            let mut right = ui.new_child(egui::UiBuilder::new().max_rect(below).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            picked = switch(&mut right, theme, labels, *cur);
+        if low || views.is_some() {
+            let mut right = ui.new_child(egui::UiBuilder::new().id_salt("s-term-viewer-ways").max_rect(below).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            right.spacing_mut().item_spacing.x = 8.0;
+            if low {
+                main(&mut right, todo);
+            }
+            picked = views.as_ref().and_then(|(labels, cur)| switch(&mut right, theme, labels, *cur));
             end = right.min_rect().min.x - 10.0;
         }
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(Rect::from_min_max(below.min, pos2(end, below.max.y))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(Rect::from_min_max(below.min, pos2(end.max(below.min.x), below.max.y))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // The files read before it, and after.
+            if !self.back.is_empty() || !self.forward.is_empty() {
+                let name = |of: &[(PathBuf, Option<usize>)], none: &str| of.last().and_then(|(p, _)| p.file_name()).map_or(none.to_string(), |n| format!("Back to {}", n.to_string_lossy()));
+                if tool(ui, theme, Pic::I(Icon::ArrowLeft), &name(&self.back, "The file read before"), (!self.back.is_empty(), false)).clicked() {
+                    todo.push(Do::Back);
+                }
+                if tool(ui, theme, Pic::I(Icon::ArrowRight), &name(&self.forward, "The file read after"), (!self.forward.is_empty(), false)).clicked() {
+                    todo.push(Do::Forward);
+                }
+                ui.add_space(4.0);
+            }
+            let room = ui.available_width();
             let mut facts = vec![];
-            if v.image.is_some() {
+            if image {
                 facts.push(format!("{}×{}", v.dims.0, v.dims.1));
             } else if !v.lines.is_empty() {
                 facts.push(format!("{} line{}", v.lines.len(), if v.lines.len() == 1 { "" } else { "s" }));
@@ -1090,20 +1311,27 @@ impl Viewer {
             let lay = |s: &[String]| ui.painter().layout_no_wrap(s.join("  ·  "), FontId::proportional(12.0), theme.ink.tertiary);
             let mut facts_g = lay(&facts);
             // (The last ones go first when there is no room.)
-            while facts.len() > 1 && facts_g.size().x > ui.available_width() * 0.5 {
+            while !facts.is_empty() && facts_g.size().x > room * 0.5 {
                 facts.pop();
                 facts_g = lay(&facts);
             }
-            let facts = facts_g;
-            if let Some(dir) = v.abs.parent() {
-                let room = (ui.available_width() - facts.size().x - 20.0).max(80.0);
-                if let Some(d) = crumbs(ui, theme, dir, 12.0, theme.ink.secondary, room) {
+            let facts_w = if facts.is_empty() { 0.0 } else { facts_g.size().x + 14.0 };
+            if let Some(dir) = v.abs.parent().filter(|_| room - facts_w > 40.0) {
+                if let Some(d) = crumbs(ui, theme, dir, 12.0, theme.ink.secondary, room - facts_w - 6.0) {
                     todo.push(Do::Reveal(if d == dir { v.abs.clone() } else { d }));
                 }
             }
-            let (fr, _) = ui.allocate_exact_size(facts.size(), Sense::hover());
-            ui.painter().galley(fr.min, facts, theme.ink.tertiary);
+            if !facts.is_empty() {
+                ui.add_space(6.0);
+                let (fr, _) = ui.allocate_exact_size(facts_g.size(), Sense::hover());
+                ui.painter().galley(fr.min, facts_g, theme.ink.tertiary);
+            }
         });
+        // The line under it is lit while the file has the keys, like the focused pane's.
+        ui.add_space(4.0);
+        let lit = ui.ctx().animate_bool_with_time(Id::new("s-term-viewer-held"), self.held && !self.alone, 0.12);
+        let (rule, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+        ui.painter().rect_filled(rule, 0.0, lerp_color(theme.border.gamma_multiply(0.7), theme.accent, lit));
         if let Some(i) = picked {
             match diff.filter(|_| i + 1 == views.map_or(0, |v| v.0.len())) {
                 Some(rel) => todo.push(Do::Changes(rel)),
@@ -1129,6 +1357,9 @@ impl Viewer {
                 let resp = ui.add(egui::TextEdit::singleline(&mut f.query).id(id).hint_text("Find in this file").frame(false).desired_width(w).font(FontId::proportional(13.0)));
                 if std::mem::take(&mut f.focus) {
                     select_all(ui, &resp, &f.query);
+                } else if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    // (The keyboard is the pane's again.)
+                    close = true;
                 }
                 let n = f.hits.len();
                 let (text, ink) = match (f.query.is_empty(), n) {
@@ -1145,7 +1376,7 @@ impl Viewer {
                 if tool(ui, theme, Pic::I(Icon::ArrowDown), "Next match (Enter)", (n > 0, false)).clicked() {
                     step = 1;
                 }
-                close = tool(ui, theme, Pic::I(Icon::Close), "Close (Esc)", (true, false)).clicked();
+                close |= tool(ui, theme, Pic::I(Icon::Close), "Close (Esc)", (true, false)).clicked();
             });
         });
         if f.done.as_ref() != Some(&f.query) {
@@ -1295,13 +1526,11 @@ impl Viewer {
         let Some(rows) = &self.rows else { return };
         let content_w = if self.wrap { ui.available_width() } else { (gutter + v.max_len as f32 * cw + 24.0).max(ui.available_width()) };
 
+        // (Ctrl+C comes from `handle_keyboard`, which knows whether it is for this or for the program in the pane.)
         let typing = self.typing(ui);
-        let (copy_ev, all, mods) = ui.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::Copy)), i.modifiers.command && i.key_pressed(egui::Key::A), i.modifiers));
-        if all && !typing {
+        let (all, mods) = ui.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::A), i.modifiers));
+        if all && !typing && self.alone {
             self.sel = Some(((0, 0), (n - 1, len(n - 1))));
-        }
-        if copy_ev && !typing {
-            todo.extend(sel_text(v, self.sel).map(|t| Do::Act(UiAction::Copy(t))));
         }
 
         let view_h = ui.available_height();
@@ -1735,6 +1964,21 @@ mod tests {
         std::fs::write(d.0.join("long.txt"), "x\n".repeat(MAX_LINES + 5)).unwrap();
         let v = load_preview(&d.0.join("long.txt"));
         assert!(v.lines.len() == MAX_LINES && v.note.is_some());
+    }
+
+    #[test]
+    fn a_file_beside_a_pane_leaves_it_the_keys() {
+        use egui::{Key, Modifiers as M};
+        let mut v = Viewer::new(egui::Context::default());
+        v.loading = true;
+        let all = [(Key::PageDown, M::NONE), (Key::F3, M::SHIFT), (Key::ArrowDown, M::NONE), (Key::Space, M::NONE), (Key::Home, M::NONE), (Key::F, M::CTRL), (Key::Z, M::ALT), (Key::Escape, M::NONE), (Key::Enter, M::NONE)];
+        let takes = |v: &Viewer| all.iter().map(|(k, m)| v.takes(*k, *m)).collect::<Vec<_>>();
+        assert!(takes(&v).iter().all(|t| !t), "nothing until it is clicked");
+        v.held = true;
+        assert_eq!(takes(&v), [true, true, false, false, false, false, false, false, false], "and then no key of a prompt or an agent's menu");
+        assert!(!v.takes(Key::PageDown, M::SHIFT), "the pane's own scrolling");
+        (v.held, v.alone) = (false, true);
+        assert_eq!(takes(&v), [true, true, true, true, true, true, true, false, false]);
     }
 
     fn wait(v: &mut Viewer, what: &str, f: impl Fn(&Viewer) -> bool) {

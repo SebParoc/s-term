@@ -310,16 +310,22 @@ see Settings → Files).
 
 ### The viewer
 
-A card over the panes for files, Markdown and images. It reads the file again whenever it changes.
+Files, Markdown and images show at the stage's right, beside the pane you are in, which stays live and keeps the keyboard: you
+go on writing to an agent while you read. It reads the file again whenever it changes. Files stays open at its right when there
+is room for the three; else, and over Review, the file takes that place, with the way back (*← Review*) at its left. In a narrow
+window it has the stage to itself, and `Esc` goes back.
 
-- **Open folder** shows the file in your file manager, selected there. **Open** uses the desktop's program for it, and
-  **Edit** your editor: the one in Settings → Files, or else `$VISUAL` or `$EDITOR`. One that runs in a terminal gets a
-  pane beside the focused one. For Markdown the first button hands the file to the program you use for it, by name (*Open in
-  S-docs*).
+- `Ctrl+Shift+K` closes it, and shows the last file again. The arrows under the name go through the files you read. Drag the
+  edge between it and the pane to share the room out.
+- The button is for working on it: **Edit** opens your editor (the one in Settings → Files, or else `$VISUAL` or `$EDITOR`; one
+  that runs in a terminal gets a pane beside the focused one), and for Markdown it is the program your desktop uses for it, by
+  name (*Open in S-docs*). The rest is in **⋯**: its folder, its path, a copy, the folder's previous and next file.
 - Click a folder of the path under the name to see it in Files.
 - The switch changes between the file (Markdown: formatted or source) and *Changes*, which shows what changed in it in [Review](#review).
-- `Ctrl+F` finds in the file, `Alt+Z` wraps long lines, `Alt+↑` and `Alt+↓` go to the folder's previous and next file, and `Alt+←` and `Alt+→` go back and forward. `Esc` closes it.
-- Select text as in a pane, and `Ctrl+C` copies it. `Ctrl+Click` follows an address or a path in the text.
+- Click in it, and `PageUp` and `PageDown` scroll it and `Ctrl+Shift+F` finds in it, until you type in the pane again. With the
+  stage to itself it also has the arrows, `Space`, `Home` and `End`, `Ctrl+F`, `Alt+Z` (wrap long lines), `Alt+↑/↓` (the folder's
+  previous and next file) and `Alt+←/→` (back and forward).
+- Select text as in a pane, and `Ctrl+C` copies it; once you typed, `Ctrl+C` is the pane's. `Ctrl+Click` follows an address or a path in the text.
 - **Write to the agent:** select lines, and a field under them sends your comment, with the file and the lines, to the agent
   in this window that works on the project. The one that edited the file comes first; click its name for another. It is typed
   into the agent's input box and sent.
@@ -633,6 +639,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+,` | Settings |
 | `Ctrl+Shift+B` | Files, or close what is open at the stage's right |
 | `Ctrl+Shift+D` | Review: every change, beside the pane that made it. Again to close it |
+| `Ctrl+Shift+K` | Close the file on show, or show the last one again |
 | `Ctrl+Shift+PageDown/PageUp` | In Review: the next / previous change |
 | `Ctrl+Shift+H` | Show or hide History |
 | `Ctrl+Shift+G` | Go to file: search the project's files |
@@ -645,11 +652,12 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+L` | Copy last completed command's output |
 | `Ctrl+Alt+↑/↓` | Jump to previous / next shell prompt |
 | `Ctrl+Click` | Open an address in the browser, a file (`path:line`) in the viewer, or a folder in Files |
-| `Ctrl+F`, `Alt+Z`, `Alt+↑/↓`, `Alt+←/→` | In the viewer: find, wrap long lines, previous / next file, back / forward |
+| `PageUp/PageDown`, `F3`, `Ctrl+Shift+F` | In a file you clicked last: scroll, next match, find |
+| `Ctrl+F`, `Alt+Z`, `Alt+↑/↓`, `Alt+←/→` | In a file that has the stage to itself: find, wrap long lines, previous / next file, back / forward |
 | `Shift+PageUp/PageDown/Home/End` | Scroll back |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl` + wheel | Zoom in / out / reset (terminal text, or the whole interface: Settings → Appearance) |
 | `Shift+Enter` or `Alt+Enter` | Newline without submitting (sends `ESC CR`, which Claude Code understands) |
-| `Esc` | Close the viewer, the box or Settings, or let go of a drag |
+| `Esc` | Close the box, Settings or a file with the stage to itself, or let go of a drag |
 | `Ctrl+Shift+Q` | Close the window (what runs can go on without it) |
 
 **Mouse:** click a pane to focus it, drag to select, double-click to select a word and triple-click to select a line.

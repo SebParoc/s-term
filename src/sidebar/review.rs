@@ -817,7 +817,10 @@ impl Sidebar {
 
     /// The key for it: opens Review, or closes it with the panel.
     pub fn toggle_review(&mut self) {
-        if self.reviewing() {
+        if self.reviewing() && self.covered {
+            // (The file it was left for goes, and it is as it was.)
+            self.file_last = false;
+        } else if self.reviewing() {
             self.open = false;
         } else {
             // (Opened by itself it is about everything, and stays by the pane one is in.)
@@ -828,7 +831,7 @@ impl Sidebar {
 
     /// Scrolls Review to the change after (1) or before (-1) the one at its top; opens it if it isn't.
     pub fn step_review(&mut self, by: i32) {
-        if self.reviewing() {
+        if self.reviewing() && !self.covered {
             self.review.go = Some(Go::Change(by));
         } else {
             self.toggle_review();
@@ -837,7 +840,7 @@ impl Sidebar {
 
     /// The text selected in Review.
     pub fn review_selection(&self) -> Option<String> {
-        self.review.picked_text().filter(|_| self.reviewing())
+        self.review.picked_text().filter(|_| self.reviewing() && !self.covered)
     }
 
     /// The same, let go of.
