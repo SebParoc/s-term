@@ -22,7 +22,6 @@ pub(super) struct Source {
 impl Sidebar {
     /// Opens Review on the changes of this agent (its process group).
     pub fn show_changes_of(&mut self, pgid: u32) {
-        self.unpin();
         self.source.only = Some(Some(pgid));
         self.show_review(None);
     }
@@ -295,6 +294,7 @@ impl Sidebar {
             Some(name) => (Which::Only(shown.iter().flat_map(|c| c.paths()).collect()), format!("{name}: {}", files(shown.len())), "Commits the files listed below and leaves the others as they are"),
             None if staged > 0 => (Which::Staged, format!("{} staged", files(staged)), "Commits what is staged (the green dots), and nothing else"),
             None if g.changes.len() == 1 => (Which::All, "The changed file".into(), "Commits every change"),
+            None if g.truncated => (Which::All, format!("Every change, more than {}", files(g.changes.len())), "Commits every change, those that aren't listed and new files too"),
             None => {
                 // (What git doesn't know yet goes in too, a log as well as a source file: that is said.)
                 let new = g.changes.iter().filter(|c| c.kind == ChangeKind::Untracked).count();
@@ -616,6 +616,8 @@ mod tests {
         words: Vec<(String, Rect)>,
         /// Programs standing in for agents: only their folder counts.
         agents: Vec<std::process::Child>,
+        /// How wide the window is.
+        wide: f32,
     }
 
     impl Drop for Rig {
@@ -648,7 +650,7 @@ mod tests {
             sb.show_view(Tab::Changes);
             sb.review.open = false;
             sb.follow(Some(repo.root()));
-            let mut r = Rig { repo, ctx, sb, cfg: Default::default(), acts: vec![], words: vec![], agents: vec![] };
+            let mut r = Rig { repo, ctx, sb, cfg: Default::default(), acts: vec![], words: vec![], agents: vec![], wide: 1300.0 };
             r.until("the first snapshot", |r| r.sb.snapshot().is_some());
             r.settle();
             r
@@ -669,7 +671,7 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1300.0, 900.0))), events, modifiers, ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(self.wide, 900.0))), events, modifiers, ..Default::default() };
             let theme = Theme::preset("graphite");
             let Rig { ctx, sb, cfg, acts, .. } = self;
             let esc = input.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }));
@@ -887,6 +889,65 @@ mod tests {
         r.sb.pin_review(here);
         assert!(r.sb.pin.is_none());
         r.until("the pane's again", |r| r.sees("three"));
+    }
+
+    #[test]
+    fn a_remark_being_written_stays_with_its_line_and_keeps_the_keyboard() {
+        let mut r = Rig::new("ui-draft", "seq 1 300 > a.txt; git commit -qam long; sed -i 's/^3$/three/; s/^[12].*5$/&x/' a.txt");
+        r.agent("Fix the login", &["a.txt"]);
+        r.sb.toggle_review();
+        r.until("the diff", |r| r.sees("three"));
+        assert!(r.sb.remark_demo("a.txt", 0, "why not four?", true));
+        r.settle();
+        assert!(r.sb.typing());
+        // Scrolled out of view, its field still has the keyboard: the next word isn't the agent's.
+        for _ in 0..3 {
+            r.frame(vec![egui::Event::PointerMoved(pos2(700.0, 500.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -900.0), modifiers: Default::default() }], Default::default());
+        }
+        r.settle();
+        assert!(!r.sees("why not four?") && r.sb.typing());
+        // Its agent goes on above it.
+        r.repo.sh("sed -i '1i zero' a.txt");
+        for _ in 0..3 {
+            r.frame(vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 1500.0), modifiers: Default::default() }], Default::default());
+        }
+        r.until("the new diff", |r| r.sees("zero"));
+        r.settle();
+        r.key(egui::Key::Enter, Default::default());
+        r.settle();
+        r.click("Send to Fix the login", 0);
+        let told = r.acts.iter().find_map(|a| if let UiAction::Tell(_, t) = a { Some(t.clone()) } else { None }).expect("nothing was sent");
+        assert!(told.contains("line 4") && told.contains("three") && told.contains("why not four?"), "{told}");
+    }
+
+    #[test]
+    fn a_filter_whose_agent_is_gone_does_not_change_what_a_commit_takes() {
+        let mut r = Rig::new("ui-stale", "echo 11 >> a.txt; echo b > b.txt; git add a.txt");
+        r.wide = 800.0;
+        r.agent("Fix the login", &["b.txt"]);
+        let pgid = r.agents[0].id();
+        r.sb.show_changes_of(pgid);
+        r.until("its files", |r| r.sees("Fix the login: 1 file"));
+        // It ended, and nobody else edited anything.
+        r.sb.usage_ui.demo = Some(Default::default());
+        r.settle();
+        assert!(r.sees("1 file staged") && !r.sees("The others"), "{:?}", r.words.iter().map(|w| &w.0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn review_opens_on_the_panes_project_wherever_files_was_looking() {
+        let mut r = Rig::new("ui-back", "echo 11 >> a.txt; git worktree add -q -b wip ../wip; echo other >> ../wip/a.txt");
+        let (here, there) = (r.repo.root(), r.repo.0.join("wip"));
+        r.agent("Fix the login", &["a.txt"]);
+        r.sb.watching = Some(there.clone());
+        r.sb.send_watch();
+        r.until("the other folder", |r| r.sb.snapshot().is_some_and(|s| s.dir == there));
+        let pgid = r.agents[0].id();
+        r.sb.back_to(Some(here));
+        r.sb.show_changes_of(pgid);
+        r.until("its changes", |r| r.sees("11"));
+        r.settle();
+        assert_eq!(r.sb.source.only, Some(Some(pgid)));
     }
 
     #[test]

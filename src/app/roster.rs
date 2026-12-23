@@ -153,6 +153,8 @@ pub(super) struct Telling {
     back: Arc<Mutex<Vec<(Key, Result<String, String>)>>>,
     /// The field that had the keyboard when it was last drawn: its keys aren't the shell's.
     typing: Option<Key>,
+    /// The one that had it in the last frame: it stays while it is written in, whatever its agent begins to ask meanwhile.
+    had: Option<Key>,
     /// The task of an agent about to start that takes none on its command line (`STerm::open_tree`).
     pub first: Option<String>,
     /// The roster's width while its edge is dragged; the settings get it once it is let go.
@@ -221,6 +223,12 @@ fn whom(who: &[(Key, bool, bool, Option<State>, Option<i64>)]) -> Option<Key> {
         _ => 2,
     };
     who.iter().min_by_key(|(_, focused, asks, s, since)| (*focused, rank(*asks, *s), since.unwrap_or(i64::MAX))).map(|w| w.0)
+}
+
+/// Whether a row has its field: when its agent can be told something, and it was asked for. One that is being written in keeps
+/// it, for without it the next keys would be the pane's.
+fn has_field(can: bool, sent: bool, asked: bool, had: bool) -> bool {
+    !sent && (had || can && asked)
 }
 
 /// What drawing the rows goes by: the list's cards that stand open, and how wide it is.
@@ -886,7 +894,9 @@ impl STerm {
 
     /// Opens the field of the agent in `pane` with `text` in it, unsent.
     pub(super) fn write_draft(&mut self, pane: PaneId, text: String) {
-        self.telling.drafts.insert((None, pane), text);
+        // (Under what was being written to it, if there was something.)
+        let d = self.telling.drafts.entry((None, pane)).or_default();
+        *d = if d.trim().is_empty() || *d == text { text } else { format!("{}\n{text}", d.trim_end()) };
         self.telling.write_to((None, pane));
     }
 
@@ -922,7 +932,8 @@ impl STerm {
         // ---- the answers: the first (allow) and the last (deny) side by side, the others after them, flowing onto more lines
         // when they don't fit. One that failed has "Reply", until it is pressed.
         let hint = row.hint(self.config.agent_messages);
-        let writes = hint.is_some() && !self.telling.sent(key) && (float || self.telling.open == Some(key) || a.ask.as_ref().is_some_and(|c| c.free));
+        let asked = float || self.telling.open == Some(key) || a.ask.as_ref().is_some_and(|c| c.free);
+        let writes = has_field(hint.is_some(), self.telling.sent(key), asked, self.telling.had == Some(key));
         let labels: Vec<String> = match &a.ask {
             Some(c) if c.failed => hint.filter(|_| !writes).map(|_| "Reply".to_string()).into_iter().collect(),
             Some(c) => c.menu.as_ref().map(|m| m.options.iter().map(|o| crate::ctl::answer_label(o)).collect()).unwrap_or_default(),
@@ -972,6 +983,7 @@ impl STerm {
         let full = ui.max_rect();
         self.told_back();
         let was = self.telling.typing.take();
+        self.telling.had = was;
         self.telling.peek = None;
         let groups = self.roster_model(&look);
         let turn = self.config.animations.then(|| ui.input(|i| i.time));
@@ -1061,6 +1073,7 @@ impl STerm {
         if let Some((pane, pgid)) = found.changes {
             // (The panel shows the project of the pane with the focus.)
             self.focus_pane(pane);
+            self.sidebar.back_to(self.focused_cwd());
             self.sidebar.show_changes_of(pgid);
         }
         if next {
@@ -1498,7 +1511,9 @@ impl STerm {
                                 let b = look::button(ui, look, br, &lay.labels[i], kind, id.with(("answer", i)));
                                 let whole = c.menu.as_ref().and_then(|m| m.options.get(i)).cloned().unwrap_or_else(|| "Write to it from here".into());
                                 // Only once the card has stood still: a click meant for what was under the pointer is dropped.
-                                if b.on_hover_text(whole).clicked() && t >= 1.0 && life.settled(now) {
+                                // The second click of a double one isn't an answer either: it could be one to the agent's next question.
+                                let b = b.on_hover_text(whole);
+                                if b.clicked() && !b.double_clicked() && !b.triple_clicked() && t >= 1.0 && life.settled(now) {
                                     picked = Some(i);
                                 }
                             }
@@ -1830,6 +1845,7 @@ impl STerm {
         let full = ui.max_rect();
         self.told_back();
         let was = self.telling.typing.take();
+        self.telling.had = was;
         let groups = self.roster_model(&look);
         let turn = self.config.animations.then(|| ui.input(|i| i.time));
         let cx = full.center().x;
@@ -1998,7 +2014,8 @@ impl STerm {
         }
         let Some(mut peek) = peek.filter(|k| now - k.seen < LEAVE_S) else { return };
         let row = groups.iter().find_map(|g| Some((g, g.rows.iter().find(|r| r.key() == peek.key && r.agent.is_some())?)));
-        let (Some((g, row)), Some((_, tile))) = (row, tiles.iter().find(|t| t.0 == peek.key)) else { return };
+        // (One with no room for its tile on the rail shows beside the last there is.)
+        let (Some((g, row)), Some((_, tile))) = (row, tiles.iter().find(|t| t.0 == peek.key).or(tiles.last())) else { return };
         ctx.request_repaint_after(Duration::from_millis(80));
         if now - peek.since >= PEEK_S {
             let (theme, screen) = (self.theme.clone(), ctx.screen_rect());
@@ -2019,6 +2036,7 @@ impl STerm {
             peek.card = out.response.rect;
             if let Some((pane, pgid)) = found.changes {
                 self.focus_pane(pane);
+                self.sidebar.back_to(self.focused_cwd());
                 self.sidebar.show_changes_of(pgid);
             }
         }
@@ -2038,6 +2056,14 @@ fn lit_edge(p: &egui::Painter, r: Rect, round: f32, theme: &crate::theme::Theme)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_field_written_in_stays_when_its_agent_asks() {
+        assert!(has_field(false, false, false, true), "it began to ask for a permission in the middle of a word");
+        assert!(has_field(true, false, true, false));
+        assert!(!has_field(false, false, true, false), "a menu takes a choice: no field opens on it");
+        assert!(!has_field(true, true, true, true), "it was sent");
+    }
     use crate::status::Wait;
 
     #[test]

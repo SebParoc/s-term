@@ -197,6 +197,7 @@ impl STerm {
             st.going = None;
             if d.failed {
                 (st.error, st.focused) = (Some(d.text), false);
+                self.telling.first = None;
             } else {
                 self.sidebar.tell(d);
                 self.sidebar.want_trees = false;

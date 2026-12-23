@@ -939,6 +939,19 @@ impl Sidebar {
         self.pin = Some(Pin { from });
     }
 
+    /// Looks at the project of the pane one is in again (`cwd`, when that has just changed), whatever Files or Review went
+    /// to look at meanwhile: before Review opens on what is that pane's.
+    pub fn back_to(&mut self, cwd: Option<PathBuf>) {
+        if cwd.is_some() {
+            self.follow(cwd);
+        }
+        self.pin = None;
+        if self.watching != self.cwd {
+            self.watching = self.cwd.clone();
+            self.send_watch();
+        }
+    }
+
     /// Review follows the panes again.
     pub fn unpin(&mut self) {
         if self.pin.take().is_some() && self.watching != self.cwd {

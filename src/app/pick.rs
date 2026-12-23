@@ -140,6 +140,8 @@ impl STerm {
         for ev in events {
             let Some(on) = &mut self.picking else { return };
             let next = match ev {
+                // (The shortcut that brought the letters, still held.)
+                egui::Event::Key { repeat: true, .. } => continue,
                 egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                     let labels = on.picks.iter().filter_map(|p| on.given.get(&p.text));
                     let latin = |k: &Key| k.name().len() == 1 && k.name().as_bytes()[0].is_ascii_alphabetic();
@@ -182,7 +184,7 @@ impl STerm {
                 Some(Opens::Link(LinkTarget::Dir(path))) => return self.sidebar.reveal(&path),
                 Some(Opens::Commit) if self.focused_cwd().is_some_and(|d| crate::git::git(&d, &["cat-file", "-t", &p.text]).is_some_and(|t| t.starts_with(b"commit"))) => {
                     // (It is one of this pane's project.)
-                    self.sidebar.unpin();
+                    self.sidebar.back_to(self.focused_cwd());
                     return self.sidebar.show_commit(&p.text);
                 }
                 _ => {}

@@ -618,6 +618,14 @@ pub struct Bit {
     opens: Option<Opens>,
 }
 
+/// How far round a character a name is looked for, the longest word that is looked at for files, and how many rows past the ones
+/// in sight are read.
+const BEFORE: usize = 300;
+const AFTER: usize = 1200;
+const WORD: usize = 400;
+const ADDRESS: usize = 8192;
+const PAST: i32 = 8;
+
 /// What each line of text was found to have, so that only new ones are looked at again.
 pub type Known = std::collections::HashMap<String, Vec<Bit>>;
 
@@ -632,6 +640,8 @@ pub fn shown<T>(term: &Term<T>, lines: &[i32]) -> Shown {
         }
         let (top, bottom) = line_bounds(term, l);
         done = bottom;
+        // (Of a line of thousands of rows only what is in sight, and what goes on just past it.)
+        let (top, bottom) = (top.max(lines[0] - PAST), bottom.min(lines[lines.len() - 1] + PAST));
         let row = read_line(term, (top, bottom));
         if row.chars.is_empty() {
             continue;
@@ -759,10 +769,19 @@ fn bits(chars: &[char], links: &[(usize, usize, String)], cwd: Option<&Path>) ->
     }
     // Addresses, and files and folders that are there. A name begins a word, or follows what may stand before one.
     let before = |c: char| "\"'`“‘([{<=:,|@*".contains(c) || framed(c);
+    // (In a stretch round it, not in the whole line, and in a word without end only addresses: a line of minified JSON took seconds.)
+    let detect = |i: usize| {
+        let blank = |c: &char| c.is_whitespace();
+        let (lo, hi) = (i.saturating_sub(BEFORE), (i + AFTER).min(chars.len()));
+        let left = chars[lo..i].iter().rev().position(blank).unwrap_or(i - lo);
+        let right = chars[i..].iter().take(ADDRESS).position(blank).unwrap_or(ADDRESS.min(chars.len() - i));
+        let (from, found) = if left + right > WORD { (i, "hfmwl10[".contains(chars[i]).then(|| url_in(&chars[i..i + right], 0)).flatten()) } else { (lo, detect_in_line(&chars[lo..hi], i - lo, cwd)) };
+        found.map(|(a, b, target, display)| (a + from, b + from, target, display))
+    };
     let mut i = 0;
     while i < chars.len() {
         let begins = !chars[i].is_whitespace() && !before(chars[i]) && (i == 0 || chars[i - 1].is_whitespace() || before(chars[i - 1]));
-        let found = (begins && free(&out, i, i + 1)).then(|| detect_in_line(chars, i, cwd)).flatten();
+        let found = (begins && free(&out, i, i + 1)).then(|| detect(i)).flatten();
         match found {
             Some((a, b, target, _)) if free(&out, a, b + 1) => {
                 let said = text(a, b + 1);
@@ -854,6 +873,19 @@ mod tests {
     fn detect(line: &str, col: usize, cwd: Option<&Path>) -> Option<(usize, usize, LinkTarget, String)> {
         let cs: Vec<char> = line.chars().collect();
         detect_in_line(&cs, col, cwd)
+    }
+
+    /// A long line without blanks (a transcript's, minified JSON) is looked through at once, and still gives what is in it.
+    #[test]
+    fn a_line_without_end_is_quick_to_pick_from() {
+        use crate::status::tests::Reader;
+        let mut r = Reader::new(120, 50, 7);
+        r.print(&format!("{}{{\"url\":\"https://example.com/a?b=c\"}}", "{\"type\":\"text\",\"n\":12},".repeat(300)));
+        let (lines, began) = ((0..50).collect::<Vec<i32>>(), std::time::Instant::now());
+        let found = picks(&shown(&r.term, &lines), Some(Path::new("/tmp")), &mut Known::new());
+        // (It took most of a minute. Generous: other builds may have the PC.)
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+        assert!(found.iter().any(|p| p.text == "https://example.com/a?b=c"));
     }
 
     #[test]

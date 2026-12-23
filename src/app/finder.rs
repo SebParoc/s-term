@@ -1001,7 +1001,7 @@ impl STerm {
             }
             Go::Commit(hash) => {
                 // (It is one of the focused pane's project.)
-                self.sidebar.unpin();
+                self.sidebar.back_to(self.focused_cwd());
                 self.sidebar.show_commit(&hash);
             }
         }

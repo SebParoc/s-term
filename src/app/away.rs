@@ -196,6 +196,7 @@ impl STerm {
         // (The panel shows the project of the pane with the focus.)
         if let Some((id, pgid)) = all {
             self.focus_pane(id);
+            self.sidebar.back_to(self.focused_cwd());
             self.sidebar.show_changes_of(pgid);
         }
         self.run_sidebar_actions(ctx, acts);

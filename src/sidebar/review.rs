@@ -142,9 +142,14 @@ struct Note {
 
 struct Draft {
     rel: String,
+    /// As a remark's (`Note`): it stays with its lines while an agent goes on with the file.
     at: (usize, usize),
+    nums: (u32, u32),
+    lines: Vec<String>,
     text: String,
     focus: bool,
+    /// Its field had the keyboard when it was drawn last.
+    had: bool,
     /// The remark it changes.
     of: Option<u64>,
 }
@@ -445,7 +450,7 @@ fn read_diff(root: &Path, item: &Item, sides: Option<&(String, Option<String>)>)
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // (Which half a line is in, staged or not, doesn't make it another change to read.)
     v.lines.iter().filter(|l| matches!(l.0, LineKind::Add | LineKind::Del)).for_each(|l| l.1.hash(&mut h));
-    let picture = v.is_binary().then(|| commit.map_or_else(|| load_preview_image(&root.join(rel)), |c| load_image_at(root, c, rel))).flatten();
+    let picture = v.is_binary().then(|| commit.map_or_else(|| load_preview_image(&root.join(rel)), |c| load_image_at(root, c, rel))).flatten().map(small);
     if picture.is_some() {
         v.note = None;
     }
@@ -457,6 +462,21 @@ fn read_diff(root: &Path, item: &Item, sides: Option<&(String, Option<String>)>)
     }
     let words = changed_words(&v);
     Diff { rel: rel.into(), kind: item.kind, old: item.old.clone(), words, hash: h.finish(), picture, v }
+}
+
+/// A picture as large as Review shows it, and half as large again for a finer screen: there may be hundreds of them, and all
+/// are kept.
+fn small(img: egui::ColorImage) -> egui::ColorImage {
+    let [w, h] = img.size;
+    let k = (1200.0 / w as f32).min(MAX_PICTURE_H * 1.5 / h as f32);
+    if k >= 1.0 {
+        return img;
+    }
+    let to = [((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1)];
+    let raw = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+    let Some(all) = image::RgbaImage::from_raw(w as u32, h as u32, raw) else { return img };
+    let less = image::imageops::thumbnail(&all, to[0], to[1]);
+    egui::ColorImage::from_rgba_premultiplied([to[0] as usize, to[1] as usize], less.as_raw())
 }
 
 fn load_preview_image(p: &Path) -> Option<egui::ColorImage> {
@@ -636,8 +656,14 @@ impl Review {
             }
         }
         if let Some(dr) = &mut self.draft {
-            let len = files.iter().find(|d| d.rel == dr.rel).map_or(0, |d| d.v.lines.len());
-            dr.at = (dr.at.0.min(len.saturating_sub(1)), dr.at.1.min(len.saturating_sub(1)));
+            if let Some(d) = files.iter().find(|d| d.rel == dr.rel) {
+                let last = d.v.lines.len().saturating_sub(1);
+                match find_again(&d.v, &dr.lines, dr.at.0) {
+                    Some(at) if !dr.lines.is_empty() => (dr.at, dr.nums) = ((at, at + dr.lines.len() - 1), d.v.numbers(at, at + dr.lines.len() - 1)),
+                    // (Its lines changed: the field stays about where it was, and the remark goes out with what they said.)
+                    _ => dr.at = (dr.at.0.min(last), dr.at.1.min(last)),
+                }
+            }
         }
         self.pictures.retain(|(rel, hash), _| files.iter().any(|d| d.rel == *rel && d.hash == *hash));
     }
@@ -723,7 +749,7 @@ fn is_code(k: LineKind) -> bool {
 }
 
 /// Where `lines` are in the diff now: the place nearest to `was`.
-fn find_again(v: &FileView, lines: &[String], was: usize) -> Option<usize> {
+pub(super) fn find_again(v: &FileView, lines: &[String], was: usize) -> Option<usize> {
     let n = lines.len();
     (0..(v.lines.len() + 1).saturating_sub(n)).filter(|&i| v.lines[i..i + n].iter().zip(lines).all(|(a, b)| a.1 == *b)).min_by_key(|&i| i.abs_diff(was))
 }
@@ -831,7 +857,8 @@ impl Sidebar {
         } else if self.reviewing() {
             self.open = false;
         } else {
-            // (Opened by itself it is about everything, and stays by the pane one is in.)
+            // (Opened by itself it is about everything, and stays by the pane one is in, wherever Files was looking.)
+            self.back_to(None);
             self.source.only = None;
             self.show_review(None);
         }
@@ -866,7 +893,7 @@ impl Sidebar {
         }
         let Some(d) = self.review.files.iter().find(|d| d.rel == rel) else { return false };
         let Some(i) = (0..d.v.lines.len()).filter(|&i| d.v.lines[i].0 == LineKind::Add).nth(n) else { return false };
-        self.review.draft = Some(Draft { rel: rel.into(), at: (i, i), text: text.into(), focus: open, of: None });
+        self.review.draft = Some(self.review.draft_at(rel.into(), (i, i), text.into(), open));
         if !open {
             self.review.add_note();
         }
@@ -938,7 +965,7 @@ impl Sidebar {
             foot.show_inside(&mut low, |ui| {
                 if !g.changes.is_empty() && !ranged {
                     let shown = self.shown_changes(g, &authors);
-                    self.commit_box(ui, theme, &snap, g, &shown, self.source.only.map(|w| who_name(w, &authors)).as_deref(), 1);
+                    self.commit_box(ui, theme, &snap, g, &shown, self.source.only.filter(|_| !authors.is_empty()).map(|w| who_name(w, &authors)).as_deref(), 1);
                 }
                 // (With nothing to send or to take, its line isn't worth the room here.)
                 if sync && g.remote && (g.ahead > 0 || g.behind > 0 || g.upstream.is_none()) {
@@ -1254,7 +1281,7 @@ impl Sidebar {
             ui.add_space(10.0);
             if !g.changes.is_empty() && !ranged {
                 let shown = self.shown_changes(g, authors);
-                self.commit_box(ui, theme, snap, g, &shown, self.source.only.map(|w| who_name(w, authors)).as_deref(), 3);
+                self.commit_box(ui, theme, snap, g, &shown, self.source.only.filter(|_| !authors.is_empty()).map(|w| who_name(w, authors)).as_deref(), 3);
             }
             if g.remote && self.review.commit().is_none() {
                 self.sync_row(ui, theme, snap, g);
@@ -1404,7 +1431,7 @@ impl Sidebar {
                     picked = here.map(|(f, i, _)| Picked { rel: review.files[f].rel.clone(), a: (i, 0), b: (i, review.files[f].v.len(i).saturating_sub(1)) });
                 } else if resp.double_clicked() {
                     picked = char_at(pos, 0.0).map(|(f, i, c)| {
-                        let (a, b) = super::viewer::word_at(&review.files[f].v.lines[i].1[1..], c);
+                        let (a, b) = super::viewer::word_at(review.files[f].v.lines[i].1.get(1..).unwrap_or(""), c);
                         Picked { rel: review.files[f].rel.clone(), a: (i, a), b: (i, b) }
                     });
                 } else if resp.drag_started() {
@@ -1453,7 +1480,8 @@ impl Sidebar {
             let (green, red) = (c32(theme.palette[2]), c32(theme.palette[1]));
             let p = ui.painter().clone();
             let x0 = origin.x;
-            for s in &strips[first..last] {
+            // (What is being written is drawn wherever it is: a field that isn't loses the keyboard, and the next word would be the pane's.)
+            for s in strips.iter().enumerate().filter(|(i, s)| (first..last).contains(i) || s.part == Part::Draft).map(|s| s.1) {
                 let r = Rect::from_min_size(pos2(x0, origin.y + s.y), vec2(width, s.h));
                 match s.part {
                     Part::Line(f, i) => {
@@ -1687,13 +1715,13 @@ impl Sidebar {
                 Do::Write(rel, at) => {
                     // (One at a time: what was being written is kept as a remark.)
                     self.review.add_note();
-                    self.review.draft = Some(Draft { rel, at, text: String::new(), focus: true, of: None });
+                    self.review.draft = Some(self.review.draft_at(rel, at, String::new(), true));
                     self.review.picked = None;
                 }
                 Do::Change(id) => {
                     self.review.add_note();
                     if let Some(n) = self.review.notes.iter().find(|n| n.id == id) {
-                        self.review.draft = Some(Draft { rel: n.rel.clone(), at: n.at, text: n.text.clone(), focus: true, of: Some(id) });
+                        self.review.draft = Some(Draft { rel: n.rel.clone(), at: n.at, nums: n.nums, lines: n.lines.clone(), text: n.text.clone(), focus: true, had: false, of: Some(id) });
                     }
                 }
                 Do::Drop(id) => self.review.notes.retain(|n| n.id != id),
@@ -1732,10 +1760,19 @@ impl Review {
             }
             return;
         }
-        let Some(f) = self.files.iter().find(|f| f.rel == d.rel).filter(|_| !text.is_empty()) else { return };
-        let lines = f.v.lines.get(d.at.0..=d.at.1).unwrap_or_default().iter().map(|l| l.1.clone()).collect();
-        self.notes.push(Note { id: self.next_note, rel: d.rel, at: d.at, nums: f.v.numbers(d.at.0, d.at.1), lines, text, to: None, lost: false });
+        if text.is_empty() {
+            return;
+        }
+        let here = self.files.iter().find(|f| f.rel == d.rel).and_then(|f| f.v.lines.get(d.at.0..=d.at.1)).is_some_and(|l| l.iter().map(|l| &l.1).eq(&d.lines));
+        self.notes.push(Note { id: self.next_note, rel: d.rel, at: d.at, nums: d.nums, lines: d.lines, text, to: None, lost: !here });
         self.next_note += 1;
+    }
+
+    /// A remark to write on lines `at` of the diff of `rel`.
+    fn draft_at(&self, rel: String, at: (usize, usize), text: String, focus: bool) -> Draft {
+        let f = self.files.iter().find(|f| f.rel == rel);
+        let lines = f.and_then(|f| f.v.lines.get(at.0..=at.1)).unwrap_or_default().iter().map(|l| l.1.clone()).collect();
+        Draft { nums: f.map_or((0, 0), |f| f.v.numbers(at.0, at.1)), rel, at, lines, text, focus, had: false, of: None }
     }
 
     /// The file is about to fold while its heading is held at the top: it stays in view.
@@ -1955,7 +1992,8 @@ fn note_card(ui: &mut egui::Ui, theme: &Theme, r: Rect, gutter: f32, n: &Note, r
 /// The remark being written, under its lines. Returns how high it is, and whether it has the keyboard.
 fn draft_card(ui: &mut egui::Ui, theme: &Theme, r: Rect, gutter: f32, d: &mut Draft, todo: &mut Vec<Do>) -> (f32, bool) {
     let id = Id::new("s-term-review-remark");
-    let on = ui.memory(|m| m.has_focus(id));
+    // (egui takes the keyboard from a field at an Esc before the field sees it.)
+    let on = ui.memory(|m| m.has_focus(id)) || d.had && ui.input(|i| i.key_pressed(egui::Key::Escape));
     // Enter keeps it, Shift+Enter begins a line, Esc lets go of it (and drops an empty one).
     let hit = |ui: &egui::Ui, k| on && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
     let mut add = hit(ui, egui::Key::Enter);
@@ -1985,7 +2023,8 @@ fn draft_card(ui: &mut egui::Ui, theme: &Theme, r: Rect, gutter: f32, d: &mut Dr
     if add && !d.text.trim().is_empty() {
         todo.push(Do::Add);
     }
-    (out.response.rect.height() + 12.0, ui.memory(|m| m.has_focus(id)))
+    d.had = ui.memory(|m| m.has_focus(id));
+    (out.response.rect.height() + 12.0, d.had)
 }
 
 #[cfg(test)]
@@ -1995,6 +2034,15 @@ mod tests {
 
     fn cut(s: &str, r: &[(u32, u32)]) -> Vec<String> {
         r.iter().map(|&(a, b)| s.chars().skip(a as usize).take((b - a) as usize).collect()).collect()
+    }
+
+    #[test]
+    fn pictures_are_kept_as_large_as_they_show() {
+        let red = |w, h| egui::ColorImage::new([w, h], Color32::from_rgb(200, 10, 10));
+        assert_eq!(small(red(300, 200)).size, [300, 200]);
+        let s = small(red(1920, 1440));
+        assert_eq!((s.size, s.pixels[5]), ([680, 510], Color32::from_rgb(200, 10, 10)));
+        assert_eq!(small(red(4000, 2)).size, [1200, 1]);
     }
 
     #[test]

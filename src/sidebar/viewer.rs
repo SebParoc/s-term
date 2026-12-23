@@ -655,8 +655,12 @@ impl Viewer {
             } else if !same {
                 self.rendered = true;
             }
-        } else if self.sel.is_some_and(|(a, b)| a.0.max(b.0) >= l.view.lines.len()) {
-            self.sel = None;
+        } else if let (Some((a, b)), Some(was)) = (self.sel, &self.doc) {
+            // (What is selected stays selected, wherever those lines are now: a comment quotes them.)
+            let (top, end) = (a.0.min(b.0), a.0.max(b.0));
+            let lines: Vec<String> = was.lines.get(top..=end).unwrap_or_default().iter().map(|l| l.1.clone()).collect();
+            let at = super::review::find_again(&l.view, &lines, top).filter(|_| !lines.is_empty());
+            self.sel = at.map(|at| ((at + a.0 - top, a.1), (at + b.0 - top, b.1)));
         }
         if let Some(f) = &mut self.find {
             f.done = None;
