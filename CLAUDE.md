@@ -91,7 +91,12 @@ on the left (who is in each pane, what waits for you, the plan) and one lighter 
 head across the top, the inspector (the side panel's views) at its right when open, and the panes in what is left.
 Colours are `look::Look`, derived from the theme once per theme (frame 12 % darker than the terminal ground, stage
 +4.5 % toward the ink, raised +8.5 %, raised 2 +13 %, sunk 30 % darker; `ink3` made to read at 4.5:1); agents'
-colours are `theme::agent_hue` (none near the amber, red and green that say waiting, failed and done) of the slot `Idents::slot` picks (free of other windows' too); `look::display` is the one place the display face (Red Hat Display, later) is chosen.
+colours are `theme::agent_hue` (ten, the same in every theme, none near the amber, red and green that say waiting, failed and done; its test holds them apart) of the slot `Idents::slot` picks (free of other windows' too); `look::display` is the one place the display face (Red Hat Display, later) is chosen.
+In the roster each agent is there once: one that needs the user is asked about in its own row (`Live::ask`), which has the
+same height closed, so nothing moves when it begins to wait, and grows into a card when `opened` finds room (never closing
+one while the pointer is over the list). `headings` gives tabs in one place one heading, `shell_labels` keeps two shells
+from reading the same, and `Idents::edits` (`read_edits`, every 500 ms) has what each agent changed: its log's files among the
+uncommitted changes of the one project the sidebar's snapshot covers.
 The chrome's glass is s-style's, never S-term's own: `glass::backdrop` under everything, `s_style::stage::paint` for
 the stage (handed a theme whose `surface.stage` is `Look::stage`), `glass::float` for the island and toasts,
 `glass::frame` for the other floats; its strength is `Config::glass`, given to s-style with `glass::set_level`
@@ -100,7 +105,7 @@ before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the
 | Region | Container today | Draws it | Reads | Gives back |
 |---|---|---|---|---|
 | Window | `frame_resize` (edge resizing) and `glass::backdrop` (the frame colour, and with glass its light and grain) on the background layer, first | | `config.system_titlebar` | `frame_resizing`, which the heads read so a resize from the top edge isn't also a window drag |
-| Roster | `SidePanel::left("s-term-roster")`, `ROSTER_W` (272), or `RAIL_W` (56) when the window is under `NARROW` (1180) | `roster(ui)` / `roster_rail(ui)` (`roster.rs`): head (a drag surface), Needs you cards with the answer buttons, a group per tab and a row per pane (the tool's icon; a shell by its command), other windows' agents, New session, New branch, the foot (plan, today's cost, gear) | tabs, `idents.by_pane`, `sidebar.agents` (every window), launchers, attention, usage, `foot_demo` | `Vec<Act>`; sets `plus_rect` (New session) |
+| Roster | `SidePanel::left("s-term-roster")`, `ROSTER_W` (272), or `RAIL_W` (56) when the window is under `NARROW` (1180) | `roster(ui)` / `roster_rail(ui)` (`roster.rs`): head (a drag surface; how many agents need the user), a row per pane in tab order under where the tab works (an agent's tile in its colour, what it does and changed; a shell by its command), other windows' agents, New session and New branch pinned under the list, the foot (plan, today's cost, gear) | tabs, `idents.by_pane`, `sidebar.agents` (every window), launchers, attention, usage, `foot_demo` | `Vec<Act>`; sets `plus_rect` (New session) |
 | Stage | `CentralPanel` with no frame; the sheet is painted inset `INSET` from the window, its left edge at the roster | | | |
 | Stage head | the stage's top `HEAD_H` (56) | `stage_head(ui, head)` (`stage.rs`): window drag, the tab's name (or the rename field), the island (the palette and Ask), the segmented views, window buttons | the tab, the Ask's state, `palette.open`, changes and launches for the segment marks, `renaming_tab` | `Vec<Act>`; sets `tab_typing` |
 | Inspector | `SidePanel::right("s-term-sidebar")` shown inside the stage's body (`show_animated_inside` on `sidebar.open`), 360 at first, resizable 280 to 900 (egui keeps the width under its id), raised, 8 px from the panes | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |

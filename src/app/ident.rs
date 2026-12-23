@@ -1,9 +1,10 @@
 //! Who is in each pane, as the roster and the pane headers name it: a name, the project and branch it works in,
-//! an agent's colour (kept while its pane lives) and what it is doing. `STerm::idents` makes it once a frame from
-//! what other parts already read (titles, `track_agents`, the History's reads of /proc every 2 s), and reads a
-//! repository's HEAD at most every 2 s, so drawing reads nothing itself.
+//! an agent's colour (kept while its pane lives), what it is doing and what it has changed (`Edits`). `STerm::idents`
+//! makes it once a frame from what other parts already read (titles, `track_agents`, the History's reads of /proc
+//! every 2 s, the last program `Pane::poll_activity` saw), and reads a repository's HEAD at most every 2 s, so drawing
+//! reads nothing itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,10 +12,14 @@ use egui::Color32;
 
 use super::STerm;
 use crate::pane::PaneId;
+use crate::sidebar::Change;
 use crate::status::State;
+use crate::theme::AGENT_HUES;
 
 /// How long a repository's branch is trusted before HEAD is read again.
 const BRANCH_FOR: Duration = Duration::from_secs(2);
+/// How often what the agents changed is added up again.
+const EDITS_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Ident {
@@ -23,8 +28,10 @@ pub(super) struct Ident {
     pub name: String,
     /// The command a shell's name is of, when the shell marks its commands: how long it runs, or how it ended.
     pub run: Option<crate::commands::Command>,
-    /// A shell that waits at its prompt.
-    pub idle: bool,
+    /// A shell that waits at its prompt, named by what it ran last.
+    pub was: bool,
+    /// A shell nothing was seen to run in: its name is the shell's own.
+    pub bare: bool,
     /// The repository's folder name, or the folder's own outside one.
     pub project: Option<String>,
     pub branch: Option<String>,
@@ -56,6 +63,30 @@ impl Ident {
     }
 }
 
+/// What an agent has changed, as its row says it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Edits {
+    /// The files it edited that aren't committed yet; or, when its project hasn't been in view since its last edit, all
+    /// those it edited so far.
+    pub files: usize,
+    /// Lines added and removed in those files since the last commit. None for a project that isn't in view.
+    pub lines: Option<(u32, u32)>,
+    /// When it last edited a file (unix seconds, from its log).
+    pub at: i64,
+}
+
+/// What `edited` (whole paths, from an agent's log) comes to among the uncommitted changes of the project at `root`. None when
+/// it edited nothing there.
+fn edits_in(edited: &[String], root: &Path, changes: &[Change]) -> Option<Edits> {
+    let mine: HashSet<&Path> = edited.iter().filter_map(|f| Path::new(f).strip_prefix(root).ok()).collect();
+    if mine.is_empty() {
+        return None;
+    }
+    let of: Vec<&Change> = changes.iter().filter(|c| mine.contains(Path::new(&c.rel))).collect();
+    let lines = (of.iter().filter_map(|c| c.adds).sum(), of.iter().filter_map(|c| c.dels).sum());
+    Some(Edits { files: of.len(), lines: Some(lines), at: 0 })
+}
+
 /// A repository's name and the branch checked out.
 type Repo = (String, Option<String>);
 
@@ -72,20 +103,25 @@ pub(super) struct Idents {
     hues: HashMap<PaneId, usize>,
     /// Each folder's repository (its name and branch) and when it was read.
     repos: HashMap<PathBuf, (Option<Repo>, Instant)>,
+    /// What each agent (by its process group, other windows' too) has changed, and when that was added up.
+    pub edits: HashMap<u32, Edits>,
+    edits_read: Option<Instant>,
+    /// Screenshot mode's samples, instead of real ones.
+    pub edits_demo: Option<HashMap<u32, Edits>>,
 }
 
 impl Idents {
-    /// The pane's colour (one of `agent_hue`'s four), given once and kept while the pane lives: the first no
+    /// The pane's colour (one of `agent_hue`'s ten), given once and kept while the pane lives: the first no
     /// live agent wears, in this window or in `others` (other windows' agents' slots), else the one worn least.
     pub(super) fn slot(&mut self, id: PaneId, others: impl IntoIterator<Item = usize>) -> usize {
         if let Some(&s) = self.hues.get(&id) {
             return s;
         }
-        let mut worn = [0usize; 4];
+        let mut worn = [0usize; AGENT_HUES];
         for s in self.hues.values().copied().chain(others) {
-            worn[s % 4] += 1;
+            worn[s % AGENT_HUES] += 1;
         }
-        let s = (0..4).min_by_key(|&c| (worn[c], c)).unwrap_or(0);
+        let s = (0..AGENT_HUES).min_by_key(|&c| (worn[c], c)).unwrap_or(0);
         self.hues.insert(id, s);
         s
     }
@@ -100,6 +136,7 @@ impl STerm {
             p.read_commands();
         }
         self.note_focus();
+        self.read_edits();
         let ids = &mut self.idents;
         ids.hues.retain(|id, _| self.panes.contains_key(id));
         ids.repos.retain(|_, (_, at)| at.elapsed() < BRANCH_FOR * 30);
@@ -113,11 +150,13 @@ impl STerm {
             let run = if agent.is_some() { None } else { p.status.log().latest().cloned() };
             let running = live.map(|l| &l.command[..]).filter(|c| !c.is_empty());
             let idle = agent.is_none() && run.as_ref().map_or(running.is_none(), |c| !c.running());
-            let name = match (agent, run.as_ref().and_then(|c| c.text.clone()), running) {
-                (Some(a), ..) => a.name.clone(),
-                (None, Some(text), _) => text,
-                (None, None, Some(cmd)) => command_line(cmd),
-                (None, None, None) => shell.clone(),
+            // A shell that marks nothing is named by the last program seen in it.
+            let ran = Some(command_line(&p.ran)).filter(|l| !l.is_empty() && *l != shell);
+            let (name, was, bare) = match (agent, run.as_ref().and_then(|c| c.text.clone()), running) {
+                (Some(a), ..) => (a.name.clone(), false, false),
+                (None, Some(text), _) => (text, idle, false),
+                (None, None, Some(cmd)) => (command_line(cmd), false, false),
+                (None, None, None) => ran.map_or_else(|| (shell.clone(), false, true), |l| (l, idle, false)),
             };
             // A pane the History hasn't read yet (it reads every 2 s) is asked once a frame until it has.
             let cwd = live.map_or_else(|| p.cwd(), |l| l.cwd.clone());
@@ -133,7 +172,8 @@ impl STerm {
             by_pane.insert(id, Ident {
                 name,
                 run,
-                idle,
+                was,
+                bare,
                 project: repo.as_ref().map(|r| r.0.clone()).or(folder),
                 branch: repo.and_then(|r| r.1),
                 place: cwd.as_deref().map(|d| tilde(d, home.as_deref())),
@@ -150,6 +190,37 @@ impl STerm {
             });
         }
         ids.by_pane = by_pane;
+    }
+
+    /// Adds up what each agent has changed: the files its log names (the usage snapshot's) among the uncommitted changes of
+    /// the project in view (the sidebar's snapshot, which has only that one). An agent of another project keeps the lines
+    /// last counted while they still hold; once it has edited again, only how many files is known.
+    fn read_edits(&mut self) {
+        if let Some(demo) = &self.idents.edits_demo {
+            self.idents.edits = demo.clone();
+            return;
+        }
+        if self.idents.edits_read.is_some_and(|t| t.elapsed() < EDITS_EVERY) {
+            return;
+        }
+        self.idents.edits_read = Some(Instant::now());
+        let (usage, snap) = (self.sidebar.usage.snapshot(), self.sidebar.snapshot());
+        let mut all = HashMap::new();
+        for a in &self.sidebar.agents {
+            let Some(live) = crate::usage_ui::live_of(usage.as_deref(), &self.sidebar.usage_ui, a).filter(|l| !l.changed.is_empty()) else { continue };
+            let at = live.changed_at.iter().copied().max().unwrap_or(0);
+            // The project it works in is the one in view. (A worktree can be inside its repository's folder, so where its
+            // files are isn't enough.)
+            let here = snap.as_deref().and_then(|s| {
+                let git = s.git.as_ref()?;
+                let cwd = std::fs::read_link(format!("/proc/{}/cwd", a.pgid)).ok();
+                let root = cwd.as_deref().and_then(|d| d.ancestors().find(|a| a.join(".git").exists()));
+                if root.is_some_and(|r| r != s.root) { None } else { edits_in(&live.changed, &s.root, &git.changes) }
+            });
+            let kept = self.idents.edits.get(&a.pgid).copied().filter(|e| e.lines.is_some() && e.at == at);
+            all.insert(a.pgid, here.map(|e| Edits { at, ..e }).or(kept).unwrap_or(Edits { files: live.changed.len(), lines: None, at }));
+        }
+        self.idents.edits = all;
     }
 }
 
@@ -204,18 +275,34 @@ fn repo_of(dir: &Path) -> Option<(String, Option<String>)> {
 mod tests {
     use super::*;
 
-    /// A new agent takes the first of the four colours no live agent wears, here or in another window, and keeps
-    /// it; when all four are worn, the one worn least.
+    /// A new agent takes the first of the colours no live agent wears, here or in another window, and keeps it; when all
+    /// are worn, the one worn least.
     #[test]
     fn a_new_agent_takes_a_free_colour_and_keeps_it() {
         let mut ids = Idents::default();
         assert_eq!(ids.slot(1, [0]), 1, "another window's agent wears the first");
         assert_eq!(ids.slot(2, [0]), 2);
         assert_eq!(ids.slot(1, [1, 2, 3]), 1, "kept, whatever the others wear now");
-        assert_eq!(ids.slot(3, [4]), 3, "slot 4 is colour 0");
+        assert_eq!(ids.slot(3, [AGENT_HUES]), 3, "the slots go round: that one is colour 0");
         assert_eq!(ids.slot(4, []), 0, "the one left");
-        // Here 0, 1, 2, 3 once each; elsewhere 0 twice, 1 and 2 once, 3 twice: 1 is worn least (then 2).
-        assert_eq!(ids.slot(5, [0, 0, 1, 2, 3, 3]), 1);
+        // Ten agents, ten colours; then the one worn least here and elsewhere.
+        let mut ids = Idents::default();
+        let all: HashSet<usize> = (0..AGENT_HUES as PaneId).map(|p| ids.slot(p, [])).collect();
+        assert_eq!(all.len(), AGENT_HUES);
+        assert_eq!(ids.slot(99, (0..AGENT_HUES).filter(|&s| s != 6)), 6);
+    }
+
+    #[test]
+    fn an_agents_changes_are_its_files_among_the_uncommitted_ones() {
+        let c = |rel: &str, adds, dels| Change { rel: rel.into(), from: None, kind: crate::sidebar::ChangeKind::Modified, staged: false, unstaged: true, adds, dels, mtime: None };
+        let changes = [c("src/a.rs", Some(100), Some(8)), c("src/b.rs", Some(20), None), c("other.rs", Some(7), Some(7)), c("logo.png", None, None)];
+        let edited = |f: &[&str]| f.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        let root = Path::new("/p");
+        let e = edits_in(&edited(&["/p/src/a.rs", "/p/src/b.rs", "/p/logo.png", "/p/committed.rs", "/q/other.rs"]), root, &changes).unwrap();
+        assert_eq!((e.files, e.lines), (3, Some((120, 8))));
+        // All it did there is committed: nothing left to show. Another project's agent: nothing known here.
+        assert_eq!(edits_in(&edited(&["/p/committed.rs"]), root, &changes).map(|e| (e.files, e.lines)), Some((0, Some((0, 0)))));
+        assert_eq!(edits_in(&edited(&["/q/other.rs"]), root, &changes), None);
     }
 
     #[test]

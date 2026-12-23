@@ -216,6 +216,9 @@ pub struct Pane {
     /// How often something was typed here (`typed`).
     used: std::cell::Cell<u32>,
     commands_read: (u64, u64),
+    /// The command line of the program that runs here, or ran last, as `poll_activity` saw it (empty: none yet). What a
+    /// shell that doesn't mark its commands is named by.
+    pub ran: Vec<String>,
 }
 
 impl Pane {
@@ -298,6 +301,7 @@ impl Pane {
             output: 0,
             used: Default::default(),
             commands_read: (0, 0),
+            ran: Vec::new(),
         })
     }
 
@@ -394,6 +398,12 @@ impl Pane {
     pub fn poll_activity(&mut self) -> Option<Attention> {
         let mut out = None;
         let (fg_name, is_shell) = self.foreground();
+        if let Some(cmd) = self.foreground_pgid().and_then(|g| std::fs::read(format!("/proc/{g}/cmdline")).ok()) {
+            let argv: Vec<String> = cmd.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+            if !argv.is_empty() {
+                self.ran = argv;
+            }
+        }
         let now = std::time::Instant::now();
         if let Some((prev_name, prev_shell)) = &self.last_fg {
             if !*prev_shell && is_shell {
