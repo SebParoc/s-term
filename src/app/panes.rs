@@ -883,8 +883,8 @@ impl Head<'_> {
             p.layout_job(job)
         };
         let name = self.who.map_or_else(|| "shell".to_string(), |w| w.name.clone());
-        // What an idle shell did last, in the quieter ink.
-        let name_ink = if self.who.is_some_and(|w| w.was) { ink2 } else { ink1 };
+        // (A shell's is only its place: quieter than an agent's task.)
+        let name_ink = if agent.is_some() { ink1 } else { ink2 };
         // The right side, as far as the name leaves it room.
         let mut right = self.end;
         let mut turning = false;

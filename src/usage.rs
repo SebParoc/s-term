@@ -111,6 +111,8 @@ pub struct Live {
     pub changed: Vec<String>,
     /// When it edited each of them last (unix seconds).
     pub changed_at: Vec<i64>,
+    /// The last thing it set out to do ("Editing model.py"), and when: Claude Code's log names each tool as it is called.
+    pub step: Option<(String, i64)>,
 }
 
 /// An AI CLI in a pane of any S-term window, as the UI reports it: the tool (`claude`, `codex` or
@@ -542,6 +544,8 @@ struct ClaudeFile {
     /// The files its Edit, Write, MultiEdit and NotebookEdit calls named, with the time of the last, the
     /// latest last (at most `MAX_CHANGED`).
     changed: Vec<(String, i64)>,
+    /// Its last tool call in words, and when (not cached: it is of the moment).
+    step: Option<(String, i64)>,
 }
 
 const MAX_CHANGED: usize = 64;
@@ -692,7 +696,7 @@ impl IndexEntry {
             r.price();
         }
         let ids = self.keys.into_iter().filter(|(_, i)| *i < recs.len()).collect();
-        Some(ClaudeFile { offset: self.offset, ids, recs, changed: self.changed })
+        Some(ClaudeFile { offset: self.offset, ids, recs, changed: self.changed, step: None })
     }
 }
 
@@ -792,9 +796,9 @@ impl ClaudeScanner {
             }
         }
         let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let f = self.files.entry(path.to_path_buf()).or_insert_with(|| ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new() });
+        let f = self.files.entry(path.to_path_buf()).or_insert_with(|| ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new(), step: None });
         if len < f.offset {
-            *f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new() };
+            *f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new(), step: None };
         }
         self.dirty |= len != f.offset;
         if len == f.offset {
@@ -860,6 +864,9 @@ impl ClaudeScanner {
             let path = &c["input"][if name == "NotebookEdit" { "notebook_path" } else { "file_path" }];
             if let (true, Some(path)) = (["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(&name), path.as_str()) {
                 changed_file(&mut f.changed, path.to_string(), rec.ts);
+            }
+            if let Some(said) = step(name, &c["input"]) {
+                f.step = Some((said, rec.ts));
             }
         }
         let key = format!("{}:{}", msg["id"].as_str().unwrap_or(""), v["requestId"].as_str().unwrap_or(""));
@@ -928,6 +935,7 @@ impl ClaudeScanner {
             here,
             changed: f.changed.iter().rev().map(|(p, _)| p.clone()).collect(),
             changed_at: f.changed.iter().rev().map(|(_, t)| *t).collect(),
+            step: f.step.clone(),
         })
     }
 
@@ -1326,6 +1334,7 @@ impl AgyScanner {
             here,
             changed: Vec::new(),
             changed_at: Vec::new(),
+            step: None,
         })
     }
 
@@ -1582,6 +1591,24 @@ fn parse_agy_quota(out: &str, now: i64) -> Option<AgyQuota> {
 // ------------------------------------------------------------------------------------------- Codex
 
 /// One Codex rollout file (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
+/// A tool call of Claude Code's as its row in the roster says it: "Editing model.py", what the agent itself says a command is
+/// for, "Searching for scale_factor". None for the tools that aren't a step of the work (its own list of things to do).
+fn step(tool: &str, input: &Value) -> Option<String> {
+    let of = |k: &str| input[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.lines().next().unwrap_or(s).chars().take(120).collect::<String>());
+    let file = || of("file_path").or_else(|| of("notebook_path")).map(|p| p.rsplit('/').next().unwrap_or(&p).to_string());
+    match tool {
+        "Edit" | "MultiEdit" | "NotebookEdit" => file().map(|f| format!("Editing {f}")),
+        "Write" => file().map(|f| format!("Writing {f}")),
+        "Read" => file().map(|f| format!("Reading {f}")),
+        "Bash" => of("description").or_else(|| of("command").map(|c| format!("Running {c}"))),
+        "Grep" | "Glob" => of("pattern").map(|p| format!("Searching for {p}")),
+        "WebSearch" => of("query").map(|q| format!("Searching the web for {q}")),
+        "WebFetch" => of("url").map(|u| format!("Reading {}", u.split_once("://").map_or(u.as_str(), |(_, r)| r))),
+        "Task" | "Agent" => of("description").map(|d| format!("With a subagent: {d}")),
+        _ => tool.strip_prefix("mcp__").and_then(|t| t.rsplit("__").next()).map(|t| format!("Using {}", t.replace('_', " "))),
+    }
+}
+
 /// Puts a file a session edited last in its list: the same file again moves there.
 fn changed_file(list: &mut Vec<(String, i64)>, path: String, ts: i64) {
     list.retain(|(p, _)| *p != path);
@@ -1776,6 +1803,7 @@ impl CodexScanner {
             here,
             changed: f.changed.iter().rev().map(|(p, _)| p.clone()).collect(),
             changed_at: f.changed.iter().rev().map(|(_, t)| *t).collect(),
+            step: None,
         })
     }
 
@@ -2350,7 +2378,7 @@ mod tests {
         std::fs::write(&path, "{}\n").unwrap();
         // Opus 5.6 has its own price; Opus 5.7 goes by it, so its cost is worked out again: 5-minute writes, fast mode.
         let recs = vec![rec("claude-opus-5-6", 0).priced(0, 1.0), rec("claude-opus-5-7", 1_000_000).priced(0, pricing::FAST), rec("claude-saga-1", 0).priced(0, 1.0)];
-        let f = ClaudeFile { offset: 3, ids: HashMap::new(), recs, changed: Vec::new() };
+        let f = ClaudeFile { offset: 3, ids: HashMap::new(), recs, changed: Vec::new(), step: None };
         let entry = serde_json::to_value(IndexEntry::of(&path, &f).unwrap()).unwrap();
         assert!(entry["recs"][0][6].is_array() && entry["recs"][1][6].is_null() && entry["recs"][2][6].is_null());
         let costs = |e: Value| {
@@ -2388,7 +2416,7 @@ mod tests {
     #[test]
     fn claude_dedup() {
         let mut models = HashMap::new();
-        let mut f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new() };
+        let mut f = ClaudeFile { offset: 0, ids: HashMap::new(), recs: Vec::new(), changed: Vec::new(), step: None };
         let line = r#"{"type":"assistant","requestId":"r1","timestamp":"2026-11-23T17:41:45Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":530,"cache_read_input_tokens":100,"cache_creation_input_tokens":50}}}"#;
         ClaudeScanner::line(&mut models, &mut f, line.as_bytes());
         ClaudeScanner::line(&mut models, &mut f, line.as_bytes());
@@ -2590,6 +2618,12 @@ mod tests {
         let s1 = Some(["n.ipynb", "a.rs", "c.rs", "b.rs"].map(String::from).to_vec());
         assert_eq!(changed(&cold, "s1"), s1);
         assert_eq!(changed(&cold, "s2"), Some(["d.rs", "e.rs"].map(String::from).to_vec()));
+        // Its last step, in words.
+        assert_eq!(cold.session("s1", &HashMap::new()).and_then(|l| l.step), Some(("Editing n.ipynb".into(), parse_ts("2026-12-14T10:05:00Z").unwrap())));
+        let said = |tool: &str, input: serde_json::Value| step(tool, &input);
+        assert_eq!(said("Bash", serde_json::json!({"command": "cargo test\necho", "description": "Run the tests"})), Some("Run the tests".into()));
+        assert_eq!(said("Bash", serde_json::json!({"command": "cargo test\necho"})), Some("Running cargo test".into()));
+        assert_eq!((said("TodoWrite", serde_json::json!({"todos": []})), said("mcp__easel__draw_chart", serde_json::json!({}))), (None, Some("Using draw chart".into())));
         // A window started from the cache knows them too.
         cold.save_index(now, true);
         let mut warm = ClaudeScanner::with_index(index, true);

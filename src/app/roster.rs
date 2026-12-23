@@ -1,7 +1,9 @@
-//! The roster: the window's left column, which says who is doing what and what waits for the user, each once. Its head
-//! (the mark, the name, and how many agents need the user); the sessions in tab order, a row per pane under a heading that
-//! says where they work: an agent as a live row (a tile in its colour, what it does, since when, what it has changed), a
-//! shell as a short one (what it runs, or ran last). An agent that needs the user has no second place: its row, where it
+//! The roster: the window's left column, a map of who is where and what they do, each once. Its head (the mark, the name, and
+//! how many agents need the user); then a section per project, in an order that never changes by itself: the project, its
+//! branch, what isn't committed there (a click reviews it) and a `+` that opens a session in it, over a row per pane that works
+//! there, in tab order. A row is a name that no command changes (an agent's task, a shell's place in the project, the name
+//! the user gave) and under it the latest thing that happened: what the agent does, or the command that runs or ran last, how it
+//! ended and when. The panes of one split tab are tied by a line. An agent that needs the user has no second place: its row, where it
 //! stands, takes the warning's tint and its question, and opens into a card with the answers while there is room
 //! (`opened`). Then the agents in other windows. An agent is told what to do from here too: a question with a free answer
 //! has a field in its card, and any other agent's row opens into one ("Reply"); what is written goes to it off the UI
@@ -20,6 +22,7 @@ use super::chrome::Act;
 use super::ident::{tool_name, Edits};
 use super::look::{self, Kind, Look, W};
 use super::{STerm, CLICK, CLICK_DRAG};
+use crate::projects::Project;
 use crate::icons::{self, Icon};
 use crate::pane::PaneId;
 use crate::sidebar::Tab as View;
@@ -39,14 +42,16 @@ const CARD_W: f32 = 300.0;
 /// The rows' left and right edges inside the roster, and the overlines' left edge.
 const EDGE: f32 = 12.0;
 const TEXT: f32 = 24.0;
-/// An agent's row (and a card that isn't open: the same, so nothing moves when an agent begins to wait), a shell's, and
-/// what is between two.
+/// A row (and a card that isn't open: the same, so nothing moves when an agent begins to wait), and what is between two.
 const LIVE_H: f32 = 44.0;
-const ROW_H: f32 = 30.0;
-const GAP: f32 = 3.0;
-/// A heading, and the space over it.
-const HEAD_H: f32 = 22.0;
-const HEAD_GAP: f32 = 10.0;
+const GAP: f32 = 2.0;
+/// A heading: its name's line, and its branch's under it; the space over it, and under it.
+const HEAD_H: f32 = 24.0;
+const BRANCH_H: f32 = 18.0;
+const HEAD_GAP: f32 = 16.0;
+const HEAD_UNDER: f32 = 4.0;
+/// The name of a split tab, over its rows.
+const TIE_H: f32 = 18.0;
 /// "New session" and "New task", under the list.
 const NEW_H: f32 = 34.0;
 const FOOT_H: f32 = 116.0;
@@ -69,23 +74,25 @@ struct Row {
     agent: Option<Live>,
     /// Where it works ("s-term ⎇ fix-meter", "~/code"), for the tooltip.
     place: Option<String>,
-    /// A shell: what tells it from the others beside its name (`shell_labels`), and the icon (a launcher's run, a
-    /// broadcasting tab).
-    aside: Option<String>,
     icon: Icon,
-    /// A shell whose command has run for a moment, and one named by the command it ran last.
+    /// A shell: the command it runs or ran last, and its shell's name while it ran none.
+    did: String,
+    /// Its command has run for a moment.
     running: bool,
-    was: bool,
-    /// It waits at its prompt, whatever it is named by.
+    /// It waits at its prompt.
     idle: bool,
     focused: bool,
     /// An unseen event there (a bell, a command that ended): its colour.
     attention: Option<Color32>,
     /// Another pane of its tab is maximized over it.
     hidden: bool,
-    /// A shell: how its last command failed, and how long the one that runs has.
+    /// A shell: how its last command failed, and how long the one that runs has, or how long ago it ended.
     exit: Option<i32>,
     time: Option<String>,
+    /// Its tab, whether that has other panes, and what is said over them: the tab's own name, or that all are typed into.
+    tab: Option<usize>,
+    split: bool,
+    tie: Option<(String, bool)>,
 }
 
 impl Row {
@@ -225,17 +232,37 @@ struct List<'a> {
     float: bool,
 }
 
-/// A tab's rows (or the other windows'), and the heading over them.
+/// A project's rows (or the other windows'), and the heading over them.
 struct Group {
-    tab: Option<usize>,
+    /// None: the agents of other windows.
+    project: Option<Project>,
     name: String,
-    /// Where a tab with a name of its own works.
-    sub: Option<String>,
-    /// Under the heading of the tab before it: they work in the same place. And the tab after it is under this one's.
-    joined: bool,
-    shared: bool,
-    broadcast: bool,
     rows: Vec<Row>,
+}
+
+impl Group {
+    fn head_h(&self) -> f32 {
+        HEAD_UNDER + HEAD_H + if self.project.as_ref().is_some_and(|p| p.branch.is_some()) { BRANCH_H } else { 0.0 }
+    }
+
+    /// Whether the row at `i` is the first of a split tab's here, and has the tab's name over it.
+    fn tied(&self, i: usize) -> Option<&(String, bool)> {
+        self.rows[i].tie.as_ref().filter(|_| i == 0 || self.rows[i - 1].tab != self.rows[i].tab)
+    }
+}
+
+/// Where the tab `from` goes when it is let go before the `slot`th of `tabs` (a section's, in their order): its new index
+/// among all tabs, or None where it stays.
+fn slot_of(tabs: &[usize], from: usize, slot: usize) -> Option<usize> {
+    let own = tabs.iter().position(|&t| t == from)?;
+    if slot == own || slot == own + 1 {
+        return None;
+    }
+    let to = match tabs.get(slot) {
+        Some(&next) => if from < next { next - 1 } else { next },
+        None => *tabs.last()?,
+    };
+    Some(to)
 }
 
 /// What drawing the list finds out, for what is done after it.
@@ -247,6 +274,11 @@ struct Found {
     changes: Option<(PaneId, u32)>,
     /// The closed card the pointer has rested on.
     rested: Option<Key>,
+    /// The rows of this window's tabs: the section each is in, and where it was drawn. And the tab whose row is being
+    /// dragged, or was just let go (true).
+    rows: Vec<(usize, usize, Rect)>,
+    section: usize,
+    drag: Option<(usize, bool)>,
 }
 
 /// The foot: the plan's 5-hour use and when it resets (or, with no limits known, the tool's tokens), the week's use and
@@ -347,61 +379,16 @@ fn opened(order: &[(Key, f32)], mut room: f32, kept: &[Key]) -> Vec<Key> {
     out
 }
 
-/// A tab as its heading needs it: a name of its own (the user's, a launcher's), and where it works, as shown and as told
-/// apart from other places.
-struct Works {
-    own: Option<String>,
-    place: String,
-    at: String,
-}
-
-/// The heading of each tab, in tab order: its name and, for one with a name of its own, where it works. None for a tab that works
-/// where the one before it does: they share a heading, so no two read "main" and "main 2".
-fn headings(tabs: &[Works]) -> Vec<Option<(String, Option<String>)>> {
-    let mut last: Option<&str> = None;
-    let mut out = Vec::new();
-    for t in tabs {
-        out.push(match &t.own {
-            Some(own) => {
-                last = None;
-                Some((own.clone(), Some(t.place.clone()).filter(|p| !p.is_empty() && p != own)))
-            }
-            None if last == Some(t.at.as_str()) => None,
-            None => {
-                last = Some(t.at.as_str());
-                Some((t.place.clone(), None))
-            }
-        });
+/// The latest thing that happened in a shell, for its row: the command and, once it has run for a moment, since when; or how
+/// long ago it ended.
+fn did(who: &super::ident::Ident, shell: &str) -> (String, bool, Option<String>) {
+    let said = who.ran.clone().unwrap_or_else(|| shell.to_string());
+    let Some(run) = who.run.as_ref().filter(|_| who.ran.is_some()) else { return (said, false, None) };
+    match (run.running(), run.started, run.ended) {
+        (true, Some(t), _) if t.elapsed().as_millis() > 900 => (said, true, Some(clock(t.elapsed().as_secs() as i64))),
+        (false, _, Some(t)) => (said, false, Some(ago(t.elapsed().as_secs() as i64))),
+        _ => (said, false, None),
     }
-    out
-}
-
-/// A shell as its label needs it: what it runs or ran last (None when nothing was seen to run), its folder ("~/code"),
-/// the shell's own name, and whether its heading already says where it is.
-struct Shell {
-    pane: PaneId,
-    ran: Option<String>,
-    place: String,
-    shell: String,
-    home: bool,
-}
-
-/// What each shell's row reads: its command, else its folder; and beside it where it is, unless the heading says so. Those
-/// that would read the same get a number, by age, so it stays while they live.
-fn shell_labels(shells: &[Shell]) -> Vec<(String, Option<String>)> {
-    let name = |s: &Shell| s.ran.clone().unwrap_or_else(|| s.place.rsplit('/').find(|p| !p.is_empty()).unwrap_or("/").to_string());
-    shells.iter().map(|s| {
-        let mine = name(s);
-        let same: Vec<PaneId> = shells.iter().filter(|o| o.place == s.place && name(o) == mine).map(|o| o.pane).collect();
-        let aside = if same.len() > 1 {
-            Some(format!("shell {}", 1 + same.iter().filter(|&&p| p < s.pane).count()))
-        } else if s.ran.is_none() {
-            Some(s.shell.clone())
-        } else {
-            Some(s.place.clone()).filter(|_| !s.home)
-        };
-        (mine, aside)
-    }).collect()
 }
 
 /// What an agent changed, for its row: "+120" and "−8", or "3 files" when the lines aren't known.
@@ -646,12 +633,15 @@ fn fade(p: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
 impl Row {
     /// Its tooltip: who and where, what it does or asks in full, what it changed and cost, and what a click does.
     fn tip(&self) -> String {
-        let mut tip = if self.was { format!("Last: {}", self.name) } else { self.name.clone() };
+        let mut tip = self.name.clone();
         if let Some(pl) = &self.place {
             tip.push_str(&format!("  ·  {pl}"));
         }
         if self.hidden {
             tip.push_str("  ·  behind the maximized pane");
+        }
+        if self.agent.is_none() && self.time.is_some() {
+            tip.push_str(&format!("\n{}: {}", if self.idle { "Last" } else { "Runs" }, self.did));
         }
         if let Some(code) = self.exit {
             tip.push_str(&format!("\nIt failed: exit {code}"));
@@ -663,7 +653,7 @@ impl Row {
                 tip.push_str(&format!("\n{c}"));
             }
         }
-        tip.push_str(if self.window.is_some() { "\nClick to go to it in its window" } else { "\nClick to go to this pane" });
+        tip.push_str(if self.window.is_some() { "\nClick to go to it in its window" } else { "\nDouble-click to rename, drag to move" });
         tip
     }
 }
@@ -671,86 +661,77 @@ impl Row {
 impl STerm {
     /// An agent as its row says it.
     fn live_row(&self, look: &Look, a: &AgentPane, hue: Color32, now: i64) -> Live {
-        let (say, time, ink) = caption(look, a.tool, a.state, a.msg.as_deref(), a.since, now);
+        // One that works and says nothing of it: the last thing its log names, if that is of this turn.
+        let snap = self.sidebar.usage.snapshot();
+        let step = crate::usage_ui::live_of(snap.as_deref(), &self.sidebar.usage_ui, a).and_then(|l| l.step.as_ref()).filter(|(_, at)| a.state == Some(State::Working) && a.since.is_none_or(|t| *at >= t - 2));
+        let msg = a.msg.as_deref().filter(|m| !m.trim().is_empty()).or(step.map(|s| s.0.as_str()));
+        let (say, time, ink) = caption(look, a.tool, a.state, msg, a.since, now);
         let edits = self.idents.edits.get(&a.pgid).copied().filter(|e| e.files > 0);
         Live { tool: a.tool, pgid: a.pgid, hue, state: a.state, say, time, ink, edits, ask: asks(a) }
     }
 
-    /// What the roster shows this frame: a group per tab, then the agents of other windows.
-    fn roster_model(&self, look: &Look) -> Vec<Group> {
-        let now = crate::history::now();
-        let works: Vec<Works> = self.tabs.iter().map(|t| {
-            let who = self.idents.by_pane.get(&t.focus);
-            let (project, branch, folder) = who.map_or((None, None, None), |w| (w.project.as_deref(), w.branch.as_deref(), w.place.as_deref()));
-            let (place, at) = match (project, branch) {
-                (Some(p), Some(b)) => (format!("{p} · {b}"), format!("{p} · {b}")),
-                (p, _) => (folder.filter(|f| *f == "~").or(p).or(folder).unwrap_or("Shell").to_string(), folder.or(p).unwrap_or_default().to_string()),
-            };
-            // A tab that types into all its panes has a heading of its own too, with the mark that says so.
-            let own = t.custom_title.clone().or_else(|| self.launched(t.focus).map(String::from)).or_else(|| t.broadcast.then(|| place.clone()));
-            Works { own, place, at }
-        }).collect();
-        let heads = headings(&works);
-        // The shells' labels are made over all of them: two that read the same are told apart in whichever tabs they are.
-        let mut shells = Vec::new();
-        for t in &self.tabs {
+    /// The tabs in the order the roster lists them, which is what Alt+1 to Alt+9 and the next and previous tab go by: by the
+    /// first section a pane of each is in.
+    pub(super) fn tab_order(&self) -> Vec<usize> {
+        let list = self.projects.list();
+        let first = |t: &super::Tab| {
             let mut ids = Vec::new();
             t.root.leaves(&mut ids);
+            ids.iter().filter_map(|id| self.idents.by_pane.get(id)).filter_map(|w| list.iter().position(|p| p.root == w.root)).min().unwrap_or(usize::MAX)
+        };
+        let mut order: Vec<usize> = (0..self.tabs.len()).collect();
+        order.sort_by_key(|&i| (first(&self.tabs[i]), i));
+        order
+    }
+
+    /// What the roster shows this frame: a group per project, then the agents of other windows.
+    fn roster_model(&self, look: &Look) -> Vec<Group> {
+        let now = crate::history::now();
+        let shell = std::env::var("SHELL").ok().and_then(|s| s.rsplit('/').next().map(String::from)).unwrap_or_else(|| "shell".into());
+        let mut groups: Vec<Group> = self.projects.list().iter().map(|p| Group { project: Some(p.clone()), name: p.name.clone(), rows: Vec::new() }).collect();
+        for (ti, t) in self.tabs.iter().enumerate() {
+            let mut ids = Vec::new();
+            t.root.leaves(&mut ids);
+            let split = ids.len() > 1;
+            let tie = match (&t.custom_title, t.broadcast) {
+                (name, true) if split => Some((name.clone().unwrap_or_else(|| "Typing goes to all of these".into()), true)),
+                (Some(name), _) if split => Some((name.clone(), false)),
+                _ => None,
+            };
             for id in ids {
-                if let Some(w) = self.idents.by_pane.get(&id).filter(|w| w.tool.is_none()) {
-                    let place = w.place.clone().unwrap_or_default();
-                    let home = w.project.as_ref().is_some_and(|p| place.rsplit('/').next() == Some(p.as_str()));
-                    shells.push(Shell { pane: id, ran: (!w.bare).then(|| w.name.clone()), shell: w.name.clone(), home, place });
+                let (Some(p), Some(who)) = (self.panes.get(&id), self.idents.by_pane.get(&id)) else { continue };
+                let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id).map(|a| self.live_row(look, a, who.hue.unwrap_or(look.accent), now));
+                let focused = ti == self.active && t.focus == id;
+                let (did, running, time) = did(who, &shell);
+                let row = Row {
+                    window: None,
+                    pane: id,
+                    name: who.name.clone(),
+                    place: if who.branch.is_some() { who.where_() } else { who.place.clone() },
+                    agent,
+                    icon: if t.broadcast { Icon::Broadcast } else if self.launched(id).is_some() { Icon::Play } else { Icon::Terminal },
+                    did,
+                    running,
+                    idle: who.idle,
+                    focused,
+                    attention: p.attention.as_ref().filter(|_| !focused).map(|a| super::chrome::attention_color(a, &self.theme)),
+                    hidden: t.zoomed.is_some_and(|z| z != id),
+                    exit: who.run.as_ref().filter(|c| !c.running() && c.failed()).and_then(|c| c.code),
+                    time,
+                    tab: Some(ti),
+                    split,
+                    tie: tie.clone(),
+                };
+                match groups.iter_mut().find(|g| g.project.as_ref().is_some_and(|p| p.root == who.root)) {
+                    Some(g) => g.rows.push(row),
+                    None => {
+                        let name = who.project.clone().or_else(|| who.place.clone()).unwrap_or_default();
+                        groups.push(Group { project: Some(Project { root: who.root.clone(), name: name.clone(), branch: who.branch.clone(), ..Default::default() }), name, rows: vec![row] });
+                    }
                 }
             }
         }
-        let mut labels: std::collections::HashMap<PaneId, (String, Option<String>)> = shells.iter().map(|s| s.pane).zip(shell_labels(&shells)).collect();
-        let mut groups: Vec<Group> = Vec::new();
-        for (ti, (t, head)) in self.tabs.iter().zip(heads).enumerate() {
-            let mut ids = Vec::new();
-            t.root.leaves(&mut ids);
-            let launched = self.launched(t.focus).is_some();
-            let rows = ids
-                .into_iter()
-                .filter_map(|id| {
-                    let p = self.panes.get(&id)?;
-                    let who = self.idents.by_pane.get(&id)?;
-                    let agent = self.sidebar.agents.iter().find(|a| a.window.is_none() && a.pane == id).map(|a| self.live_row(look, a, who.hue.unwrap_or(look.accent), now));
-                    let focused = ti == self.active && t.focus == id;
-                    let icon = if t.broadcast {
-                        Icon::Broadcast
-                    } else if launched && t.focus == id {
-                        Icon::Play
-                    } else {
-                        Icon::Terminal
-                    };
-                    let (name, aside) = labels.remove(&id).unwrap_or_else(|| (who.name.clone(), None));
-                    Some(Row {
-                        window: None,
-                        pane: id,
-                        name,
-                        place: if agent.is_some() { who.where_() } else { who.place.clone() },
-                        agent,
-                        aside,
-                        icon,
-                        running: who.run.as_ref().is_some_and(|c| c.running() && c.started.is_some_and(|t| t.elapsed().as_millis() > 900)),
-                        was: who.was,
-                        idle: who.was || who.bare,
-                        focused,
-                        attention: p.attention.as_ref().filter(|_| !focused).map(|a| super::chrome::attention_color(a, &self.theme)),
-                        hidden: t.zoomed.is_some_and(|z| z != id),
-                        exit: who.run.as_ref().filter(|c| !c.running() && c.failed()).and_then(|c| c.code),
-                        time: who.run.as_ref().filter(|c| c.running()).and_then(|c| c.started).map(|t| t.elapsed().as_secs() as i64).filter(|s| *s >= 10).map(clock),
-                    })
-                })
-                .collect();
-            let joined = head.is_none();
-            let (name, sub) = head.unwrap_or_else(|| (works[ti].place.clone(), None));
-            groups.push(Group { tab: Some(ti), name, sub, joined, shared: false, broadcast: t.broadcast, rows });
-        }
-        for i in 1..groups.len() {
-            groups[i - 1].shared = groups[i].joined;
-        }
+        groups.retain(|g| !g.rows.is_empty());
         // The agents of other windows, each with the colour and name its window gives it.
         let others: Vec<Row> = self.sidebar.agents.iter().enumerate().filter(|(_, a)| a.window.is_some()).map(|(j, a)| {
             let hue = crate::theme::agent_hue(&self.theme, a.hue.unwrap_or(a.pane as usize + j));
@@ -761,20 +742,22 @@ impl STerm {
                 name,
                 place: Some(format!("other window · tab {}", a.tab + 1)),
                 agent: Some(self.live_row(look, a, hue, now)),
-                aside: None,
                 icon: Icon::Terminal,
+                did: String::new(),
                 running: false,
-                was: false,
                 idle: false,
                 focused: false,
                 attention: None,
                 hidden: false,
                 exit: None,
                 time: None,
+                tab: None,
+                split: false,
+                tie: None,
             }
         }).collect();
         if !others.is_empty() {
-            groups.push(Group { tab: None, name: "Other windows".into(), sub: None, joined: false, shared: false, broadcast: false, rows: others });
+            groups.push(Group { project: None, name: "Other windows".into(), rows: others });
         }
         groups
     }
@@ -1032,7 +1015,29 @@ impl STerm {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.add_space(4.0);
             for (i, g) in groups.iter().enumerate() {
+                found.section = i;
                 self.group(ui, &l, g, i == 0, &mut found, &mut acts);
+            }
+            // ---- a row that is dragged goes where the line shows, among the tabs of its project
+            if let (Some((from, dropped)), Some(at)) = (found.drag, ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))) {
+                let section = found.rows.iter().find(|r| r.1 == from).map(|r| r.0);
+                let mut tabs: Vec<(usize, Rect)> = Vec::new();
+                for (_, ti, r) in found.rows.iter().filter(|r| Some(r.0) == section) {
+                    match tabs.iter_mut().find(|t| t.0 == *ti) {
+                        Some(t) => t.1 = t.1.union(*r),
+                        None => tabs.push((*ti, *r)),
+                    }
+                }
+                let slot = tabs.iter().filter(|(_, r)| r.center().y < at.y).count();
+                if let Some(to) = slot_of(&tabs.iter().map(|t| t.0).collect::<Vec<_>>(), from, slot) {
+                    if dropped {
+                        acts.push(Act::MoveTab(from, to));
+                    } else {
+                        let y = tabs.get(slot).map_or_else(|| tabs[slot - 1].1.max.y + GAP / 2.0, |t| t.1.min.y - GAP / 2.0);
+                        ui.painter().hline(tabs[0].1.x_range(), y, Stroke::new(2.0_f32, look.accent));
+                    }
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
             ui.add_space(8.0);
         });
@@ -1074,7 +1079,7 @@ impl STerm {
         let mut taken = 12.0;
         let mut order = Vec::new();
         for (i, g) in groups.iter().enumerate() {
-            taken += if g.joined { 0.0 } else { HEAD_H + if i == 0 { 0.0 } else { HEAD_GAP } };
+            taken += g.head_h() + if i == 0 { 0.0 } else { HEAD_GAP } + TIE_H * (0..g.rows.len()).filter(|&i| g.tied(i).is_some()).count() as f32;
             for r in &g.rows {
                 let lay = self.lay(ui.painter(), look, r, list.width() - 2.0 * EDGE, false);
                 match (r.agent.as_ref().and_then(|a| a.ask.as_ref()), &lay) {
@@ -1082,7 +1087,7 @@ impl STerm {
                         taken += GAP + l.shut;
                         order.push(((!r.focused, c.failed, c.since.unwrap_or(i64::MAX)), (r.key(), l.h - l.shut)));
                     }
-                    (_, l) => taken += GAP + l.as_ref().map_or(ROW_H, |l| l.h),
+                    (_, l) => taken += GAP + l.as_ref().map_or(LIVE_H, |l| l.h),
                 }
             }
         }
@@ -1138,64 +1143,117 @@ impl STerm {
         }
     }
 
-    /// A tab's rows (or the other windows' agents) under their heading, if it has one of its own; a split tab's are tied by
-    /// a line at their left.
+    /// A project's rows (or the other windows' agents) under their heading; a split tab's are tied by a line at their left, and
+    /// have its name over them when it has one.
     fn group(&mut self, ui: &mut egui::Ui, l: &List, g: &Group, first: bool, found: &mut Found, acts: &mut Vec<Act>) {
         let look = l.look;
-        if !g.joined {
-            if !first {
-                ui.add_space(HEAD_GAP);
+        if !first {
+            ui.add_space(HEAD_GAP);
+        }
+        self.heading(ui, look, l.w, g, acts);
+        // The first row of the split tab being drawn, where its line begins.
+        let mut from: Option<f32> = None;
+        for (i, row) in g.rows.iter().enumerate() {
+            if let Some((name, all)) = g.tied(i) {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), TIE_H), egui::Sense::hover());
+                let (mut x, cy) = (r.min.x + TEXT, r.center().y);
+                if *all {
+                    icons::draw(ui.painter(), Icon::Broadcast, icons::center_rect(pos2(x + 6.0, cy), 12.0), look.accent);
+                    x += 18.0;
+                }
+                look::text_cut(ui.painter(), pos2(x, cy), name, look::ui(11.5, W::Medium), if *all { look.accent } else { look.ink3 }, l.w - EDGE - (x - r.min.x));
             }
-            self.heading(ui, look, l.w, g, acts);
-        }
-        let top = ui.cursor().min;
-        for row in &g.rows {
-            self.row(ui, l, row, g, found, acts);
-        }
-        if g.tab.is_some() && g.rows.len() > 1 {
-            let bottom = ui.cursor().min.y - GAP;
-            let x = top.x + EDGE / 2.0;
-            ui.painter().line_segment([pos2(x, top.y + 8.0), pos2(x, bottom - 8.0)], Stroke::new(2.0_f32, if g.tab == Some(self.active) { look.ink3 } else { look.line }));
+            let top = ui.cursor().min;
+            let from_y = *from.get_or_insert(top.y);
+            // (Its name is being changed: the field takes the row's place.)
+            let renaming = self.renaming_tab.as_ref().is_some_and(|(ti, ..)| Some(*ti) == row.tab && row.focused);
+            if renaming {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), LIVE_H + GAP), egui::Sense::hover());
+                self.rename_field(ui, look, Rect::from_min_size(pos2(r.min.x + EDGE, r.min.y + 5.0), vec2(l.w - 2.0 * EDGE, LIVE_H - 10.0)));
+            } else {
+                self.row(ui, l, row, found, acts);
+            }
+            if g.rows.get(i + 1).is_none_or(|n| n.tab != row.tab) {
+                if row.split && row.tab.is_some() {
+                    let (x, bottom) = (top.x + EDGE / 2.0, ui.cursor().min.y - GAP);
+                    ui.painter().line_segment([pos2(x, from_y + 8.0), pos2(x, bottom - 8.0)], Stroke::new(2.0_f32, if row.tab == Some(self.active) { look.accent } else { look.line }));
+                }
+                from = None;
+            }
         }
     }
 
-    /// Where the tabs under it work, or a tab's own name and then where. A click shows its tab (the first of several: those
-    /// are renamed and closed from their rows).
+    /// A project over its rows: its name, with `+` for a session there; under it the branch, and how many files aren't
+    /// committed, which opens Review on them. A click on the rest goes to the pane last used there.
     fn heading(&mut self, ui: &mut egui::Ui, look: &Look, w: f32, g: &Group, acts: &mut Vec<Act>) {
-        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEAD_H), egui::Sense::hover());
-        let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(w - 2.0 * EDGE, HEAD_H));
+        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.head_h()), egui::Sense::hover());
+        let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(w - 2.0 * EDGE, g.head_h() - HEAD_UNDER));
         let p = ui.painter().clone();
-        let (x, cy) = (slot.min.x + TEXT, r.center().y - 1.0);
-        let mut end = r.max.x - 4.0;
-        if g.broadcast {
-            icons::draw(&p, Icon::Broadcast, icons::center_rect(pos2(end - 7.0, cy), 13.0), look.accent);
-            end -= 18.0;
-        }
-        let resp = g.tab.map(|ti| (ti, ui.interact(r, Id::new(("s-term-group", self.tabs.get(ti).map(|t| t.id))), CLICK)));
-        let hot = resp.as_ref().map_or(0.0, |(_, resp)| ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.1));
-        let nr = look::overline(&p, pos2(x, cy), &g.name, crate::theme::lerp_color(look.ink3, look.ink2, hot), end - x);
-        if let Some(sub) = g.sub.as_ref().filter(|_| end - nr.max.x > 56.0) {
-            look::text_cut(&p, pos2(nr.max.x + 8.0, cy), sub, look::ui(11.5, W::Regular), look.ink3, end - nr.max.x - 8.0);
-        }
-        let Some((ti, resp)) = resp else { return };
-        if g.shared {
-            if resp.on_hover_text(format!("{}  ·  Click to go to the first tab here", g.name)).clicked() {
-                acts.push(Act::Select(ti));
-            }
+        let (x, cy) = (slot.min.x + TEXT, slot.min.y + HEAD_H / 2.0);
+        let Some(project) = &g.project else {
+            look::text_cut(&p, pos2(x, cy), &g.name, look::ui(13.0, W::SemiBold), look.ink3, r.max.x - x);
             return;
+        };
+        let id = Id::new(("s-term-project", &project.root));
+        let resp = ui.interact(r, id, CLICK);
+        let here = g.rows.iter().any(|r| r.focused);
+        let hot = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
+        // ---- "+", quiet until the pointer is on the heading
+        let plus = Rect::from_center_size(pos2(r.max.x - 13.0, cy), vec2(22.0, 22.0));
+        let presp = ui.interact(plus, id.with("new"), CLICK);
+        presp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("New session in {}", g.name)));
+        if presp.hovered() {
+            p.rect_filled(plus, 6.0, look.raised2);
         }
-        let keys = if ti < 9 { format!("  ·  Alt+{}", ti + 1) } else { String::new() };
-        let sub = g.sub.as_ref().map(|s| format!("  ·  {s}")).unwrap_or_default();
-        let resp = resp.on_hover_text(format!("{}{sub}{keys}  ·  Double-click to rename", g.name));
-        if resp.double_clicked() {
-            acts.push(Act::Select(ti));
-            acts.push(Act::StartRename(ti));
-        } else if resp.middle_clicked() {
-            acts.push(Act::CloseTab(ti));
-        } else if resp.clicked() {
-            acts.push(Act::Select(ti));
+        icons::draw(&p, Icon::Plus, icons::center_rect(plus.center(), 12.0), if presp.hovered() { look.ink1 } else { crate::theme::lerp_color(look.ink3, look.ink2, hot) });
+        let ink = crate::theme::lerp_color(if here { look.ink1 } else { look.ink2 }, look.ink1, hot);
+        look::text_cut(&p, pos2(x, cy), &g.name, look::display(14.0), ink, plus.min.x - 6.0 - x);
+        // ---- the branch, whole while it can be, and what isn't committed
+        let mut end = r.max.x - 4.0;
+        let by = slot.min.y + HEAD_H + BRANCH_H / 2.0 - 2.0;
+        if let Some(branch) = &project.branch {
+            if project.changed > 0 {
+                let words = if project.changed == 1 { "1 change".to_string() } else { format!("{} changes", project.changed.min(9999)) };
+                let gal = p.layout_no_wrap(words, look::ui(11.5, W::Medium), Color32::PLACEHOLDER);
+                let cr = Rect::from_min_max(pos2(end - gal.size().x - 12.0, by - 9.0), pos2(end, by + 9.0));
+                let c = ui.interact(cr, id.with("changes"), CLICK);
+                c.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Review {}", g.name)));
+                p.rect_filled(cr, 9.0, if c.hovered() { look.raised2 } else { look.raised.gamma_multiply(0.8) });
+                p.galley_with_override_text_color(pos2(cr.min.x + 6.0, by - gal.size().y / 2.0), gal, if c.hovered() { look.ink1 } else { look.ink2 });
+                let lines = if project.adds + project.dels > 0 { format!("+{} −{} in {}, not committed yet", project.adds, project.dels, files(project.changed)) } else { format!("{} not committed yet", files(project.changed)) };
+                if c.on_hover_text(format!("{lines}\nClick to review them")).clicked() {
+                    acts.push(Act::ReviewOf(project.root.clone()));
+                }
+                end = cr.min.x - 6.0;
+            }
+            icons::draw(&p, Icon::Git, icons::center_rect(pos2(x + 5.0, by), 11.0), look.ink3);
+            look::text_cut(&p, pos2(x + 15.0, by), branch, look::ui(12.0, W::Regular), look.ink3, end - x - 15.0);
         }
-        resp.context_menu(|ui| self.tab_menu(ui, ti, acts));
+        // ---- the clicks
+        let keys = self.keys_for("new-tab").map(|k| format!("  ·  {k}: where the pane with the keyboard is")).unwrap_or_default();
+        if presp.on_hover_text(format!("New session in {}{keys}", g.name)).clicked() {
+            acts.push(Act::OpenAt(project.root.clone()));
+        }
+        let branch = project.branch.as_ref().map(|b| format!("  ·  {b}")).unwrap_or_default();
+        let resp = resp.on_hover_text(format!("{}{branch}\n{}", g.name, project.root.display()));
+        if resp.clicked() {
+            let last = self.used.iter().find(|id| g.rows.iter().any(|r| r.pane == **id)).copied().or(g.rows.first().map(|r| r.pane));
+            acts.extend(last.map(|id| Act::Go(None, id)));
+        }
+        resp.context_menu(|ui| {
+            if ui.button("New session here").clicked() {
+                acts.push(Act::OpenAt(project.root.clone()));
+                ui.close_menu();
+            }
+            if project.branch.is_some() && ui.button("Review its changes").clicked() {
+                acts.push(Act::ReviewOf(project.root.clone()));
+                ui.close_menu();
+            }
+            if ui.button("Copy its path").clicked() {
+                ui.ctx().copy_text(project.root.display().to_string());
+                ui.close_menu();
+            }
+        });
     }
 
     /// A tab's menu: rename, duplicate, move, close.
@@ -1210,12 +1268,16 @@ impl STerm {
             acts.push(Act::DuplicateTab(ti));
             ui.close_menu();
         }
-        if ti > 0 && ui.button("Move up").clicked() {
-            acts.push(Act::MoveTab(ti, ti - 1));
+        // (Among those of its project: the sections keep their order.)
+        let root = |i: usize| self.tabs.get(i).and_then(|t| self.idents.by_pane.get(&t.focus)).map(|w| &w.root);
+        let near: Vec<usize> = (0..n).filter(|&i| root(i) == root(ti)).collect();
+        let at = near.iter().position(|&i| i == ti).unwrap_or(0);
+        if at > 0 && ui.button("Move up").clicked() {
+            acts.push(Act::MoveTab(ti, near[at - 1]));
             ui.close_menu();
         }
-        if ti + 1 < n && ui.button("Move down").clicked() {
-            acts.push(Act::MoveTab(ti, ti + 1));
+        if at + 1 < near.len() && ui.button("Move down").clicked() {
+            acts.push(Act::MoveTab(ti, near[at + 1]));
             ui.close_menu();
         }
         if n > 1 && ui.button("Close other tabs").clicked() {
@@ -1229,9 +1291,9 @@ impl STerm {
         }
     }
 
-    /// One pane's row: an agent's (44 high, 60 with a name on two lines; its card, when it needs the user and is open, or when
-    /// something is written to it) or a shell's (30). The focused pane's is raised. A click shows it.
-    fn row(&mut self, ui: &mut egui::Ui, l: &List, row: &Row, g: &Group, found: &mut Found, acts: &mut Vec<Act>) {
+    /// One pane's row, 44 high: an agent's (60 with a name on two lines; its card, when it needs the user and is open, or when
+    /// something is written to it) or a shell's. The focused pane's is raised. A click shows it.
+    fn row(&mut self, ui: &mut egui::Ui, l: &List, row: &Row, found: &mut Found, acts: &mut Vec<Act>) {
         let (look, turn, key) = (l.look, l.turn, row.key());
         let ctx = ui.ctx().clone();
         let id = Id::new(("s-term-row", row.window, row.pane));
@@ -1245,7 +1307,7 @@ impl STerm {
         let life = ctx.data(|d| d.get_temp::<Life>(id)).unwrap_or(Life { seen: f64::NEG_INFINITY, y: 0.0, h: 0.0, still: now, full: LIVE_H });
         let full = lay.as_ref().filter(|_| ask.is_some() || writes).map_or(life.full, |l| l.h);
         let t = ease(ctx.animate_bool_with_time(id.with("open"), open, if self.config.animations && !l.float { OPEN_S } else { 0.0 }));
-        let h = lay.as_ref().map_or(ROW_H, |l| (l.shut + (full.max(l.shut) - l.shut) * t).round());
+        let h = lay.as_ref().map_or(LIVE_H, |l| (l.shut + (full.max(l.shut) - l.shut) * t).round());
         let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + GAP), egui::Sense::hover());
         let r = Rect::from_min_size(pos2(slot.min.x + EDGE, slot.min.y), vec2(l.w - 2.0 * EDGE, h));
         let life = Life { full, ..life }.drawn(now, r.min.y, h);
@@ -1271,13 +1333,19 @@ impl STerm {
         }
 
         // ---- what takes a click: the row, then what lies on it
-        let resp = ui.interact(r, id, CLICK);
+        let resp = ui.interact(r, id, if row.tab.is_some() && !l.float { CLICK_DRAG } else { CLICK });
+        if let Some(ti) = row.tab {
+            found.rows.push((found.section, ti, r));
+            if resp.dragged() || resp.drag_stopped() {
+                found.drag = Some((ti, resp.drag_stopped()));
+            }
+        }
         let more = lay.as_ref().map_or(0.0, |l| l.more);
         let says_y = r.min.y + 31.0 + more;
-        let mark = pos2(r.max.x - 17.0, if row.agent.is_some() { r.min.y + 14.0 } else { r.center().y });
-        // A pane that is a whole tab closes from its row, as its heading may be other tabs' too: a middle click, or the x of a
-        // shell's (an agent has its state there, and too much to lose).
-        let alone = g.tab.filter(|_| g.rows.len() == 1 && ask.is_none());
+        let mark = pos2(r.max.x - 17.0, r.min.y + 14.0);
+        // A pane that is a whole tab closes from its row: a middle click, or the x of a shell's (an agent has its state there,
+        // and too much to lose).
+        let alone = row.tab.filter(|_| !row.split && ask.is_none());
         let x = alone.filter(|_| row.agent.is_none()).map(|ti| (ti, ui.interact(Rect::from_center_size(mark, vec2(20.0, 20.0)), id.with("x"), CLICK)));
         let p = ui.painter().clone();
         let small = look::mono(11.0);
@@ -1433,39 +1501,31 @@ impl STerm {
             }
             ui.set_clip_rect(clip);
         } else {
-            // ---- a shell: its command, and what tells it from the others
-            let cy = r.center().y;
-            let ink = if row.focused { look.ink1 } else { look.ink3 };
-            icons::draw(&p, row.icon, icons::center_rect(pos2(r.min.x + TILE_X, cy), 16.0), if row.icon == Icon::Broadcast { look.accent } else { ink });
+            // ---- a shell: its name, which stays, and under it the command that runs or ran last, how it ended and when
+            let tr = Rect::from_center_size(pos2(r.min.x + TILE_X, r.min.y + LIVE_H / 2.0), vec2(TILE, TILE));
+            p.rect_filled(tr, 8.0, if row.focused { look.raised2 } else { look.raised });
+            let ink = if row.icon == Icon::Broadcast { look.accent } else if row.icon == Icon::Play { look.good } else if row.focused || row.running { look.ink1 } else { look.ink3 };
+            icons::draw(&p, row.icon, icons::center_rect(tr.center(), 15.0), ink);
             let mut end = r.max.x - 10.0;
-            if row.exit.is_some() {
-                // (The x comes to the right of how it failed.)
-                end = if x.is_some() && hot > 0.0 { mark.x - 14.0 } else { end };
-            } else if let Some(c) = row.attention.filter(|_| !on_x) {
+            let closing = x.is_some() && hot > 0.0 && (!row.running || on_x);
+            if let Some(c) = row.attention.filter(|_| !on_x) {
                 p.circle_filled(mark, 4.0, c);
                 end = mark.x - 10.0;
             } else if row.running && !on_x {
                 look::arc(&p, mark, 13.0, look.ink2, turn);
                 end = mark.x - 13.0;
-            } else if x.is_some() && hot > 0.0 {
+            } else if closing {
                 end = mark.x - 14.0;
             }
-            // How its last command failed, until the next one; or how long the one that runs has.
-            let (tail, tail_ink) = match (row.exit, &row.time) {
-                (Some(code), _) => (Some(format!("exit {code}")), look.bad),
-                (None, time) => (time.clone().filter(|_| row.running), look.ink3),
-            };
-            if let Some(s) = tail {
-                end = p.text(pos2(end, cy + 0.5), Align2::RIGHT_CENTER, s, small.clone(), tail_ink).min.x - 8.0;
+            if let Some(t) = &row.time {
+                end = p.text(pos2(end, r.min.y + 14.5), Align2::RIGHT_CENTER, t, small.clone(), ink3).min.x - 8.0;
             }
-            // Beside a long command there is still room for its number, or the end of its folder.
-            let font = look::ui(12.0, W::Regular);
-            let aside_w = row.aside.as_ref().map_or(0.0, |s| (p.layout_no_wrap(s.clone(), font.clone(), look.ink3).size().x + 14.0).min(84.0));
-            let nr = look::text_cut(&p, pos2(nx, cy), &row.name, look::ui(13.0, W::Medium), if row.idle { look.ink2 } else { look.ink1 }, end - nx - aside_w);
-            if let Some(s) = &row.aside {
-                let dot = look::text(&p, pos2(nr.max.x + 5.0, cy + 0.5), Align2::LEFT_CENTER, "· ", font.clone(), look.ink3, 0.0);
-                look::place_cut(&p, pos2(dot.max.x, cy + 0.5), s, font, look.ink3, end - dot.max.x);
+            look::text_cut(&p, pos2(nx, r.min.y + 14.0), &row.name, look::ui(13.0, W::SemiBold), if row.focused || row.running { look.ink1 } else { look.ink2 }, end - nx);
+            let mut end = r.max.x - 10.0;
+            if let Some(code) = row.exit {
+                end = p.text(pos2(end, says_y), Align2::RIGHT_CENTER, format!("exit {code}"), small.clone(), look.bad).min.x - 8.0;
             }
+            look::text_cut(&p, pos2(nx, says_y), &row.did, look::mono(11.5), if row.running { look.ink2 } else { look.ink3 }, end - nx);
         }
         if let Some((at, fr, resp)) = &fig {
             if on_fig {
@@ -1503,7 +1563,7 @@ impl STerm {
         }
         if let Some((ti, xr)) = x {
             // Over a mark only with the pointer on it.
-            if on_x || (!row.running && row.attention.is_none() && hot > 0.0) || (row.exit.is_some() && hot > 0.0) {
+            if on_x || (!row.running && row.attention.is_none() && hot > 0.0) {
                 if on_x {
                     p.rect_filled(Rect::from_center_size(mark, vec2(20.0, 20.0)), 5.0, look.raised2);
                 }
@@ -1534,6 +1594,7 @@ impl STerm {
         match (picked, ask.and_then(|c| c.menu.as_ref())) {
             (Some(i), Some(m)) => acts.push(Act::Answer(row.pane, m.clone(), i)),
             (Some(_), None) => self.telling.write_to(key),
+            _ if resp.double_clicked() && !l.float && row.tab.is_some() => acts.extend(row.tab.map(Act::StartRename)),
             _ if resp.clicked() => {
                 // (There, the keyboard writes to it.)
                 if self.telling.open == Some(key) {
@@ -1544,8 +1605,8 @@ impl STerm {
             _ if resp.middle_clicked() => acts.extend(alone.map(Act::CloseTab)),
             _ => {}
         }
-        if let Some(ti) = g.tab.filter(|_| !l.float) {
-            let split = g.rows.len() > 1;
+        if let Some(ti) = row.tab.filter(|_| !l.float) {
+            let split = row.split;
             let mut write = false;
             resp.context_menu(|ui| {
                 if hint.is_some() && !writes {
@@ -1752,7 +1813,7 @@ impl STerm {
         let who: Vec<(&str, &str)> = groups.iter().flat_map(|g| &g.rows).filter_map(|r| r.agent.as_ref().map(|a| (a.tool, r.name.as_str()))).collect();
         let mut tags = rail_tags(&who).into_iter();
         for (gi, g) in groups.iter().enumerate() {
-            if gi > 0 && !g.joined {
+            if gi > 0 {
                 p.hline(cx - 12.0..=cx + 12.0, y + 4.0, Stroke::new(1.0_f32, look.hair));
                 y += 9.0;
             }
@@ -1906,7 +1967,7 @@ impl STerm {
                     ui.set_width(CARD_W);
                     let (r, _) = ui.allocate_exact_size(vec2(CARD_W, HEAD_H - 4.0), egui::Sense::hover());
                     look::overline(ui.painter(), pos2(r.min.x + TEXT, r.center().y - 2.0), row.place.as_deref().unwrap_or(&g.name).replace(" ⎇ ", " · ").as_str(), look.ink3, CARD_W - 2.0 * TEXT);
-                    self.row(ui, &l, row, g, &mut found, acts);
+                    self.row(ui, &l, row, &mut found, acts);
                 });
             });
             peek.card = out.response.rect;
@@ -1982,7 +2043,7 @@ mod tests {
             let mut a = agent(window, state, wait, None, true);
             a.menu = menu.then(|| crate::ctl::Menu { options: vec!["Yes".into(), "No".into()], selected: 0, question: Vec::new() });
             let agent = Some(Live { tool: "claude", pgid: 1, hue: Color32::WHITE, state, say: String::new(), time: None, ink: Color32::WHITE, edits: None, ask: asks(&a) });
-            Row { window, pane: 1, name: String::new(), agent, place: None, aside: None, icon: Icon::Terminal, running: false, was: false, idle: false, focused: false, attention: None, hidden: false, exit: None, time: None }
+            Row { window, pane: 1, name: String::new(), agent, place: None, icon: Icon::Terminal, did: String::new(), running: false, idle: false, focused: false, attention: None, hidden: false, exit: None, time: None, tab: None, split: false, tie: None }
         };
         let (blocked, done) = (Some(State::Blocked), Some(State::Done));
         assert_eq!(row(None, blocked, Some(Wait::Question), false).hint(false), Some("Your answer"));
@@ -2035,23 +2096,35 @@ mod tests {
         assert!(opened(&[], 100.0, &[k(1)]).is_empty());
     }
 
+    /// A shell's second line: the command, running since, or ended a while ago; before any, its shell's name.
     #[test]
-    fn tabs_in_one_place_share_a_heading() {
-        let w = |own: Option<&str>, at: &str| Works { own: own.map(String::from), place: at.rsplit('/').next().unwrap().into(), at: at.into() };
-        let h = headings(&[w(None, "proj · main"), w(None, "proj · main"), w(None, "proj · fix"), w(Some("Server"), "proj · fix"), w(None, "proj · fix"), w(None, "~/a/docs"), w(None, "~/b/docs")]);
-        let one = |n: &str| Some((n.to_string(), None));
-        assert_eq!(h, [one("proj · main"), None, one("proj · fix"), Some(("Server".into(), Some("proj · fix".into()))), one("proj · fix"), one("docs"), one("docs")]);
+    fn a_shells_row_says_the_last_thing_that_happened() {
+        let back = |s: u64| Some(Instant::now() - Duration::from_secs(s));
+        let who = |ran: Option<&str>, started, ended| super::super::ident::Ident {
+            ran: ran.map(String::from),
+            run: ran.map(|r| crate::commands::Command { n: 1, text: Some(r.into()), started, ended, code: None }),
+            ..Default::default()
+        };
+        assert_eq!(did(&who(None, None, None), "zsh"), ("zsh".into(), false, None));
+        assert_eq!(did(&who(Some("ls"), back(200), back(190)), "zsh"), ("ls".into(), false, Some("3m".into())));
+        assert_eq!(did(&who(Some("cargo test"), back(80), None), "zsh"), ("cargo test".into(), true, Some("1:20".into())));
+        assert_eq!(did(&who(Some("ls"), back(0), None), "zsh"), ("ls".into(), false, None), "nothing blinks for a quick one");
     }
 
     #[test]
-    fn no_two_shells_read_the_same() {
-        let s = |pane, ran: Option<&str>, place: &str, home| Shell { pane, ran: ran.map(String::from), place: place.into(), shell: "bash".into(), home };
-        let l = |shells: &[Shell]| shell_labels(shells).into_iter().map(|(n, a)| a.map_or(n.clone(), |a| format!("{n} · {a}"))).collect::<Vec<_>>();
-        assert_eq!(l(&[s(1, Some("cargo test"), "~/proj", true), s(2, Some("git log"), "~/proj/src", false), s(3, None, "~/proj", true)]), ["cargo test", "git log · ~/proj/src", "proj · bash"]);
-        // Numbered by age, not by where they stand.
-        assert_eq!(l(&[s(8, None, "~/proj", true), s(3, None, "~/proj", true), s(5, None, "~/notes", true)]), ["proj · shell 2", "proj · shell 1", "notes · bash"]);
-        assert_eq!(l(&[s(1, Some("ls"), "~/proj", true), s(2, Some("ls"), "~/proj", true)]), ["ls · shell 1", "ls · shell 2"]);
-        assert_eq!(l(&[s(1, None, "~", false), s(2, None, "/", false)]), ["~ · bash", "/ · bash"]);
+    fn a_dragged_row_lands_where_the_line_showed() {
+        // The section's tabs are the 0th, 2nd and 5th of all.
+        let tabs = [0, 2, 5];
+        assert_eq!([0, 1, 2, 3].map(|slot| slot_of(&tabs, 2, slot)), [Some(0), None, None, Some(5)]);
+        assert_eq!([0, 1, 2, 3].map(|slot| slot_of(&tabs, 0, slot)), [None, None, Some(4), Some(5)]);
+        assert_eq!([0, 1, 2, 3].map(|slot| slot_of(&tabs, 5, slot)), [Some(0), Some(2), None, None]);
+    }
+
+    #[test]
+    fn a_split_tab_says_its_name_once_in_each_project() {
+        let row = |tab, tie: Option<&str>| Row { window: None, pane: 1, name: String::new(), agent: None, place: None, icon: Icon::Terminal, did: String::new(), running: false, idle: true, focused: false, attention: None, hidden: false, exit: None, time: None, tab: Some(tab), split: tie.is_some(), tie: tie.map(|t| (t.into(), false)) };
+        let g = Group { project: None, name: String::new(), rows: vec![row(0, None), row(1, Some("Thesis")), row(1, Some("Thesis")), row(2, Some("Server"))] };
+        assert_eq!((0..4).map(|i| g.tied(i).is_some()).collect::<Vec<_>>(), [false, true, false, true]);
     }
 
     #[test]

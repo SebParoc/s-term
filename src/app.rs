@@ -819,11 +819,14 @@ impl STerm {
             Action::NewWindow => self.new_window(),
             Action::NextTab | Action::PrevTab if !self.tabs.is_empty() => {
                 let n = self.tabs.len();
-                self.active = if action == Action::NextTab { (self.active + 1) % n } else { (self.active + n - 1) % n };
+                // (As the roster lists them, from top to bottom.)
+                let order = self.tab_order();
+                let at = order.iter().position(|&i| i == self.active).unwrap_or(0);
+                self.active = order[if action == Action::NextTab { (at + 1) % n } else { (at + n - 1) % n }];
             }
             Action::SelectTab(i) => {
-                if i < self.tabs.len() {
-                    self.active = i;
+                if let Some(&t) = self.tab_order().get(i) {
+                    self.active = t;
                 }
             }
             Action::NextPane => self.cycle_pane(true),

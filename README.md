@@ -112,21 +112,24 @@ should talk to. Both are optional, and you can change them later in Settings.
 Two surfaces: a darker frame with the **roster** down its left side, and one lighter sheet, the **stage**, that holds
 the panes. There is no title bar, tab strip or status bar.
 
-- **The roster** says who is in each pane and what waits for you, each once.
-  - **Sessions:** a row per pane, in tab order (`Alt+1`…`Alt+9`), under a heading that says where they work (the project
-    and branch). Tabs that work in the same place share a heading; a tab you gave a name has its own, and the panes of
-    a split tab are tied by a line at their left. An agent (Claude Code, Codex, Antigravity) has a tile in its own
-    colour with its tool's glyph (dimmed while it is idle), its name, since when, and a mark for its state (a turning
-    arc while it works, a tick when it's done); under them what it does and **what it changed**: the lines added and
-    removed in the files it edited that aren't committed yet, or how many files, when its project isn't the one in
-    view. Click that figure to see them in Review. What its conversation has cost is in the tooltip. A shell
-    has the command it runs or ran last (also without the prompt script, for what ran half a second or more), else its
-    folder; two that would read the same get a number. The focused pane is raised; a dot marks a pane with something
-    you haven't seen (a bell, a command that ended). Click a row to go to that pane, middle-click a tab's only pane to
-    close the tab, and right-click a row to rename, duplicate, move or close its tab, or close the others. Click a
-    heading to show its (first) tab; when it is of one tab, double-click it to rename the tab. Agents in other S-term
-    windows follow under their own heading: click one and its window comes to the front, at that pane, even from
-    minimised.
+- **The roster** is a map: which projects are open, who is in each, and what they are doing or wait for, each once.
+  - **A section per project**, in the order they were opened, which never changes by itself; worktrees of one repository
+    stand together. Its heading has the branch and how many files aren't committed (click that to review them, whichever
+    project you are in), and a **+** that opens a session there. Every pane is under the project *it* works in, also when a
+    split tab spans two. Folders outside a repository are under *Home*, or their own first folder.
+  - **A row per pane**, with a name that no command changes and, under it, the latest thing that happened. An agent (Claude
+    Code, Codex, Antigravity) has a tile in its own colour with its tool's glyph (dimmed while it is idle), its task, since
+    when, and a mark for its state (a turning arc while it works, a tick when it's done); under them what it is at
+    (*Editing model.py*) and **what it changed**: the lines added and removed in the files it edited that aren't
+    committed yet, or how many files. Click that figure to see them in Review. What its conversation has cost is in the tooltip.
+    A shell is called by its place in the project (*Shell*, *src*, *src 2*), and under that is the command it runs, for
+    how long, or the last one it ran, how long ago, and `exit 2` when that failed.
+  - The focused pane is raised, and the panes of a split tab are tied by a line at their left, in the accent for the tab on
+    the stage. A dot marks a pane with something you haven't seen (a bell, a command that ended). Click a row to go to that
+    pane, double-click it to give it a name of yours, drag it to another place in its project, middle-click a tab's only pane
+    to close it, and right-click for the rest. `Alt+1`…`Alt+9` and `Ctrl+PgUp`/`Ctrl+PgDn` go through the tabs as the roster
+    lists them. Agents in other S-term windows follow under their own heading: click one and its window comes to the
+    front, at that pane, even from minimised.
   - **Who needs you:** the row of an agent that waits on a question (or failed while you weren't looking) turns amber
     (or red) where it stands, with its question and how long it has waited, and opens into a card. When the question
     is on screen in this window, the card has its answers as buttons (*Allow*, *Deny*, *Always for cargo test*…), and
@@ -147,20 +150,19 @@ the panes. There is no title bar, tab strip or status bar.
     or here. Both stay in view under the list.
   - **The foot:** your plan's 5-hour use and when it resets, over a thin bar, and what today has cost at API prices
     (with the focused agent's context, or the week's use). Click it for the AI usage view. The gear opens Settings.
-  - A shell whose last command failed says so in its row (`exit 127`), and one that runs something, for how long.
   - Drag the roster's edge to make it 220 to 480 px wide; double-click it to go back. A long name takes a second line.
   - Under 940 px wide (1180 with the inspector or Review open) the roster becomes a rail: how many need you, a tile per
     agent in its colour, an icon per shell. Rest the pointer on a tile and its row opens beside it, with its question, its
     answers and the field.
-- **The stage's head:** what the focused pane is doing (or the name you gave the tab: double-click to rename) and where, the **island** in the
-  middle (click it, or `Ctrl+Shift+P`, for [the box](#the-box) that goes anywhere; it says when S-term is working
+- **The stage's head:** where you are (the project, its branch, the folder in it), the **island** in the middle, always in
+  the same place (click it, or `Ctrl+Shift+P`, for [the box](#the-box) that goes anywhere; it says when S-term is working
   or waiting for your OK), **Files · Review** (with how many files changed), **⋯** with History, Launchpad, AI usage and Settings (a green dot
   while a launcher runs), and the window buttons (close; minimize and maximize
   are optional). Drag the head's empty space to move the window, and double-click it to maximize. Settings →
   Appearance → *System title bar* uses your desktop's title bar instead.
 - **The inspector:** the side panel's views as a sheet at the stage's right. Drag its left edge to resize it.
-- **A pane's header** (in a tab with several) has its agent's tile, as in the roster, and what it does. It names the place only
-  when that isn't the tab's.
+- **A pane's header** (in a tab with several) has the tile and the name its row has. It names the project only when that
+  isn't the focused pane's.
 
 ## Panes and tabs
 
@@ -735,10 +737,11 @@ glibc as new as yours.
 | `src/ctl.rs` | `s-term agents`, `read` and `send`: agents in different panes reading and messaging each other |
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
-| `src/app/roster.rs` | The roster: a row per pane under where it works, which opens into a card with the answers when its agent needs you, and the field to write to it; New session, New task, the foot; the rail when narrow, and its cards |
-| `src/app/stage.rs` | The stage's head (the title, the island, Files and Review, the ⋯ menu, the window buttons), and how Review and a pane share the stage |
+| `src/app/roster.rs` | The roster: a section per project, a row per pane that works there, which opens into a card with the answers when its agent needs you, and the field to write to it; New session, New task, the foot; the rail when narrow, and its cards |
+| `src/app/stage.rs` | The stage's head (the place, the island, Files and Review, the ⋯ menu, the window buttons), and how Review and a pane share the stage |
 | `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the marks, badges, key hints and buttons it draws with |
-| `src/app/ident.rs` | Who is in each pane: a name, project, branch, colour, state and cost, and what each agent has changed |
+| `src/app/ident.rs` | Who is in each pane: a name that stays, its last command, colour, state and cost, and what each agent has changed |
+| `src/projects.rs` | The projects the panes work in, in an order that stays, their branches and how much isn't committed |
 | `src/app/chrome.rs` | What the frame's clicks ask for, tab names, the window's edge and resizing |
 | `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
 | `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`), and the other panes that have what this one hasn't |
