@@ -114,12 +114,13 @@ the panes. There is no title bar, tab strip or status bar.
     arc while it works, a tick when it's done); under them what it does and **what it changed**: the lines added and
     removed in the files it edited that aren't committed yet, or how many files, when its project isn't the one in
     view. Click that figure to see them in Source control. What its conversation has cost is in the tooltip. A shell
-    has the command it runs or ran last (also without the prompt script, for what ran half a second or more), else its folder; two that would read the same get
-    a number. The focused pane is raised; a dot marks a pane with something you haven't seen (a bell, a command that
-    ended). Click a row to go to that pane, middle-click a tab's only pane to close the tab, and right-click a row to
-    rename, duplicate, move or close its tab, or close the others. Click a heading to show its (first) tab;
-    when it is of one tab, double-click it to rename the tab. Agents in other S-term windows follow under their own heading: click one and its window
-    comes to the front, at that pane, even from minimised.
+    has the command it runs or ran last (also without the prompt script, for what ran half a second or more), else its
+    folder; two that would read the same get a number. The focused pane is raised; a dot marks a pane with something
+    you haven't seen (a bell, a command that ended). Click a row to go to that pane, middle-click a tab's only pane to
+    close the tab, and right-click a row to rename, duplicate, move or close its tab, or close the others. Click a
+    heading to show its (first) tab; when it is of one tab, double-click it to rename the tab. Agents in other S-term
+    windows follow under their own heading: click one and its window comes to the front, at that pane, even from
+    minimised.
   - **Who needs you:** the row of an agent that waits on a question (or failed while you weren't looking) turns amber
     (or red) where it stands, with its question and how long it has waited, and opens into a card. When the question
     is on screen in this window, the card has its answers as buttons (*Allow*, *Deny*, *Always for cargo test*…), and
