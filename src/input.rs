@@ -452,13 +452,15 @@ pub struct KeyTarget {
 /// end of the frame (egui's Copy, Cut and Paste events carry none of their own; their key's release, when
 /// it comes in the same frame, says what was held). Each key decides
 /// alone what happens to its own character, so a shortcut never types one and a Ctrl key never
-/// swallows the next key's.
-pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMap<String, String>, to: KeyTarget) -> Vec<KeyOut> {
+/// swallows the next key's. Each comes with the place of the first event after it (and after its own character), where
+/// the rest of the frame begins when a shortcut opened something that takes the keyboard (`keys_after`).
+pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMap<String, String>, to: KeyTarget) -> Vec<(usize, KeyOut)> {
     use Action::*;
     let mut out = Vec::new();
     let mut after_key = TextAfterKey::Type;
     let esc = |alt: bool, b: u8| if alt { vec![0x1b, b] } else { vec![b] };
     for (i, ev) in events.iter().enumerate() {
+        let mut next = i + 1;
         match ev {
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let (key, m) = (*key, *modifiers);
@@ -467,17 +469,18 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
                 // without a Key event), and is typed.
                 let has_text = !(m.ctrl || m.command || matches!(key, Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::Escape | Key::Tab | Key::Backspace | Key::Enter | Key::Insert | Key::Delete | Key::Home | Key::End | Key::PageUp | Key::PageDown) || (Key::F1 as usize..=Key::F35 as usize).contains(&(key as usize)));
                 after_key = if has_text { TextAfterKey::Drop } else { TextAfterKey::Type };
+                next += usize::from(has_text && matches!(events.get(next), Some(egui::Event::Text(_))));
                 if key == Key::Escape && to.search_open {
-                    out.push(KeyOut::CloseSearch);
+                    out.push((next, KeyOut::CloseSearch));
                     continue;
                 }
                 let action = action_for_with(key, m, bindings).filter(|a| !(to.alt_screen && matches!(a, ScrollPageUp | ScrollPageDown | ScrollTop | ScrollBottom)));
                 if let Some(a) = action {
-                    out.push(KeyOut::Action(a));
+                    out.push((next, KeyOut::Action(a)));
                     continue;
                 }
                 if let Some((bytes, _)) = key_to_bytes(key, m, to.app_cursor) {
-                    out.push(KeyOut::Bytes(bytes));
+                    out.push((next, KeyOut::Bytes(bytes)));
                 } else if has_text && m.alt {
                     after_key = TextAfterKey::Meta;
                 } else {
@@ -485,8 +488,8 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
                 }
             }
             egui::Event::Text(t) => match std::mem::take(&mut after_key) {
-                TextAfterKey::Type => out.push(KeyOut::Bytes(t.clone().into_bytes())),
-                TextAfterKey::Meta => out.push(KeyOut::Bytes([&b"\x1b"[..], t.as_bytes()].concat())),
+                TextAfterKey::Type => out.push((next, KeyOut::Bytes(t.clone().into_bytes()))),
+                TextAfterKey::Meta => out.push((next, KeyOut::Bytes([&b"\x1b"[..], t.as_bytes()].concat()))),
                 TextAfterKey::Drop => {}
             },
             // egui-winit turns Ctrl(+Shift)(+Alt)+C, X and V into these and drops their Key events, so a
@@ -507,10 +510,10 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
                 };
                 let mods = events[i + 1..].iter().find_map(held).unwrap_or(mods);
                 if let Some(a) = action_for_with(key, mods, bindings) {
-                    out.push(KeyOut::Action(a));
+                    out.push((next, KeyOut::Action(a)));
                     continue;
                 }
-                out.push(match (ev, mods.shift) {
+                let sent = match (ev, mods.shift) {
                     (egui::Event::Copy, true) => KeyOut::CopySelection,
                     (egui::Event::Paste(s), true) => KeyOut::Paste(s.clone()),
                     (egui::Event::Cut, true) => continue,
@@ -518,13 +521,52 @@ pub fn keyboard_frame(events: &[egui::Event], mods: Modifiers, bindings: &HashMa
                     (egui::Event::Copy, false) => KeyOut::Bytes(esc(mods.alt, 0x03)),
                     (egui::Event::Cut, false) => KeyOut::Bytes(esc(mods.alt, 0x18)),
                     _ => KeyOut::Bytes(esc(mods.alt, 0x16)),
-                });
+                };
+                out.push((next, sent));
             }
             // Only the event right after a key can be its character.
             _ => after_key = TextAfterKey::Type,
         }
     }
     out
+}
+
+/// The keyboard's events of a frame from `from` on, taken out of it: what was typed after a shortcut is for what the shortcut
+/// opened, which can only take it in a later frame. The pointer's stay.
+pub fn keys_after(events: &mut Vec<egui::Event>, from: usize) -> Vec<egui::Event> {
+    use egui::Event as E;
+    let (keys, rest): (Vec<_>, Vec<_>) = events.split_off(from.min(events.len())).into_iter().partition(|e| matches!(e, E::Key { .. } | E::Text(_) | E::Copy | E::Cut | E::Paste(_) | E::Ime(_)));
+    events.extend(rest);
+    keys
+}
+
+/// How many of a frame's events the box (`finder.rs`) can take at once. It answers Enter and the arrows from the rows of the
+/// frame before, so those that come after a change of its words wait a frame, for the rows of the new ones; and what
+/// follows an Enter or an Esc is for whatever is there then.
+pub fn box_cut(events: &[egui::Event]) -> usize {
+    use egui::Event as E;
+    let mut edited = false;
+    for (i, ev) in events.iter().enumerate() {
+        match ev {
+            E::Text(_) | E::Paste(_) | E::Cut | E::Ime(_) => edited = true,
+            E::Key { key: Key::Backspace | Key::Delete, pressed: true, .. } => edited = true,
+            E::Key { key: Key::ArrowDown | Key::ArrowUp | Key::PageDown | Key::PageUp, pressed: true, .. } if edited => return i,
+            E::Key { key: Key::Enter | Key::Escape, pressed: true, .. } => return if edited { i } else { i + 1 },
+            _ => {}
+        }
+    }
+    events.len()
+}
+
+/// What `keys` type at the end of `text`, for a field that can't be handed the events themselves.
+pub fn type_into(text: &mut String, keys: &[egui::Event]) {
+    for k in keys {
+        match k {
+            egui::Event::Text(t) | egui::Event::Paste(t) => text.push_str(t),
+            egui::Event::Key { key: Key::Backspace, pressed: true, .. } => drop(text.pop()),
+            _ => {}
+        }
+    }
 }
 
 /// How the program asked for mouse positions to be written: SGR (mode 1006), UTF-8 (1005) or X10's bytes.
@@ -675,7 +717,7 @@ mod tests {
     }
 
     fn frame(events: &[Vec<egui::Event>], mods: Modifiers, to: KeyTarget) -> Vec<KeyOut> {
-        keyboard_frame(&events.concat(), mods, &HashMap::new(), to)
+        keyboard_frame(&events.concat(), mods, &HashMap::new(), to).into_iter().map(|(_, o)| o).collect()
     }
 
     #[test]
@@ -744,6 +786,41 @@ mod tests {
         let mut moved = HashMap::new();
         moved.insert("zoom-pane".to_string(), "Ctrl+Shift+Z".to_string());
         assert_eq!(keyboard_frame(&[egui::Event::Cut], cs, &moved, t), vec![]);
+    }
+
+    /// A slow frame can hold a shortcut that opens the box and all that was typed for it: none of that is the shell's.
+    #[test]
+    fn what_follows_a_shortcut_is_cut_off_there() {
+        let cs = Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+        let (none, alt) = (Modifiers::NONE, Modifiers { alt: true, ..Default::default() });
+        let release = vec![egui::Event::Key { key: Key::P, physical_key: None, pressed: false, repeat: false, modifiers: cs }];
+        let mut events = [press(Key::L, none, Some("l")), press(Key::P, cs, None), release, press(Key::R, none, Some("r")), vec![egui::Event::PointerGone], press(Key::Enter, none, None)].concat();
+        let out = keyboard_frame(&events, none, &HashMap::new(), KeyTarget::default());
+        assert_eq!(out[..2], [(2, KeyOut::Bytes(b"l".to_vec())), (3, KeyOut::Action(Action::OpenPalette))]);
+        let held = keys_after(&mut events, out[1].0);
+        assert_eq!(events.len(), 4, "the pointer's event stays: {events:?}");
+        assert_eq!(events[3], egui::Event::PointerGone);
+        let mut typed = String::new();
+        type_into(&mut typed, &held);
+        assert_eq!((held.len(), typed.as_str()), (4, "r"));
+        // A shortcut's own character goes with it.
+        let own = press(Key::Num2, alt, Some("2"));
+        assert_eq!(keyboard_frame(&own, alt, &HashMap::new(), KeyTarget::default()), [(2, KeyOut::Action(Action::SelectTab(1)))]);
+        assert!(keys_after(&mut own.clone(), 9).is_empty());
+    }
+
+    #[test]
+    fn the_box_answers_enter_for_the_words_before_it() {
+        let none = Modifiers::NONE;
+        let (r, enter, down, back) = (press(Key::R, none, Some("r")), press(Key::Enter, none, None), press(Key::ArrowDown, none, None), press(Key::Backspace, none, None));
+        let cut = |v: &[&Vec<egui::Event>]| box_cut(&v.iter().flat_map(|e| e.iter().cloned()).collect::<Vec<_>>());
+        assert_eq!(cut(&[&r, &r]), 4, "words alone go in at once");
+        assert_eq!(cut(&[&r, &enter]), 2, "Enter waits for the rows of the new words");
+        assert_eq!(cut(&[&back, &down, &enter]), 1);
+        assert_eq!(cut(&[&down, &down, &enter, &r]), 3, "what follows Enter isn't the box's");
+        let mut typed = String::from("ab");
+        type_into(&mut typed, &[back, r].concat());
+        assert_eq!(typed, "ar");
     }
 
     #[test]

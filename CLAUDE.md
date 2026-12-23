@@ -194,7 +194,10 @@ To move or replace one:
 `input::action_for` maps keys to an `Action`, and `STerm::do_action` carries it out. Keys with no action go through
 `input::key_to_bytes` to `send_input`, which writes to every pane in the tab when broadcast is on. While
 `modal_open()` is true (palette, settings, setup or viewer), overlays take all keyboard input and nothing reaches the
-shell.
+shell. A frame can last a second on a busy PC and hold a shortcut with all that was typed after it: `keys_moved` cuts the
+frame there when the shortcut opened something that takes the keyboard, and `feed_keys` (from `raw_input_hook`) gives the rest
+to the field once it has the focus. A new action that opens a text field beside the panes goes in `keys_moved`. `box_cut` does
+the same inside the box, so Enter always answers for the words before it.
 
 - To add an action: add the `Action` variant, its binding in `action_for`, its handling in `do_action`, an entry in
   the palette's command list (`app/palette.rs`), and a row in the README shortcut table.

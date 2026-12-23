@@ -152,7 +152,8 @@ the panes. There is no title bar, tab strip or status bar.
 
 - **A new pane** offers, until you type in it, what you may be there for: an agent to start in its folder, conversations
   to go on with, the folders you worked in lately and your launchers. A click types the line you would (`cd …`,
-  `claude --resume …`) and runs it. *Hide*, or Settings → Appearance → *Offers in a new pane*, turns them off.
+  `claude --resume …`) and runs it. Only the words react, and only in the pane that has the keyboard: any other click just
+  gives it the keyboard. *Hide*, or Settings → Appearance → *Offers in a new pane*, turns them off.
 - **The shortcuts:** hold `Ctrl+Shift` for a moment and a card shows what each key does with them, as they are bound
   now. Any key puts it away. Settings → Keybindings → *Show the shortcuts* turns it off.
 - `Ctrl+Shift+E` splits side by side and `Ctrl+Shift+O` splits top and bottom. The new pane opens in the focused
@@ -287,7 +288,8 @@ A card over the panes for files, Markdown and images. It reads the file again wh
 
 - **Open folder** shows the file in your file manager, selected there. **Open** uses the desktop's program for it, and
   **Edit** your editor: the one in Settings → Explorer, or else `$VISUAL` or `$EDITOR`. One that runs in a terminal gets a
-  pane beside the focused one.
+  pane beside the focused one. For Markdown the first button hands the file to the program you use for it, by name (*Open in
+  S-docs*).
 - Click a folder of the path under the name to see it in the Explorer.
 - The switch changes between the file (Markdown: formatted or source) and *Changes*, which shows what changed in it in [Review](#review).
 - `Ctrl+F` finds in the file, `Alt+Z` wraps long lines, `Alt+↑` and `Alt+↓` go to the folder's previous and next file, and `Alt+←` and `Alt+→` go back and forward. `Esc` closes it.
@@ -523,7 +525,7 @@ minute or so of signing in there. **Try again** asks once more.
 - your launchers (*Run: name*)
 
 Before you type, it shows what is likely next: the agents that wait, the panes you used last (so `Ctrl+Shift+P`,
-`Enter` goes back and forth between two), recent files and commands. `↑`/`↓` move and `Enter` picks; *All …* beside a
+`Enter` goes back and forth between two), recent files and commands. `↑`/`↓` move, and the row in the accent's colour says what `Enter` does; *All …* beside a
 group shows only that group. With an API key, a row asks S-term
 what you typed: the first one when it reads like a question, else the last.
 

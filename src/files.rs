@@ -454,6 +454,42 @@ pub fn open_external(what: &std::ffi::OsStr, token: Token) {
     }
 }
 
+/// The name of the program the desktop opens the first of `mimes` with that has one, from the lists xdg-open goes by: the
+/// user's and the system's choices (mimeapps.list), then what the installed programs say they open (mimeinfo.cache). Reads a
+/// few files: not on the UI thread.
+pub fn default_app(mimes: &[&str]) -> Option<String> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    let home = var("HOME").map(PathBuf::from)?;
+    let list = |k: &str, or: &str| std::env::split_paths(&var(k).unwrap_or_else(|| or.into())).collect::<Vec<_>>();
+    let config: Vec<PathBuf> = std::iter::once(var("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from)).chain(list("XDG_CONFIG_DIRS", "/etc/xdg")).collect();
+    let apps: Vec<PathBuf> = std::iter::once(var("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from)).chain(list("XDG_DATA_DIRS", "/usr/local/share:/usr/share")).map(|d| d.join("applications")).collect();
+    let desktop = var("XDG_CURRENT_DESKTOP").map(|d| d.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let names: Vec<String> = desktop.split(':').filter(|d| !d.is_empty()).map(|d| format!("{d}-mimeapps.list")).chain(["mimeapps.list".to_string()]).collect();
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    let mut chosen: Vec<String> = config.iter().chain(&apps).flat_map(|d| names.iter().map(move |n| read(d.join(n)))).collect();
+    chosen.retain(|s| !s.is_empty());
+    let known: Vec<String> = apps.iter().map(|d| read(d.join("mimeinfo.cache"))).collect();
+    let name = |id: String| apps.iter().find_map(|d| app_name(&read(d.join(&id))));
+    mimes.iter().find_map(|mime| {
+        let picked = chosen.iter().flat_map(|s| apps_for(s, "Default Applications", mime));
+        let added = chosen.iter().flat_map(|s| apps_for(s, "Added Associations", mime));
+        picked.chain(added).chain(known.iter().flat_map(|s| apps_for(s, "MIME Cache", mime))).find_map(name)
+    })
+}
+
+/// The desktop entries `mime` has in a group of a mimeapps.list or mimeinfo.cache.
+fn apps_for(list: &str, group: &str, mime: &str) -> Vec<String> {
+    let mut lines = list.lines().map(str::trim).skip_while(|l| l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) != Some(group)).skip(1).take_while(|l| !l.starts_with('['));
+    let ids = lines.find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == mime)).map_or("", |(_, v)| v);
+    ids.split(';').map(str::trim).filter(|id| !id.is_empty()).map(String::from).collect()
+}
+
+/// The program's name in its desktop entry.
+fn app_name(entry: &str) -> Option<String> {
+    let mut lines = entry.lines().map(str::trim).skip_while(|l| *l != "[Desktop Entry]").skip(1).take_while(|l| !l.starts_with('['));
+    lines.find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "Name")).map(|(_, v)| v.trim().to_string()).filter(|n| !n.is_empty())
+}
+
 /// Opens the folder of `p` in the file manager with `p` selected in it, or just the folder when the file manager can't
 /// select (no org.freedesktop.FileManager1). Waits for it: not on the UI thread.
 pub fn show_in_folder(p: &Path, token: Token) {
@@ -547,6 +583,16 @@ mod tests {
 
     fn read(p: &Path) -> String {
         std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn a_program_is_found_by_what_it_opens() {
+        let list = "[Added Associations]\ntext/markdown=code.desktop;\n\n[Default Applications]\ntext/plain=org.gnome.TextEditor.desktop\ntext/markdown = s-docs.desktop;gedit.desktop;\n[Other]\ntext/html=x.desktop\n";
+        assert_eq!(apps_for(list, "Default Applications", "text/markdown"), ["s-docs.desktop", "gedit.desktop"]);
+        assert_eq!(apps_for(list, "Added Associations", "text/markdown"), ["code.desktop"]);
+        assert!(apps_for(list, "Default Applications", "text/html").is_empty(), "that is another group's");
+        assert_eq!(app_name("[Desktop Entry]\nType=Application\nName[it]=S-docs it\nName=S-docs\n[Desktop Action new]\nName=New"), Some("S-docs".into()));
+        assert_eq!(app_name("[Desktop Action new]\nName=New"), None);
     }
 
     #[test]

@@ -6,11 +6,14 @@ use egui::{pos2, vec2, Color32, Id, RichText, Sense};
 use super::settings::row;
 use s_style::form;
 use super::STerm;
+use crate::config::Config;
 use crate::theme::Theme;
 
 #[derive(Default)]
 pub struct Setup {
     step: usize,
+    /// The tools found here were turned on.
+    looked: bool,
 }
 
 const STEPS: usize = 3;
@@ -18,7 +21,7 @@ const STEPS: usize = 3;
 impl Setup {
     /// Opens at a given step (for screenshots).
     pub fn at(step: usize) -> Self {
-        Self { step: step.min(STEPS - 1) }
+        Self { step: step.min(STEPS - 1), ..Default::default() }
     }
 }
 
@@ -37,6 +40,15 @@ pub(super) fn installed() -> (bool, bool, bool) {
     (found(claude), found(codex), found(home().join(".gemini/antigravity-cli")))
 }
 
+/// The tools that are here start out on. Only in the first setup: run again from Settings, it shows what was chosen.
+fn turn_on_found(cfg: &mut Config, (claude, codex, agy): (bool, bool, bool)) {
+    if !cfg.setup_done {
+        cfg.show_claude |= claude;
+        cfg.show_codex |= codex;
+        cfg.show_antigravity |= agy;
+    }
+}
+
 impl STerm {
     pub(super) fn setup_ui(&mut self, ctx: &egui::Context) {
         let Some(mut st) = self.setup.take() else { return };
@@ -51,6 +63,9 @@ impl STerm {
         let pos = pos2(screen.center().x - width / 2.0, (screen.center().y - 270.0).max(screen.min.y + 20.0));
         let mut done = false;
         let mut cfg = self.config.clone();
+        if !std::mem::replace(&mut st.looked, true) {
+            turn_on_found(&mut cfg, (has_claude, has_codex, has_agy));
+        }
         egui::Area::new(Id::new("s-term-setup")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             crate::glass::frame(ui, &theme, 22.0, theme.panel, crate::glass::Lift::High, 26.0, |ui| {
                 ui.set_width(width - 52.0);
@@ -126,7 +141,7 @@ impl STerm {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let last = st.step + 1 == STEPS;
                         let label = if last { "Finish" } else if st.step == 0 { "Get started" } else { "Next" };
-                        if ui.add(egui::Button::new(RichText::new(label).color(theme.pick_ink)).fill(theme.accent).min_size(vec2(96.0, 30.0))).clicked() {
+                        if ui.add(egui::Button::new(RichText::new(label).color(theme.tone.accent.on)).fill(theme.tone.accent.fill).min_size(vec2(96.0, 30.0))).clicked() {
                             if last {
                                 done = true;
                             } else {
@@ -146,5 +161,29 @@ impl STerm {
             self.setup = Some(st);
         }
         self.config = cfg;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn found_tools_start_on_and_a_choice_made_stays() {
+        let mut new = Config::default();
+        turn_on_found(&mut new, (true, false, true));
+        assert_eq!((new.show_claude, new.show_codex, new.show_antigravity), (true, false, true));
+        let mut old = Config { setup_done: true, ..Default::default() };
+        turn_on_found(&mut old, (true, true, true));
+        assert!(!old.show_claude && !old.show_codex && !old.show_antigravity, "turned off by the user, it stays off");
+    }
+
+    #[test]
+    fn the_main_button_reads_in_every_theme() {
+        let rgb = |c: Color32| s_style::Rgb { r: c.r(), g: c.g(), b: c.b() };
+        for (id, _) in s_style::PRESETS {
+            let t = Theme::preset(id).tone.accent;
+            assert!(s_style::color::contrast(rgb(t.on), rgb(t.fill)) >= 4.5, "{id}");
+        }
     }
 }

@@ -37,7 +37,7 @@ pub(super) enum Go {
 }
 
 impl Go {
-    /// What Enter does, for the foot of the box.
+    /// What Enter does, at the end of the chosen row.
     fn verb(&self) -> &'static str {
         match self {
             Go::Ask => "ask",
@@ -133,6 +133,9 @@ pub(super) struct Finder {
     pub query: String,
     selected: usize,
     pub just_opened: bool,
+    opened: Option<Instant>,
+    /// An Enter that waits for the project's files to be listed.
+    enter: bool,
     /// The one group shown, all of it: a click on its count.
     only: Option<Kind>,
     sections: Vec<Section>,
@@ -147,7 +150,7 @@ pub(super) struct Finder {
 
 impl Finder {
     pub fn open(&mut self) {
-        *self = Finder { just_opened: true, shell: self.shell.clone(), ..Default::default() };
+        *self = Finder { just_opened: true, opened: Some(Instant::now()), shell: self.shell.clone(), ..Default::default() };
     }
 
     fn rows(&self) -> impl Iterator<Item = &Hit> {
@@ -477,7 +480,8 @@ impl STerm {
     pub(super) fn finder_ui(&mut self, ctx: &egui::Context) {
         let query = self.finder.query.trim().to_string();
         self.find_text(&query);
-        let stale = self.finder.made.as_ref().is_none_or(|(q, at)| *q != query || at.elapsed() > Duration::from_millis(300));
+        let listed = self.sidebar.files_listed();
+        let stale = self.finder.enter || self.finder.made.as_ref().is_none_or(|(q, at)| *q != query || at.elapsed() > Duration::from_millis(300));
         if stale {
             let was = self.finder.rows().nth(self.finder.selected).map(|h| h.go.clone()).filter(|_| self.finder.selected > 0 && self.finder.made.as_ref().is_some_and(|m| m.0 == query));
             self.finder.sections = self.find(&query);
@@ -493,13 +497,19 @@ impl STerm {
         let best = self.finder.sections.first().map_or(0.0, |s| s.hits[0].score);
         let ask_first = can_ask && (best == 0.0 || (asks(&query) && best < 1.9));
         let n = self.finder.rows().count() + usize::from(can_ask);
-        let (down, up, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::Enter)));
+        // (A slow frame can hold several presses of an arrow: each is a step.)
+        let (down, up, enter) = ctx.input_mut(|i| (i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown), i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::Enter)));
         let (pg_down, pg_up) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::PageDown), i.consume_key(Modifiers::NONE, Key::PageUp)));
-        let keyed = down || up || pg_down || pg_up;
+        let keyed = down > 0 || up > 0 || pg_down || pg_up;
         if n > 0 {
             let s = self.finder.selected.min(n - 1);
-            self.finder.selected = if down { (s + 1) % n } else if up { (s + n - 1) % n } else if pg_down { (s + 8).min(n - 1) } else if pg_up { s.saturating_sub(8) } else { s };
+            self.finder.selected = if down != up { (s + down + n - up % n) % n } else if pg_down { (s + 8).min(n - 1) } else if pg_up { s.saturating_sub(8) } else { s };
         }
+        // Words and Enter typed as fast as the box opens come before the project's files are listed: Enter waits for them a
+        // moment, unless what it would open has the words already.
+        let enter = enter || self.finder.enter;
+        self.finder.enter = enter && !listed && !query.is_empty() && best < 2.0 && self.finder.opened.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        let enter = enter && !self.finder.enter;
 
         let look = self.look.clone();
         let screen = ctx.screen_rect();
@@ -528,7 +538,7 @@ impl STerm {
                         self.finder.just_opened = false;
                     }
                     if resp.changed() {
-                        (self.finder.selected, self.finder.only) = (0, None);
+                        (self.finder.selected, self.finder.only, self.finder.enter) = (0, None, false);
                     }
                 });
                 ui.add_space(4.0);
@@ -551,7 +561,7 @@ impl STerm {
                             ui.scroll_to_rect(r.expand2(vec2(0.0, 24.0)), None);
                         }
                         let t = ui.ctx().animate_bool_with_time(Id::new(("s-term-find-sel", *i)), sel, 0.08);
-                        paint_row(ui.painter(), &look, h, r, t, logo, turn);
+                        paint_row(ui.painter(), &look, h, r, t, resp.hovered(), logo, turn);
                         if resp.clicked() {
                             run = Some(h.go.clone());
                         }
@@ -590,9 +600,7 @@ impl STerm {
                 }
                 let (f, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::hover());
                 ui.painter().hline(f.x_range(), f.min.y, Stroke::new(1.0_f32, look.line));
-                let at = self.finder.selected.checked_sub(usize::from(ask_first));
-                let verb = at.map_or("ask", |at| self.finder.rows().nth(at).map_or("ask", |h| h.go.verb()));
-                look::text_cut(ui.painter(), pos2(f.min.x + 10.0, f.max.y - 8.0), &format!("↑↓ move    ⏎ {verb}    esc close"), look::ui(11.5, W::Regular), look.ink3, f.width() - 20.0);
+                look::text_cut(ui.painter(), pos2(f.min.x + 10.0, f.max.y - 8.0), "↑↓ move    esc close", look::ui(11.5, W::Regular), look.ink3, f.width() - 20.0);
             });
         });
         if enter && n > 0 {
@@ -645,10 +653,25 @@ const FIRST: [&str; 4] = ["New tab", "Split right", "New branch with an agent…
 
 const ROW_H: f32 = 34.0;
 
-fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, logo: egui::TextureId, turn: Option<f64>) {
-    if t > 0.0 {
-        p.rect_filled(r.shrink2(vec2(2.0, 1.0)), 8.0, look.raised2.gamma_multiply(t));
+/// The fill of the row Enter opens: the accent in the panel's own colour, to be found at arm's length. (Raised 2, the
+/// frame's usual step up, is the colour of the box itself.)
+fn chosen(look: &Look) -> Color32 {
+    crate::theme::lerp_color(look.raised2, look.accent, 0.26)
+}
+
+/// A row, chosen by `t`; `hover` when the pointer is on it, which shows far less.
+#[allow(clippy::too_many_arguments)]
+fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, hover: bool, logo: egui::TextureId, turn: Option<f64>) {
+    let fill = r.shrink2(vec2(2.0, 1.0));
+    if hover && t < 1.0 {
+        p.rect_filled(fill, 8.0, look.ink1.gamma_multiply(0.05));
     }
+    if t > 0.0 {
+        p.rect_filled(fill, 8.0, chosen(look).gamma_multiply(t));
+        p.rect_filled(Rect::from_min_size(fill.min + vec2(2.0, 5.0), vec2(3.0, fill.height() - 10.0)), 1.5, look.accent.gamma_multiply(t));
+    }
+    // The quiet ink is made for the frame's grounds: on the accent's tint it takes a step up.
+    let quiet = crate::theme::lerp_color(look.ink3, look.ink1, 0.6 * t);
     let y = r.center().y;
     let c = pos2(r.min.x + 22.0, y);
     let ink = crate::theme::lerp_color(look.ink3, look.ink1, t);
@@ -658,6 +681,9 @@ fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, logo: egu
         (Mark::Icon(i), _) => icons::draw(p, *i, icons::center_rect(c, 14.0), ink),
     }
     let mut right = r.max.x - 12.0;
+    if t > 0.5 {
+        right = look::key_hint(p, look, pos2(right, y), &format!("⏎ {}", h.go.verb()), 20.0).min.x - 10.0;
+    }
     if let Some(s) = h.state {
         let (word, ink) = match s {
             State::Blocked => ("waiting", look.warn),
@@ -674,12 +700,12 @@ fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, logo: egu
     } else if matches!(h.go, Go::Cmd(_)) && !h.keys.is_empty() {
         right = look::key_hint(p, look, pos2(right, y), &h.keys, 20.0).min.x - 10.0;
     } else if !h.keys.is_empty() {
-        right = p.text(pos2(right, y), egui::Align2::RIGHT_CENTER, &h.keys, look::ui(12.0, W::Regular), look.ink3).min.x - 10.0;
+        right = p.text(pos2(right, y), egui::Align2::RIGHT_CENTER, &h.keys, look::ui(12.0, W::Regular), quiet).min.x - 10.0;
     }
     let x = r.min.x + 42.0;
     let mono = matches!(h.go, Go::Line(_) | Go::Text(..));
     let font = if mono { look::mono(12.5) } else { look::ui(13.5, W::Medium) };
-    let (ink, hit) = (crate::theme::lerp_color(if h.at.is_empty() { look.ink1 } else { look.ink2 }, look.ink1, t), look.accent);
+    let (ink, hit) = (crate::theme::lerp_color(if h.at.is_empty() { look.ink1 } else { look.ink2 }, look.ink1, t), crate::theme::lerp_color(look.accent, look.ink1, 0.35 * t));
     // The label with what matched in the accent.
     let mut job = egui::text::LayoutJob::default();
     let mut at = h.at.iter().peekable();
@@ -699,7 +725,7 @@ fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, logo: egu
     let w = g.size().x;
     p.galley(pos2(x, y - g.size().y / 2.0), g, ink);
     if right - x - w > 40.0 && !h.detail.is_empty() {
-        look::place_cut(p, pos2(x + w + 10.0, y), &h.detail, look::ui(12.0, W::Regular), look.ink3, right - x - w - 10.0);
+        look::place_cut(p, pos2(x + w + 10.0, y), &h.detail, look::ui(12.0, W::Regular), quiet, right - x - w - 10.0);
     }
 }
 
@@ -725,6 +751,22 @@ mod tests {
         let (by_name, by_place) = (rate_all("shop", "shop", "").unwrap().0, rate_all("shop", "cargo test", "shop ⎇ main").unwrap());
         assert!(by_name > by_place.0);
         assert!(by_place.1.is_empty(), "nothing of its name is lit");
+    }
+
+    /// The row Enter opens stands off the box in every theme, and its words read on it.
+    #[test]
+    fn the_chosen_row_shows_in_every_theme() {
+        let rgb = |c: Color32| s_style::Rgb { r: c.r(), g: c.g(), b: c.b() };
+        for (id, _) in s_style::PRESETS {
+            let theme = crate::theme::Theme::preset(id);
+            let look = Look::of(&theme);
+            let fill = chosen(&look);
+            let (off, ink) = (s_style::color::contrast(rgb(fill), rgb(theme.elevated)), s_style::color::contrast(rgb(look.ink1), rgb(fill)));
+            assert!(off >= 1.35, "{id}: {off} on the box");
+            assert!(ink >= 4.5, "{id}: its words at {ink}");
+            let quiet = s_style::color::contrast(rgb(crate::theme::lerp_color(look.ink3, look.ink1, 0.6)), rgb(fill));
+            assert!(quiet >= 3.0, "{id}: its place at {quiet}");
+        }
     }
 
     #[test]

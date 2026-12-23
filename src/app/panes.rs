@@ -537,7 +537,7 @@ impl STerm {
             if self.config.start_page && !alt && offset == 0 && !dialog && pane.untouched() {
                 let under = { let t = pane.term.lock(); origin.y + (t.grid().cursor.point.line.0 as f32 + 2.6) * cell.y };
                 fresh = true;
-                if let Some(a) = super::start::paint(ui, &self.look, &place, under, box_keys.as_deref(), &self.start) {
+                if let Some(a) = super::start::paint(ui, &self.look, &place, under, box_keys.as_deref(), &self.start, focused) {
                     started = Some((id, a));
                 }
             }
