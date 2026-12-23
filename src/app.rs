@@ -43,7 +43,6 @@ mod setup;
 mod stage;
 mod start;
 
-pub(crate) use settings::segmented;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

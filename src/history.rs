@@ -1296,15 +1296,6 @@ fn matches(e: &Entry, words: &[String]) -> bool {
     words.iter().all(|w| all.contains(w))
 }
 
-pub fn ago(closed: i64) -> String {
-    match (now() - closed).max(0) {
-        0..=59 => "now".into(),
-        s @ 60..=3599 => format!("{}m", s / 60),
-        s @ 3600..=86399 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86400),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

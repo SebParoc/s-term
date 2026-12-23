@@ -2984,6 +2984,7 @@ dependencies = [
  "flate2",
  "image",
  "libc",
+ "memchr",
  "polling",
  "pulldown-cmark",
  "raw-window-handle",
