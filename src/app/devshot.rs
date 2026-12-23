@@ -335,6 +335,9 @@ impl STerm {
                         self.sidebar.show_view(View::History);
                     }
                     "restoreoffer" => self.history_demo(true),
+                    // A new pane's page with sample projects, or as somebody new to S-term sees it.
+                    "startdemo" => self.start_demo(false),
+                    "startdemo=new" => self.start_demo(true),
                     // The note of what the first sample agent did meanwhile (after `agents`).
                     "away" => self.away_demo(),
                     // The question before the active tab closes (`closing=window`: the window), as if each of its panes ran something.

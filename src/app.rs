@@ -796,8 +796,14 @@ impl STerm {
         }
     }
 
-    /// Opens the Ask S-term popup prefilled with the focused pane's currently selected text.
+    /// Opens the Ask S-term popup prefilled with the focused pane's currently selected text; without a key to ask with, where
+    /// Settings takes one.
     fn ask_about_selection(&mut self) {
+        if !self.can_ask() {
+            self.settings_section_by_name("assistant");
+            self.settings_open = true;
+            return;
+        }
         let sel = self.focused().and_then(|p| p.term.lock().selection_to_string()).unwrap_or_default();
         let sel = sel.trim();
         self.palette.open_ask();

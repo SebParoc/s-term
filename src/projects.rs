@@ -4,7 +4,7 @@
 //! each); what isn't committed is counted by a thread, `s-term-projects`, while the window draws: `Projects::list` and `info`
 //! have its last count.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -57,8 +57,6 @@ struct Shared {
     also: Vec<PathBuf>,
     /// What was counted, when, and how long it took.
     counts: HashMap<PathBuf, (Option<Count>, Instant, Duration)>,
-    /// Counted again at once: a command ended there, or a file operation did.
-    stale: HashSet<PathBuf>,
     drawn: Option<Instant>,
     stop: bool,
 }
@@ -162,15 +160,6 @@ impl Projects {
         let took = s.counts.get(root).map_or(Duration::ZERO, |c| c.2);
         s.counts.insert(root.to_path_buf(), (Some(Count { changed, adds, dels }), Instant::now(), took));
     }
-
-    /// Something happened there: it is counted again at once.
-    pub fn touched(&mut self, root: &Path) {
-        let (lock, wake) = &*self.shared;
-        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if s.stale.insert(root.to_path_buf()) {
-            wake.notify_one();
-        }
-    }
 }
 
 impl Drop for Projects {
@@ -193,19 +182,18 @@ fn settle(order: &mut Vec<(PathBuf, PathBuf)>, root: &Path, family: &Path) {
 fn count_all(shared: &(Mutex<Shared>, Condvar), ctx: &egui::Context) {
     let (lock, wake) = shared;
     loop {
-        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let s = lock.lock().unwrap_or_else(|e| e.into_inner());
         if s.stop {
             return;
         }
         let looked = s.drawn.is_some_and(|t| t.elapsed() < SEEN_FOR);
-        let due = |s: &Shared, r: &PathBuf, every: Duration| s.stale.contains(r) || s.counts.get(r).is_none_or(|(_, at, took)| at.elapsed() > every.max(*took * 20));
+        let due = |s: &Shared, r: &PathBuf, every: Duration| s.counts.get(r).is_none_or(|(_, at, took)| at.elapsed() > every.max(*took * 20));
         let next = looked.then(|| s.open.iter().find(|r| due(&s, r, OPEN_EVERY)).or_else(|| s.also.iter().find(|r| due(&s, r, ALSO_EVERY))).cloned()).flatten();
         let Some(root) = next else {
             // (Also so that a missed wake costs half a second at most.)
             drop(wake.wait_timeout(s, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()));
             continue;
         };
-        s.stale.remove(&root);
         drop(s);
         let began = Instant::now();
         let count = count(&root);

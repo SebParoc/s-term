@@ -26,7 +26,7 @@ use crate::git::{git, nul_split};
 use crate::git::{git_cmd, run_for};
 use crate::theme::{c32, lerp_color, Theme};
 
-pub use explorer::chip_label;
+pub use explorer::{chip_label, find_files};
 #[cfg(test)]
 use viewer::{classify, load_diff, load_preview, sel_text, word_at, LineKind};
 
@@ -41,6 +41,8 @@ const MAX_COUNTED_BYTES: u64 = 512 * 1024;
 /// Files the search looks through: in a repository, and in a plain folder (which may be the home folder).
 const MAX_FILES: usize = 50_000;
 const MAX_FILES_PLAIN: usize = 20_000;
+/// Of a project that isn't the one on show, for the box.
+const MAX_FILES_OTHER: usize = 20_000;
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "tif", "tiff", "avif", "heic"];
 
@@ -498,6 +500,16 @@ fn collect_all_files(root: &Path, is_repo: bool, show_hidden: bool) -> Vec<PathB
         }
     }
     out
+}
+
+/// The files of any open project, for the box: what git lists in a repository, else those of the folder itself (it may be
+/// home, with everything in it).
+pub fn project_files(root: &Path, show_hidden: bool) -> Vec<PathBuf> {
+    let listed = if root.join(".git").exists() { git(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]) } else { None };
+    match listed {
+        Some(raw) => nul_split(&raw).into_iter().take(MAX_FILES_OTHER).map(|p| root.join(p)).collect(),
+        None => list_dir(root, show_hidden).into_iter().filter(|e| !e.is_dir).map(|e| e.path).collect(),
+    }
 }
 
 /// The followed folder: its tree starts at the repository root.
