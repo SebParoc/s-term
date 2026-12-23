@@ -29,7 +29,7 @@ mod hold;
 mod history;
 mod ident;
 mod launch;
-mod look;
+pub(crate) mod look;
 mod moving;
 mod palette;
 mod panes;
@@ -969,6 +969,7 @@ impl STerm {
             Action::Review => self.sidebar.toggle_review(),
             Action::ReviewNext => self.sidebar.step_review(1),
             Action::ReviewPrev => self.sidebar.step_review(-1),
+            Action::CommitMessage => self.sidebar.write_commit(),
             Action::NewBranch => {
                 // (In the project of the pane, not of the one Review or Files went to look at.)
                 self.sidebar.back_to(self.focused_cwd());
@@ -1321,7 +1322,7 @@ impl STerm {
     /// fields get it as typed. A page or a question gets none of it, since nobody has seen it yet.
     fn keys_moved(&mut self, ctx: &egui::Context, next: usize, a: Action) -> bool {
         let the_box = self.palette.open && self.palette.mode == palette::Mode::Commands;
-        if the_box || self.branching.is_some() || self.telling.opening() || a == Action::GoToFile || (a == Action::Find && (self.search.open || self.sidebar.viewer_finding())) {
+        if the_box || self.branching.is_some() || self.telling.opening() || a == Action::GoToFile || (a == Action::CommitMessage && self.sidebar.commit_opening()) || (a == Action::Find && (self.search.open || self.sidebar.viewer_finding())) {
             self.hold_keys(ctx, next, true);
             return true;
         }
@@ -1514,6 +1515,7 @@ impl STerm {
                 UiAction::Insert(text) => self.send_input(text.into_bytes()),
                 UiAction::Copy(text) => ctx.output_mut(|o| o.copied_text = text),
                 UiAction::OpenExternal(path) => self.external(move |token| crate::files::open_external(path.as_os_str(), token)),
+                UiAction::OpenInDocs(path) => self.external(move |token| crate::files::open_in_docs(&path, token)),
                 UiAction::OpenUrl(url) => self.external(move |token| crate::files::open_external(url.as_ref(), token)),
                 UiAction::ShowInFolder(path) => self.external(move |token| crate::files::show_in_folder(&path, token)),
                 UiAction::ViewAt(path, line) => self.sidebar.open_preview_at(path, line),

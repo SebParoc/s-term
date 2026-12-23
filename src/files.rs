@@ -454,6 +454,23 @@ pub fn open_external(what: &std::ffi::OsStr, token: Token) {
     }
 }
 
+/// S-docs, the family's program for Markdown, which draws its diagrams: its command and its name.
+pub const DOCS: (&str, &str) = ("s-docs", "S-docs");
+
+/// Whether `name` is a program that can be run.
+pub fn on_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let runs = |p: PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    std::env::var_os("PATH").is_some_and(|all| std::env::split_paths(&all).any(|d| runs(d.join(name))))
+}
+
+/// Opens a file in S-docs. Waits for it: not on the UI thread.
+pub fn open_in_docs(file: &Path, token: Token) {
+    if let Err(e) = with_token(Command::new(DOCS.0).arg(file).stdin(Stdio::null()), token).status() {
+        eprintln!("s-term: {} {}: {e}", DOCS.0, file.display());
+    }
+}
+
 /// The name of the program the desktop opens the first of `mimes` with that has one, from the lists xdg-open goes by: the
 /// user's and the system's choices (mimeapps.list), then what the installed programs say they open (mimeinfo.cache). Reads a
 /// few files: not on the UI thread.
@@ -549,7 +566,6 @@ pub fn editor_command(editor: &str, p: &Path, line: Option<usize>) -> (String, b
 /// The editor to use: the setting, `$VISUAL`, `$EDITOR`, or the first common one installed.
 pub fn editor(setting: &str) -> String {
     let set = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
-    let on_path = |bin: &&str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()));
     set(setting.to_string())
         .or_else(|| std::env::var("VISUAL").ok().and_then(set))
         .or_else(|| std::env::var("EDITOR").ok().and_then(set))

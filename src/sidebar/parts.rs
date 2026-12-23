@@ -134,27 +134,52 @@ pub(super) fn button(ui: &mut egui::Ui, theme: &Theme, label: &str, tip: &str, t
     resp.clicked()
 }
 
+/// The button of a box that ends in one act: its label, with its `key` beside it where there is one. Not `enabled`, the label
+/// says what is missing, as readable as any other.
+pub(super) fn main_button(ui: &mut egui::Ui, theme: &Theme, label: &str, key: &str, tip: &str, tone: Tone, enabled: bool) -> bool {
+    let main = tone == Tone::Main && enabled;
+    let (fill, ink) = if main { (theme.accent, theme.bar) } else { (theme.header_focused, if enabled { theme.ink.primary } else { theme.ink.secondary }) };
+    let g = ui.painter().layout_no_wrap(label.into(), FontId::new(13.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into())), ink);
+    let k = (!key.is_empty()).then(|| ui.painter().layout_no_wrap(key.into(), FontId::monospace(11.0), ink));
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + k.as_ref().map_or(0.0, |k| k.size().x + 10.0) + 24.0, 28.0), if enabled { CLICK } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), enabled && resp.hovered(), 0.1);
+    ui.painter().rect_filled(r, 8.0, lerp_color(fill, lerp_color(fill, theme.ink.primary, 0.16), hover));
+    let y = r.center().y;
+    if let Some(k) = k {
+        ui.painter().galley(pos2(r.max.x - 12.0 - k.size().x, y - k.size().y / 2.0), k, ink);
+    }
+    ui.painter().galley(pos2(r.min.x + 12.0, y - g.size().y / 2.0), g, ink);
+    let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
+    resp.clicked()
+}
+
+/// An agent's tile, the roster's made small: its colour with its tool's glyph, its middle at `c`.
+pub(super) fn tile(p: &egui::Painter, theme: &Theme, tool: &str, hue: Color32, c: egui::Pos2, d: f32) {
+    crate::app::look::tile(p, &crate::app::look::Look::of(theme), tool, hue, false, c, d);
+}
+
 /// A row of a list to tick, with what is known of it under its name. `on` is None for one that can't be ticked.
 pub(super) fn check(ui: &mut egui::Ui, theme: &Theme, id: impl std::hash::Hash, name: &str, right: &str, notes: &[(String, Color32)], on: Option<bool>) -> egui::Response {
     let w = ui.available_width();
     let mut job = egui::text::LayoutJob::default();
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(12.5);
     for (i, (s, c)) in notes.iter().enumerate() {
         if i > 0 {
             job.append("\n", 0.0, egui::TextFormat::simple(font.clone(), *c));
         }
         job.append(s, 0.0, egui::TextFormat::simple(font.clone(), *c));
     }
-    job.wrap.max_width = w - 38.0;
+    job.wrap.max_width = w - 24.0;
     let below = ui.painter().layout_job(job);
-    let (_, r) = ui.allocate_space(vec2(w, 30.0 + below.size().y));
+    let (_, r) = ui.allocate_space(vec2(w, 33.0 + below.size().y));
     let resp = ui.interact(r, Id::new(id), if on.is_some() { CLICK } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, on.is_some(), on == Some(true), name));
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), on.is_some() && resp.hovered(), 0.1);
     let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-    p.rect_filled(r, 6.0, theme.header.gamma_multiply(hover));
+    ui.painter().rect_filled(r.expand2(vec2(12.0, 0.0)), 8.0, theme.header.gamma_multiply(hover));
     if let Some(on) = on {
-        let b = Rect::from_center_size(pos2(r.min.x + 13.0, r.min.y + 14.0), vec2(15.0, 15.0));
+        let b = Rect::from_center_size(pos2(r.min.x + 7.5, r.min.y + 16.0), vec2(15.0, 15.0));
         if on {
             p.rect_filled(b, 4.0, theme.accent);
             icons::draw(&p, Icon::Check, b.shrink(1.5), theme.bar);
@@ -162,12 +187,12 @@ pub(super) fn check(ui: &mut egui::Ui, theme: &Theme, id: impl std::hash::Hash, 
             p.rect_stroke(b, 4.0, egui::Stroke::new(1.2_f32, theme.ink.tertiary));
         }
     }
-    let x = r.min.x + 28.0;
-    let a = p.text(pos2(r.max.x - 8.0, r.min.y + 14.0), Align2::RIGHT_CENTER, right, FontId::monospace(11.0), theme.ink.secondary);
+    let x = r.min.x + 24.0;
+    let a = p.text(pos2(r.max.x, r.min.y + 16.0), Align2::RIGHT_CENTER, right, FontId::proportional(12.5), theme.ink.secondary);
     let font = FontId::proportional(13.0);
     let name = s_style::chrome::elide_title(&p, name, &font, a.min.x - x - 8.0);
-    p.text(pos2(x, r.min.y + 14.0), Align2::LEFT_CENTER, name, font, if on.is_some() { theme.text } else { theme.ink.secondary });
-    p.galley(pos2(x, r.min.y + 24.0), below, theme.ink.secondary);
+    p.text(pos2(x, r.min.y + 16.0), Align2::LEFT_CENTER, name, font, if on.is_some() { theme.text } else { theme.ink.secondary });
+    p.galley(pos2(x, r.min.y + 26.0), below, theme.ink.secondary);
     resp
 }
 

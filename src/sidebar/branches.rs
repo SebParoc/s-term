@@ -1,10 +1,14 @@
 //! Source control's other page: the repository's worktrees (who works in each, what it takes on disk, whether its branch is
 //! in the main one) and the branches without one, what can be done with each, and the clean-up of those left over.
 
-use super::parts::{button, check, tool, Pic, Tone};
+use super::parts::{button, check, tile, Tone};
+use super::source::shell;
 use super::*;
-use crate::icons::{self, Icon};
+use crate::icons::Icon;
 use crate::worktrees::{now, plural, Branch, Finish, Hold, Job, Repo, Tree};
+use s_style::panel::{self, Action, Empty, Row, Section};
+use s_style::widgets::Kind;
+use std::cell::RefCell;
 
 #[derive(Default)]
 pub(super) struct Branches {
@@ -12,8 +16,8 @@ pub(super) struct Branches {
     open: Option<Item>,
     asking: Option<Ask>,
     clean: Option<Clean>,
-    /// Every branch is listed, not only the latest.
-    all: bool,
+    /// How high the clean-up's foot was drawn.
+    foot: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,20 +44,11 @@ struct Clean {
 
 type Item2 = (bool, String);
 
-const SHOWN: usize = 25;
+const SHOWN: usize = 12;
 
-/// How long ago, short: "3h", "2w".
+/// How long ago, short; nothing when that isn't known.
 fn age(t: i64) -> String {
-    let s = (now() - t).max(0);
-    match s {
-        _ if t == 0 => String::new(),
-        0..=59 => "now".into(),
-        60..=3599 => format!("{}m", s / 60),
-        3600..=86399 => format!("{}h", s / 3600),
-        86400..=1209599 => format!("{}d", s / 86400),
-        1209600..=5183999 => format!("{}w", s / 604800),
-        _ => format!("{}mo", s / 2592000),
-    }
+    if t == 0 { String::new() } else { crate::words::short(now() - t) }
 }
 
 fn tilde(p: &Path) -> String {
@@ -62,19 +57,6 @@ fn tilde(p: &Path) -> String {
         Some(r) => format!("~/{}", r.display()),
         None => p.display().to_string(),
     }
-}
-
-/// One line of pieces in their own colours, cut with "…" at `w`.
-fn pieces(p: &egui::Painter, font: FontId, w: f32, parts: &[(String, Color32)]) -> Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::default();
-    for (i, (s, c)) in parts.iter().filter(|(s, _)| !s.is_empty()).enumerate() {
-        if i > 0 {
-            job.append("  ·  ", 0.0, egui::TextFormat::simple(font.clone(), c.gamma_multiply(0.5)));
-        }
-        job.append(s, 0.0, egui::TextFormat::simple(font.clone(), *c));
-    }
-    job.wrap = egui::text::TextWrapping { max_width: w.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    p.layout_job(job)
 }
 
 /// A few words that may take several lines.
@@ -92,7 +74,7 @@ impl Sidebar {
     pub fn show_branches(&mut self, clean: bool, remove: Option<PathBuf>) {
         self.show_view(Tab::Changes);
         self.source.branches = true;
-        self.source.b = Branches { clean: clean.then(Clean::default), asking: remove.is_some().then_some(Ask::Remove), open: remove.map(Item::Tree), all: false };
+        self.source.b = Branches { clean: clean.then(Clean::default), asking: remove.is_some().then_some(Ask::Remove), open: remove.map(Item::Tree), foot: 0.0 };
     }
 
     /// The branches and worktrees of the focused pane's repository, once they were looked at (`want_trees`).
@@ -114,133 +96,108 @@ impl Sidebar {
     }
 
     /// The agents that work in the worktree `t` (not those in one inside it).
-    fn agents_in(&self, theme: &Theme, repo: &Repo, t: &Tree) -> Vec<(String, Color32)> {
+    fn agents_in(&self, theme: &Theme, repo: &Repo, t: &Tree) -> Vec<(String, &'static str, Color32)> {
         let home = |d: &Path| repo.trees.iter().filter(|t| d.starts_with(&t.path)).max_by_key(|t| t.path.as_os_str().len()).map(|t| &t.path);
         let here = self.agents.iter().filter(|a| self.agent_dirs.0.get(&a.pgid).is_some_and(|d| home(d) == Some(&t.path)));
-        here.map(|a| (if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() }, crate::theme::agent_ink(theme, a.hue.unwrap_or(0)))).collect()
+        here.map(|a| (if a.name.is_empty() { a.tool.to_string() } else { a.name.clone() }, a.tool, crate::theme::agent_hue(theme, a.hue.unwrap_or(0)))).collect()
     }
 
     pub(super) fn branches_page(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, actions: &mut Vec<UiAction>) {
+        let Some(g) = &snap.git else { return };
         let Some(repo) = self.trees.snapshot() else {
-            ui.add_space(16.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("Looking at the branches…").color(theme.muted)));
+            let out = shell("Branches").show(ui, theme, |p| {
+                self.pages(p, g);
+                p.space(12.0);
+                p.loading("Looking at the branches", 4);
+            });
+            self.open &= !out.closed;
             return;
         };
         if self.source.b.clean.is_some() {
             return self.clean_page(ui, theme, &repo);
         }
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if button(ui, theme, "New task for an agent…", "Say what to do: an agent starts on it, on a branch in a folder of its own", Tone::Main, true) {
-                actions.push(UiAction::NewBranch(None));
+        let (answer, note) = standing(&repo, now());
+        let out = shell("Branches").answer(&answer).note(&note).show(ui, theme, |p| {
+            self.pages(p, g);
+            if repo.linked().next().is_some() || repo.done_branches().next().is_some() {
+                p.space(4.0);
+                if p.buttons(&[(Kind::Secondary, "Clean up…")]).is_some() {
+                    self.source.b = Branches { clean: Some(Clean::default()), ..Default::default() };
+                }
             }
-            ui.add_space(8.0);
-            self.leftovers(ui, theme, &repo);
-            Self::section(ui, theme, "WORKTREES");
-            let mut trees: Vec<&Tree> = repo.trees.iter().collect();
-            trees.sort_by_key(|t| (!t.main, std::cmp::Reverse(t.last)));
-            for t in trees {
-                self.tree_row(ui, theme, &repo, t, actions);
-            }
+            p.section(Section::new("Worktrees").key("trees").fixed(), |p| {
+                let mut trees: Vec<&Tree> = repo.trees.iter().collect();
+                trees.sort_by_key(|t| (!t.main, std::cmp::Reverse(t.last)));
+                for t in trees {
+                    self.tree_row(p, theme, &repo, t, actions);
+                }
+            });
             let free: Vec<&Branch> = repo.branches.iter().filter(|b| b.tree.is_none()).collect();
             if !free.is_empty() {
-                Self::section(ui, theme, "OTHER BRANCHES");
-                let n = if self.source.b.all { free.len() } else { SHOWN };
-                for b in free.iter().take(n) {
-                    self.branch_row(ui, theme, snap, &repo, b, actions);
-                }
-                if free.len() > n && button(ui, theme, &format!("Show all {}", free.len()), "", Tone::Plain, true) {
-                    self.source.b.all = true;
-                }
+                p.section(Section::new("Other branches").fixed(), |p| p.few("branches", "branches", free.len(), SHOWN, |p, i| self.branch_row(p, theme, snap, &repo, free[i], actions)));
             }
         });
+        self.open &= !out.closed;
     }
 
-    /// What the worktrees take together, and the way to the clean-up.
-    fn leftovers(&mut self, ui: &mut egui::Ui, theme: &Theme, repo: &Repo) {
-        let n = repo.linked().count() as u32;
-        let done = repo.done_branches().count() as u32;
-        if n + done == 0 {
-            return;
+    /// A row that opens in place when it is clicked; what `add` adds shows under it then. An agent's tile stands before the name.
+    fn item(&mut self, p: &mut panel::Body, theme: &Theme, item: &Item, name: &str, right: &str, below: &str, who: Option<(&str, Color32)>, add: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        let mut on = self.source.b.open.as_ref() == Some(item);
+        let key = ("s-term-branch", matches!(item, Item::Tree(_)), name);
+        let r = p.row(Row::new(name).key(key).icon(Icon::Git).value(right).value_ink(theme.ink.secondary).detail(below).open(on));
+        if let Some((tool, hue)) = who {
+            let at = r.response.rect;
+            p.ui(|ui| {
+                let c = pos2(at.min.x - panel::INSET + panel::AXIS + 7.0, at.min.y + 16.0);
+                ui.painter().rect_filled(Rect::from_center_size(c, vec2(18.0, 18.0)), 6.0, theme.elevated);
+                tile(ui.painter(), theme, tool, hue, c, 18.0);
+            });
         }
-        let bytes: u64 = repo.linked().filter_map(|t| t.weight.as_ref()).map(|w| w.bytes).sum();
-        let idle = repo.linked().filter(|t| repo.finished(t, now())).count();
-        let mut v = vec![];
-        if n > 0 {
-            v.push(format!("{} besides the main folder{}", plural(n, "worktree"), if bytes > 0 { format!(", {}", crate::files::size(bytes)) } else { String::new() }));
+        if r.clicked {
+            on = !on;
+            (self.source.b.open, self.source.b.asking) = (on.then(|| item.clone()), None);
         }
-        if idle > 0 {
-            v.push(format!("{idle} finished with"));
+        if on {
+            p.ui(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 7.0);
+                egui::Frame::none().inner_margin(egui::Margin { left: 24.0, bottom: 10.0, ..Default::default() }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    add(self, ui);
+                });
+            });
         }
-        if done > 0 {
-            v.push(format!("{} already in {}", plural(done, "branch"), repo.base.as_deref().unwrap_or("main")));
-        }
-        egui::Frame::none().fill(theme.header.gamma_multiply(0.6)).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            words(ui, &format!("{}.", v.join(". ")), theme.ink.secondary);
-            ui.add_space(6.0);
-            if button(ui, theme, "Clean up…", "Choose what goes. What is finished with is ticked already", Tone::Plain, true) {
-                self.source.b = Branches { clean: Some(Clean::default()), ..Default::default() };
-            }
-        });
     }
 
-    /// A row of two lines that opens when it is clicked.
-    fn item(&mut self, ui: &mut egui::Ui, theme: &Theme, item: &Item, (icon, name): (Color32, &str), right: (&str, &str), below: &[(String, Color32)]) -> bool {
-        let (_, r) = ui.allocate_space(vec2(ui.available_width(), 42.0));
-        let on = self.source.b.open.as_ref() == Some(item);
-        let id = Id::new(("s-term-branch", matches!(item, Item::Tree(_)), name));
-        let resp = Self::row_at(ui, theme, r, id, on, |p, r| {
-            let small = FontId::monospace(11.0);
-            let (y1, y2) = (r.min.y + 13.0, r.min.y + 30.0);
-            icons::draw(p, Icon::Git, icons::center_rect(pos2(r.min.x + 13.0, y1), 14.0), icon);
-            let a = p.text(pos2(r.max.x - 8.0, y1), Align2::RIGHT_CENTER, right.0, small.clone(), theme.ink.secondary);
-            let b = p.text(pos2(r.max.x - 8.0, y2), Align2::RIGHT_CENTER, right.1, small, theme.ink.tertiary);
-            let x = r.min.x + 27.0;
-            let font = FontId::proportional(13.0);
-            let name = s_style::chrome::elide_title(p, name, &font, a.min.x - x - 8.0);
-            p.text(pos2(x, y1), Align2::LEFT_CENTER, name, font, theme.text);
-            let g = pieces(p, FontId::proportional(11.5), b.min.x - x - 8.0, below);
-            p.galley(pos2(x, y2 - g.size().y / 2.0), g, theme.ink.secondary);
-        });
-        if resp.clicked() {
-            (self.source.b.open, self.source.b.asking) = (if on { None } else { Some(item.clone()) }, None);
-        }
-        on && !resp.clicked()
-    }
-
-    fn tree_row(&mut self, ui: &mut egui::Ui, theme: &Theme, repo: &Repo, t: &Tree, actions: &mut Vec<UiAction>) {
+    fn tree_row(&mut self, p: &mut panel::Body, theme: &Theme, repo: &Repo, t: &Tree, actions: &mut Vec<UiAction>) {
         let base = repo.base.as_deref().unwrap_or("main");
-        let amber = c32(theme.palette[3]);
+        let amber = theme.tone.warning.fg;
         let branch = t.branch.as_ref().and_then(|b| repo.branch(b));
         let agents = self.agents_in(theme, repo, t);
-        let mut below: Vec<(String, Color32)> = agents.iter().map(|(n, c)| (n.clone(), *c)).collect();
+        // (What needs a look first: the rest may be cut.)
+        let mut below: Vec<String> = vec![];
         if t.gone {
-            below.push(("its folder was deleted".into(), amber));
-        } else if t.main {
-            below.push(("the main folder".into(), theme.ink.tertiary));
+            below.push("its folder was deleted".into());
         }
+        below.extend(t.midway.map(|m| format!("in a {m}")));
         if t.changed + t.untracked > 0 {
-            below.push((t.uncommitted(), amber));
+            below.push(t.uncommitted());
         }
-        if let Some(m) = t.midway {
-            below.push((format!("in a {m}"), amber));
+        below.extend(agents.iter().map(|a| a.0.clone()));
+        if t.main {
+            below.push("the main folder".into());
         }
-        below.extend(branch.map(|b| (b.standing(base), if b.done() { c32(theme.palette[2]) } else { theme.ink.secondary })));
+        below.extend(branch.map(|b| b.standing(base)).filter(|s| !s.is_empty()));
         let name = t.branch.clone().unwrap_or_else(|| format!("no branch, at {}", t.head.get(..7).unwrap_or("?")));
-        let size = t.weight.as_ref().map(|w| crate::files::size(w.bytes)).unwrap_or_default();
         let last = branch.map_or(0, |b| b.when).max(t.last);
-        let color = agents.first().map_or(theme.accent2, |a| a.1);
         let item = Item::Tree(t.path.clone());
-        if !self.item(ui, theme, &item, (color, &name), (&size, &age(last)), &below) {
-            return;
-        }
-        self.details(ui, theme, |sb, ui| {
-            ui.add(egui::Label::new(RichText::new(tilde(&t.path)).monospace().size(11.0).color(theme.ink.tertiary)).truncate().selectable(false)).on_hover_text(t.path.to_string_lossy());
+        self.item(p, theme, &item, &name, &age(last), &below.join(" · "), agents.first().map(|a| (a.1, a.2)), |sb, ui| {
+            ui.add(egui::Label::new(RichText::new(tilde(&t.path)).monospace().size(11.0).color(theme.ink.secondary)).truncate().selectable(false)).on_hover_text(t.path.to_string_lossy());
             if let Some(b) = branch {
                 words(ui, &b.subject, theme.ink.secondary);
             }
-            if let Some(w) = t.weight.as_ref().filter(|w| w.caches > 0) {
-                words(ui, &format!("{}, of which {} are builds and caches", crate::files::size(w.bytes), crate::files::size(w.caches)), theme.ink.tertiary);
+            if let Some(w) = t.weight.as_ref().filter(|w| w.bytes > 0) {
+                let caches = if w.caches > 0 { format!(", of which {} are builds and caches", crate::files::size(w.caches)) } else { String::new() };
+                words(ui, &format!("{}{caches}", crate::files::size(w.bytes)), theme.ink.secondary);
             }
             if let Some(why) = &t.locked {
                 words(ui, &format!("Locked{}", if why.is_empty() { String::new() } else { format!(": {why}") }), amber);
@@ -276,24 +233,20 @@ impl Sidebar {
         });
     }
 
-    fn branch_row(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, repo: &Repo, b: &Branch, actions: &mut Vec<UiAction>) {
+    fn branch_row(&mut self, p: &mut panel::Body, theme: &Theme, snap: &Snapshot, repo: &Repo, b: &Branch, actions: &mut Vec<UiAction>) {
         let base = repo.base.as_deref().unwrap_or("main");
-        let green = c32(theme.palette[2]);
-        let mut below = vec![(b.standing(base), if b.done() { green } else { theme.ink.secondary })];
+        let mut below = vec![b.standing(base)];
         if b.upstream_gone {
-            below.push(("deleted on the remote".into(), theme.ink.tertiary));
+            below.push("deleted on the remote".into());
         }
-        let item = Item::Branch(b.name.clone());
-        if !self.item(ui, theme, &item, (theme.ink.tertiary, &b.name), ("", &age(b.when)), &below) {
-            return;
-        }
-        self.details(ui, theme, |sb, ui| {
+        below.retain(|s| !s.is_empty());
+        self.item(p, theme, &Item::Branch(b.name.clone()), &b.name, &age(b.when), &below.join(" · "), None, |sb, ui| {
             words(ui, &b.subject, theme.ink.secondary);
             match sb.source.b.asking {
                 Some(Ask::Merge) => sb.ask_merge(ui, theme, repo, b, None, actions),
                 Some(Ask::Remove) => {
                     let lost = if b.alone > 0 { format!("{} nowhere else: deleting the branch loses them, unless you take it back with Undo.", exist(b.alone)) } else { format!("Its commits aren't in {base}, but are on another branch or the remote.") };
-                    words(ui, &lost, c32(theme.palette[3]));
+                    words(ui, &lost, theme.tone.warning.fg);
                     ui.horizontal_wrapped(|ui| {
                         if button(ui, theme, "Delete it", "git branch -D", Tone::Danger, true) {
                             sb.branch_job(Job::DeleteBranch { root: repo.root.clone(), name: b.name.clone() });
@@ -335,15 +288,6 @@ impl Sidebar {
         });
     }
 
-    /// What an open row shows under it.
-    fn details(&mut self, ui: &mut egui::Ui, theme: &Theme, add: impl FnOnce(&mut Self, &mut egui::Ui)) {
-        egui::Frame::none().fill(theme.header.gamma_multiply(0.45)).rounding(8.0).inner_margin(10.0).outer_margin(egui::Margin { top: 2.0, bottom: 6.0, ..Default::default() }).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = vec2(6.0, 7.0);
-            add(self, ui);
-        });
-    }
-
     /// Before a merge: what goes where, and whether the worktree is kept.
     fn ask_merge(&mut self, ui: &mut egui::Ui, theme: &Theme, repo: &Repo, b: &Branch, t: Option<&Tree>, actions: &mut Vec<UiAction>) {
         let base = repo.base.as_deref().unwrap_or("main");
@@ -375,7 +319,7 @@ impl Sidebar {
     /// Before a worktree is removed: what goes, what stays, and what can't be had back.
     fn ask_remove(&mut self, ui: &mut egui::Ui, theme: &Theme, repo: &Repo, t: &Tree, b: Option<&Branch>, actions: &mut Vec<UiAction>) {
         let base = repo.base.as_deref().unwrap_or("main");
-        let amber = c32(theme.palette[3]);
+        let amber = theme.tone.warning.fg;
         let size = t.weight.as_ref().map(|w| format!(" ({})", crate::files::size(w.bytes))).unwrap_or_default();
         words(ui, &format!("The folder goes{size}, and the panes in it close."), theme.ink.secondary);
         if t.changed + t.untracked > 0 {
@@ -428,7 +372,7 @@ impl Sidebar {
     fn clean_page(&mut self, ui: &mut egui::Ui, theme: &Theme, repo: &Repo) {
         let base = repo.base.as_deref().unwrap_or("main").to_string();
         let Some(mut c) = self.source.b.clean.take() else { return };
-        let (t0, mut back) = (now(), false);
+        let t0 = now();
         // What is finished with is ticked once, when it is first seen to be.
         for t in repo.linked().filter(|t| repo.finished(t, t0)) {
             if c.seen.insert((true, t.path.to_string_lossy().into_owned())) {
@@ -444,12 +388,6 @@ impl Sidebar {
         c.trees.retain(|p| repo.tree(p).is_some_and(Tree::removable));
         c.branches.retain(|n| done.iter().any(|b| b.name == *n));
 
-        ui.horizontal(|ui| {
-            back = tool(ui, theme, Pic::I(Icon::ArrowLeft), "Back to the branches", (true, false)).clicked();
-            ui.label(RichText::new("Clean up").size(14.0).strong().color(theme.ink.primary));
-        });
-        ui.add_space(4.0);
-        let all = ui.available_rect_before_wrap();
         let busy = self.ex.busy > 0;
         // ---- what is ticked, and the button, under the list
         let picked: Vec<&Tree> = repo.linked().filter(|t| c.trees.contains(&t.path)).collect();
@@ -458,11 +396,19 @@ impl Sidebar {
         let stash = picked.iter().filter(|t| t.changed + t.untracked > 0).count();
         let spare: Vec<&Tree> = repo.linked().filter(|t| t.busy.is_empty() && t.weight.as_ref().is_some_and(|w| w.caches > 10 << 20)).collect();
         let caches: u64 = spare.iter().filter_map(|t| t.weight.as_ref()).map(|w| w.caches).sum();
-        let mut foot = ui.new_child(egui::UiBuilder::new().max_rect(all).layout(egui::Layout::bottom_up(egui::Align::Min)));
-        foot.spacing_mut().item_spacing.y = 6.0;
-        let mut go = false;
-        {
-            let ui = &mut foot;
+        let answer = match (picked.len(), c.branches.len()) {
+            (0, 0) if repo.linked().next().is_none() && done.is_empty() => "Nothing to clean up".to_string(),
+            _ if bytes > 0 => format!("{} can go", crate::files::size(bytes)),
+            (0, 0) => "Nothing is ticked".into(),
+            _ => "What can go is ticked".into(),
+        };
+        let foot_h = self.source.b.foot.max(60.0);
+        let (mut go, mut back, mut clear, mut foot) = (false, false, false, foot_h);
+        let c = RefCell::new(c);
+        // (The branches' names stand in for the panel's: it goes back to them.)
+        let out = shell("Clean up").answer(&answer).note(&format!("{}A branch stays unless its work is in {base}.", if stash > 0 { "Uncommitted work goes to git stash. " } else { "" })).actions(&[Action::new(Icon::ArrowLeft, "Back to the branches")]).show_with_foot(ui, theme, foot_h, |ui| {
+            let mut c = c.borrow_mut();
+            let top = ui.cursor().min.y;
             let mut what = vec![];
             if !picked.is_empty() {
                 what.push(plural(picked.len() as u32, "worktree"));
@@ -470,33 +416,28 @@ impl Sidebar {
             if !c.branches.is_empty() {
                 what.push(plural(c.branches.len() as u32, "branch"));
             }
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             if c.sure && !picked.is_empty() {
-                ui.horizontal(|ui| {
-                    go = button(ui, theme, "Delete them", "", Tone::Danger, !busy);
-                    c.sure = !button(ui, theme, "Cancel", "", Tone::Plain, true);
-                });
                 let gone: u64 = lost.iter().map(|l| l.1).sum();
-                words(ui, &format!("{} of files that git ignores go for good, in {}. Undo can't bring those back.", crate::files::size(gone), lost.iter().map(|l| l.0.as_str()).collect::<Vec<_>>().join(", ")), c32(theme.palette[3]));
+                words(ui, &format!("{} of files that git ignores go for good, in {}. Undo can't bring those back.", crate::files::size(gone), lost.iter().map(|l| l.0.as_str()).collect::<Vec<_>>().join(", ")), theme.tone.warning.fg);
+                ui.horizontal(|ui| {
+                    c.sure = !button(ui, theme, "Cancel", "", Tone::Plain, true);
+                    go = button(ui, theme, "Delete them", "", Tone::Danger, !busy);
+                });
             } else {
                 c.sure = false;
-                let label = if what.is_empty() { "Nothing is ticked".to_string() } else { format!("Remove {}{}", what.join(" and "), if bytes > 0 { format!(", {}", crate::files::size(bytes)) } else { String::new() }) };
+                let label = if what.is_empty() { "Tick what should go".to_string() } else { format!("Remove {}{}", what.join(" and "), if bytes > 0 { format!(", {}", crate::files::size(bytes)) } else { String::new() }) };
                 if button(ui, theme, &label, "", Tone::Main, !busy && !what.is_empty()) {
                     (c.sure, go) = (!lost.is_empty(), lost.is_empty());
                 }
-                if caches > 0 && button(ui, theme, &format!("Only delete builds, {}", crate::files::size(caches)), &format!("Deletes the build and cache folders (target, node_modules…) in {} where nothing runs, and keeps the rest", plural(spare.len() as u32, "worktree")), Tone::Plain, !busy) {
-                    self.branch_job(Job::ClearCaches { root: repo.root.clone(), trees: spare.iter().map(|t| t.path.clone()).collect() });
+                if caches > 0 {
+                    clear = button(ui, theme, &format!("Only delete builds, {}", crate::files::size(caches)), &format!("Deletes the build and cache folders (target, node_modules…) in {} where nothing runs, and keeps the rest", plural(spare.len() as u32, "worktree")), Tone::Plain, !busy);
                 }
-                let note = if stash > 0 { "Uncommitted work goes to git stash. " } else { "" };
-                words(ui, &format!("{note}A branch stays unless its work is in {base}."), theme.ink.tertiary);
             }
-            ui.add_space(2.0);
-        }
-        let top = foot.min_rect().min.y - 6.0;
-        ui.painter().hline(all.x_range(), top, egui::Stroke::new(1.0_f32, theme.border));
-        // ---- the list
-        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(all.min, pos2(all.max.x, top - 4.0))));
-        egui::ScrollArea::vertical().id_salt("s-term-clean").auto_shrink(false).show(&mut list, |ui| {
-            let mut groups: [(&str, Vec<&Tree>); 4] = [("FINISHED WITH", vec![]), ("SAFE TO REMOVE, THE BRANCH STAYS", vec![]), ("LOOK FIRST", vec![]), ("IN USE", vec![])];
+            foot = ui.min_rect().max.y - top + 24.0;
+        }, |p| {
+            let mut c = c.borrow_mut();
+            let mut groups: [(&str, Vec<&Tree>); 4] = [("Finished with", vec![]), ("Safe to remove, the branch stays", vec![]), ("Look first", vec![]), ("In use", vec![])];
             for t in repo.linked() {
                 groups[if !t.removable() { 3 } else if repo.finished(t, t0) { 0 } else if t.idle(t0) { 1 } else { 2 }].1.push(t);
             }
@@ -505,44 +446,56 @@ impl Sidebar {
                     continue;
                 }
                 trees.sort_by_key(|t| std::cmp::Reverse(t.weight.as_ref().map_or(0, |w| w.bytes)));
-                Self::section(ui, theme, title);
-                for t in trees {
-                    let b = t.branch.as_ref().and_then(|b| repo.branch(b));
-                    let mut notes: Vec<(String, Color32)> = t.holds(t0).into_iter().map(|h| match h {
-                        Hold::Never(s) => (s, theme.ink.secondary),
-                        Hold::Look(s) => (s, c32(theme.palette[3])),
-                    }).collect();
-                    if t.weight.is_none() && !t.gone {
-                        notes.push(("measuring…".into(), theme.ink.tertiary));
+                p.section(Section::new(title).fixed(), |p| p.ui(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for t in trees {
+                        let b = t.branch.as_ref().and_then(|b| repo.branch(b));
+                        let mut notes: Vec<(String, Color32)> = t.holds(t0).into_iter().map(|h| match h {
+                            Hold::Never(s) => (s, theme.ink.secondary),
+                            Hold::Look(s) => (s, theme.tone.warning.fg),
+                        }).collect();
+                        if t.weight.is_none() && !t.gone {
+                            notes.push(("measuring…".into(), theme.ink.secondary));
+                        }
+                        if t.gone {
+                            notes.push(("its folder was deleted already".into(), theme.ink.secondary));
+                        }
+                        notes.extend(b.map(|b| (b.standing(&base), theme.ink.secondary)));
+                        let size = t.weight.as_ref().map(|w| crate::files::size(w.bytes)).unwrap_or_default();
+                        let on = c.trees.contains(&t.path);
+                        let name = t.branch.clone().unwrap_or_else(|| t.name());
+                        if check(ui, theme, ("s-term-clean-tree", &t.path), &name, &size, &notes, t.removable().then_some(on)).on_hover_text(tilde(&t.path)).clicked() && t.removable() {
+                            if on { c.trees.remove(&t.path) } else { c.trees.insert(t.path.clone()) };
+                            c.sure = false;
+                        }
                     }
-                    if t.gone {
-                        notes.push(("its folder was deleted already".into(), theme.ink.tertiary));
-                    }
-                    notes.extend(b.map(|b| (b.standing(&base), if b.done() { c32(theme.palette[2]) } else { theme.ink.tertiary })));
-                    let size = t.weight.as_ref().map(|w| crate::files::size(w.bytes)).unwrap_or_default();
-                    let on = c.trees.contains(&t.path);
-                    let name = t.branch.clone().unwrap_or_else(|| t.name());
-                    if check(ui, theme, ("s-term-clean-tree", &t.path), &name, &size, &notes, t.removable().then_some(on)).on_hover_text(tilde(&t.path)).clicked() && t.removable() {
-                        if on { c.trees.remove(&t.path) } else { c.trees.insert(t.path.clone()) };
-                        c.sure = false;
-                    }
-                }
+                }));
             }
             if !done.is_empty() {
-                Self::section(ui, theme, &format!("BRANCHES ALREADY IN {}", base.to_uppercase()));
-                for b in &done {
-                    let on = c.branches.contains(&b.name);
-                    if check(ui, theme, ("s-term-clean-branch", &b.name), &b.name, &age(b.when), &[(b.standing(&base), theme.ink.tertiary)], Some(on)).on_hover_text(&b.subject).clicked() {
-                        if on { c.branches.remove(&b.name) } else { c.branches.insert(b.name.clone()) };
+                p.section(Section::new(&format!("Branches already in {base}")).key("done").fixed(), |p| p.ui(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for b in &done {
+                        let on = c.branches.contains(&b.name);
+                        if check(ui, theme, ("s-term-clean-branch", &b.name), &b.name, &age(b.when), &[(b.standing(&base), theme.ink.secondary)], Some(on)).on_hover_text(&b.subject).clicked() {
+                            if on { c.branches.remove(&b.name) } else { c.branches.insert(b.name.clone()) };
+                        }
                     }
-                }
+                }));
             }
             if repo.linked().next().is_none() && done.is_empty() {
-                ui.add_space(16.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new("✓ Nothing to clean up").color(c32(theme.palette[2]))));
+                p.empty(Empty::new("Every branch and worktree is in use").icon(Icon::Check));
             }
         });
-        ui.allocate_rect(all, Sense::hover());
+        let mut c = c.into_inner();
+        if (foot - self.source.b.foot).abs() > 0.5 {
+            self.source.b.foot = foot;
+            ui.ctx().request_repaint();
+        }
+        back |= out.action == Some(0);
+        self.open &= !out.closed;
+        if clear {
+            self.branch_job(Job::ClearCaches { root: repo.root.clone(), trees: spare.iter().map(|t| t.path.clone()).collect() });
+        }
         if go {
             let end = |t: &&Tree| {
                 let done = t.branch.as_ref().and_then(|b| repo.branch(b)).is_some_and(|b| b.done() && Some(&b.name) != repo.base.as_ref());
@@ -560,4 +513,24 @@ impl Sidebar {
 /// "3 commits are", "1 commit is".
 fn exist(n: u32) -> String {
     format!("{} {}", plural(n, "commit"), if n == 1 { "is" } else { "are" })
+}
+
+/// The first line of Branches, and what is said of it: how many there are, and what is left over.
+fn standing(repo: &Repo, now: i64) -> (String, String) {
+    let (n, all) = (repo.linked().count() as u32, repo.branches.len() as u32);
+    let idle = repo.linked().filter(|t| repo.finished(t, now)).count();
+    let done = repo.done_branches().count() as u32;
+    let answer = if n > 0 { format!("{} besides the main folder", plural(n, "worktree")) } else { plural(all, "branch") };
+    let mut v = vec![];
+    let bytes: u64 = repo.linked().filter_map(|t| t.weight.as_ref()).map(|w| w.bytes).sum();
+    if bytes > 0 {
+        v.push(crate::files::size(bytes));
+    }
+    if idle > 0 {
+        v.push(format!("{idle} finished with"));
+    }
+    if done > 0 {
+        v.push(format!("{} already in {}", plural(done, "branch"), repo.base.as_deref().unwrap_or("main")));
+    }
+    (answer, v.join(" · "))
 }

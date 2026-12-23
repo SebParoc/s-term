@@ -353,9 +353,9 @@ window it has the stage to itself, and `Esc` goes back.
   edge between it and the pane to share the room out.
 - The button is for working on it: **Edit** opens your editor (the one in Settings → Files, or else `$VISUAL` or `$EDITOR`; one
   that runs in a terminal gets a pane beside the focused one), and for Markdown it is the program your desktop uses for it, by
-  name (*Open in S-docs*). The rest is in **⋯**: its folder, its path, a copy, the folder's previous and next file.
-- **Formatted Markdown** is for a quick look. A mermaid diagram is a card with the way to the program that draws it (when yours
-  for Markdown is more than a text editor) and its source, folded. A picture that isn't there says its name and *not found*, and
+  name (*Open in S-docs*; S-docs too when it is installed and the desktop has another). The rest is in **⋯**: its folder, its path, a copy, the folder's previous and next file.
+- **Formatted Markdown** is for a quick look. A mermaid diagram is a card that names it (*Flowchart, 4 lines*), with the way to
+  the program that draws it (when yours for Markdown is more than a text editor) and its source, folded. A picture that isn't there says its name and *not found*, and
   one on the web is a link: S-term fetches nothing. Tasks show what is done.
 - Click a folder of the path under the name to see it in Files.
 - The switch changes between the file (Markdown: formatted or source) and *Changes*, which shows what changed in it in [Review](#review).
@@ -378,16 +378,17 @@ lines on its screen, live. Click one (or `Alt+↓`) and it is the big one; the t
 last strip when there are more, shows them all as they were. Drag the edge between the two to
 share the room out, and double-click it to reset. In a narrow window Review has the stage to itself, and `Esc` goes back.
 
-- **Another project:** the first pill at Review's title is the project, the focused pane's. It lists the others open in this
-  window, with their branch and what isn't committed there: choose one to review it while your pane stays where it is, and send
-  its agents your remarks. Closing Review, or going to a pane of another project, ends that. With nothing to review here, the
-  projects that have something are a click away.
-- **What was committed too:** an agent that commits as it goes leaves nothing uncommitted to read. The pill after it
+- **Its first line** says how many files changed, how many of them you read, and their lines.
+- **What was committed too:** an agent that commits as it goes leaves nothing uncommitted to read. The pill under that line
   goes from *Not committed* to **This branch** (all it has that the main branch hasn't, with what isn't committed) or to one of
   the last commits. When nothing is uncommitted, a button offers it. These are read and remarked on like the rest, but not staged,
   discarded or committed.
-- **By agent:** the files each agent edited come together under its name. The chips over the list show only one agent's, and
-  the commit box then takes only those.
+- **Another project:** the same pill lists the others open in this window, with their branch and what isn't committed there:
+  choose one to review it while your pane stays where it is, and send its agents your remarks. The pill names it then. Closing
+  Review, or going to a pane of another project, ends that. With nothing to review here, the projects that have something are a
+  click away.
+- **By agent:** the files each agent edited come together under its tile and name. Click that in the list to see only its files,
+  and the commit box then takes only those; again for everybody's.
 - **Reading:** code has its colours, and in a line that changed the words that differ are marked. `Ctrl+Shift+PageDown` and
   `Ctrl+Shift+PageUp`, or the arrows, go to the next and previous change. New pictures show as pictures. A long diff
   (over 600 lines, or a log or a lock file over 80) starts folded. Of a new file of thousands of lines Review shows the first
@@ -398,28 +399,30 @@ share the room out, and double-click it to reset. In a narrow window Review has 
   box as one message, each with its file and lines. They go to the agent that edited the file; with several agents in the
   project, click the name on a remark for another. **Copy** takes them anywhere else.
 - Select text and `Ctrl+C` copies it; with nothing selected, or once you typed, `Ctrl+C` goes to the pane as always.
-- **Stage** and **Discard** (or **Unstage**) one change from its heading, or a whole file from the file's. A partly staged
-  file shows both halves.
-- The list of files and the commit box are at the left, or the commit box alone under the diffs when there is less room.
-  The panel button in the heading leaves only the list, in a narrow panel; *Review* there brings it back.
+- **Stage** and **Discard** (or **Unstage**) show on the change under the pointer, or the one `Ctrl+Shift+PageDown` went to, and
+  on a file's heading for all of it. Discarding has an **Undo**. A partly staged file shows both halves.
+- **Commit** from wherever you are: `Ctrl+Shift+Enter` puts the cursor in the message (it opens Review if need be), and
+  `Ctrl+Enter` there commits and gives the keyboard back to the pane.
+- The list of files is at the left with the commit box; with less room it is at the top of the scroll, and the commit box under
+  it all. The panel button in the heading leaves only the list, in a narrow panel; *Read them in Review* there brings it back.
 
 ### Source control
 
-What Review's list, the narrow panel and the commit box have in common. The branch (with how far it's ahead of or behind its upstream) and git status, with the most recently touched files
-first, their +/− line counts and how long ago they changed. Files changed in the last 90 seconds get an accent dot, and
-staged files get a green dot on their status badge. Click a file to see its changes in Review. Over a row there are buttons to stage or
-unstage it and to throw its changes away (a new file goes to the trash).
+What Review's list, the narrow panel and the commit box have in common. The first line says how many files changed; under it are
+the files, the most recently touched first, with their folder and their +/− lines, staged ones apart from the rest (or each
+agent's together). A tick marks those you read. Click a file to see its changes in Review. Over a row there are buttons to stage
+or unstage it and, last, to throw its changes away (a new file goes to the trash).
 
-- **Commit:** write a message and press `Ctrl+Enter`. It takes the staged files, or every change when none is staged.
+- **Commit:** write a message (`Ctrl+Shift+Enter` goes there) and press `Ctrl+Enter`. It takes the staged files, or every change when none is staged.
 - **By agent:** when agents in your panes edited files here, pick one to see, and commit, only its files. Two agents in
   one folder don't end up in one commit. S-term knows the files from the agents' own logs (Claude Code's and Codex's; not
-  Antigravity's), so what a command changed counts under *Others*.
+  Antigravity's), so what a command changed counts under *No agent*.
 - **Publish, Push, Pull and Fetch** are beside it. Pull only goes forward: if both sides have new commits, it says so and leaves
   the rest to you.
 - What you do here has an **Undo** in the notice that follows: a commit (until it is pushed), a discard, a staged part. Your
   hooks and commit signing run as usual.
 
-Recent commits are listed underneath: click one to read it in [Review](#review). A commit is tagged when Claude or Gemini wrote it or co-wrote it, going by the
+**Recent commits** opens under the files: click one to read it in [Review](#review). A commit says when Claude or Gemini wrote it or co-wrote it, going by the
 author or a `Co-authored-by` line. Right-click a commit to type or copy its hash, or copy its author.
 
 ### Branches and worktrees
@@ -694,6 +697,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+H` | Show or hide History |
 | `Ctrl+Shift+G` | Go to file: search the project's files |
 | `Ctrl+Shift+Y` | New task for an agent, on a branch of its own or here |
+| `Ctrl+Shift+Enter` | Write the commit message, from anywhere |
 | `Ctrl+Enter` | In the commit message: commit |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Shift+Insert` / middle-click | Paste the primary selection (the text last selected, in S-term or any other program; selecting in a pane sets it) |
