@@ -92,6 +92,9 @@ pub struct PaneRec {
     /// Recent scrollback lines saved when the pane closed (restored above the new prompt), with escape codes for their colours.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub scrollback: String,
+    /// What the user called it, in a split tab.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A tab's split tree.
@@ -163,6 +166,9 @@ pub struct TabRec {
     /// The focused pane, counted in layout order.
     #[serde(default)]
     pub focus: usize,
+    /// What the user called it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
@@ -542,14 +548,20 @@ impl FileLock {
         let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).ok();
         if let Some(f) = &f {
             use std::os::unix::io::AsRawFd;
-            // Waits for the other window's change, but at most a second: this runs on the UI thread, and a
-            // window stopped while it holds the lock must not freeze every other one. Past that (and if
-            // locking fails) it goes on without the lock, as it always did.
-            for _ in 0..100 {
-                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // Waits for the other windows' changes, but only a second in which nothing changes (each write renames a file into
+            // the folder, which its time shows): this runs on the UI thread, and a window stopped while it holds the lock must
+            // not freeze every other one. Past that, or five seconds in all (and if locking fails), it goes on without the
+            // lock, as it always did.
+            let stamp = || path.parent().and_then(|d| d.metadata().ok()?.modified().ok());
+            let (mut seen, mut idle) = (stamp(), 0);
+            for _ in 0..500 {
+                if idle == 100 || unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
+                let now = stamp();
+                idle = if now == seen { idle + 1 } else { 0 };
+                seen = now;
             }
         }
         FileLock { _file: f }
@@ -1162,7 +1174,7 @@ mod tests {
     use super::*;
 
     fn pane(cwd: &str, command: &[&str]) -> PaneRec {
-        PaneRec { cwd: Some(PathBuf::from(cwd)), title: String::new(), command: command.iter().map(|s| s.to_string()).collect(), agent: None, scrollback: String::new() }
+        PaneRec { cwd: Some(PathBuf::from(cwd)), title: String::new(), command: command.iter().map(|s| s.to_string()).collect(), agent: None, scrollback: String::new(), name: None }
     }
 
     fn entry(kind: Kind, closed: i64, panes: Vec<PaneRec>) -> Entry {
@@ -1171,7 +1183,7 @@ mod tests {
         for p in it {
             layout = Layout::Split { side_by_side: true, ratio: 0.5, a: Box::new(layout), b: Box::new(Layout::Pane(p)) };
         }
-        Entry { kind, closed, tabs: vec![TabRec { layout, focus: 0 }], ..Default::default() }
+        Entry { kind, closed, tabs: vec![TabRec { layout, focus: 0, title: None }], ..Default::default() }
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1298,6 +1310,18 @@ mod tests {
     }
 
     #[test]
+    fn names_come_back_and_entries_from_before_them_still_open() {
+        let old = r#"{"layout":{"pane":{"cwd":"/srv/web","title":"","command":[],"agent":null}},"focus":0}"#;
+        let mut t: TabRec = serde_json::from_str(old).unwrap();
+        assert!(t.title.is_none() && !serde_json::to_string(&t).unwrap().contains("name"));
+        t.title = Some("thesis".into());
+        if let Layout::Pane(p) = &mut t.layout {
+            p.name = Some("training".into());
+        }
+        assert_eq!(serde_json::from_str::<TabRec>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+    }
+
+    #[test]
     fn windows_closing_panes_at_once_lose_nothing() {
         let dir = temp_dir("race");
         let workers: Vec<_> = (0..4)
@@ -1368,7 +1392,7 @@ mod tests {
         h.push(entry(Kind::Tab, 50, vec![pane("/srv/old", &[])]));
         assert!(h.offer().is_none());
         // A window that's gone (no such pid) left its session file behind.
-        let tabs = vec![TabRec { layout: Layout::Pane(pane("/srv/web", &[])), focus: 0 }, TabRec { layout: Layout::Pane(pane("/srv/api", &[])), focus: 0 }];
+        let tabs = vec![TabRec { layout: Layout::Pane(pane("/srv/web", &[])), focus: 0, title: None }, TabRec { layout: Layout::Pane(pane("/srv/api", &[])), focus: 0, title: None }];
         let orphan = SessionFile { pid: 999_999_999, updated: 60, active: 1, tabs };
         std::fs::create_dir_all(dir.join("sessions")).unwrap();
         std::fs::write(dir.join("sessions/999999999.json"), serde_json::to_vec(&orphan).unwrap()).unwrap();
@@ -1411,7 +1435,7 @@ mod tests {
         let mut claude = pane("/srv/web", &["claude"]);
         claude.agent = Some(Agent { kind: AgentKind::Claude, session: "08dbf0dd-5f37-4bb8-b4ed-dc8ec1731037".into() });
         let split = Layout::Split { side_by_side: true, ratio: 0.5, a: Box::new(Layout::Pane(claude)), b: Box::new(Layout::Pane(pane("/srv/api", &["npm", "run", "dev"]))) };
-        let tabs = vec![TabRec { layout: split, focus: 1 }, TabRec { layout: Layout::Pane(pane("/srv/notes", &[])), focus: 0 }];
+        let tabs = vec![TabRec { layout: split, focus: 1, title: None }, TabRec { layout: Layout::Pane(pane("/srv/notes", &[])), focus: 0, title: None }];
         h.keep_session(tabs, 1, vec![(7, says("an agent's screen")), (3, says("ready on :3000")), (9, says("$ make\nok"))]);
         let mine = dir.join(format!("sessions/{}.json", std::process::id()));
         assert!(soon(|| mine.exists()));

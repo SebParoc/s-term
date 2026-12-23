@@ -116,14 +116,14 @@ impl STerm {
         } else {
             String::new()
         };
-        Some(PaneRec { cwd, title: p.title.clone(), command, agent, scrollback })
+        Some(PaneRec { cwd, title: p.title.clone(), command, agent, scrollback, name: None })
     }
 
     fn tab_rec(&self, tab: &Tab, fresh: bool) -> TabRec {
         let mut leaves = Vec::new();
         tab.root.leaves(&mut leaves);
-        let mut rec = |id: PaneId| if fresh { self.pane_rec(id, true) } else { self.hist.live.get(&id).cloned().unwrap_or_default() };
-        TabRec { layout: hist::layout_of(&tab.root, &mut rec), focus: leaves.iter().position(|&l| l == tab.focus).unwrap_or(0) }
+        let mut rec = |id: PaneId| PaneRec { name: self.idents.given.get(&id).cloned(), ..if fresh { self.pane_rec(id, true) } else { self.hist.live.get(&id).cloned().unwrap_or_default() } };
+        TabRec { layout: hist::layout_of(&tab.root, &mut rec), focus: leaves.iter().position(|&l| l == tab.focus).unwrap_or(0), title: tab.custom_title.clone() }
     }
 
     /// Just before pane `id` closes: keeps it in the History, or its whole tab when it's the last
@@ -135,7 +135,7 @@ impl STerm {
         let Some(tab) = self.tabs.iter().find(|t| t.root.contains(id)) else { return };
         let entry = match tab.root {
             crate::layout::Node::Leaf(_) => Entry { kind: Kind::Tab, closed: hist::now(), tabs: vec![self.tab_rec(tab, true)], ..Default::default() },
-            _ => Entry { kind: Kind::Pane, closed: hist::now(), tabs: vec![TabRec { layout: Layout::Pane(self.pane_rec(id, true)), focus: 0 }], ..Default::default() },
+            _ => Entry { kind: Kind::Pane, closed: hist::now(), tabs: vec![TabRec { layout: Layout::Pane(self.pane_rec(id, true)), focus: 0, title: self.idents.given.get(&id).cloned() }], ..Default::default() },
         };
         self.hist.store.push(entry);
     }
@@ -200,6 +200,9 @@ impl STerm {
             if let [p] = e.panes().as_slice() {
                 let p = (*p).clone();
                 if let Some(pane) = self.split_at(Orientation::SideBySide, folder(&p)) {
+                    if let Some(name) = e.tabs.iter().find_map(|t| t.title.clone()) {
+                        self.idents.given.insert(pane, name);
+                    }
                     if p.agent.is_none() && !p.scrollback.is_empty() {
                         if let Some(pn) = self.panes.get(&pane) {
                             pn.seed_scrollback(&p.scrollback);
@@ -224,8 +227,11 @@ impl STerm {
             let mut leaves = Vec::new();
             root.leaves(&mut leaves);
             let focus = leaves.get(t.focus).copied().unwrap_or(leaves[0]);
-            self.tabs.push(Tab { id: focus, root, focus, zoomed: None, broadcast: false, custom_title: None });
+            self.tabs.push(Tab { id: focus, root, focus, zoomed: None, broadcast: false, custom_title: t.title.clone() });
             for (pane, p) in started {
+                if let Some(name) = &p.name {
+                    self.idents.given.insert(pane, name.clone());
+                }
                 if p.agent.is_none() && !p.scrollback.is_empty() {
                     if let Some(pn) = self.panes.get(&pane) {
                         pn.seed_scrollback(&p.scrollback);
@@ -326,10 +332,10 @@ impl STerm {
     pub(super) fn history_demo(&mut self, offer: bool) {
         let here = std::env::current_dir().ok();
         let dir = |sub: &str| here.as_ref().map(|h| h.join(sub)).or_else(|| here.clone());
-        let pane = |cwd: Option<std::path::PathBuf>, title: &str, command: &[&str]| PaneRec { cwd, title: title.into(), command: command.iter().map(|s| s.to_string()).collect(), agent: None, scrollback: String::new() };
+        let pane = |cwd: Option<std::path::PathBuf>, title: &str, command: &[&str]| PaneRec { cwd, title: title.into(), command: command.iter().map(|s| s.to_string()).collect(), agent: None, scrollback: String::new(), name: None };
         let mut claude = pane(here.clone(), "✳ Add a History panel", &["claude"]);
         claude.agent = Some(hist::Agent { kind: hist::AgentKind::Claude, session: "08dbf0dd-5f37-4bb8-b4ed-dc8ec1731037".into() });
-        let tab = |layout| TabRec { layout, focus: 0 };
+        let tab = |layout| TabRec { layout, focus: 0, title: None };
         let split = |a, b| Layout::Split { side_by_side: true, ratio: 0.5, a: Box::new(Layout::Pane(a)), b: Box::new(Layout::Pane(b)) };
         let now = hist::now();
         let entries = [

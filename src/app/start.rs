@@ -776,7 +776,7 @@ mod tests {
     fn entry(cwd: &str, agent: Option<&str>) -> Entry {
         let agent = agent.map(|s| Agent { kind: AgentKind::Claude, session: s.into() });
         let command = if agent.is_some() { vec!["claude".into()] } else { vec!["vim".into(), "a b".into()] };
-        Entry { tabs: vec![TabRec { layout: Layout::Pane(PaneRec { cwd: Some(cwd.into()), agent, command, ..Default::default() }), focus: 0 }], ..Default::default() }
+        Entry { tabs: vec![TabRec { layout: Layout::Pane(PaneRec { cwd: Some(cwd.into()), agent, command, ..Default::default() }), focus: 0, title: None }], ..Default::default() }
     }
 
     #[test]
