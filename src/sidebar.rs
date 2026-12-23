@@ -33,7 +33,6 @@ use viewer::{classify, load_diff, load_preview, sel_text, word_at, LineKind};
 
 const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
 const CLICK_DRAG: Sense = Sense { click: true, drag: true, focusable: false };
-const ROW_H: f32 = 22.0;
 const RECENT_SECS: f32 = 90.0;
 const MAX_CHANGES: usize = 500;
 const MAX_DIR_ENTRIES: usize = 2000;
@@ -1089,26 +1088,6 @@ impl Sidebar {
     pub fn end(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         self.settle_drag(ctx, actions);
         actions.extend(std::mem::take(&mut self.next).into_iter().map(UiAction::Next));
-    }
-
-    fn row(ui: &mut egui::Ui, theme: &Theme, id: Id, on: bool, paint: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
-        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
-        Self::row_at(ui, theme, rect, id, on, paint)
-    }
-
-    /// A list row in `rect`; `on`: picked.
-    fn row_at(ui: &mut egui::Ui, theme: &Theme, rect: Rect, id: Id, on: bool, paint: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
-        // Stable id (not a positional one) so a drag survives the tree refreshing under it.
-        let resp = ui.interact(rect, id.with("row"), CLICK_DRAG);
-        let hover = ui.ctx().animate_bool_with_time(id, resp.hovered(), 0.1);
-        if on {
-            ui.painter().rect_filled(rect, 5.0, lerp_color(theme.header_focused.gamma_multiply(0.8), theme.header_focused, hover));
-        } else if hover > 0.0 {
-            ui.painter().rect_filled(rect, 5.0, lerp_color(Color32::TRANSPARENT, theme.header, hover));
-        }
-        let clip = rect.intersect(ui.clip_rect());
-        paint(&ui.painter().with_clip_rect(clip), rect);
-        resp
     }
 }
 
