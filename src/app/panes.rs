@@ -872,7 +872,7 @@ impl Head<'_> {
         };
         let name = self.who.map_or_else(|| "shell".to_string(), |w| w.name.clone());
         // What an idle shell did last, in the quieter ink.
-        let name_ink = if self.who.is_some_and(|w| w.idle && w.run.is_some()) { ink2 } else { ink1 };
+        let name_ink = if self.who.is_some_and(|w| w.was) { ink2 } else { ink1 };
         put(text(&name, semibold(13.0), name_ink, right - x), &mut x, 8.0);
         let small = || FontId::proportional(12.5);
         let asks = self.who.filter(|_| waits).and_then(|w| w.msg.as_deref()).unwrap_or_default();

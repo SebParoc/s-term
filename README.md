@@ -25,8 +25,8 @@ panes and runs commands once you say OK. All of that is optional.
   output with a click, or fold it away
 - **A useful empty pane**: start an agent, go on with a conversation or open a recent folder with one click
 - **What it did while you were away**: back at an agent, its pane says how it stands, what it cost and what it edited
-- **A roster of who is in each pane**: every agent with its colour, what it does, for how long and what it has
-  cost, and a card with the answer buttons for each one that waits for you
+- **A roster of who is in each pane**: every agent once, with a colour of its own, what it does, for how long and what
+  it has changed (`+120 −8`); the row of one that waits for you opens into a card with the answer buttons
 - **Seven themes**, a matte frame and stage of its own, and settings that apply as you change them
 - **Ask S-term** (optional): an assistant in the island at the top that reads your panes, opens new ones and runs commands with
   your approval. Bring your own Anthropic, OpenAI or Gemini API key.
@@ -108,27 +108,38 @@ should talk to. Both are optional, and you can change them later in Settings.
 Two surfaces: a darker frame with the **roster** down its left side, and one lighter sheet, the **stage**, that holds
 the panes. There is no title bar, tab strip or status bar.
 
-- **The roster** says who is in each pane and what waits for you.
-  - **Needs you:** a card for each agent that waits on a question (or failed while you weren't looking), in any S-term
-    window: its colour and name, its project and branch, the question, and how long it has waited. When the question
+- **The roster** says who is in each pane and what waits for you, each once.
+  - **Sessions:** a row per pane, in tab order (`Alt+1`…`Alt+9`), under a heading that says where they work (the project
+    and branch). Tabs that work in the same place share a heading; a tab you gave a name has its own, and the panes of
+    a split tab are tied by a line at their left. An agent (Claude Code, Codex, Antigravity) has a tile in its own
+    colour with its tool's glyph (dimmed while it is idle), its name, since when, and a mark for its state (a turning
+    arc while it works, a tick when it's done); under them what it does and **what it changed**: the lines added and
+    removed in the files it edited that aren't committed yet, or how many files, when its project isn't the one in
+    view. Click that figure to see them in Source control. What its conversation has cost is in the tooltip. A shell
+    has the command it runs or ran last (also without the prompt script, for what ran half a second or more), else its
+    folder; two that would read the same get a number. The focused pane is raised; a dot marks a pane with something
+    you haven't seen (a bell, a command that ended). Click a row to go to that pane, middle-click a tab's only pane to
+    close the tab, and right-click a row to rename, duplicate, move or close its tab, or close the others. Click a
+    heading to show its (first) tab; when it is of one tab, double-click it to rename the tab. Agents in other S-term
+    windows follow under their own heading: click one and its window comes to the front, at that pane, even from
+    minimised.
+  - **Who needs you:** the row of an agent that waits on a question (or failed while you weren't looking) turns amber
+    (or red) where it stands, with its question and how long it has waited, and opens into a card. When the question
     is on screen in this window, the card has its answers as buttons (*Allow*, *Deny*, *Always for cargo test*…), and
     it shows the question as the screen asks it, so the buttons answer what you read; S-term presses the keys you
-    would, checking before each that the same question is still there, and a card that has just appeared or moved
-    takes a click only once it stands still. Click elsewhere on the card to go to the pane. `Ctrl+Shift+J` goes to
-    them in turn. A new agent takes a colour no other agent wears, in this window or another, and keeps it.
-  - **Sessions:** a group per tab, in tab order (`Alt+1`…`Alt+9`), named after the tab (the name you gave it, else
-    the project and branch it works in). Each pane is a row: an agent (Claude Code, Codex, Antigravity) with its
-    tool's icon, what it does, for how long and what it has cost so far, and a mark for its state (a turning
-    arc while it works, a tick when it's done, an amber dot while it waits); a shell with the command it runs or ran last, and its folder. The focused pane
-    is raised; a dot marks a pane with something you haven't seen (a bell, a command that ended). Click a row to go to
-    that pane. Click a group's name to show its tab, double-click it to rename it, middle-click or × to close it, and
-    right-click it to rename, duplicate, move, close it or close the others. Agents in other S-term windows follow in
-    their own group: click one and its window comes to the front, at that pane, even from minimised.
-  - **New session** (`Ctrl+Shift+T`) opens a tab. Drop folders or files on it to open a tab in each.
-  - **New branch** (`Ctrl+Shift+Y`), in a git repository, starts an agent on [a branch of its own](#branches-and-worktrees).
+    would, checking before each that the same question is still there, and a card that has just opened or moved
+    takes a click only once it stands still. When there isn't room for all of them open, the focused pane's and those that
+    have waited longest are; rest the pointer on another to open it. The head says how many need you: click it, or
+    press `Ctrl+Shift+J`, to go to them in turn. The list's edge says so when one is out of view.
+  - A new agent takes a colour no other agent wears, in this window or another, and keeps it. There are ten, none
+    near the amber, red and green that say waiting, failed and done.
+  - **New session** (`Ctrl+Shift+T`) opens a tab. Drop folders or files on it to open a tab in each. **New branch**
+    (`Ctrl+Shift+Y`), in a git repository, starts an agent on [a branch of its own](#branches-and-worktrees). Both stay
+    in view under the list.
   - **The foot:** your plan's 5-hour use and when it resets, over a thin bar, and what today has cost at API prices
     (with the focused agent's context, or the week's use). Click it for the AI usage view. The gear opens Settings.
-  - Under 1180 px wide the roster becomes a rail of icons, each agent's with its initial, and the names in tooltips.
+  - Under 1180 px wide the roster becomes a rail: a tile per agent in its colour, with its
+    initial, an icon per shell, and the names in tooltips.
 - **The stage's head:** the tab's name and how many panes it has (double-click to rename), the **island** in the
   middle (click it, or `Ctrl+Shift+P`, for [the box](#the-box) that goes anywhere; it says when S-term is working
   or waiting for your OK), **Files · Changes · History · Launchpad**, which open the inspector (Changes shows how many
@@ -679,10 +690,10 @@ glibc as new as yours.
 | `src/ctl.rs` | `s-term agents`, `read` and `send`: agents in different panes reading and messaging each other |
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
-| `src/app/roster.rs` | The roster: Needs you cards with answer buttons, a group per tab and a row per pane, the foot; the rail when narrow |
+| `src/app/roster.rs` | The roster: a row per pane under where it works, which opens into a card with the answers when its agent needs you; New session, New branch, the foot; the rail when narrow |
 | `src/app/stage.rs` | The stage's head: the tab's name, the island, the inspector's views, the window buttons |
 | `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the marks, badges, key hints and buttons it draws with |
-| `src/app/ident.rs` | Who is in each pane: a name, project, branch, colour, state and cost |
+| `src/app/ident.rs` | Who is in each pane: a name, project, branch, colour, state and cost, and what each agent has changed |
 | `src/app/chrome.rs` | What the frame's clicks ask for, tab names, the window's edge and resizing |
 | `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
 | `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`) |
@@ -733,7 +744,7 @@ glibc as new as yours.
 | `src/usage_ui.rs` | AI view, how a cost is told (`Spend`), an agent's hover card, the tools' icons and the foot's meter |
 | `src/config.rs` | Settings file |
 | `../s-style` | Its own repo, shared with S-study: color themes, glass surfaces, line icons, bundled fonts, the scorpion mark, window chrome |
-| `src/theme.rs` | Terminal color lookups on the shared themes (256 colors, OSC overrides) |
+| `src/theme.rs` | Terminal color lookups on the shared themes (256 colors, OSC overrides), and the agents' ten colours |
 | `src/fonts.rs` | Bundled fonts, the installed-font picker, and system fonts loaded on demand for missing characters |
 | `scripts/install.sh` | Installs from a clone (builds it) or from a release tarball, and `--uninstall` |
 | `scripts/package.sh` | Builds the release tarball |

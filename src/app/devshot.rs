@@ -268,6 +268,9 @@ impl STerm {
         for a in list.iter_mut().filter(|a| a.window.is_none()) {
             a.hue = Some(self.idents.slot(a.pane, others.iter().copied()));
         }
+        // What each changed: lines in the project in view, only the number of files in another.
+        let edits = [(0, 4, Some((120, 8))), (1, 1, Some((34, 12))), (2, 6, Some((212, 97))), (4, 1, Some((18, 0))), (6, 3, None), (8, 1, Some((6, 2)))];
+        self.idents.edits_demo = Some(edits.map(|(i, files, lines)| (990_000 + i, super::ident::Edits { files, lines, at: now - 200 })).into_iter().collect());
         self.sidebar.agents_demo(list, data, here);
         // The roster's foot: a plan at 41 % that resets at the next noon, and a day's cost.
         let local = now + crate::usage::local_offset(now);

@@ -11,25 +11,20 @@ fn from_term(c: TermRgb) -> Rgb {
     Rgb { r: c.r, g: c.g, b: c.b }
 }
 
-/// The colour of an agent's slot: the theme's cyan, magenta and blue (or their bright ones), then the plain ink. Never one
-/// that looks like amber, red or green, which say that something waits, failed or is done (s-style's own `agent_color`
-/// takes the theme's yellow and red).
-pub fn agent_hue(theme: &Theme, slot: usize) -> egui::Color32 {
-    let mut hues = [c32(theme.fg); 4];
-    let mut n = 0;
-    for c in [6, 5, 4, 14, 13, 12].map(|i| c32(theme.palette[i])) {
-        let tone = [theme.tone.warning.fg, theme.tone.bad.fg, theme.tone.good.fg].into_iter().any(|t| apart(c, t) < 50.0);
-        if n < 3 && !tone && hues[..n].iter().all(|&h| apart(c, h) > 25.0) && apart(c, hues[3]) > 25.0 {
-            hues[n] = c;
-            n += 1;
-        }
-    }
-    hues[slot % 4]
-}
+/// How many colours agents are told apart by.
+pub const AGENT_HUES: usize = 10;
 
-/// How far apart two colours are, in RGB.
-fn apart(a: egui::Color32, b: egui::Color32) -> f32 {
-    (0..3).map(|i| (a[i] as f32 - b[i] as f32).powi(2)).sum::<f32>().sqrt()
+/// The colour of an agent's slot, in the order they are given out: sky, violet, rose, teal, orchid, silver, blue, plum,
+/// lavender, slate. They are the same in every theme (its own palette has only three free ones), none is near the amber, red or green
+/// that say something waits, failed or is done, and dark ink reads on each, so a tile can wear it whole (`roster::tile`).
+/// A theme with a grey accent (Full Moon) gets them softer.
+pub fn agent_hue(theme: &Theme, slot: usize) -> egui::Color32 {
+    use s_style::color::Oklch;
+    // Lightness, chroma, hue.
+    const HUES: [(f32, f32, f32); AGENT_HUES] = [(0.80, 0.125, 228.0), (0.67, 0.18, 295.0), (0.87, 0.09, 342.0), (0.63, 0.10, 194.0), (0.74, 0.19, 325.0), (0.94, 0.01, 260.0), (0.63, 0.16, 257.0), (0.62, 0.17, 345.0), (0.80, 0.10, 288.0), (0.63, 0.03, 265.0)];
+    let (l, c, h) = HUES[slot % AGENT_HUES];
+    let soft = if Oklch::from_color(theme.accent).c < 0.02 { 0.8 } else { 1.0 };
+    Oklch { l, c: c * soft, h }.to_color()
 }
 
 /// Terminal colour lookups on a [`Theme`].
@@ -89,20 +84,28 @@ impl TermColors for Theme {
 mod tests {
     use super::*;
 
-    /// No agent wears a colour that means something else in any theme.
+    /// No agent wears a colour that means something else in any theme, no two of the ten look alike, and each shows on
+    /// the panels and takes dark ink. (`delta_e`: 0.02 is the least one notices, meanings are 0.08 apart.)
     #[test]
     fn an_agents_colour_never_looks_like_waiting_failed_or_done() {
+        use s_style::color::{contrast, delta_e};
+        let rgb_of = |c: egui::Color32| Rgb { r: c.r(), g: c.g(), b: c.b() };
         for (id, _) in PRESETS {
             let t = Theme::preset(id);
-            for s in 0..4 {
-                let h = agent_hue(&t, s);
+            for s in 0..AGENT_HUES {
+                let h = rgb_of(agent_hue(&t, s));
                 for (tone, c) in [("waiting", t.tone.warning.fg), ("failed", t.tone.bad.fg), ("done", t.tone.good.fg)] {
-                    assert!(apart(h, c) > 48.0, "{id}: slot {s} {h:?} is close to {tone} {c:?} ({})", apart(h, c));
+                    let d = delta_e(h, rgb_of(c));
+                    assert!(d > 0.095, "{id}: slot {s} {h:?} is close to {tone} {c:?} ({d})");
                 }
                 for o in 0..s {
-                    assert!(apart(h, agent_hue(&t, o)) > 24.0, "{id}: slots {o} and {s} look the same");
+                    let d = delta_e(h, rgb_of(agent_hue(&t, o)));
+                    assert!(d > 0.07, "{id}: slots {o} and {s} look the same ({d})");
                 }
+                assert!(contrast(h, rgb_of(t.surface.raised)) >= 3.0, "{id}: slot {s} on a panel");
+                assert!(contrast(h, rgb(0x101218)) >= 4.5, "{id}: dark ink on slot {s}");
             }
+            assert_eq!(agent_hue(&t, AGENT_HUES + 2), agent_hue(&t, 2), "they go round");
         }
     }
 }
