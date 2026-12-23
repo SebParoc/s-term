@@ -177,6 +177,11 @@ fn run_notify_with_token(summary: &str, body: &str) -> Option<(bool, Option<Stri
     Some((clicked, (!tok.is_empty()).then_some(tok)))
 }
 
+/// Sends a notification and waits until it goes: whether it was clicked, with what lets a window come to the front then.
+pub fn ask(summary: &str, body: &str) -> Option<(bool, Option<String>)> {
+    run_notify_with_token(summary, &escape_markup(body))
+}
+
 /// Sends a desktop notification and optionally plays a sound. Clicking the notification activates
 /// the window (using GNOME/Wayland's `xdg_activation_v1` token) and asks the app to jump to `pane`.
 /// The body as plain text for a notification server that reads markup (`<b>`, `<a href>`, entities).

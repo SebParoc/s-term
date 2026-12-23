@@ -8,7 +8,8 @@
 //! and the holder share. The window puts there what it reads (a copy in memory, nothing more), so not even a killed window
 //! loses any of it, and a new one prints it again into its own terminal: the same text, colours, modes and command marks.
 //!
-//! The holder never writes to a terminal and never interprets what they print. It ends when its last program does.
+//! The holder never writes to a terminal. Of what they print it reads only the reports (OSC 7501, 133) that say an agent
+//! waits, or a program ended: the desktop hears of it, since no window can tell. It ends when its last program does.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -601,6 +602,79 @@ struct Kept {
     ended: OwnedFd,
     /// Nobody writes to its terminal any more.
     dry: bool,
+    watch: Watch,
+}
+
+/// The most notices for one pane while nobody opens a window.
+const NOTICES: u32 = 4;
+
+/// What a pane with no window has to say.
+#[derive(Default)]
+struct Watch {
+    scanner: crate::status::Scanner,
+    found: Vec<(usize, crate::status::Found)>,
+    records: crate::status::Records,
+    /// The report last told, and how many notices went out.
+    told: u64,
+    sent: u32,
+    /// What ran in front when the window went, until it ends.
+    runs: Option<String>,
+}
+
+impl Watch {
+    fn begin(shell: u32) -> Self {
+        let argv = crate::pane::foreground_pgid_of(shell).map(crate::history::cmdline).unwrap_or_default();
+        Self { runs: (!argv.is_empty()).then(|| crate::pane::title_from(crate::history::command_line(&argv))), ..Default::default() }
+    }
+
+    /// Reads what was printed; gives the notice it is worth, if any: its title and words.
+    fn read(&mut self, bytes: &[u8]) -> Option<(String, String)> {
+        use crate::commands::Mark;
+        use crate::status::{Found, State};
+        self.scanner.feed(bytes, &mut self.found);
+        let mut ended = None;
+        for (_, f) in std::mem::take(&mut self.found) {
+            match f {
+                Found::Report(body) => drop(self.records.apply_at(&body, Instant::now())),
+                Found::Mark(Mark::Ended(code), _) => ended = self.runs.take().map(|r| (r, code)),
+                Found::Mark(Mark::Prompt { more: false }, _) => drop(self.records.program_ended()),
+                _ => {}
+            }
+        }
+        if let Some((program, code)) = ended {
+            let how = match code {
+                Some(c) if c != 0 => format!("Failed with exit code {c}"),
+                _ => "Finished".to_string(),
+            };
+            return self.notice(program, how);
+        }
+        let s = self.records.summary().filter(|s| s.seq > self.told && matches!(s.state, State::Blocked | State::Done | State::Error))?;
+        self.told = s.seq;
+        let Some(crate::pane::Attention::Status { title, msg, .. }) = crate::pane::Attention::from_status(&s, None) else { return None };
+        self.notice(title, msg.unwrap_or_default())
+    }
+
+    fn notice(&mut self, title: String, words: String) -> Option<(String, String)> {
+        self.sent += 1;
+        (self.sent <= NOTICES).then_some((title, words))
+    }
+}
+
+/// Tells the desktop; a click opens S-term, which takes the panes over.
+fn tell((title, words): (String, String)) {
+    if !crate::config::Config::load_from(&crate::config::Config::path()).desktop_notifications {
+        return;
+    }
+    let words = [words.as_str(), "It ran on without a window. Click to open S-term."].iter().filter(|w| !w.is_empty()).copied().collect::<Vec<_>>().join("\n");
+    let _ = std::thread::Builder::new().name("s-term-notify".into()).spawn(move || {
+        if let Some((true, token)) = crate::notify::ask(&title, &words) {
+            let mut cmd = std::process::Command::new(crate::app::own_program());
+            if let Some(t) = token {
+                cmd.env("XDG_ACTIVATION_TOKEN", t);
+            }
+            let _ = cmd.stdin(std::process::Stdio::null()).spawn();
+        }
+    });
 }
 
 /// A handle that is readable once process `pid` has ended.
@@ -624,7 +698,7 @@ pub fn main(window: u32) {
             Msg::Add(info) => {
                 let mut fds = fds.into_iter();
                 if let (Some(master), Some(Ok(ring)), Ok(ended)) = (fds.next(), fds.next().map(Ring::from_fd), pidfd(info.shell)) {
-                    panes.push(Kept { info, master, ring, ended, dry: false });
+                    panes.push(Kept { info, master, ring, ended, dry: false, watch: Watch::default() });
                 }
             }
             Msg::Remove(shell) => panes.retain(|p| p.info.shell != shell),
@@ -664,6 +738,7 @@ fn listen(path: &std::path::Path) -> io::Result<OwnedFd> {
 /// Reads the terminals of a window that is gone, until another takes them or all in them has ended.
 fn alone(panes: &mut Vec<Kept>, state: &str, window: u32, listener: &OwnedFd) {
     let mut buf = vec![0u8; 1 << 16];
+    panes.iter_mut().for_each(|p| p.watch = Watch::begin(p.info.shell));
     while !panes.is_empty() {
         let want = |fd: RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let mut fds = vec![want(listener.as_raw_fd())];
@@ -685,6 +760,9 @@ fn alone(panes: &mut Vec<Kept>, state: &str, window: u32, listener: &OwnedFd) {
                 let n = unsafe { libc::read(p.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 {
                     p.ring.append(&buf[..n as usize]);
+                    if let Some(n) = p.watch.read(&buf[..n as usize]) {
+                        tell(n);
+                    }
                 } else {
                     let e = io::Error::last_os_error().kind();
                     quiet = true;
@@ -825,6 +903,18 @@ mod tests {
         assert!(receive(b.as_raw_fd(), Some(Duration::from_secs(2))).is_none());
     }
 
+    #[test]
+    fn an_agent_that_waits_without_a_window_is_heard() {
+        let mut w = Watch { runs: Some("python train.py".into()), ..Default::default() };
+        assert_eq!(w.read(b"epoch 1\r\n\x1b]7501;state=working:app=claude-code\x1b\\"), None);
+        // (In two pieces.)
+        assert_eq!(w.read(b"\x1b]7501;state=blocked:kind=permission:app=claude"), None);
+        assert_eq!(w.read(b"-code:msg=UnVuIGl0Pw==\x1b\\"), Some(("Claude Code asks for permission".into(), "Run it?".into())));
+        assert_eq!(w.read(b"more"), None, "once");
+        assert_eq!(w.read(b"\x1b]133;D;3\x07"), Some(("python train.py".into(), "Failed with exit code 3".into())));
+        assert_eq!(w.read(b"\x1b]133;D;0\x07"), None, "nothing was running");
+    }
+
     /// A program goes on, and is read, while no window has its terminal; the next one gets all it printed.
     #[test]
     fn a_program_runs_on_without_a_window() {
@@ -833,7 +923,7 @@ mod tests {
         let size = alacritty_terminal::event::WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
         let pty = tty::new(&opts, size, 0).unwrap();
         let shell = pty.child().id();
-        let kept = Kept { info: PaneInfo { shell, ..Default::default() }, master: pty.file().try_clone().unwrap().into(), ring: Ring::new().unwrap(), ended: pidfd(shell).unwrap(), dry: false };
+        let kept = Kept { info: PaneInfo { shell, ..Default::default() }, master: pty.file().try_clone().unwrap().into(), ring: Ring::new().unwrap(), ended: pidfd(shell).unwrap(), dry: false, watch: Watch::default() };
         let path = std::env::temp_dir().join(format!("s-term-hold-test-{}", std::process::id())).join("9.sock");
         let listener = listen(&path).unwrap();
         let there = std::thread::spawn(move || alone(&mut vec![kept], "tabs", 9, &listener));

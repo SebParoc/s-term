@@ -1718,6 +1718,11 @@ impl eframe::App for STerm {
     }
 }
 
+/// S-term's program, as it is on the disk now.
+pub fn own_program() -> PathBuf {
+    resolve_self_exe(std::env::current_exe().ok(), std::env::args_os().next())
+}
+
 /// Executable to run for a new window. Linux appends `" (deleted)"` to `/proc/self/exe` once
 /// the binary is rebuilt or updated on disk, so strip that suffix to launch the new build; fall
 /// back to an absolute `argv[0]`, and finally `/proc/self/exe` itself (which the kernel can still
