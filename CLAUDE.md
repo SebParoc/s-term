@@ -29,7 +29,7 @@ to a GitHub Release. `install.sh` detects its mode: `Cargo.toml` next to it mean
 - Dependencies build at `opt-level = 2` even in debug (`[profile.dev.package."*"]`), so debug builds run at a
   usable speed.
 - The binary has subcommands besides the GUI: `s-term statusline`, the Claude Code status-line hook, `s-term usage`,
-  which prints usage totals, and `s-term agents` / `read` / `send` / `--help` (`ctl.rs`). All are handled in `main.rs`
+  which prints usage totals, `s-term agents` / `read` / `send` / `--help` (`ctl.rs`), and `s-term hold <pid>` (`hold.rs`), which only a window starts. All are handled in `main.rs`
   before eframe starts.
 
 ### Checking UI changes visually
@@ -44,13 +44,13 @@ S_TERM_SCREENSHOT=target/shots/x.png S_TERM_DEMO=split,ai ./target/release/s-ter
 Steps, comma-separated: `ai` `changes` `files` `settings` `section=<name>` `palette` `ask` (a sample
 conversation waiting for approval) `setup` `setup=<n>` `split` `splitdown` `tab` `zoom`
 `theme=<id>` `glass=<off|touch|middle|rich>` `folder=<dir>` `view=<file>` (or
-`view=<file>:<line>`) `viewfind=<text>` (find in it) `filter=<text>` (the Explorer's search) `reveal=<path>` (its row in the
+`view=<file>:<line>`) `viewfind=<text>` (find in it) `filter=<text>` (the Files view's search) `reveal=<path>` (its row in the
 tree) `filenotice` (the notice with Undo) `branches` (Source control's Branches page) `cleanup` (its clean-up list)
-`removetree=<path>` (the question before that worktree goes) `newbranch` or `newbranch=<name>` (the new-branch dialog)
+`removetree=<path>` (the question before that worktree goes) `newtask=<text>`, `newbranch` or `newbranch=<name>` (the New task dialog)
 `review` (Review; `changes` is the narrow list) `diff=<file>` (Review at a changed file, its path from the project's folder) `remark=<file>:<n>:<text>` (a remark on its nth added line; `remarking=` still being written) `wait=<s>` (shoot about s seconds later, e.g. for usage data) `size=<w>x<h>`
 (the window size, e.g. `size=1100x1300` to see all of a long side panel) `launch` (the Launchpad view) `launchdemo` (load sample launchers)
 `answer=<n>` (once an agent in this window shows a numbered menu on its screen, answer it with option n through the
-action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `activity` (the AI view's Activity part, open; with `ai`) `agents` (six sample agents, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
+action a click on its Needs-you card sends, so `Handle::choose` presses the keys; the shot waits for it) `activity` (the AI view's Activity part, open; with `ai`) `agents` (six sample agents, in every state, one per open pane and the rest in another window; add `split`/`tab` first; `agents=<n>` for up to ten) `reply=<text>` (after `agents`: written in a row's field) `reviewof=<n>` (after `agents`: Review of the nth one) `more` (the head's ⋯ menu) `launchnew` (the editor, filled in from the focused pane's folder) `launchrun` (run the sample ping; after
 `launchdemo`) `history` (the History view) `historydemo` (sample History entries)
 `closing` (the question before the active tab closes, as if each of its panes ran something: the sample agents after
 `agents`, else sample programs; `closing=window` for the window) `away` (after `agents`: the note of what the first one did meanwhile) `keyhints` (the shortcuts' card)
@@ -91,7 +91,7 @@ The window is the "Roster" layout: no title band, tab strip, icon rail or status
 on the left (who is in each pane, what waits for you, the plan) and one lighter sheet, the stage, inset 8 px, with its
 head across the top, the inspector (the side panel's views) at its right when open, and the panes in what is left.
 Colours are `look::Look`, derived from the theme once per theme (frame 12 % darker than the terminal ground, stage
-+4.5 % toward the ink, raised +8.5 %, raised 2 +13 %, sunk 30 % darker; `ink3` made to read at 4.5:1); agents'
++4.5 % toward the ink, raised +8.5 %, raised 2 +13 %, sunk 30 % darker, on the dark themes; on light: sunk < frame < stage < raised < panes < floats; `ink3` made to read at 4.5:1); agents'
 colours are `theme::agent_hue` (ten, the same in every theme, none near the amber, red and green that say waiting, failed and done; its test holds them apart) of the slot `Idents::slot` picks (free of other windows' too); `look::display` is the one place the display face (Red Hat Display, later) is chosen.
 In the roster each agent is there once: one that needs the user is asked about in its own row (`Live::ask`), which has the
 same height closed, so nothing moves when it begins to wait, and grows into a card when `opened` finds room (never closing
@@ -103,26 +103,41 @@ the stage (handed a theme whose `surface.stage` is `Look::stage`), `glass::float
 `glass::frame` for the other floats; its strength is `Config::glass`, given to s-style with `glass::set_level`
 before `apply_visuals`, and `glass::set_framing` (the terminal ground) keeps the frame no lighter than the panes. Panes and cards stay solid at every strength.
 
+The dark themes are s-style's; the light ones (`daylight`, `paper`) are made in `src/theme.rs`. Use `crate::theme::{preset,
+presets, name, apply}`, never s-style's `Theme::preset`, `PRESETS`, `name()` or `apply_visuals`, which know only the dark ones. No
+literal black or white in painting: `look.shade(a)` for scrims and shadows, `look.unfocused(k)`, `look.lit(c, k)` for hover,
+`look.ink_of(hue)` when an agent's colour is text or a line, `look.warn_fill` with `on_warn` for a filled mark (`warn` is
+text), `look.lifted` for a thumb on a track (on light, raised 2 is darker than raised). `theme::readable` darkens what a
+program printed for a dark ground. `Config::theme` is the dark theme, `theme_light` the light one, `theme_mode` says which;
+`STerm::apply_theme` puts it on each frame it differs; `theme::Desktop` follows GNOME through `gsettings monitor`. `src/glass.rs`
+paints floats on light itself (s-style's cast a black shadow) and veils the backdrop's light.
+
 | Region | Container today | Draws it | Reads | Gives back |
 |---|---|---|---|---|
 | Window | `frame_resize` (edge resizing) and `glass::backdrop` (the frame colour, and with glass its light and grain) on the background layer, first | | `config.system_titlebar` | `frame_resizing`, which the heads read so a resize from the top edge isn't also a window drag |
-| Roster | `SidePanel::left("s-term-roster")`, `ROSTER_W` (272), or `RAIL_W` (56) when the window is under `NARROW` (1180) | `roster(ui)` / `roster_rail(ui)` (`roster.rs`): head (a drag surface; how many agents need the user), a row per pane in tab order under where the tab works (an agent's tile in its colour, what it does and changed; a shell by its command), other windows' agents, New session and New branch pinned under the list, the foot (plan, today's cost, gear) | tabs, `idents.by_pane`, `sidebar.agents` (every window), launchers, attention, usage, `foot_demo` | `Vec<Act>`; sets `plus_rect` (New session) |
+| Roster | `SidePanel::left("s-term-roster")`, as wide as `STerm::roster_width` says (`Config::roster_width`, 220 to 480, its edge is dragged), or `RAIL_W` (56) when `roster_narrow`: under 940, or 1180 with the inspector or Review open | `roster(ui)` / `roster_rail(ui)` (`roster.rs`): head (a drag surface; how many agents need the user), a row per pane in tab order under where the tab works (an agent's tile in its colour, what it does and changed; a shell by its command), other windows' agents, New session and New task pinned under the list, the foot (plan, today's cost, gear); a field to write to an agent in its row (`Telling`); on the rail, a tile's row as a floating card | tabs, `idents.by_pane`, `sidebar.agents` (every window), launchers, attention, usage, `foot_demo` | `Vec<Act>`; sets `plus_rect` (New session) |
 | Stage | `CentralPanel` with no frame; the sheet is painted inset `INSET` from the window, its left edge at the roster | | | |
-| Stage head | the stage's top `HEAD_H` (56) | `stage_head(ui, head)` (`stage.rs`): window drag, the tab's name (or the rename field), the island (the palette and Ask), the segmented views, window buttons | the tab, the Ask's state, `palette.open`, changes and launches for the segment marks, `renaming_tab` | `Vec<Act>`; sets `tab_typing` |
+| Stage head | the stage's top `HEAD_H` (56) | `stage_head(ui, head)` (`stage.rs`): window drag, what the focused pane does or the tab's own name (or the rename field) and where, the island (the palette and Ask), Files and Review, `more_menu` with the other views, window buttons | the tab, the Ask's state, `palette.open`, changes and launches for the segment marks, `renaming_tab` | `Vec<Act>`; sets `tab_typing` |
 | Inspector | `SidePanel::right("s-term-sidebar")` shown inside the stage's body (`show_animated_inside` on `sidebar.open`), 360 at first, resizable 280 to 900 (egui keeps the width under its id), raised, 8 px from the panes | `Sidebar::panel_ui(ui, …)`, between `Sidebar::begin` and `Sidebar::end` | its snapshot, `config` (mutable: Explorer folders, launchers), `launch_status`, the History | `Vec<UiAction>` for `run_sidebar_actions`; sets `typing` |
-| Review | `SidePanel::right("s-term-review")` in the inspector's place while `Sidebar::reviewing()`, 58 % of the stage's body at first, on the panes' ground | `Sidebar::review_ui(ui, …)` (`sidebar/review.rs`) | the snapshot, its own diffs, the agents' logs | `UiAction`s; `typing` while a remark or the commit message is written |
+| Review | beside the panes, in the inspector's place, while `Sidebar::reviewing()`, on the panes' ground. `share_stage` (`stage.rs`) decides before the head is drawn whether it shares the stage and how wide the one pane beside it is (always `tab.focus`, 80 columns or more); `review_edge` drags the edge (`Config::review_cols`); with no room for both, `no_panes` | `Sidebar::review_ui(ui, …)` (`sidebar/review.rs`) | the snapshot, its own diffs, the agents' logs | `UiAction`s; `typing` while a remark or the commit message is written |
 | Panes | a child `Ui` over what the inspector leaves of the stage's body (inset 8 from the stage, under its head) | `panes_ui(ui)` (`panes.rs`) | the tab's split tree, panes, config | `central` (the terminal area) and `rects` |
 | Search bar | an `Area` at the top right of the searched pane | `search_bar_ui(ctx)` (`search.rs`) | `rects`, `search` | |
 | Viewer | over the terminal area: a dimming backdrop that closes it and a card inset 5 %; only while `viewer_active()` | `Sidebar::viewer_ui(ui, theme, actions)` (`sidebar/viewer.rs`), after `take_loaded` | the loaded file, the snapshot for its change and Insert path | `UiAction`s, and true to close |
 | Restore offer | bottom centre of the terminal area | `restore_offer(ctx, area)` (`history.rs`) | `hist.offer` | |
+| New build offer | bottom centre of the terminal area, when no other offer is there | `build_offer(ctx, area)` (`app/hold.rs`) | whether the program's file was replaced | `STerm::restart` |
 | Leftover offer | bottom centre of the terminal area, when the restore offer isn't there | `leftover_offer(ctx, area)` (`branches.rs`) | `leftovers` | opens the Branches page on that worktree |
-| Settings, setup, new branch | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)`, `new_branch_ui(ctx)` (`branches.rs`) | `config`; `Sidebar::repo` | |
+| Settings, setup, New task | centred on the window | `settings_page(ctx)`, `setup_ui(ctx)`, `new_branch_ui(ctx)` (`branches.rs`) | `config`; `Sidebar::repo` | |
 | Closing question | centred on the window, over a dimmed backdrop | `closing_ui(ctx)` (`closing.rs`) | what runs in the panes to be closed, read from /proc twice a second | closes them (`close_now`), or keeps them |
 | Palette and Ask | near the top of the window, centred; the Ask can open its own OS viewport | `palette_ui(ctx)` (`palette.rs`), which shows the box (`finder_ui`, `finder.rs`) or the Ask (`ask.rs`) | everything the box searches | a `Go`, carried out by `STerm::go` |
 | Away notes | top right of each pane on screen | `away_ui(ctx)` (`away.rs`) | `sidebar.agents`, the usage snapshot | `ViewAt`, or Review filtered to the agent |
 | Key hints | bottom centre of the terminal area, not interactive | `hints_ui(ctx, area)` (`hints.rs`) | the held modifiers, the bindings | |
 | Toasts, zoom HUD | bottom right and centre of the terminal area | `toasts_ui(ctx, area)`, `zoom_hud(ctx, area)` (`app.rs`) | `toasts`, `zoom_hud` | |
 | Window edge | the whole window, `Order::Foreground` | `window_border(ctx)`: a hairline, no rim light | | |
+
+`STerm::stage` (`Staging`) holds how Review and the panes share the stage. While it is shared, the tab's other panes are neither laid
+out nor resized, and `rects` has only the one that shows: `spread()` gives the others' places to the focus keys. `unseen()` says no
+pane is in sight, so no key may reach a shell. `stage.header` is the pane headers' height (0: none); state and cost show in
+them only when the roster is a rail.
 
 To move or replace one:
 
@@ -149,7 +164,7 @@ To move or replace one:
   nothing: they act on this frame's pane rects, and the popups after them show what they did in the same frame.
   Keep them after the `CentralPanel` and in that order.
 - Keyboard: a text field in a region must set a flag that `handle_keyboard` checks (`Sidebar::typing()`,
-  `tab_typing`, `search.typing`), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
+  `tab_typing`, `search.typing`, `telling.typing()` for the roster's fields), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
   id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`, `"s-term-new-branch"`, `"s-term-closing"`), and `modal_open` lists what takes the keyboard. The
   viewer is in that list: docked beside the panes instead of over them, it would still take every key from the shell.
   Everything clickable in the roster and the stage head uses `CLICK` (`look::button` too), never a focusable sense.
@@ -197,6 +212,30 @@ To move or replace one:
   `Pane::at_empty_prompt` is a heuristic that looks for a prompt character before the cursor. Several features
   depend on these, so the app is Linux-only.
 
+### Panes outlive their window (`src/hold.rs`, `src/app/hold.rs`)
+
+- Each window starts a helper, `s-term hold <pid>`, on one end of a socketpair. It keeps a second handle of every pane's terminal and
+  of its `Ring`: shared memory with the last 4 MB the pane printed, when, and in which size. The window reads the terminal itself
+  and copies each byte into the ring (`status::Source`), so nothing is slower for it, and nothing is lost when it is killed.
+- When the window's end of the socket closes without `End`, the holder reads on by itself (`alone`), tells the desktop of agents
+  that wait and commands that end (`Watch`), and waits at `$XDG_RUNTIME_DIR/s-term/held/<pid>.sock`. The next window
+  (`hold::windows`) gets the handles over it, and each ring is printed again through the same scanner into a fresh `Term`
+  (`ScanPty::replay`) with the times it had, while `Shared::replaying` keeps bells, notices and answers to queries back.
+- A pane that was taken over has no child process here: its end comes by pidfd, its exit code from the file its shell integration
+  leaves. `held/<window>-<pane>.pane` maps the names programs know (`S_TERM_PANE`) to where the pane is now.
+- `Ring` and the messages are read by another build of S-term after a restart: a change to their layout needs a new version number, and
+  the old one must still be taken over or left alone, never misread.
+- `Config::window_close` says what closing does (`Ask`, `Keep`, `End`); `leave_running()` decides in `on_exit`. `restart()` starts the
+  program as it is on the disk with `S_TERM_AFTER`, and leaves. Screenshot mode holds nothing.
+
+### Pictures (`src/graphics.rs`)
+
+`status::Scanner` cuts Kitty's APC, OSC 1337 `File=` and Sixel out of the output, and `Pictures::take` gives one cell per row to slip in
+instead, struck through and linked `s-term-image:<placement>:<row>`. That cell stands for the whole row; `render.rs` collects them and
+`Pictures::paint` draws the slices, over blank cells only. `links.rs` must skip the tag. Pixels are decoded on the pane's
+`s-term-pictures` thread. `ScanReader::read` may give 0 bytes without being at the end, and nothing may ever wait in it for a next
+read. By hand: `scripts/dev/picture.py`.
+
 ### Input
 
 `input::action_for` maps keys to an `Action`, and `STerm::do_action` carries it out. Keys with no action go through
@@ -214,7 +253,7 @@ the same inside the box, so Enter always answers for the words before it.
   `Sense::click()` for anything that sits in the main window. A `context_menu` adds it anyway (egui 0.29), so at the
   end of each frame outside dialogs `drop_stray_focus` takes egui's focus from anything but a text field; otherwise
   Tab in the shell focused the tab chip and s-style drew its focus ring there.
-- Dialogs (Settings, setup, new branch) are the other way round: their controls are s-style's `form` ones, which take focus, and
+- Dialogs (Settings, setup, New task) are the other way round: their controls are s-style's `form` ones, which take focus, and
   `tab_in_dialog` (from `raw_input_hook`) sends Tab and Shift+Tab round the controls of the layer `dialog_layer`
   names, because egui 0.29 has no modal layers and gives Tab to the first control of the frame, behind the dialog.
   A new dialog needs its layer there, and its `ScrollArea` output passed to `dialog_scroll` so the bars aren't stops.
@@ -245,7 +284,7 @@ or sends on a channel, then calls `ctx.request_repaint()`:
 
 - **Sidebar** (`sidebar.rs`, thread `s-term-sidebar`; the inspector shows its views): a git and file-tree snapshot of the focused pane's folder
   about every 1.2 s, and at once after a file operation (`Req::Refresh`). Every file is listed only while the
-  Explorer's search is in use (`Watch::files`). The UI sends `follow(cwd)` every 500 ms. It reads through `git::git`,
+  Files view's search is in use (`Watch::files`). The UI sends `follow(cwd)` every 500 ms. It reads through `git::git`,
   which sets `GIT_OPTIONAL_LOCKS=0` so it never takes `index.lock` while an agent runs git in a pane, and turns off what a
   repository could make git run. Keep both.
 - **Worktrees** (`worktrees::Trees`, thread `s-term-worktrees`): scans the repository only while something shows it
@@ -293,12 +332,16 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   guards: `Config::agent_messages` is off by default and read from the file on each request, the pane must be running an
   agent at that moment, and Enter is pressed only once `in_input_box` sees the message right after the prompt character.
   Dialogs ignore a paste but take Enter as "Yes". The checks rely on how `claude`, `codex` and `agy` draw their input box.
+  The roster's fields go the same way: `tell` sends on a thread (`s-term-tell`), `told_back` takes in what came of it. New task
+  gives `claude` and `codex` the task as one argument (`branches::quoted`, which bash, zsh and fish must read alike) and waits for
+  `agy`'s box (`Handle::send_first`).
 - **Font fallbacks** (`fonts::Fallbacks`, thread `s-term-fonts`): `render.rs` reports each character no installed
   font has (`GlyphCache::missing`); the thread finds a system font for it with `fc-match` and `STerm::font_fallbacks`
   installs it. egui panics on a font file it can't parse, so every system font is checked with `ab_glyph` first.
   `set_fonts` takes effect a frame later: set `fonts_changed` rather than resetting the glyph cache at once.
 - **The box** (`finder.rs`): `s-term-find` searches the panes' text, `s-term-shell-history` reads the shells' history files
-  (never in screenshot mode). `STerm::find` makes the other groups on the UI thread from what is in memory.
+  (never in screenshot mode), `s-term-box-git` reads branches and commits when it opens; the search bar uses `s-term-find` for the
+  other panes. `STerm::find` makes the other groups on the UI thread from what is in memory.
 - **Source control's actions** (`Sidebar::work`): one at a time, a thread each; see Git below.
 - **Assistant**: see below.
 
@@ -350,7 +393,7 @@ frame counts).
 What the user closes goes through `STerm::ask_close(What)`, never `close_pane` or `close_tab` (those are for a pane whose
 program ended, and for what was asked about already: a worktree's removal, the assistant's `close_pane`). The window's ×,
 `Ctrl+Shift+Q` and the compositor all arrive as `close_requested`, which `STerm::close_requested` cancels (`CancelClose`)
-while something runs. `jobs` says what runs: one read of /proc, and the shell's jobs by process group, in front or in the
+while something runs and `Config::window_close` is `Ask`. `jobs` says what runs: one read of /proc, and the shell's jobs by process group, in front or in the
 background; `harmless` is the list of programs that hold nothing and never ask, so add only what loses nothing. Set
 `closing.sure` before a `ViewportCommand::Close` that nobody is there to confirm (screenshot mode does). A SIGTERM or the
 compositor going away asks nothing.

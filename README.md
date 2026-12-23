@@ -9,17 +9,21 @@ panes and runs commands once you say OK. All of that is optional.
 
 - **Splits and tabs**: Terminator-style splits with an animated layout, pane maximize, and typing broadcast to every
   pane in a tab
-- **Review**: everything your agents changed in one scroll beside their panes, which stay live. Each agent's files come
+- **It runs on without its window**: close the window, or lose it, and what runs in your panes goes on. Open S-term again
+  and it is all where it was. S-term can restart into a new build while your agents work
+- **Tell an agent from the roster**: answer it, reply to it or give a new one its task without leaving the pane you are in
+- **Review**: everything your agents changed in one scroll beside the pane that changed it, which stays live. Each agent's files come
   together, in colour, with the changed words marked. Leave remarks on lines and send them to the agent in one go, then
   stage and commit there
-- **Explorer and viewer**: the focused pane's project tree, and a viewer for files, Markdown and images
-- **A branch for each agent**: one key makes a branch in a folder of its own and starts an agent there, so several can
-  work on one repository at once. S-term asks about the folders that are left over, and cleans them up
+- **Pictures in the terminal**: plots and images printed with the Kitty, iTerm2 or Sixel protocols show in the pane
+- **Files and viewer**: the focused pane's project tree, and a viewer for files, Markdown and images
+- **A branch for each agent**: say what is to be done, and an agent starts on it on a branch in a folder of its own, so
+  several can work on one repository at once. S-term asks about the folders that are left over, and cleans them up
 - **Launchpad**: save the commands that start a project (say `npm install`, then `npm run dev`) and run them in a new
   tab with one click
 - **History**: reopen closed tabs, panes and your last session with their folders, splits and recent scrollback. Claude
   Code, Codex and Antigravity conversations resume.
-- **One box to go anywhere**: panes, files, folders, commands, settings, closed tabs and what your panes printed, in
+- **One box to go anywhere**: panes, files, folders, branches, commits, commands, settings, closed tabs and what your panes printed, in
   one search
 - **Output you can read back**: each command has a line above it and says how it ended and how long it took. Copy its
   output with a click, or fold it away
@@ -27,7 +31,7 @@ panes and runs commands once you say OK. All of that is optional.
 - **What it did while you were away**: back at an agent, its pane says how it stands, what it cost and what it edited
 - **A roster of who is in each pane**: every agent once, with a colour of its own, what it does, for how long and what
   it has changed (`+120 −8`); the row of one that waits for you opens into a card with the answer buttons
-- **Seven themes**, a matte frame and stage of its own, and settings that apply as you change them
+- **Nine themes**, two of them light for a bright room (S-term can follow the desktop's light and dark), a matte frame and stage of its own, and settings that apply as you change them
 - **Ask S-term** (optional): an assistant in the island at the top that reads your panes, opens new ones and runs commands with
   your approval. Bring your own Anthropic, OpenAI or Gemini API key.
 - **AI usage** (optional): live context, plan limits, tokens per model and an activity heatmap for Claude Code, the
@@ -42,7 +46,7 @@ and the PTY, and [`egui`/`eframe`](https://github.com/emilk/egui) for the window
 - [The window](#the-window)
 - [Panes and tabs](#panes-and-tabs)
 - [Ask S-term](#ask-s-term)
-- [Side panel](#side-panel): [Explorer](#explorer), [Review](#review), [Source control](#source-control), [Branches and worktrees](#branches-and-worktrees), [Launchpad](#launchpad),
+- [Side panel](#side-panel): [Files](#files), [Review](#review), [Source control](#source-control), [Branches and worktrees](#branches-and-worktrees), [Launchpad](#launchpad),
   [History](#history), [Agents messaging each other](#agents-messaging-each-other), [AI usage](#ai-usage)
 - [The box](#the-box)
 - [Settings](#settings)
@@ -131,22 +135,32 @@ the panes. There is no title bar, tab strip or status bar.
     takes a click only once it stands still. When there isn't room for all of them open, the focused pane's and those that
     have waited longest are; rest the pointer on another to open it. The head says how many need you: click it, or
     press `Ctrl+Shift+J`, to go to them in turn. The list's edge says so when one is out of view.
+  - **Tell an agent from its row:** a question without a menu has a field for your answer in its card, and **Reply** opens
+    one on an agent that has finished (point at an idle one for it). `Enter` sends, `Shift+Enter` begins a line, `Esc` goes
+    back to the pane. S-term types it into the agent's input box and checks that it stands there before it presses
+    `Enter`; what couldn't be sent stays in the field, with why. `Ctrl+Shift+M` opens the field of the agent that most
+    needs a word. Agents in other windows need [*agent messages*](#agents-messaging-each-other) on in Settings.
   - A new agent takes a colour no other agent wears, in this window or another, and keeps it. There are ten, none
     near the amber, red and green that say waiting, failed and done.
-  - **New session** (`Ctrl+Shift+T`) opens a tab. Drop folders or files on it to open a tab in each. **New branch**
-    (`Ctrl+Shift+Y`), in a git repository, starts an agent on [a branch of its own](#branches-and-worktrees). Both stay
-    in view under the list.
+  - **New session** (`Ctrl+Shift+T`) opens a tab. Drop folders or files on it to open a tab in each. **New task**
+    (`Ctrl+Shift+Y`): write what is to be done, and an agent starts on it, on [a branch of its own](#branches-and-worktrees)
+    or here. Both stay in view under the list.
   - **The foot:** your plan's 5-hour use and when it resets, over a thin bar, and what today has cost at API prices
     (with the focused agent's context, or the week's use). Click it for the AI usage view. The gear opens Settings.
-  - Under 1180 px wide the roster becomes a rail: a tile per agent in its colour, with its
-    initial, an icon per shell, and the names in tooltips.
-- **The stage's head:** the tab's name and how many panes it has (double-click to rename), the **island** in the
+  - A shell whose last command failed says so in its row (`exit 127`), and one that runs something, for how long.
+  - Drag the roster's edge to make it 220 to 480 px wide; double-click it to go back. A long name takes a second line.
+  - Under 940 px wide (1180 with the inspector or Review open) the roster becomes a rail: how many need you, a tile per
+    agent in its colour, an icon per shell. Rest the pointer on a tile and its row opens beside it, with its question, its
+    answers and the field.
+- **The stage's head:** what the focused pane is doing (or the name you gave the tab: double-click to rename) and where, the **island** in the
   middle (click it, or `Ctrl+Shift+P`, for [the box](#the-box) that goes anywhere; it says when S-term is working
-  or waiting for your OK), **Files · Review · History · Launchpad**, which open the inspector (Review shows how many
-  files changed, Launchpad a green dot while a launcher runs), and the window buttons (close; minimize and maximize
+  or waiting for your OK), **Files · Review** (with how many files changed), **⋯** with History, Launchpad, AI usage and Settings (a green dot
+  while a launcher runs), and the window buttons (close; minimize and maximize
   are optional). Drag the head's empty space to move the window, and double-click it to maximize. Settings →
   Appearance → *System title bar* uses your desktop's title bar instead.
 - **The inspector:** the side panel's views as a sheet at the stage's right. Drag its left edge to resize it.
+- **A pane's header** (in a tab with several) has its agent's tile, as in the roster, and what it does. It names the place only
+  when that isn't the tab's.
 
 ## Panes and tabs
 
@@ -164,13 +178,23 @@ the panes. There is no title bar, tab strip or status bar.
   in*). `Ctrl+Shift+N` opens a new window in that folder.
 - `Ctrl+Shift+W` closes the pane, and `Ctrl+Shift+R` brings it back (see [History](#history)). Closing the last pane
   closes the window.
-- **Closing something that still runs** asks first, however you close it (a pane, a tab, the window): a dialog names what
-  would end, such as an agent, a server, a training run, an editor or a job in the background, with what it is doing and
-  for how long. `Enter` closes it all the same, `Esc` keeps it open, and when everything in it ends meanwhile it closes by
-  itself. Idle shells close at once, and so do programs that hold nothing (`less`, `man`, `htop`, `tail -f`, `git log`, and
-  `tmux`, whose sessions go on without the window). Settings → Terminal → *Ask before closing something that runs* turns
-  the question off.
-- **Drag and drop:** drop files from another program or from the [Explorer](#explorer) on a pane to paste their quoted paths. Claude Code turns a pasted image path into an
+- **Closing the window ends nothing.** When something runs in it, S-term asks: **Keep them running** (`Enter`), end them, or
+  cancel; *Do this every time* settles it (also in Settings → Terminal → *When the window closes while something runs*). What
+  you keep runs on without a window: open S-term again and it is back, the same tabs, splits and scrollback, the same
+  processes. It is the same after a crash or a `kill` of the window. While no window is open, the desktop still tells you
+  when an agent waits or a command ends, and a click opens S-term. Logging out ends it all (then the
+  [session](#history) can be reopened).
+- **Restart into a new build:** when S-term's program is replaced while it runs, a card offers to restart, and *Restart
+  S-term* is in [the box](#the-box). Your panes don't notice.
+- **Closing a pane or a tab where something still runs** asks first: a dialog names what would end, such as an agent, a
+  server, a training run, an editor or a job in the background, with what it is doing and for how long. `Enter` and `Esc`
+  keep it open, and when everything in it ends meanwhile it closes by itself. Idle shells close at once, and so do programs
+  that hold nothing (`less`, `man`, `htop`, `tail -f`, `git log`, and `tmux`). Settings → Terminal → *Ask before closing
+  something that runs* turns the question off.
+- **Pictures** show in the panes and scroll with the text: the Kitty graphics protocol (`kitten icat plot.png`, matplotlib's
+  kitty backends), iTerm2's inline images (`imgcat`) and Sixel (`img2sixel`, `chafa -f sixel`). Animations show their first
+  frame.
+- **Drag and drop:** drop files from another program or from [Files](#files) on a pane to paste their quoted paths. Claude Code turns a pasted image path into an
   attachment. Drop a single folder on a pane that's at an empty prompt to `cd` into it. Drop folders on the **+** to
   open a tab in each one.
 - **Copy and paste:** `Ctrl+Shift+C` and `Ctrl+Shift+V`. Plain `Ctrl+C` interrupts as usual, and plain `Ctrl+V` goes
@@ -178,13 +202,14 @@ the panes. There is no title bar, tab strip or status bar.
   select* to copy as soon as you select.
 - **Find in scrollback:** `Ctrl+Shift+F` opens a floating search bar on the focused pane (prefilled from your
   selection if you have one). Matches highlight across wrapped lines; press `Enter` / `Shift+Enter` to step through
-  them, toggle `Aa` for case sensitivity, and press `Esc` to close.
+  them, toggle `Aa` for case sensitivity, and press `Esc` to close. When it isn't in this pane, the bar names one that has it,
+  and `Enter` goes there.
 - **Links:** hold `Ctrl` and hover a web address, an OSC 8 hyperlink, a file or a folder to underline it, then
   `Ctrl+Click`: an address opens in your browser, a file in the [viewer](#the-viewer) at its line, and a folder shows in
-  the Explorer. Files are found as programs print them: `src/app.rs:42:7`, `app.rs(12,5)`, `File "x.py", line 3`,
+  Files. They are found as programs print them: `src/app.rs:42:7`, `app.rs(12,5)`, `File "x.py", line 3`,
   `app.rs#L42`, bare names, quoted names with spaces, and paths from the top of the repository when the pane is in a
   folder of it. **Right-click** a link for the rest: copy it, edit the file, open it with its program, open its folder in the
-  file manager, or show it in the Explorer.
+  file manager, or show it in Files.
 - **Which agent needs you:** S-term speaks the Program Status Protocol (OSC 7501), through which Claude Code (2.1.295
   and later) and the Antigravity CLI say whether they are working, waiting for you (for a permission, an answer or a
   sign-in, with the question) or done. A tab shows its agent's icon, split or not, with a turning arc while it works
@@ -250,15 +275,15 @@ it uses is listed in the conversation.
 
 ## Side panel
 
-`Ctrl+Shift+B` shows or hides the side panel (the inspector at the stage's right), and the stage head's Files ·
-Review · History · Launchpad switch between its views (the roster's foot opens AI usage). The panel follows the
+`Ctrl+Shift+B` opens Files in the side panel (the inspector at the stage's right), or closes the panel, whatever is in it.
+The stage's head has Files and Review; its **⋯** has History, Launchpad, AI usage and Settings. The panel follows the
 focused pane's folder and refreshes about once a second on a background thread. It never takes git's index lock, so
 it won't get in the way of git commands an agent is running.
 
-### Explorer
+### Files
 
 The project tree of the focused pane's folder. Changed files are colored, and git-ignored files are dimmed (or hidden,
-see Settings → Explorer).
+see Settings → Files).
 
 - **Click a file** to see it in [the viewer](#the-viewer). `Ctrl+Click` and `Shift+Click` pick several rows, to drag them or
   right-click them together.
@@ -279,7 +304,7 @@ see Settings → Explorer).
   back to the pane's folder.
 - **Middle-click a file** to type its path into the terminal.
 - **More folders:** add one from the **⋯** menu in the heading, by right-clicking a folder, or in Settings →
-  Explorer. Each folder gets a section under the focused pane's project, which you can fold or remove. Drag the line
+  Files. Each folder gets a section under the focused pane's project, which you can fold or remove. Drag the line
   between two sections to resize them, and double-click it to reset.
 
 ### The viewer
@@ -287,10 +312,10 @@ see Settings → Explorer).
 A card over the panes for files, Markdown and images. It reads the file again whenever it changes.
 
 - **Open folder** shows the file in your file manager, selected there. **Open** uses the desktop's program for it, and
-  **Edit** your editor: the one in Settings → Explorer, or else `$VISUAL` or `$EDITOR`. One that runs in a terminal gets a
+  **Edit** your editor: the one in Settings → Files, or else `$VISUAL` or `$EDITOR`. One that runs in a terminal gets a
   pane beside the focused one. For Markdown the first button hands the file to the program you use for it, by name (*Open in
   S-docs*).
-- Click a folder of the path under the name to see it in the Explorer.
+- Click a folder of the path under the name to see it in Files.
 - The switch changes between the file (Markdown: formatted or source) and *Changes*, which shows what changed in it in [Review](#review).
 - `Ctrl+F` finds in the file, `Alt+Z` wraps long lines, `Alt+↑` and `Alt+↓` go to the folder's previous and next file, and `Alt+←` and `Alt+→` go back and forward. `Esc` closes it.
 - Select text as in a pane, and `Ctrl+C` copies it. `Ctrl+Click` follows an address or a path in the text.
@@ -301,9 +326,11 @@ A card over the panes for files, Markdown and images. It reads the file again wh
 
 ### Review
 
-`Ctrl+Shift+D`, or **Review** in the stage's head: every change since the last commit in one scroll, at the right of the
-stage. The panes beside it stay live and keep the keyboard, so you can answer an agent while you read what it did. Drag the
-edge between them to share the room out.
+`Ctrl+Shift+D`, or **Review** in the stage's head: every change since the last commit in one scroll. It shares the
+stage with one pane, the focused one or the agent's you filter it to, which keeps at least 80 columns, stays live and keeps
+the keyboard, so you can answer an agent while you read what it did. The tab's other panes wait as they are (**+2 panes** in
+the header, or closing Review, brings them back); the roster still goes to any of them. Drag the edge between the two to
+share the room out, and double-click it to reset. In a narrow window Review has the stage to itself, and `Esc` goes back.
 
 - **By agent:** the files each agent edited come together under its name. The chips over the list show only one agent's, and
   the commit box then takes only those.
@@ -345,12 +372,13 @@ author or a `Co-authored-by` line. Right-click a commit to type or copy its hash
 Two agents in one folder share one branch and trip over each other. A git *worktree* is another folder of the same
 repository with another branch in it, and S-term makes them, shows them and clears them away.
 
-- **New branch with an agent:** `Ctrl+Shift+Y`, or **New branch** in the roster. Type a name, choose where it starts and what
-  runs in it. The folder is made beside the project (`shop` gets `shop-fix-login`), so paths like `../other-project` still
+- **New task for an agent:** `Ctrl+Shift+Y`, or **New task** in the roster. Write what is to be done, choose who does it, and
+  the agent starts with those words. The branch is named after the task until you type another name; *Here* makes none, and
+  with no task the agent (or only a terminal) just opens there. The folder is made beside the project (`shop` gets `shop-fix-login`), so paths like `../other-project` still
   work. Your `.env` files and Claude Code's local settings are copied there, or what a `.worktreeinclude` file lists.
 - **Source control → Branches** lists every worktree and branch: what isn't committed, which commits aren't in the main branch,
   the size on disk and which agent works there. Click one to go to it, merge it, switch to it or remove it.
-- **When the last pane in a worktree closes**, S-term asks whether you are finished with it (Settings → Explorer turns that
+- **When the last pane in a worktree closes**, S-term asks whether you are finished with it (Settings → Files turns that
   off).
 - **Clean up…** lists what is left over, also from Claude Code (`.claude/worktrees`). What is finished with is ticked: the
   work is in the main branch, nothing is uncommitted, git ignores nothing there but builds, and nobody used it today. Squash
@@ -367,8 +395,8 @@ for example `npm install` and then `npm run dev`. Press its play button and S-te
 waits for the prompt, and types `npm install && npm run dev`, so each command runs only if the one before it
 succeeded. The output stays in a normal terminal tab, where you can watch it, type into it or press `Ctrl+C`.
 
-- **Make one** with the **+** in the Launchpad header, from the command palette, or by right-clicking a folder in the
-  Explorer or an entry in History. The editor fills in the name and folder from the focused pane's folder, and you
+- **Make one** with the **+** in the Launchpad header, from the command palette, or by right-clicking a folder in
+  Files or an entry in History. The editor fills in the name and folder from the focused pane's folder, and you
   type the commands, one per line. Blank lines and `#` comments are skipped. Leave the folder empty to run in whatever
   folder the focused pane is in. `Ctrl+Enter` saves and `Esc` cancels.
 - **Run in** a new tab (the default), a split to the right, or the focused pane. *This pane* types into the focused
@@ -396,7 +424,7 @@ new shells from what was saved:
   Claude Code's `~/.claude/sessions/<pid>.json`, Codex's open rollout file, and Antigravity's presence lock.
 - **Other programs are typed but not run:** a pane closed while running `npm run dev` comes back with `npm run dev`
   at the prompt, so you decide whether to press `Enter`.
-- **The last session:** when a window closes with tabs open, they become one *Session* entry. Next time S-term starts,
+- **The last session:** when a window closes with tabs open, and nothing in it was kept running, they become one *Session* entry. Next time S-term starts,
   a popup at the bottom offers to reopen them until you start typing. Turn on Settings → Terminal → *Reopen last
   session at startup* to reopen them without asking. Windows that crashed or were killed at logout are caught too, with
   their panes' text as it was at most 20 seconds before, because each window keeps its open tabs in
@@ -517,11 +545,12 @@ minute or so of signing in there. **Try again** asks once more.
 - **panes**, in any tab or window, by name, command, folder or branch; those that wait for you come first
 - **files** of the project (they open in the viewer) and **folders** you worked in lately (a new tab there)
 - **commands you ran**, here or from your shell's history: picking one types it at the prompt, and you press Enter
+- **branches** of the repository, to switch to them, and its last 300 **commits**
 - **closed tabs**, to reopen them
 - **what your panes printed**, scrollback included: it goes to that pane, with the search bar on the match
 - every action, with its shortcut
-- the side panel's views, and actions such as *Explorer: add folder…* and *Launchpad: new launcher…*
-- themes (*Theme: Ember*) and quick toggles (animations, cursor glide, usage in the roster, title bars, the prompt…)
+- the side panel's views, and actions such as *Files: add folder…* and *Launchpad: new launcher…*
+- themes (*Theme: Ember*, *Switch to the light theme*) and quick toggles (animations, cursor glide, usage in the roster, title bars, the prompt…)
 - every setting, which opens Settings at the right section
 - your launchers (*Run: name*)
 
@@ -539,9 +568,9 @@ controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change 
 
 | Section | What's in it |
 |---|---|
-| Appearance | Theme (Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon), glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, what a new pane offers, marking each command, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
-| Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, asking before something that runs is closed, remembering closed tabs, reopening the last session at startup, what an agent did meanwhile, desktop notifications |
-| Explorer | Extra folders, hidden files, git-ignored files, the editor, offering to clean up worktrees, opening the panel at startup |
+| Appearance | Theme (dark: Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon; light: Daylight, Paper), dark, light or as the desktop has it, glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size and line height, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, what a new pane offers, marking each command, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
+| Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, asking before something that runs is closed, what closing the window does with it, remembering closed tabs, reopening the last session at startup, what an agent did meanwhile, desktop notifications |
+| Files | Extra folders, hidden files, git-ignored files, the editor, offering to clean up worktrees, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |
 | AI tools | Which tools to track, what the activity heatmap measures, letting agents message each other, the Claude Code status-line hook |
 | Keybindings | Every shortcut, and showing them while `Ctrl+Shift` is held |
@@ -588,6 +617,7 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift+Tab` or `Ctrl+PageUp` | Previous tab |
 | `Alt+1..9` | Jump to tab 1–9 |
 | `Ctrl+Shift+N` | New window, in the focused pane's folder |
+| `Ctrl+Shift+M` | Write to the agent that most needs a word, from the roster |
 
 ### Everything else
 
@@ -596,26 +626,26 @@ Other shells (nushell, for example) and a shell command with options of its own 
 | `Ctrl+Shift` held | Show what each key does with them |
 | `Ctrl+Shift+P` | The box: go to a pane, file, folder or command, or ask S-term |
 | `Ctrl+,` | Settings |
-| `Ctrl+Shift+B` | Show or hide the inspector (the side panel at the stage's right) |
-| `Ctrl+Shift+D` | Review: every change beside the panes. Again to close it |
+| `Ctrl+Shift+B` | Files, or close what is open at the stage's right |
+| `Ctrl+Shift+D` | Review: every change, beside the pane that made it. Again to close it |
 | `Ctrl+Shift+PageDown/PageUp` | In Review: the next / previous change |
 | `Ctrl+Shift+H` | Show or hide History |
-| `Ctrl+Shift+G` | Go to file: search the project's files in the Explorer |
-| `Ctrl+Shift+Y` | New branch with an agent, in a worktree of its own |
+| `Ctrl+Shift+G` | Go to file: search the project's files |
+| `Ctrl+Shift+Y` | New task for an agent, on a branch of its own or here |
 | `Ctrl+Enter` | In the commit message: commit |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Shift+Insert` / middle-click | Paste the primary selection (the text last selected, in S-term or any other program; selecting in a pane sets it) |
-| `Ctrl+Shift+F` | Find in scrollback (`Enter` / `Shift+Enter` for next / previous match) |
+| `Ctrl+Shift+F` | Find in scrollback (`Enter` / `Shift+Enter` for next / previous match, or on to the pane that has it) |
 | `Ctrl+Shift+A` | Ask S-term about the current terminal selection |
 | `Ctrl+Shift+L` | Copy last completed command's output |
 | `Ctrl+Alt+↑/↓` | Jump to previous / next shell prompt |
-| `Ctrl+Click` | Open an address in the browser, a file (`path:line`) in the viewer, or a folder in the Explorer |
+| `Ctrl+Click` | Open an address in the browser, a file (`path:line`) in the viewer, or a folder in Files |
 | `Ctrl+F`, `Alt+Z`, `Alt+↑/↓`, `Alt+←/→` | In the viewer: find, wrap long lines, previous / next file, back / forward |
 | `Shift+PageUp/PageDown/Home/End` | Scroll back |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl` + wheel | Zoom in / out / reset (terminal text, or the whole interface: Settings → Appearance) |
 | `Shift+Enter` or `Alt+Enter` | Newline without submitting (sends `ESC CR`, which Claude Code understands) |
 | `Esc` | Close the viewer, the box or Settings, or let go of a drag |
-| `Ctrl+Shift+Q` | Quit |
+| `Ctrl+Shift+Q` | Close the window (what runs can go on without it) |
 
 **Mouse:** click a pane to focus it, drag to select, double-click to select a word and triple-click to select a line.
 Scroll for scrollback; scroll with the button still held, or drag past the top or bottom of the text, to stretch the
@@ -635,6 +665,7 @@ and middle-click a tab to close it.
 | `~/.local/share/s-term/history.json` | [History](#history), readable only by you |
 | `~/.local/share/s-term/sessions/<pid>.json` | Each open window's tabs and the end of their panes' text, so a crashed window's session isn't lost. Readable only by you |
 | `~/.local/share/s-term/usage-daily.json` | Daily token totals |
+| `$XDG_RUNTIME_DIR/s-term/held/` | Where panes that run on without a window wait for the next one. What they printed (the last 4 MB each) is in memory only |
 | `$XDG_RUNTIME_DIR/s-term/shell/` | The files bash, zsh and fish are started with (`~/.cache/s-term/shell/` without a runtime folder; safe to delete) |
 | `~/.cache/s-term/claude-status/` | What Claude Code's status line last reported |
 | `~/.cache/s-term/usage-claude.json` | How far each Claude Code transcript was read, and its token counts (safe to delete) |
@@ -699,13 +730,13 @@ glibc as new as yours.
 | `src/ctl.rs` | `s-term agents`, `read` and `send`: agents in different panes reading and messaging each other |
 | `src/app.rs` | Tabs, the pane tree, input dispatch and the frame loop |
 | `src/app/regions.rs` | The window's layout: where each region goes, in which panel or area, and in which order |
-| `src/app/roster.rs` | The roster: a row per pane under where it works, which opens into a card with the answers when its agent needs you; New session, New branch, the foot; the rail when narrow |
-| `src/app/stage.rs` | The stage's head: the tab's name, the island, the inspector's views, the window buttons |
+| `src/app/roster.rs` | The roster: a row per pane under where it works, which opens into a card with the answers when its agent needs you, and the field to write to it; New session, New task, the foot; the rail when narrow, and its cards |
+| `src/app/stage.rs` | The stage's head (the title, the island, Files and Review, the ⋯ menu, the window buttons), and how Review and a pane share the stage |
 | `src/app/look.rs` | Roster's surfaces, inks and type from the theme, and the marks, badges, key hints and buttons it draws with |
 | `src/app/ident.rs` | Who is in each pane: a name, project, branch, colour, state and cost, and what each agent has changed |
 | `src/app/chrome.rs` | What the frame's clicks ask for, tab names, the window's edge and resizing |
 | `src/app/panes.rs` | Pane layout animation, mouse handling, Ctrl+click links and painting |
-| `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`) |
+| `src/app/search.rs` | Floating scrollback search bar (`Ctrl+Shift+F`), and the other panes that have what this one hasn't |
 | `src/app/finder.rs` | The box (`Ctrl+Shift+P`): one search over panes, files, folders, commands, history and what panes printed |
 | `src/app/palette.rs` | The list of commands the box searches, and the Ask S-term popup |
 | `src/app/blocks.rs` | What a pane shows of each command (its line, mark, time, buttons, the command kept at the top) |
@@ -716,12 +747,15 @@ glibc as new as yours.
 | `src/app/launch.rs` | Runs launchers: opens their pane, types the commands at the prompt, tracks what they're doing |
 | `src/app/history.rs` | Records tabs as they close and the window's session, the startup popup, reopening entries |
 | `src/app/closing.rs` | What still runs in a pane, tab or window that is to be closed, and the question before it ends |
-| `src/app/branches.rs` | The dialog for a new branch, going to a worktree's pane, closing the panes of one that goes, and the question when its last pane closes |
+| `src/app/hold.rs` | Taking back panes that outlived their window, leaving them running, restarting into a new build |
+| `src/app/branches.rs` | The dialog for a new task (and its branch), going to a worktree's pane, closing the panes of one that goes, and the question when its last pane closes |
 | `src/app/settings.rs` | Settings page, including About |
 | `src/app/setup.rs` | First-run setup screen |
 | `src/app/devshot.rs` | Screenshot mode |
 | `src/assistant/` | Ask S-term: the tool-calling loop, Anthropic / OpenAI / Gemini requests, API keys |
 | `src/pane.rs` | One shell session (PTY and emulator state), and reading its folder and program from `/proc` |
+| `src/hold.rs` | The small process beside each window that keeps its panes when it goes (`s-term hold`), what they printed, and handing them on |
+| `src/graphics.rs` | Pictures in the panes: the three protocols, decoding, painting |
 | `src/shell.rs` | How bash, zsh and fish are started so that they read S-term's prompt script after your own files |
 | `src/commands.rs` | The commands run in a pane (OSC 133): their text, output, result and time, folding, and the shells' history files |
 | `src/status.rs` | The Program Status Protocol (OSC 7501): reads each pane's output on its I/O thread, answers the probe, keeps what each program says it is doing, and notifies while the window isn't drawn |
@@ -742,7 +776,7 @@ glibc as new as yours.
 | `src/sidebar.rs` | Side panel: its views, and git and files on a background thread |
 | `src/sidebar/source.rs` | Source control: the changes, by agent, the commit box, push and pull |
 | `src/sidebar/branches.rs` | The Branches page and the clean-up list |
-| `src/sidebar/explorer.rs` | The Explorer: the trees, picking and dragging, names typed in place, the search |
+| `src/sidebar/explorer.rs` | Files: the trees, picking and dragging, names typed in place, the search |
 | `src/sidebar/review.rs` | Review: every change in one scroll beside the panes, and the remarks for the agents |
 | `src/sidebar/viewer.rs` | The viewer for files, Markdown and images; it reads Review's diffs too |
 | `src/sidebar/parts.rs` | The buttons, switches and clickable paths the two share |
@@ -754,7 +788,7 @@ glibc as new as yours.
 | `src/usage_ui.rs` | AI view, how a cost is told (`Spend`), an agent's hover card, the tools' icons and the foot's meter |
 | `src/config.rs` | Settings file |
 | `../s-style` | Its own repo, shared with S-study: color themes, glass surfaces, line icons, bundled fonts, the scorpion mark, window chrome |
-| `src/theme.rs` | Terminal color lookups on the shared themes (256 colors, OSC overrides), and the agents' ten colours |
+| `src/theme.rs` | The two light themes and what a light ground needs, following the desktop's light and dark, terminal color lookups (256 colors, OSC overrides), and the agents' ten colours |
 | `src/fonts.rs` | Bundled fonts, the installed-font picker, and system fonts loaded on demand for missing characters |
 | `scripts/install.sh` | Installs from a clone (builds it) or from a release tarball, and `--uninstall` |
 | `scripts/package.sh` | Builds the release tarball |
