@@ -601,6 +601,10 @@ pub struct Sidebar {
     watching: Option<PathBuf>,
     /// The focused pane's cwd, as last reported by `follow` (the Explorer may be browsing above it).
     cwd: Option<PathBuf>,
+    /// Review looks at another project than the pane's.
+    pin: Option<Pin>,
+    /// The projects the window's panes work in (`projects.rs`), for Review to go to.
+    pub projects: Arc<Vec<crate::projects::Project>>,
     watched_root: Option<PathBuf>,
     /// The snapshot this frame's panel shows, taken in `begin`.
     shown: Option<Arc<Snapshot>>,
@@ -639,6 +643,17 @@ pub struct Sidebar {
     pub agents: Vec<crate::usage_ui::AgentPane>,
     launchpad: crate::launchpad::LaunchpadUi,
     history_ui: crate::history::HistoryUi,
+}
+
+/// Review stays at the project in `root` while the panes one goes to are of the project it was chosen from.
+struct Pin {
+    root: PathBuf,
+    from: Option<PathBuf>,
+}
+
+/// The checkout a folder is in, or the folder itself outside one.
+fn project_of(dir: &Path) -> PathBuf {
+    dir.ancestors().find(|a| a.join(".git").exists()).unwrap_or(dir).to_path_buf()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -766,6 +781,8 @@ impl Sidebar {
             picked: Arc::default(),
             watching: None,
             cwd: None,
+            pin: None,
+            projects: Arc::default(),
             watched_root: None,
             shown: None,
             last_follow: Instant::now() - Duration::from_secs(10),
@@ -869,13 +886,45 @@ impl Sidebar {
     pub fn follow(&mut self, cwd: Option<PathBuf>) {
         self.last_follow = Instant::now();
         self.usage.set_focus(cwd.clone());
+        // Going to a pane of another project ends Review's look at one of them.
+        let mut left = false;
+        if let (Some(pin), Some(now)) = (&mut self.pin, cwd.as_deref().map(project_of)) {
+            left = *pin.from.get_or_insert_with(|| now.clone()) != now;
+        }
         // A new cwd ends any browsing above it: the Explorer jumps back to the pane's folder.
         if cwd.is_some() && cwd != self.cwd {
             self.cwd = cwd.clone();
-            if cwd != self.watching {
+            if cwd != self.watching && self.pin.is_none() {
                 self.watching = cwd;
                 self.send_watch();
             }
+        }
+        if left {
+            self.unpin();
+        }
+    }
+
+    /// Shows Review of the project at `root` while the focus stays in its pane, until Review closes or a pane of another
+    /// project than this one's gets the focus.
+    pub fn pin_review(&mut self, root: PathBuf) {
+        self.source.only = None;
+        self.show_review(None);
+        let from = self.cwd.as_deref().map(project_of);
+        if from.as_ref() == Some(&root) {
+            return self.unpin();
+        }
+        if self.watching.as_ref() != Some(&root) {
+            self.watching = Some(root.clone());
+            self.send_watch();
+        }
+        self.pin = Some(Pin { root, from });
+    }
+
+    /// Review follows the panes again.
+    pub fn unpin(&mut self) {
+        if self.pin.take().is_some() && self.watching != self.cwd {
+            self.watching = self.cwd.clone();
+            self.send_watch();
         }
     }
 
@@ -959,10 +1008,14 @@ impl Sidebar {
         self.drag_chip(ctx, theme);
         self.ex.drop_dir = None;
         self.sync_settings(cfg);
+        if !(self.open && self.tab == Tab::Changes && (self.review.open || self.source.branches)) {
+            self.unpin();
+        }
         self.shown = self.snapshot();
         self.follow_trees();
         if let Some(s) = &self.shown {
-            if self.watched_root.as_ref() != Some(&s.root) {
+            // (Not one Review looks at meanwhile: the pane's is as it was afterwards.)
+            if self.pin.is_none() && self.watched_root.as_ref() != Some(&s.root) {
                 // New project: start with a collapsed tree.
                 self.watched_root = Some(s.root.clone());
                 self.fold_all();

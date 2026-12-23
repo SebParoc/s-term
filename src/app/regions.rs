@@ -54,6 +54,7 @@ impl STerm {
         }
 
         // ---- the stage: the rest of the window, inset; its head, then the inspector and the panes inside it
+        self.sidebar.projects = self.projects.list();
         self.sidebar.begin(ctx, &self.theme, &self.config);
         let mut actions = Vec::new();
         let acts = egui::CentralPanel::default()

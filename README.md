@@ -341,7 +341,11 @@ lines on its screen, live. Click one (or `Alt+↓`) and it is the big one; the t
 last strip when there are more, shows them all as they were. Drag the edge between the two to
 share the room out, and double-click it to reset. In a narrow window Review has the stage to itself, and `Esc` goes back.
 
-- **What was committed too:** an agent that commits as it goes leaves nothing uncommitted to read. The pill at Review's title
+- **Another project:** the first pill at Review's title is the project, the focused pane's. It lists the others open in this
+  window, with their branch and what isn't committed there: choose one to review it while your pane stays where it is, and send
+  its agents your remarks. Closing Review, or going to a pane of another project, ends that. With nothing to review here, the
+  projects that have something are a click away.
+- **What was committed too:** an agent that commits as it goes leaves nothing uncommitted to read. The pill after it
   goes from *Not committed* to **This branch** (all it has that the main branch hasn't, with what isn't committed) or to one of
   the last commits. When nothing is uncommitted, a button offers it. These are read and remarked on like the rest, but not staged,
   discarded or committed.

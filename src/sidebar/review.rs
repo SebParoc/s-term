@@ -753,6 +753,14 @@ fn letter(notes: &[(String, (u32, u32), Vec<String>, String)], about: &str) -> S
     }
 }
 
+/// "s-term · fix-meter", or the name alone when the branch says nothing more.
+fn project_words(p: &crate::projects::Project) -> String {
+    match p.branch.as_deref() {
+        Some(b) if !b.is_empty() => format!("{} · {b}", p.name),
+        _ => p.name.clone(),
+    }
+}
+
 impl Sidebar {
     /// The inspector shows Review: it wants the room for it.
     pub fn reviewing(&self) -> bool {
@@ -887,7 +895,14 @@ impl Sidebar {
         let Some(g) = &snap.git else {
             self.review_head(ui, theme, &snap, &[], actions);
             ui.add_space(24.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("This folder isn't in a git repository, so there are no changes to review.").color(theme.ink.secondary)));
+            let mut to = None;
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("This folder isn't in a git repository, so there are no changes to review.").color(theme.ink.secondary));
+                to = self.other_projects(ui, theme, &snap.root);
+            });
+            if let Some(root) = to {
+                self.pin_review(root);
+            }
             return;
         };
         let ranged = self.review.ranged();
@@ -940,7 +955,7 @@ impl Sidebar {
             self.remarks_bar(ui, theme, bar, &about, actions);
         }
         if g.changes.is_empty() && !ranged {
-            return self.nothing_open(ui, theme, g, area);
+            return self.nothing_open(ui, theme, &snap.root, g, area);
         }
         if !self.review.loaded {
             let mut mid = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -961,7 +976,7 @@ impl Sidebar {
     }
 
     /// Everything is committed: what the branch has of its own is there to read, or else the last commit.
-    fn nothing_open(&mut self, ui: &mut egui::Ui, theme: &Theme, g: &GitInfo, area: Rect) {
+    fn nothing_open(&mut self, ui: &mut egui::Ui, theme: &Theme, root: &Path, g: &GitInfo, area: Rect) {
         let (title, words, label, tip, to) = match (&self.review.own, g.commits.first()) {
             (Some(o), _) => {
                 let n = plural(o.commits, "commit");
@@ -973,7 +988,7 @@ impl Sidebar {
         };
         let mut mid = ui.new_child(egui::UiBuilder::new().max_rect(area));
         mid.add_space(area.height() * 0.3);
-        let mut go = false;
+        let (mut go, mut other) = (false, None);
         mid.vertical_centered(|ui| {
             ui.label(RichText::new(title).size(16.0).color(theme.ink.primary));
             ui.add_space(4.0);
@@ -983,10 +998,82 @@ impl Sidebar {
                 ui.add_space(14.0);
                 go = button(ui, theme, &label, &tip, Tone::Plain, true);
             }
+            other = self.other_projects(ui, theme, root);
         });
         if let Some(to) = to.filter(|_| go) {
             self.show_range(to);
         }
+        if let Some(root) = other {
+            self.pin_review(root);
+        }
+    }
+
+    /// The open projects, but the one at `root`, where something isn't committed, as buttons: with nothing to review here, that is
+    /// what there is. Returns the one clicked.
+    fn other_projects(&self, ui: &mut egui::Ui, theme: &Theme, root: &Path) -> Option<PathBuf> {
+        let mut to = None;
+        let others: Vec<_> = self.projects.iter().filter(|p| p.changed > 0 && p.root != root).take(6).collect();
+        if !others.is_empty() {
+            ui.add_space(28.0);
+            ui.label(RichText::new("Not committed in the other projects").size(12.5).color(theme.ink.secondary));
+        }
+        for p in others {
+            ui.add_space(6.0);
+            let lines = if p.adds + p.dels > 0 { format!(", +{} −{}", p.adds, p.dels) } else { String::new() };
+            if button(ui, theme, &format!("{} · {}{lines}", project_words(p), plural(p.changed as u32, "file")), "Its Review, here: the pane beside it stays", Tone::Plain, true) {
+                to = Some(p.root.clone());
+            }
+        }
+        to
+    }
+
+    /// Whose changes these are, as a pill at Review's title: a click lists the open projects, to look at another one while the
+    /// pane stays. Its name is in the accent while it isn't the pane's. Returns where it ends.
+    fn project_pill(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, at: egui::Pos2, end: f32) -> f32 {
+        let here = self.projects.iter().find(|p| p.root == snap.root).map(|p| p.name.clone());
+        let label = here.unwrap_or_else(|| snap.root.file_name().map_or_else(|| snap.root.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()));
+        let several = self.projects.iter().any(|p| p.root != snap.root);
+        let ink = if self.pin.is_some() { theme.accent } else { theme.ink.primary };
+        let font = FontId::proportional(12.5);
+        let text = s_style::chrome::elide_title(ui.painter(), &label, &font, ((end - at.x) * 0.36).clamp(24.0, 200.0));
+        let text = ui.painter().layout_no_wrap(text, font.clone(), ink);
+        let r = Rect::from_min_size(pos2(at.x, at.y - 12.0), vec2(text.size().x + if several { 32.0 } else { 20.0 }, 24.0));
+        let menu = Id::new("s-term-review-project");
+        let open = ui.memory(|m| m.is_popup_open(menu));
+        let resp = ui.interact(r, menu.with("pill"), if several { CLICK } else { Sense::hover() });
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, several, &label));
+        let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), several && (resp.hovered() || open), 0.1);
+        ui.painter().rect_filled(r, 7.0, lerp_color(theme.header, theme.header_focused, hover));
+        ui.painter().galley(pos2(r.min.x + 10.0, at.y - text.size().y / 2.0), text, ink);
+        if several {
+            icons::draw(ui.painter(), Icon::ChevronDown, icons::center_rect(pos2(r.max.x - 13.0, at.y), 9.0), theme.ink.secondary);
+        }
+        let mut tip = snap.root.to_string_lossy().into_owned();
+        if self.pin.is_some() {
+            tip.push_str("\nThe pane you are in works in another project: closing Review goes back to that one");
+        } else if several {
+            tip.push_str("\nClick to review another project from here");
+        }
+        let resp = resp.on_hover_text(tip);
+        if several && resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(menu));
+        }
+        let mut to = None;
+        egui::popup::popup_below_widget(ui, menu, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            ui.set_min_width(300.0);
+            for p in self.projects.iter() {
+                let count = if p.changed == 0 { "nothing".to_string() } else { plural(p.changed as u32, "file") };
+                let text = s_style::chrome::elide_title(ui.painter(), &format!("{} · {count}", project_words(p)), &font, 280.0);
+                let ink = if p.changed == 0 { theme.ink.secondary } else { theme.ink.primary };
+                if ui.selectable_label(p.root == snap.root, RichText::new(text).size(12.5).color(ink)).clicked() {
+                    to = Some(p.root.clone());
+                }
+            }
+        });
+        if let Some(root) = to.filter(|t| *t != snap.root) {
+            self.pin_review(root);
+        }
+        r.max.x
     }
 
     /// The changes as Review has them: each agent's together, by name. (By time, they would trade places while an agent works
@@ -1116,16 +1203,16 @@ impl Sidebar {
         let p = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(end, r.max.y)));
         let semi = FontId::new(15.0, egui::FontFamily::Name(s_style::fonts::SEMIBOLD.into()));
         // (In a narrow one, what is reviewed is title enough.)
-        let titled = snap.git.is_none() || end - r.min.x > 300.0;
+        let titled = end - r.min.x > 440.0;
         let mut x = if titled { p.text(r.left_center(), Align2::LEFT_CENTER, "Review", semi, theme.ink.primary).max.x + 12.0 } else { r.min.x };
+        x = self.project_pill(ui, theme, snap, pos2(x, r.center().y), end) + 6.0;
         if let Some(g) = &snap.git {
             x = self.range_pill(ui, theme, g, pos2(x, r.center().y), end) + 12.0;
         }
         let small = FontId::proportional(12.5);
         let (adds, dels) = order.iter().map(|&f| &self.review.files[f].v).fold((0, 0), |s, v| (s.0 + v.adds, s.1 + v.dels));
         let read = order.iter().filter(|&&f| self.review.is_read(&self.review.files[f])).count();
-        let name = snap.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let what = snap.git.as_ref().map_or(name.clone(), |g| format!("{name} · {}", g.branch));
+        let what = snap.git.as_ref().map(|g| g.branch.clone()).unwrap_or_default();
         if any && end - x > 50.0 {
             let words = if read > 0 { format!("{read} of {} read", order.len()) } else if self.review.cut { format!("the first {} files", order.len()) } else { plural(order.len() as u32, "file") };
             x = p.text(pos2(x, r.center().y + 0.5), Align2::LEFT_CENTER, words, small.clone(), theme.ink.secondary).max.x + 10.0;
@@ -1141,6 +1228,7 @@ impl Sidebar {
 
     /// A row for each file of a range of commits, which goes to it.
     fn range_list(&mut self, ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, order: &[usize], actions: &mut Vec<UiAction>) {
+        let base = self.cwd.clone().unwrap_or_else(|| snap.dir.clone());
         for &f in order {
             let d = &self.review.files[f];
             let c = Change { rel: d.rel.clone(), from: d.old.clone(), kind: d.kind.unwrap_or(ChangeKind::Modified), staged: false, unstaged: false, adds: Some(d.v.adds), dels: Some(d.v.dels), mtime: None };
@@ -1151,7 +1239,7 @@ impl Sidebar {
                 self.review.go = Some(Go::File(c.rel.clone()));
             }
             self.drag_source(&resp, &abs);
-            resp.context_menu(|ui| Self::path_menu(ui, &snap.dir, None, &abs, false, actions));
+            resp.context_menu(|ui| Self::path_menu(ui, &base, None, &abs, false, actions));
         }
         if self.review.cut {
             ui.label(RichText::new(format!("… showing first {MAX_CHANGES}")).color(theme.muted));

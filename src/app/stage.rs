@@ -169,6 +169,11 @@ impl STerm {
         Shares { review: review && !file, file, pane: beside, inspector }
     }
 
+    /// Review of the project at `root`, whatever pane has the focus: that one stays where it is.
+    pub(super) fn review_project(&mut self, root: std::path::PathBuf) {
+        self.sidebar.pin_review(root);
+    }
+
     /// No pane is in sight: Review or a file has the whole stage.
     pub(super) fn unseen(&self) -> bool {
         self.stage.alone.is_some() && (self.sidebar.reviewing() || self.sidebar.viewer_active())
