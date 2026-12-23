@@ -231,6 +231,11 @@ impl Log {
         self.list.iter().rev().find(|c| (c.started.is_some() || c.done()) && c.text.is_some())
     }
 
+    /// The same, also when its line was never read (a program that clears the screen at once takes it away).
+    pub fn last(&self) -> Option<&Command> {
+        self.list.iter().rev().find(|c| c.started.is_some() || c.done())
+    }
+
     pub fn set_text(&mut self, n: u64, text: String) {
         let Some(first) = self.list.front().map(|c| c.n) else { return };
         if let Some(c) = n.checked_sub(first).and_then(|i| self.list.get_mut(i as usize)) {

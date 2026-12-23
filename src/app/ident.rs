@@ -65,6 +65,8 @@ pub(super) struct Ended {
     pub at: i64,
     /// The line that goes on with its conversation.
     pub again: Option<String>,
+    /// Its command line: the History says for up to two seconds more that it runs.
+    argv: Vec<String>,
 }
 
 /// Whether the agent that ended stays the pane's: until another command is run there. `last`: the number of the shell's last
@@ -247,20 +249,22 @@ impl STerm {
             };
             // An agent that just ended, or did before and nothing ran since.
             let was = ids.by_pane.get(&id);
+            let last = p.status.log().last().cloned();
             let ended = match (agent, was) {
                 (None, Some(w)) => match (w.tool, &w.ended) {
                     (Some(tool), _) => Some(Ended {
                         tool,
                         hue: w.hue.unwrap_or(self.theme.accent),
                         name: w.name.clone(),
-                        run: run.as_ref().map(|c| c.n),
-                        code: run.as_ref().and_then(|c| c.code),
+                        run: last.as_ref().map(|c| c.n),
+                        code: last.as_ref().and_then(|c| c.code),
                         at: crate::history::now(),
                         again: live.and_then(|l| crate::history::resume_line(l.agent.as_ref()?, &l.command)),
+                        argv: live.map(|l| l.command.clone()).unwrap_or_default(),
                     }),
-                    (None, Some(e)) if still_ended(e, run.as_ref().map(|c| c.n), run.as_ref().map_or(running.is_some(), |c| c.running())) => {
+                    (None, Some(e)) if still_ended(e, last.as_ref().map(|c| c.n), last.as_ref().map_or(running.is_some_and(|c| *c != e.argv), |c| c.running())) => {
                         // (Its exit code can come a moment after it.)
-                        let code = e.code.or(run.as_ref().and_then(|c| c.code));
+                        let code = e.code.or(last.as_ref().and_then(|c| c.code));
                         Some(Ended { code, ..e.clone() })
                     }
                     _ => None,
@@ -450,5 +454,14 @@ mod tests {
         assert_eq!(tilde(Path::new("/h/me/code"), Some(Path::new("/h/me"))), "~/code");
         assert_eq!(tilde(Path::new("/h/me"), Some(Path::new("/h/me"))), "~");
         assert_eq!(tilde(Path::new("/srv"), Some(Path::new("/h/me"))), "/srv");
+    }
+
+    #[test]
+    fn a_pane_stays_its_agents_until_something_else_runs_there() {
+        let e = Ended { tool: "claude", hue: Color32::WHITE, name: "Fix the login".into(), run: Some(4), code: Some(1), at: 0, again: None, argv: vec![] };
+        assert!(still_ended(&e, Some(4), false));
+        assert!(!still_ended(&e, Some(5), false), "another command ran");
+        assert!(!still_ended(&e, Some(4), true), "something runs");
+        assert!(still_ended(&Ended { run: None, ..e }, None, false), "a shell that marks nothing");
     }
 }
