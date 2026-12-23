@@ -98,7 +98,7 @@ In the roster each agent is there once. Its question is "who needs me?": one tha
 `Telling::put_away`; `asks` is the one place that decides) has its card (`Live::ask`) before the projects, whichever it is of (`who_first` for the
 order, `raise` takes the rows out of their groups; `needing_first` does both once a frame). While the pointer moves over the list, or stays there after a click, nobody comes or goes
 (`Telling::holds`), and a new one comes under those that were there. `opened` says which stand open. `Ctrl+Shift+1..3` is `answer_top`: the first card's answers, by
-the menu's numbers, once it has been there for `SETTLE_S`. An agent whose program ended is an `ident::Ended`, until another command runs in its pane. The
+the menu's numbers, once it has been there for `SETTLE_S`. An agent whose program ended is an `ident::Ended`, until another command runs in its pane (one put aside with Ctrl+Z, `commands::suspended`, has not ended). The
 foot is `usage_ui::limits` and `pressing`, so that it and the AI usage panel never tell two figures for one thing. The list is a `Group` per
 project (`Projects::list`, whose order never changes by itself) with a `Row` per pane that works there; a row's name is `Ident::name`, which
 no command may change (`Idents::shell_name`; the user's own is `Tab::custom_title`, or `Idents::given` for a pane of a split tab), and the last command is its second line (`did`). `tab_order` is the order Alt+1 to Alt+9
