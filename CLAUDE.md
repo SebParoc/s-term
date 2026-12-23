@@ -206,7 +206,8 @@ To move or replace one:
   exit closes the pane).
 - `STerm.panes: HashMap<PaneId, Pane>` owns the sessions. Each `Tab` holds a `layout::Node` split tree whose leaves
   are `PaneId`s. `app/panes.rs` lays out the tree, animates rects toward their targets, and calls `pane.resize`
-  from the resulting rect.
+  from the resulting rect. A new pane's shell is started with the size it will have (`size_in`): told of it only later, it would draw what was typed
+  meanwhile over its prompt.
 - **Commands** (`commands.rs`): shells print OSC 133 (A/B/C/D, with `s=<pid>` so a nested shell's count apart). The
   scanner on the I/O thread records them in the pane's `commands::Log` and puts an OSC 8 link `s-term-prompt:<n>` round
   each prompt before alacritty parses it, so the prompt's cells carry the command's number through reflow and scrolling;
@@ -350,9 +351,10 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   `viewer::load_between` reads a diff between two commits, or a commit and the disk (`load_diff` stays for what isn't committed).
   `worktrees::OwnWork` says what a branch has of its own. Marks and remarks are kept by project and range (`Kept`). Only
   `Range::Open` may show anything that stages, discards or commits. Of a long new file only its beginning is kept (`shorten`).
+  *Stage* and *Discard* show only on the change or the file under the pointer, or the one the keys reached (`Review::reached`); their room is kept, so nothing moves.
 - **Formatted Markdown** (`sidebar/formatted.rs`): `blocks` cuts a file into blocks on the viewer's thread (it looks there whether
   its pictures exist) and `show` draws them. Headings, words, lists, tables, code and the cards for diagrams are S-term's own;
-  `What::Rest` (pictures, quotes, footnotes) goes through `egui_commonmark`. Nothing on the web is fetched.
+  `What::Rest` (pictures, quotes, footnotes) goes through `egui_commonmark`. A diagram's card opens the file in S-docs (`files::DOCS`), which draws it, when that is installed. Nothing on the web is fetched.
 - **Viewer** (`sidebar/viewer.rs`, thread `s-term-viewer`): loads what is shown and, every 600 ms, loads it again if it
   changed. It opens only regular files (a pipe would never end) and reads at most 4 MB.
 - **File operations** (`files.rs`, a thread `s-term-files` each, through `Sidebar::run`): they never overwrite

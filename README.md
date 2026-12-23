@@ -241,7 +241,7 @@ the panes. There is no title bar, tab strip or status bar.
 - **Which agent needs you:** S-term speaks the Program Status Protocol (OSC 7501), through which Claude Code (2.1.295
   and later) and the Antigravity CLI say whether they are working, waiting for you (for a permission, an answer or a
   sign-in, with the question) or done. A tab shows its agent's icon, split or not, with a turning arc while it works
-  and an amber dot while it waits, on the active tab too; the window title starts with "(2 waiting)"; the
+  and an amber dot while it waits, on the active tab too; the window title starts with "(2 need you)"; the
   notification carries the question. `Ctrl+Shift+J` goes to the agent that has waited longest, then to one that
   failed or finished, in any tab or window; pressed again, to the next, until each has had its turn. A hidden or minimised window still notifies and still answers the
   programs' queries. Programs that don't report their state get S-term's guesses, as before.

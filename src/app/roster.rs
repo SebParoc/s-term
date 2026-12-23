@@ -203,6 +203,11 @@ impl Telling {
         !self.needing.is_empty()
     }
 
+    /// How many of this window's do.
+    pub(super) fn needed_here(&self) -> usize {
+        self.needing.iter().filter(|k| k.0.is_none()).count()
+    }
+
     /// The failure of the agent at `key`, which happened at `since`, was put away.
     pub(super) fn put_away(&self, key: Key, since: Option<i64>) -> bool {
         self.dismissed.get(&key) == Some(&since)

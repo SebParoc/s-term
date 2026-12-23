@@ -243,7 +243,7 @@ impl STerm {
         let mut notes = Vec::new();
         if self.settings_open {
             // (A dialog, in a window too small for the page, says it itself.)
-            notes.extend(self.settings_on_stage().then_some("Changes apply and save as you make them"));
+            notes.extend(self.settings_on_stage().then_some("Changes apply at once"));
         } else {
             if tab.is_some_and(|t| t.zoomed.is_some() && !matches!(t.root, crate::layout::Node::Leaf(_))) && !self.stage.review {
                 notes.push("one maximized");

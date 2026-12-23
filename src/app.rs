@@ -1764,13 +1764,17 @@ impl STerm {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        // How many programs wait for an answer, first, so it shows in the window list and the dock.
-        let waiting = self.panes.values().filter(|p| p.agent_state() == Some(crate::status::State::Blocked)).count();
+        // How many of this window's agents need the user, first, so it shows in the window list and the dock.
+        let need = self.telling.needed_here();
         let title = match self.focused() {
             Some(p) => format!("{} — S-term", p.title),
             None => "S-term".into(),
         };
-        let title = if waiting > 0 { format!("({waiting} waiting) {title}") } else { title };
+        let title = match need {
+            0 => title,
+            1 => format!("(1 needs you) {title}"),
+            n => format!("({n} need you) {title}"),
+        };
         if title != self.window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.window_title = title;

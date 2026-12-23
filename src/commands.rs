@@ -378,6 +378,12 @@ pub fn typed<T>(term: &Term<T>, p: &Prompt) -> Option<String> {
         while c < cols && tag_of(&grid[Line(l)][Column(c)]) == Some(p.n) {
             c += 1;
         }
+        // A prompt as wide as the pane goes on in the next line. Readline writes that line's first character once more by itself,
+        // to make the terminal wrap, and that one has no tag.
+        if c == cols && l < p.end && grid[Line(l)][Column(cols - 1)].flags.contains(Flags::WRAPLINE) && cols > 1 && tag_of(&grid[Line(l + 1)][Column(1)]) == Some(p.n) {
+            (l, c) = (l + 1, 1);
+            continue;
+        }
         // A prompt of two lines: the typing is on its second.
         let blank = (c..cols).all(|c| grid[Line(l)][Column(c)].c == ' ');
         if blank && l < p.tagged {
@@ -907,6 +913,14 @@ mod tests {
         let mut r = Reader::new(60, 8, SHELL);
         r.print("\x1b]133;A;s=7\x07❯ \x1b]133;B\x07git status\x1b[50Gmain 12:30\r\n\x1b]133;C;s=7\x07x\r\n");
         assert_eq!(typed(&r.term, &marks(&r).prompts()[0]).as_deref(), Some("git status"));
+    }
+
+    #[test]
+    fn the_rest_of_a_prompt_that_wraps_isnt_typed() {
+        // Readline writes the first character of the next line once more, after the prompt's end.
+        let mut r = Reader::new(10, 8, SHELL);
+        r.print("\x1b]133;A;s=7\x070123456789ab ❯ \x1b]133;B\x07\ra\r\x1b[5Cls -a\r\n\x1b]133;C;s=7\x07x\r\n");
+        assert_eq!(typed(&r.term, &marks(&r).prompts()[0]).as_deref(), Some("ls -a"));
     }
 
     /// Where a click takes the cursor of an unfinished command: the arrow keys it is worth, left when negative.
