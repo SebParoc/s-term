@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use egui::{pos2, vec2, Id, Rect, RichText, Stroke};
 
 use s_style::form;
+use s_style::tokens::role;
 use s_style::widgets::Kind;
 
-use super::{STerm, CLICK};
+use super::{look, STerm, CLICK};
 use crate::files::Done;
 use crate::icons::Icon;
 use crate::pane::PaneId;
-use crate::theme::c32;
 use crate::worktrees::{self, Finish, Job, Next, Repo, Tree};
 
 /// What is started in the new pane.
@@ -43,6 +43,15 @@ impl Starts {
     /// Whether the task is typed into it once it runs.
     fn hands(self, task: &str) -> bool {
         self == Starts::Antigravity && !task.trim().is_empty()
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Starts::Claude => "Claude Code",
+            Starts::Codex => "Codex",
+            Starts::Antigravity => "Antigravity",
+            Starts::Nothing => "Only a terminal",
+        }
     }
 
     /// Its name in `Config::task_agent`.
@@ -117,11 +126,17 @@ fn free_name(name: String, taken: impl Fn(&str) -> bool) -> String {
 
 type Going = Arc<Mutex<(String, Option<Done>)>>;
 
-/// The dialog: what should be done, which agent does it, and where: on a branch of its own (its name and where it starts), or
-/// in the focused pane's folder.
+/// The dialog: the project, what should be done there, and in one line what is decided already: which agent does it, and where, on
+/// a branch of its own (its name and where it starts) or in the project's folder. That line opens to be changed.
 #[derive(Default)]
 pub struct NewBranch {
+    /// The project picked in the title. None: the one the side panel follows, the pane's.
+    project: Option<PathBuf>,
     task: String,
+    /// Who, where and the branch are open to be changed.
+    open: bool,
+    /// The agents on this computer that aren't on in Settings.
+    found: Vec<Starts>,
     /// The branch's name, made from the task until the user writes one.
     name: String,
     named: bool,
@@ -162,7 +177,7 @@ impl STerm {
     pub(super) fn new_branch(&mut self, name: Option<String>) {
         self.palette.open = false;
         let here = name.is_some().then_some(false);
-        self.branching = Some(NewBranch { named: name.is_some(), name: name.unwrap_or_default(), here, ..Default::default() });
+        self.branching = Some(NewBranch { named: name.is_some(), name: name.unwrap_or_default(), here, found: self.could_turn_on(), ..Default::default() });
         self.sidebar.want_trees = true;
     }
 
@@ -178,15 +193,35 @@ impl STerm {
         // (What is being made goes on, and shows when it is done.)
         if self.branching.as_ref().is_none_or(|b| b.going.is_none()) {
             self.branching = None;
-            self.sidebar.want_trees = false;
+            self.leave_trees();
         }
     }
 
     /// The agents that can be started: those on in Settings.
     fn starters(&self) -> Vec<(Starts, &'static str)> {
         let c = &self.config;
-        let all = [(c.show_claude, Starts::Claude, "Claude Code"), (c.show_codex, Starts::Codex, "Codex"), (c.show_antigravity, Starts::Antigravity, "Antigravity"), (true, Starts::Nothing, "Only a terminal")];
-        all.into_iter().filter(|a| a.0).map(|a| (a.1, a.2)).collect()
+        [(c.show_claude, Starts::Claude), (c.show_codex, Starts::Codex), (c.show_antigravity, Starts::Antigravity), (true, Starts::Nothing)].into_iter().filter(|a| a.0).map(|a| (a.1, a.1.name())).collect()
+    }
+
+    /// Whether each agent that isn't on in Settings is on this computer: found when the dialog opens, for it to offer.
+    fn could_turn_on(&self) -> Vec<Starts> {
+        let on = self.starters();
+        super::setup::on_this_computer().into_iter().zip([Starts::Claude, Starts::Codex, Starts::Antigravity]).filter(|(here, s)| *here && !on.iter().any(|o| o.0 == *s)).map(|(_, s)| s).collect()
+    }
+
+    /// The projects a task can go to: `at`, where it goes unless another is picked, then the others that are open here.
+    fn task_projects(&self, at: &crate::projects::Place) -> Vec<(PathBuf, String)> {
+        let mut all = vec![(at.root.clone(), if at.repo { at.name.clone() } else { tilde(&at.root) }, at.branch.clone())];
+        all.extend(self.projects.list().iter().filter(|p| p.branch.is_some() && p.root != at.root).map(|p| (p.root.clone(), p.name.clone(), p.branch.clone())));
+        super::finder::told_apart(all)
+    }
+
+    /// The dialog is done with the repository.
+    fn leave_trees(&mut self) {
+        self.sidebar.want_trees = false;
+        if let Some(t) = &mut self.task_trees {
+            t.watch(None);
+        }
     }
 
     pub(super) fn new_branch_ui(&mut self, ctx: &egui::Context) {
@@ -196,11 +231,11 @@ impl STerm {
         if let Some(d) = done {
             st.going = None;
             if d.failed {
-                (st.error, st.focused) = (Some(d.text), false);
+                (st.error, st.focused, st.open) = (Some(d.text), false, true);
                 self.telling.first = None;
             } else {
                 self.sidebar.tell(d);
-                self.sidebar.want_trees = false;
+                self.leave_trees();
                 return;
             }
         }
@@ -212,24 +247,45 @@ impl STerm {
             ui.painter().rect_filled(r, 0.0, self.look.shade(130));
             close = resp.clicked();
         });
-        let repo = self.sidebar.repo();
-        let no_repo = self.sidebar.snapshot().is_some_and(|s| s.git.is_none());
-        let folder_here = self.tab().and_then(|t| self.idents.by_pane.get(&t.focus)).and_then(|w| w.place.clone()).unwrap_or_else(|| "this pane's folder".into());
+        // ---- which project: the one the side panel follows (the pane's, or the Branches page's), or another picked in the title
+        let pane = self.focused_cwd();
+        let usual = self.sidebar.snapshot().filter(|s| s.git.is_some()).map(|s| s.root.clone()).or_else(|| pane.clone()).unwrap_or_else(|| PathBuf::from("/"));
+        let usual = self.projects.place(&usual);
+        let projects = self.task_projects(&usual);
+        let at = match &st.project {
+            Some(p) => self.projects.place(p),
+            None => usual,
+        };
+        let repo = if st.project.is_some() {
+            let trees = self.task_trees.get_or_insert_with(|| worktrees::Trees::new(ctx.clone()));
+            trees.watch(Some(&at.root));
+            trees.snapshot()
+        } else {
+            self.sidebar.repo()
+        };
+        // Here is the pane's own folder, when the pane is in that project.
+        let in_pane = pane.as_ref().is_some_and(|d| self.projects.place(d).root == at.root);
+        let folder = if in_pane { pane.clone().unwrap_or_default() } else { at.root.clone() };
         let starters = self.starters();
-        let mut starts = st.starts.or_else(|| starters.iter().map(|s| s.0).find(|s| s.id() == self.config.task_agent)).unwrap_or(starters[0].0);
-        let mut here = no_repo || st.here.unwrap_or(self.config.task_here);
+        let mut starts = st.starts.or_else(|| starters.iter().map(|s| s.0).find(|s| s.id() == self.config.task_agent)).filter(|s| starters.iter().any(|o| o.0 == *s)).unwrap_or(starters[0].0);
+        let mut here = !at.repo || st.here.unwrap_or(self.config.task_here);
         let width = (screen.width() - 40.0).min(560.0);
         let pos = pos2(screen.center().x - width / 2.0, (screen.center().y - 270.0).max(screen.min.y + 20.0));
         let mut go = false;
+        let mut turn_on = None;
         // What it comes to: a job for a branch, or where a pane is open already.
-        let (mut job, mut at) = (None, None);
+        let (mut job, mut open_at) = (None, None);
         egui::Area::new(Id::new("s-term-new-branch")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             crate::glass::frame(ui, &theme, 18.0, theme.panel, crate::glass::Lift::High, 22.0, |ui| {
                 ui.set_width(width - 44.0);
                 let say = |ui: &mut egui::Ui, s: String| {
-                    ui.add(egui::Label::new(RichText::new(s).size(12.5).color(theme.ink.secondary)).wrap());
+                    ui.add(egui::Label::new(role::SMALL.rich(ui.ctx(), s).color(theme.ink.secondary)).wrap());
                 };
-                ui.label(s_style::tokens::role::TITLE.rich(ui.ctx(), "New task").color(theme.ink.primary));
+                // ---- where to: the project, in the title
+                if let Some(i) = title_ui(ui, &theme, &projects, projects.iter().position(|p| p.0 == at.root).unwrap_or(0)) {
+                    st.project = (i > 0).then(|| projects[i].0.clone());
+                    (st.from, st.error, st.focused) = (None, None, false);
+                }
                 ui.add_space(12.0);
                 // ---- what
                 let take = !std::mem::replace(&mut st.focused, true);
@@ -238,58 +294,94 @@ impl STerm {
                 if changed {
                     st.error = None;
                 }
-                ui.add_space(4.0);
-                // ---- who
-                let what = if starts == Starts::Nothing { "No agent: only a shell there." } else { "It starts with the task, in a new tab." };
-                super::settings::row(ui, &theme, "Who", what, |ui| {
-                    if form::segmented(ui, &theme, "Who", &mut starts, &starters).changed() {
-                        st.starts = Some(starts);
-                    }
-                });
-                // ---- where
-                if no_repo {
-                    super::settings::row(ui, &theme, "Where", "A branch of its own needs a git repository, and this folder isn't in one.", |ui| {
-                        ui.label(RichText::new(&folder_here).size(13.0).color(theme.ink.primary));
-                    });
-                } else {
-                    let what = if here { format!("In {folder_here}, beside whatever else works there.") } else { "In a folder of its own, so that agents can work on several at once.".to_string() };
-                    super::settings::row(ui, &theme, "Where", &what, |ui| {
-                        if form::segmented(ui, &theme, "Where", &mut here, &[(false, "A branch of its own"), (true, "Here")]).changed() {
-                            st.here = Some(here);
+                // ---- the branch: named after the task until a name is written
+                if let Some(repo) = repo.as_ref().filter(|_| !here && !st.named && st.going.is_none()) {
+                    st.name = free_name(name_from(&st.task), |n| repo.branch(n).is_some() || repo.remote.iter().any(|(_, short)| short == n));
+                }
+                // ---- what is decided already, in a line, and the way to change it
+                ui.add_space(8.0);
+                let name = st.name.trim_end_matches(['-', '/', '.']).to_string();
+                let base = repo.as_ref().and_then(|r| r.base.clone()).unwrap_or_else(|| "HEAD".into());
+                let spot = match &repo {
+                    _ if !at.repo => Spot::Folder { pane: true, branch: None },
+                    _ if here => Spot::Folder { pane: in_pane, branch: at.branch.as_deref() },
+                    None => Spot::Looking,
+                    Some(r) => match r.branch(&name) {
+                        Some(b) => Spot::Old { name: &name, open: b.tree.is_some() },
+                        None if r.remote.iter().any(|(_, short)| *short == name) => Spot::Old { name: &name, open: false },
+                        None => Spot::New { name: &name, from: st.from.as_deref().unwrap_or(&base) },
+                    },
+                };
+                let who = starters.iter().find(|s| s.0 == starts).map_or("", |s| s.1);
+                if line_ui(ui, &theme, &decided(who, &spot), st.open) {
+                    st.open ^= true;
+                }
+                // ---- no agent is on, though there may be one here
+                if starters.len() == 1 {
+                    ui.add_space(4.0);
+                    match st.found.first() {
+                        Some(s) => {
+                            say(ui, format!("{} is on this computer, but not turned on in S-term.", s.name()));
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for s in &st.found {
+                                    if form::button(ui, &theme, Kind::Secondary, &format!("Turn on {}", s.name())).clicked() {
+                                        turn_on = Some(*s);
+                                    }
+                                }
+                            });
                         }
-                    });
+                        None => say(ui, "No agent was found on this computer. Once one is installed, turn it on in Settings, under AI tools.".into()),
+                    }
+                }
+                if st.open {
+                    // ---- who
+                    if starters.len() > 1 {
+                        let what = if starts == Starts::Nothing { "No agent: only a shell there." } else { "It starts with the task, in a new tab." };
+                        super::settings::row(ui, &theme, "Who", what, |ui| {
+                            if form::segmented(ui, &theme, "Who", &mut starts, &starters).changed() {
+                                st.starts = Some(starts);
+                            }
+                        });
+                    }
+                    // ---- where
+                    if !at.repo {
+                        super::settings::row(ui, &theme, "Where", "A branch of its own needs a git repository, and this folder isn't in one.", |ui| {
+                            ui.label(role::BODY.rich(ui.ctx(), tilde(&folder)).color(theme.ink.primary));
+                        });
+                    } else {
+                        let what = if here { format!("In {}, beside whatever else works there.", tilde(&folder)) } else { "In a folder of its own, so that agents can work on several at once.".to_string() };
+                        super::settings::row(ui, &theme, "Where", &what, |ui| {
+                            if form::segmented(ui, &theme, "Where", &mut here, &[(false, "A branch of its own"), (true, if in_pane { "Here" } else { "Its folder" })]).changed() {
+                                st.here = Some(here);
+                            }
+                        });
+                    }
                 }
                 let task = st.task.trim().to_string();
                 let mut ready = here;
                 let mut label = if starts == Starts::Nothing { "Open a tab" } else { "Start" };
-                match &repo {
-                    _ if here => {}
-                    None => {
-                        ui.add_space(10.0);
-                        say(ui, "Looking at the repository…".into());
-                    }
-                    Some(repo) => {
-                        let base = repo.base.clone().unwrap_or_else(|| "HEAD".into());
+                if let Some(repo) = repo.as_ref().filter(|_| !here) {
+                    if st.open {
                         ui.add_space(12.0);
-                        // ---- the branch: named after the task until a name is written; spaces become dashes as they are typed
-                        if !st.named && st.going.is_none() {
-                            st.name = free_name(name_from(&st.task), |n| repo.branch(n).is_some() || repo.remote.iter().any(|(_, short)| short == n));
-                        }
+                        // (Spaces become dashes as they are typed.)
                         let field = form::Field::new(&mut st.name, "The branch's name, such as fix-login").id_salt("s-term-new-branch-name").show(ui, &theme).response;
                         if field.changed() {
                             st.name = worktrees::branch_name(&st.name);
                             st.named = !st.name.is_empty();
                             st.error = None;
                         }
-                        let name = st.name.trim_end_matches(['-', '/', '.']).to_string();
                         go |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         ui.add_space(8.0);
-                        // ---- what there is of that name
-                        let there = repo.branch(&name);
-                        let place = there.and_then(|b| b.tree.as_ref());
-                        let far = repo.remote.iter().find(|(_, short)| *short == name);
+                    }
+                    // ---- what there is of that name
+                    let name = st.name.trim_end_matches(['-', '/', '.']).to_string();
+                    let there = repo.branch(&name);
+                    let place = there.and_then(|b| b.tree.as_ref());
+                    let far = repo.remote.iter().find(|(_, short)| *short == name);
+                    let new = !name.is_empty() && there.is_none() && far.is_none();
+                    if st.open {
                         let folder = tilde(&worktrees::folder_for(repo.main_path(), &name));
-                        let new = !name.is_empty() && there.is_none() && far.is_none();
                         match (there, place, far) {
                             _ if name.is_empty() => {
                                 let free: Vec<_> = repo.branches.iter().filter(|b| b.tree.is_none() && Some(&b.name) != repo.base.as_ref() && !b.done()).take(4).collect();
@@ -312,59 +404,79 @@ impl STerm {
                         // ---- where it starts
                         let current = repo.tree(&repo.root).and_then(|t| t.branch.clone()).filter(|b| *b != base);
                         let remote = repo.branch(&base).and_then(|b| b.upstream.clone());
+                        // (The list is as wide as its longest name, and stays in the column.)
+                        let most = ui.available_width() - 60.0;
                         let mut from = vec![(None, base.clone())];
-                        from.extend(remote.map(|r| (Some(r.clone()), format!("{r}, as last fetched"))));
-                        from.extend(current.map(|c| (Some(c.clone()), format!("{c}, this pane's branch"))));
+                        from.extend(remote.map(|r| (Some(r.clone()), cut(ui, &r, ", as last fetched", most))));
+                        from.extend(current.map(|c| (Some(c.clone()), cut(ui, &c, if in_pane { ", this pane's branch" } else { ", the one it is on" }, most))));
                         if from.len() > 1 && (new || name.is_empty()) {
                             super::settings::row(ui, &theme, "Starts from", "The commits it begins with.", |ui| {
                                 let options: Vec<(Option<String>, &str)> = from.iter().map(|(v, l)| (v.clone(), l.as_str())).collect();
                                 form::select(ui, &theme, "Starts from", &mut st.from, &options);
                             });
                         }
-                        // (Where a pane is open already, it goes to that pane; with a task, to its agent.)
-                        let open = place.filter(|p| !self.panes_in(p).is_empty());
-                        ready = !name.is_empty();
-                        label = match (place, new || name.is_empty()) {
-                            _ if open.is_some() && task.is_empty() => "Go there",
-                            _ if !task.is_empty() && starts != Starts::Nothing => "Start",
-                            (None, true) => "Create it",
-                            _ => "Open it",
-                        };
-                        at = open.cloned();
-                        job = ready.then(|| Job::Make { root: repo.root.clone(), name, from: Some(st.from.clone().unwrap_or(base)), run: starts.line(&task) });
                     }
+                    // (Where a pane is open already, it goes to that pane; with a task, to its agent.)
+                    let open = place.filter(|p| !self.panes_in(p).is_empty());
+                    ready = !name.is_empty();
+                    label = match (place, new || name.is_empty()) {
+                        _ if open.is_some() && task.is_empty() => "Go there",
+                        _ if starts != Starts::Nothing => "Start",
+                        (None, true) => "Create it",
+                        _ => "Open it",
+                    };
+                    open_at = open.cloned();
+                    job = ready.then(|| Job::Make { root: repo.root.clone(), name, from: Some(st.from.clone().unwrap_or(base.clone())), run: starts.line(&task) });
                 }
                 if let Some(e) = &st.error {
                     ui.add_space(8.0);
-                    ui.add(egui::Label::new(RichText::new(e).size(12.5).color(c32(theme.palette[1]))).wrap());
+                    ui.add(egui::Label::new(role::SMALL.rich(ui.ctx(), e).color(theme.tone.bad.fg)).wrap());
                 }
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    if let Some(g) = &st.going {
-                        ui.add(egui::Spinner::new().size(16.0).color(theme.accent));
-                        ui.label(RichText::new(lock(g).0.clone()).size(12.5).color(theme.ink.secondary));
-                        return;
+                // ---- the buttons, and beside them what is still missing
+                ui.add_space(18.0);
+                let going = st.going.as_ref().map(|g| lock(g).0.clone());
+                let (busy, missing) = (going.is_some(), if !here && repo.is_none() { "Looking at the repository…" } else { "Write what it should do" });
+                let buttons = |ui: &mut egui::Ui| {
+                    if !busy {
+                        go |= look::main_button(ui, &theme, label, Some("Enter"), ready).clicked();
+                        close |= form::button(ui, &theme, Kind::Secondary, "Cancel").clicked();
                     }
-                    ui.add_enabled_ui(ready, |ui| go |= form::button(ui, &theme, Kind::Primary, label).clicked());
-                    close |= form::button(ui, &theme, Kind::Secondary, "Cancel").clicked();
-                    if ready && !task.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Enter starts, Shift+Enter begins a line").size(12.0).color(theme.ink.tertiary));
-                    }
+                };
+                look::dialog_foot(ui, buttons, |ui| {
+                    let said = match going {
+                        Some(g) => {
+                            ui.add(egui::Spinner::new().size(16.0).color(theme.accent));
+                            g
+                        }
+                        None if !ready => missing.to_string(),
+                        None if !task.is_empty() => "Shift+Enter begins a line".into(),
+                        None => return,
+                    };
+                    ui.add(egui::Label::new(role::SMALL.rich(ui.ctx(), said).color(theme.ink.secondary)).truncate());
                 });
-                go &= ready && st.going.is_none();
+                go &= ready && !busy;
             });
         });
+        if let Some(s) = turn_on {
+            match s {
+                Starts::Claude => self.config.show_claude = true,
+                Starts::Codex => self.config.show_codex = true,
+                Starts::Antigravity => self.config.show_antigravity = true,
+                Starts::Nothing => {}
+            }
+            st.found.retain(|f| *f != s);
+            (st.starts, st.focused) = (Some(s), false);
+        }
         if go {
             (self.config.task_agent, self.telling.first) = (starts.id().into(), None);
-            if !no_repo {
+            if at.repo {
                 self.config.task_here = here;
             }
             let task = st.task.trim().to_string();
             // Nothing is left to wait for: a tab here, or a pane that is open there.
-            let there = at.map(|p: PathBuf| (self.panes_in(&p), p));
+            let there = open_at.map(|p: PathBuf| (self.panes_in(&p), p));
             if here || there.is_some() {
-                self.sidebar.want_trees = false;
+                self.leave_trees();
                 match there.filter(|_| !here) {
                     Some((_, path)) if task.is_empty() => self.open_tree(path, None),
                     Some((panes, path)) => match panes.into_iter().find(|id| self.sidebar.agents.iter().any(|a| a.window.is_none() && a.pane == *id)) {
@@ -372,10 +484,7 @@ impl STerm {
                         Some(id) => self.write_draft(id, task),
                         None => self.start_in(Some(path), starts, &task),
                     },
-                    None => {
-                        let dir = self.focused_cwd();
-                        self.start_in(dir, starts, &task);
-                    }
+                    None => self.start_in(Some(folder), starts, &task),
                 }
                 return;
             }
@@ -551,6 +660,125 @@ pub(super) fn tilde(p: &Path) -> String {
     home.as_deref().and_then(|h| p.strip_prefix(h).ok()).map_or_else(|| p.display().to_string(), |r| format!("~/{}", r.display()))
 }
 
+/// Where the task goes, for the line that says it.
+enum Spot<'a> {
+    /// The pane's folder, or the project's when no pane in view is there; and the branch it is on.
+    Folder { pane: bool, branch: Option<&'a str> },
+    /// Git is still being asked.
+    Looking,
+    New { name: &'a str, from: &'a str },
+    /// A branch there is; open in a folder already, or not.
+    Old { name: &'a str, open: bool },
+}
+
+/// What is decided already: "Claude Code · on its own branch fix-login, from main". Each piece, and whether it stands out.
+fn decided<'a>(who: &'a str, spot: &Spot<'a>) -> Vec<(&'a str, bool)> {
+    let mut v = vec![(who, true), ("  ·  ", false)];
+    match *spot {
+        Spot::Folder { pane, branch } => {
+            v.push((if pane { "here, in this pane's folder" } else { "in the project's folder" }, false));
+            v.extend(branch.into_iter().flat_map(|b| [(", on ", false), (b, true)]));
+        }
+        Spot::Looking => v.push(("on a branch of its own", false)),
+        // (The place it starts from keeps to one line.)
+        Spot::New { name: "", from } => v.extend([("on a branch of its own, from\u{a0}", false), (from, true)]),
+        Spot::New { name, from } => v.extend([("on its own branch\u{a0}", false), (name, true), (", from\u{a0}", false), (from, true)]),
+        Spot::Old { name, open } => v.extend([("goes on with ", false), (name, true), (if open { ", in the folder it has" } else { ", in a folder of its own" }, false)]),
+    }
+    v
+}
+
+/// That line, and at its right what opens (or closes) the rest: true when it was pressed.
+fn line_ui(ui: &mut egui::Ui, theme: &crate::theme::Theme, said: &[(&str, bool)], open: bool) -> bool {
+    let change = ui.painter().layout_no_wrap("Change".into(), look::ui(13.0, look::W::SemiBold), theme.tone.accent.fg);
+    let button = vec2(change.size().x + 18.0, 28.0);
+    let mut job = egui::text::LayoutJob::default();
+    for (words, strong) in said {
+        let (font, ink) = if *strong { (look::ui(13.0, look::W::Medium), theme.ink.primary) } else { (look::ui(13.0, look::W::Regular), theme.ink.secondary) };
+        job.append(words, 0.0, egui::TextFormat::simple(font, ink));
+    }
+    job.wrap.max_width = ui.available_width() - button.x - 16.0;
+    let words = ui.painter().layout_job(job);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), (words.size().y + 12.0).max(button.y)), egui::Sense::hover());
+    ui.painter().galley(pos2(r.min.x, r.min.y + 6.0), words, theme.ink.secondary);
+    let b = Rect::from_min_size(pos2(r.max.x - button.x, r.min.y), button);
+    let resp = ui.interact(b, Id::new("s-term-new-branch-change"), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, "Change"));
+    let ink = if resp.hovered() { theme.ink.primary } else { theme.tone.accent.fg };
+    ui.painter().galley_with_override_text_color(pos2(b.min.x, b.center().y - change.size().y / 2.0), change, ink);
+    s_style::widgets::chevron(ui.painter(), pos2(b.max.x - 5.0, b.center().y), if open { 3.0 } else { 1.0 }, ink);
+    s_style::focus::ring(ui, resp.id, b.expand2(vec2(4.0, 0.0)), 6.0, theme);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Who does it, where, and the branch it starts from").clicked()
+}
+
+/// "New task in clasificador ▾": the title, with the project to be picked from the others that are open (`at` is the one it goes to
+/// now). Returns the one picked.
+fn title_ui(ui: &mut egui::Ui, theme: &crate::theme::Theme, projects: &[(PathBuf, String)], at: usize) -> Option<usize> {
+    let font = role::TITLE.font(ui.ctx());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), egui::Sense::hover());
+    let before = look::text_cut(ui.painter(), pos2(r.min.x, r.center().y), "New task in", font.clone(), theme.ink.secondary, r.width());
+    let several = projects.len() > 1;
+    let name = projects.get(at).map_or("", |p| p.1.as_str());
+    let room = r.max.x - before.max.x - 7.0 - if several { 24.0 } else { 0.0 };
+    let shown = look::text_cut(ui.painter(), pos2(before.max.x + 7.0, r.center().y), name, font, theme.ink.primary, room);
+    if !several {
+        return None;
+    }
+    let hit = Rect::from_min_max(pos2(shown.min.x - 6.0, r.min.y), pos2(shown.max.x + 24.0, r.max.y));
+    let resp = ui.interact(hit, Id::new("s-term-new-branch-project"), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo { current_text_value: Some(name.to_string()), ..egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Project") });
+    let popup = resp.id.with("list");
+    let was = ui.memory(|m| m.is_popup_open(popup));
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    if resp.hovered() || was {
+        ui.painter().rect_filled(hit, 7.0, theme.surface.hover.gamma_multiply(0.6));
+        look::text_cut(ui.painter(), shown.left_center(), name, role::TITLE.font(ui.ctx()), theme.ink.primary, room);
+    }
+    s_style::widgets::chevron(ui.painter(), pos2(shown.max.x + 13.0, r.center().y + 1.0), if was { 3.0 } else { 1.0 }, theme.ink.secondary);
+    s_style::focus::ring(ui, resp.id, hit, 7.0, theme);
+    let mut picked = None;
+    egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let w = projects.iter().map(|p| ui.painter().layout_no_wrap(p.1.clone(), look::ui(13.0, look::W::Medium), theme.ink.primary).size().x).fold(140.0, f32::max).min(r.width() - 60.0) + 48.0;
+        for (i, (root, name)) in projects.iter().enumerate() {
+            let (o, resp) = ui.allocate_exact_size(vec2(w, 30.0), egui::Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, i == at, name));
+            if !was && i == at {
+                resp.request_focus();
+            }
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(o, 6.0, theme.surface.hover);
+            }
+            if i == at {
+                crate::icons::draw(ui.painter(), Icon::Check, crate::icons::center_rect(pos2(o.min.x + 14.0, o.center().y), 12.0), theme.tone.accent.fg);
+            }
+            look::text_cut(ui.painter(), pos2(o.min.x + 30.0, o.center().y), name, look::ui(13.0, look::W::Medium), theme.ink.primary, w - 38.0);
+            if resp.on_hover_text(tilde(root)).clicked() {
+                picked = Some(i);
+            }
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.memory_mut(|m| m.close_popup());
+        }
+    });
+    picked
+}
+
+/// `name` and what is said of it, no wider than `most`: the name gives way.
+fn cut(ui: &egui::Ui, name: &str, said: &str, most: f32) -> String {
+    let wide = |s: &str| ui.painter().layout_no_wrap(s.to_string(), egui::FontId::proportional(13.0), egui::Color32::WHITE).size().x;
+    let (mut short, whole) = (name.to_string(), format!("{name}{said}"));
+    if wide(&whole) <= most {
+        return whole;
+    }
+    while !short.is_empty() && wide(&format!("{short}…{said}")) > most {
+        short.pop();
+    }
+    format!("{short}…{said}")
+}
+
 /// The field for the task: like s-style's, from two lines to six, then it scrolls. Returns whether Enter was pressed in it
 /// (Shift+Enter begins a line), and whether it changed.
 fn task_field(ui: &mut egui::Ui, theme: &crate::theme::Theme, text: &mut String, hint: &str, take: bool) -> (bool, bool) {
@@ -607,6 +835,17 @@ mod tests {
         assert_eq!(Starts::Claude.line("a b").as_deref(), Some("claude 'a b'"));
         assert_eq!((Starts::Codex.line(" ").as_deref(), Starts::Nothing.line("a b")), (Some("codex"), None));
         assert_eq!((Starts::Antigravity.line("a b").as_deref(), Starts::Antigravity.hands("a b"), Starts::Antigravity.hands(" "), Starts::Claude.hands("a b")), (Some("agy"), true, false, false));
+    }
+
+    /// The line under the task says who, where and from what, and the branch's name once there is one.
+    #[test]
+    fn what_is_decided_is_said_in_a_line() {
+        let said = |s: Spot| decided("Claude Code", &s).iter().map(|p| p.0).collect::<String>().replace('\u{a0}', " ");
+        assert_eq!(said(Spot::New { name: "", from: "main" }), "Claude Code  ·  on a branch of its own, from main");
+        assert_eq!(said(Spot::New { name: "fix-login", from: "main" }), "Claude Code  ·  on its own branch fix-login, from main");
+        assert_eq!(said(Spot::Old { name: "fix-login", open: true }), "Claude Code  ·  goes on with fix-login, in the folder it has");
+        assert_eq!(said(Spot::Folder { pane: true, branch: Some("main") }), "Claude Code  ·  here, in this pane's folder, on main");
+        assert_eq!(said(Spot::Folder { pane: false, branch: None }), "Claude Code  ·  in the project's folder");
     }
 
     #[test]

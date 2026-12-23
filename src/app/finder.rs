@@ -122,7 +122,8 @@ impl Kind {
 #[derive(Clone, PartialEq)]
 enum Mark {
     Icon(Icon),
-    Tool(&'static str),
+    /// An agent, by its tile: in its colour while it is open, grey once it is closed.
+    Agent(&'static str, Option<Color32>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -407,8 +408,14 @@ fn file_row(path: PathBuf, rel: &str, at: &[usize], project: &str) -> Hit {
     h
 }
 
+/// A file of the focused pane's project (`own`) says so when another project has one of that name.
+fn tell_apart(files: &mut [Hit], own: &str) {
+    let theirs: HashSet<String> = files.iter().filter(|h| !h.keys.is_empty()).map(|h| h.label.clone()).collect();
+    files.iter_mut().filter(|h| h.keys.is_empty() && theirs.contains(&h.label)).for_each(|h| h.keys = super::panes::short(own, 28));
+}
+
 /// Projects of one name (a repository's worktrees) told apart by their branch.
-fn told_apart(found: Vec<(PathBuf, String, Option<String>)>) -> Vec<(PathBuf, String)> {
+pub(super) fn told_apart(found: Vec<(PathBuf, String, Option<String>)>) -> Vec<(PathBuf, String)> {
     let twice = |n: &str| found.iter().filter(|f| f.1 == n).count() > 1;
     found.iter().map(|(root, name, branch)| (root.clone(), match branch { Some(b) if twice(name) => format!("{name} · {b}"), _ => name.clone() })).collect()
 }
@@ -546,6 +553,7 @@ impl STerm {
                 hits.push(h);
             }
         }
+        tell_apart(&mut hits, f.folders.first().map_or("", |f| f.1.as_str()));
         self.finder.files = (query.to_string(), lists.into_iter().map(|l| l.1).collect(), hits);
     }
 
@@ -616,7 +624,7 @@ impl STerm {
             let Some(who) = self.idents.by_pane.get(&id).filter(|_| here != Some(id)) else { continue };
             let tab = self.tabs.iter().position(|t| t.root.contains(id)).map(|i| self.tab_name(i)).unwrap_or_default();
             let place = who.where_().unwrap_or_default();
-            let mark = who.tool.map_or(Mark::Icon(Icon::Terminal), Mark::Tool);
+            let mark = who.tool.map_or(Mark::Icon(Icon::Terminal), |t| Mark::Agent(t, who.hue));
             let mut h = Hit::new(who.name.clone(), place.clone(), mark, Go::Pane(None, id));
             h.state = who.state;
             // (A shell's name is only its place: the row says what it runs or ran last too.)
@@ -633,7 +641,7 @@ impl STerm {
         }
         for a in self.sidebar.agents.iter().filter(|a| a.window.is_some()) {
             let name = if a.name.is_empty() { super::ident::agent_name(a.tool, &a.title) } else { a.name.clone() };
-            let mut h = Hit::new(name.clone(), if a.state == Some(State::Blocked) { a.msg.clone().unwrap_or_default() } else { "in another window".into() }, Mark::Tool(a.tool), Go::Pane(a.window, a.pane));
+            let mut h = Hit::new(name.clone(), if a.state == Some(State::Blocked) { a.msg.clone().unwrap_or_default() } else { "in another window".into() }, Mark::Agent(a.tool, a.hue.map(|s| crate::theme::agent_hue(&self.theme, s))), Go::Pane(a.window, a.pane));
             h.state = a.state;
             if let Some((score, at)) = rank(Kind::Panes, query, &name, &format!("{} pane window", super::ident::tool_name(a.tool))) {
                 (h.score, h.at) = (score, at);
@@ -749,7 +757,7 @@ impl STerm {
             let closed = self.hist.store.entries.iter().filter_map(|e| {
                 let (title, detail) = e.describe();
                 let (s, at) = rank(Kind::Closed, query, &title, &detail)?;
-                let mark = e.panes().iter().find_map(|p| p.agent.as_ref()).map_or(Mark::Icon(Icon::History), |a| Mark::Tool(a.kind.id()));
+                let mark = e.panes().iter().find_map(|p| p.agent.as_ref()).map_or(Mark::Icon(Icon::History), |a| Mark::Agent(a.kind.id(), None));
                 let mut h = Hit::new(title, detail, mark, Go::Closed(e.id));
                 (h.score, h.at) = (s, at);
                 Some(h)
@@ -904,7 +912,7 @@ impl STerm {
                     if nothing {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::hover());
                         let said = if looking { "Looking…".to_string() } else { format!("Nothing named “{query}”") };
-                        look::text_cut(ui.painter(), pos2(r.min.x + 12.0, r.center().y + 3.0), &said, look::ui(13.5, W::Regular), look.ink2, r.width() - 24.0);
+                        look::text_cut(ui.painter(), pos2(r.min.x + 12.0, r.center().y + 3.0), &said, look::ui(13.0, W::Regular), look.ink2, r.width() - 24.0);
                     }
                     if ask_first {
                         ui.add_space(6.0);
@@ -912,13 +920,13 @@ impl STerm {
                     }
                     for s in &self.finder.sections {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), egui::Sense::hover());
-                        look::overline(ui.painter(), pos2(r.min.x + 10.0, r.max.y - 10.0), s.kind.title(query.is_empty()), if s.kind == Kind::Waiting { look.warn } else { look.ink3 }, r.width() * 0.6);
+                        look::text_cut(ui.painter(), pos2(r.min.x + 12.0, r.max.y - 10.0), s.kind.title(query.is_empty()), look::ui(12.5, W::SemiBold), if s.kind == Kind::Waiting { look.warn } else { look.ink3 }, r.width() * 0.6);
                         if s.total > s.hits.len() || only == Some(s.kind) {
                             let label = if only.is_some() { "Back to everything".to_string() } else { format!("All {}", s.total) };
-                            let w = ui.painter().layout_no_wrap(label.clone(), look::ui(11.5, W::Medium), look.ink3).size().x;
+                            let w = ui.painter().layout_no_wrap(label.clone(), look::ui(12.5, W::Medium), look.ink3).size().x;
                             let hr = Rect::from_min_max(pos2(r.max.x - w - 18.0, r.max.y - 21.0), pos2(r.max.x - 4.0, r.max.y - 1.0));
                             let resp = ui.interact(hr, Id::new(("s-term-find-all", s.kind as u8)), CLICK);
-                            ui.painter().text(pos2(hr.max.x - 6.0, r.max.y - 10.0), egui::Align2::RIGHT_CENTER, label, look::ui(11.5, W::Medium), if resp.hovered() { look.ink1 } else { look.ink3 });
+                            ui.painter().text(pos2(hr.max.x - 6.0, r.max.y - 10.0), egui::Align2::RIGHT_CENTER, label, look::ui(12.5, W::Medium), if resp.hovered() { look.ink1 } else { look.ink3 });
                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 only = if only.is_some() { None } else { Some(s.kind) };
                             }
@@ -939,7 +947,7 @@ impl STerm {
                 }
                 let (f, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::hover());
                 ui.painter().hline(f.x_range(), f.min.y, Stroke::new(1.0_f32, look.line));
-                look::text_cut(ui.painter(), pos2(f.min.x + 10.0, f.max.y - 8.0), "↑↓ move    esc close", look::ui(11.5, W::Regular), look.ink3, f.width() - 20.0);
+                look::text_cut(ui.painter(), pos2(f.min.x + 10.0, f.max.y - 8.0), "↑↓ move    esc close", look::ui(12.5, W::Regular), look.ink3, f.width() - 20.0);
             });
         });
         if enter && n > 0 && !idle {
@@ -1009,7 +1017,7 @@ impl STerm {
 }
 
 /// The commands offered before anything is typed.
-const FIRST: [&str; 4] = ["New tab", "Split right", "New task for an agent…", "Open settings"];
+const FIRST: [&str; 4] = ["New tab", "Split right", "New task", "Open settings"];
 
 const ROW_H: f32 = 34.0;
 
@@ -1037,7 +1045,7 @@ fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, hover: bo
     let ink = crate::theme::lerp_color(look.ink3, look.ink1, t);
     match (&h.mark, &h.go) {
         (_, Go::Ask) => super::chrome::paint_glyph(p, logo, icons::center_rect(c, 18.0), ink),
-        (Mark::Tool(tool), _) => drop(crate::usage_ui::tool_glyph(tool, p, c, 7.0, look.ink2, 1.0)),
+        (Mark::Agent(tool, hue), _) => look::tile(p, look, tool, hue.unwrap_or(look.ink3), hue.is_none(), c, 20.0),
         (Mark::Icon(i), _) => icons::draw(p, *i, icons::center_rect(c, 14.0), ink),
     }
     let mut right = r.max.x - 12.0;
@@ -1064,7 +1072,7 @@ fn paint_row(p: &egui::Painter, look: &Look, h: &Hit, r: Rect, t: f32, hover: bo
     }
     let x = r.min.x + 42.0;
     let mono = matches!(h.go, Go::Line(_) | Go::Text(..));
-    let font = if mono { look::mono(12.5) } else { look::ui(13.5, W::Medium) };
+    let font = if mono { look::mono(12.5) } else { look::ui(13.0, W::Medium) };
     let (ink, hit) = (crate::theme::lerp_color(if h.at.is_empty() { look.ink1 } else { look.ink2 }, look.ink1, t), crate::theme::lerp_color(look.accent, look.ink1, 0.35 * t));
     // The label with what matched in the accent.
     let mut job = egui::text::LayoutJob::default();
@@ -1137,7 +1145,7 @@ mod tests {
         out.extend(all(Kind::Panes, &[("cargo test", "tuner ⎇ main shell pane"), ("Fix the login redirect", "tesi ⎇ main Claude Code pane")]));
         out.extend(all(Kind::Projects, &[("tuner", "go to project ~/code/tuner ⎇ main"), ("apuntes", "go to project ~/uni/apuntes ⎇ main")]));
         out.extend(all(Kind::Branches, &[("main", "branch"), ("feat/reranker", "branch")]));
-        out.extend(all(Kind::Commands, &[("New tab", "Terminal"), ("Split right", "Terminal"), ("Split down", "Terminal"), ("Open settings", "Preferences"), ("Show History", "View"), ("Show Files", "View explorer tree folder")]));
+        out.extend(all(Kind::Commands, &[("New tab", "Terminal"), ("Split right", "Terminal"), ("Split down", "Terminal"), ("Open settings", "Preferences"), ("History", "View show closed tabs"), ("Files", "View show explorer tree folder"), ("New task", "Branches agent start")]));
         out.extend(section(Kind::Files, files.collect(), 50));
         out.extend(all(Kind::Lines, &[("cargo test --workspace", ""), ("git checkout main", ""), ("python3 src/model.py", "")]));
         out.extend(all(Kind::Settings, &settings));
@@ -1157,7 +1165,9 @@ mod tests {
             ("src/train", "tesi/src/train.py"),
             ("model_n", "tesi/docs/model_notes.md"),
             ("settings", "Open settings"),
-            ("history", "Show History"),
+            ("history", "History"),
+            ("show history", "History"),
+            ("new task", "New task"),
             ("theme", "Theme"),
             ("font size", "Font size"),
             ("light", "Switch to the light theme"),
@@ -1191,6 +1201,14 @@ mod tests {
         assert!(by_name > by_place.0);
         assert!(by_place.1.is_empty(), "nothing of its name is lit");
         assert_eq!(rank(Kind::Commands, "settings", "Open settings", "").unwrap().1, (5..13).collect::<Vec<_>>());
+    }
+
+    /// Of files with one name, each says its project, the pane's own too; one that is alone in having it says nothing.
+    #[test]
+    fn files_of_one_name_say_their_project() {
+        let mut hits = [("src/main.py", ""), ("src/pitch.rs", ""), ("app/main.py", "tuner")].map(|(rel, project)| file_row(rel.into(), rel, &[], project));
+        tell_apart(&mut hits, "tesi");
+        assert_eq!(hits.map(|h| h.keys), ["tesi", "", "tuner"]);
     }
 
     #[test]

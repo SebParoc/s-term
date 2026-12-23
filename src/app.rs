@@ -152,6 +152,8 @@ pub struct STerm {
     /// What the user writes to agents from the roster.
     telling: roster::Telling,
     leftovers: branches::Leftovers,
+    /// The repository of a project picked in New task, when it isn't the one the side panel follows.
+    task_trees: Option<crate::worktrees::Trees>,
     settings_open: bool,
     settings: settings::SettingsUi,
     last_follow: Instant,
@@ -311,6 +313,7 @@ impl STerm {
             branching: None,
             telling: Default::default(),
             leftovers: Default::default(),
+            task_trees: None,
             settings_open: false,
             settings: Default::default(),
             last_follow: Instant::now() - Duration::from_secs(10),
@@ -973,6 +976,13 @@ impl STerm {
                 self.new_branch(None);
             }
             Action::ShowHistory => self.sidebar.toggle_view(crate::sidebar::Tab::History),
+            Action::ShowLaunchpad => self.sidebar.toggle_view(crate::sidebar::Tab::Launch),
+            Action::ShowUsage if self.config.any_ai_tool() => self.sidebar.toggle_view(crate::sidebar::Tab::Ai),
+            // (With no AI tool on there is nothing to show but where to turn one on.)
+            Action::ShowUsage => {
+                self.settings_section_by_name("ai");
+                self.settings_open = true;
+            }
             Action::Find => self.open_search(),
             Action::AskSelection => self.ask_about_selection(),
             Action::OpenPalette => self.toggle_finder(),
@@ -1024,36 +1034,30 @@ impl STerm {
         }
     }
 
-    /// Floating glass notification toasts, stacked up from the bottom-right of `area`: stay 5 s (paused on
-    /// hover) with smooth slide/fade in and fade out. Click one to jump straight to that pane.
+    /// Floating notices of what happened out of sight, stacked up from the bottom right of `area`: each stays 5 s (as long as the
+    /// pointer is on it) and is as high as its words need. A click goes to its pane.
     fn toasts_ui(&mut self, ctx: &egui::Context, area: Rect) {
-        if self.toasts.is_empty() {
+        use look::W;
+        if self.toasts.is_empty() || !area.is_positive() {
             return;
         }
         let win_focused = ctx.input(|i| i.focused);
         let active_pane = self.tab().map(|t| t.focus);
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
         let anim = self.config.animations;
-        let theme = self.theme.clone();
-        if !area.is_positive() {
-            return;
-        }
+        let (theme, look) = (self.theme.clone(), self.look.clone());
 
         // Drop toasts whose pane was closed or just became focused.
         self.toasts.retain(|t| t.pane == NO_PANE || self.panes.contains_key(&t.pane) && !(win_focused && active_pane == Some(t.pane)));
-        if self.toasts.is_empty() {
-            return;
-        }
 
         const FADE_IN: f32 = 0.20;
         const FADE_OUT: f32 = 0.50;
-        const HOLD: f32 = 5.0;
-        let w = 296.0_f32.min((area.width() - 28.0).max(180.0));
-        let h = 58.0;
-        let gap = 8.0;
+        // What is before the words, and what the × needs beside the first of them.
+        const LEFT: f32 = 46.0;
+        const RIGHT: f32 = 36.0;
+        let w = 340.0_f32.min((area.width() - 32.0).max(180.0));
         let mut y_bottom = area.max.y - 16.0;
-        let mut jump = None;
-        let mut dismiss = None;
+        let (mut jump, mut dismiss) = (None, None);
 
         for idx in (0..self.toasts.len()).rev() {
             let t = &mut self.toasts[idx];
@@ -1064,60 +1068,66 @@ impl STerm {
             let alpha = ease_in * out_a;
             let slide_y = if anim { (1.0 - ease_in) * 10.0 } else { 0.0 };
 
-            let rect = Rect::from_min_size(egui::pos2(area.max.x - w - 16.0, y_bottom - h + slide_y), vec2(w, h));
-            y_bottom -= h + gap;
+            // The words, wrapped: nothing of them is cut but what goes on for lines.
+            let words = |s: &str, font: FontId, ink: egui::Color32, wide: f32, rows: usize| {
+                let mut job = egui::text::LayoutJob::simple(s.to_string(), font, ink, wide);
+                job.wrap.max_rows = rows;
+                ctx.fonts(|f| f.layout_job(job))
+            };
+            let title = words(&t.summary, look::ui(13.0, W::SemiBold), look.ink1, w - LEFT - RIGHT, 2);
+            let body = (!t.body.is_empty()).then(|| words(&t.body, look::ui(12.5, W::Regular), look.ink2, w - LEFT - 16.0, 3));
+            let text_h = title.size().y + body.as_ref().map_or(0.0, |b| b.size().y + 3.0);
+            let h = (text_h + 24.0).max(48.0);
+            let min = egui::pos2(area.max.x - w - 16.0, y_bottom - h + slide_y);
+            y_bottom -= h + 8.0;
 
             let dot_col = crate::app::chrome::attention_color(&t.att, &theme);
             let pane_id = t.pane;
-            let summary = t.summary.clone();
-            let body = t.body.clone();
-            let progress = (t.remaining / HOLD).clamp(0.0, 1.0);
+            let agent = self.idents.by_pane.get(&pane_id).and_then(|i| Some((i.tool?, i.hue?)));
             let mut hovered = false;
 
-            egui::Area::new(egui::Id::new(("s-term-toast", pane_id, idx)))
-                .order(egui::Order::Tooltip)
-                .fixed_pos(rect.min)
-                .show(ctx, |ui| {
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, h), CLICK);
-                    let xr = Rect::from_center_size(egui::pos2(r.max.x - 16.0, r.min.y + 16.0), vec2(20.0, 20.0));
-                    let xresp = ui.interact(xr, egui::Id::new(("s-term-toast-x", pane_id, idx)), CLICK);
-                    hovered = resp.hovered() || xresp.hovered();
-                    if hovered {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            egui::Area::new(egui::Id::new(("s-term-toast", pane_id, idx))).order(egui::Order::Tooltip).fixed_pos(min).show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                let (r, resp) = ui.allocate_exact_size(vec2(w, h), CLICK);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title.text()));
+                let xr = Rect::from_center_size(egui::pos2(r.max.x - 18.0, r.min.y + 20.0), vec2(24.0, 24.0));
+                let xresp = ui.interact(xr, egui::Id::new(("s-term-toast-x", pane_id, idx)), CLICK);
+                xresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+                hovered = resp.hovered() || xresp.hovered();
+                let leads = pane_id != NO_PANE;
+                if xresp.hovered() || hovered && leads {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let p = ui.painter();
+                let lit = if hovered && leads { 1.0 } else { 0.0 };
+                crate::glass::float(p, r, 12.0, crate::theme::lerp_color(theme.elevated, look.raised2, 0.5 * lit), &theme);
+                p.rect_stroke(r.shrink(0.5), 12.0, egui::Stroke::new(1.0_f32, crate::theme::lerp_color(look.line, dot_col, 0.4 + 0.3 * lit)));
+                // Whose it is: the agent's tile, with its state on the corner; else the state alone.
+                let c = egui::pos2(r.min.x + 24.0, r.min.y + 24.0);
+                match agent {
+                    Some((tool, hue)) => {
+                        look::tile(p, &look, tool, hue, false, c, 22.0);
+                        p.circle_filled(c + vec2(10.0, 10.0), 5.5, theme.elevated);
+                        p.circle_filled(c + vec2(10.0, 10.0), 4.0, dot_col);
                     }
-                    let p = ui.painter();
-                    let fill = crate::theme::lerp_color(theme.panel, theme.header_focused, if hovered { 0.35 } else { 0.0 }).gamma_multiply(0.95 * alpha);
-                    crate::glass::float(p, r, 12.0, fill, &theme);
-                    p.rect_stroke(r.shrink(0.5), 12.0, egui::Stroke::new(1.0_f32, crate::theme::lerp_color(theme.border, dot_col, if hovered { 0.65 } else { 0.28 }).gamma_multiply(alpha)));
-
-                    // Status dot
-                    let dc = egui::pos2(r.min.x + 18.0, r.center().y - 1.0);
-                    p.circle_filled(dc, 7.0, dot_col.gamma_multiply(0.18 * alpha));
-                    p.circle_filled(dc, 3.8, dot_col.gamma_multiply(alpha));
-
-                    // Summary + subtitle
-                    let text_clip = p.with_clip_rect(Rect::from_min_max(egui::pos2(r.min.x + 32.0, r.min.y), egui::pos2(r.max.x - 28.0, r.max.y)));
-                    text_clip.text(egui::pos2(r.min.x + 34.0, r.min.y + 19.0), egui::Align2::LEFT_CENTER, &summary, FontId::proportional(13.0), theme.text.gamma_multiply(alpha));
-                    let sub = if pane_id == NO_PANE { body } else if body.is_empty() { "Click to open pane".into() } else { format!("{body}  ·  Click to open") };
-                    text_clip.text(egui::pos2(r.min.x + 34.0, r.min.y + 38.0), egui::Align2::LEFT_CENTER, sub, FontId::proportional(11.0), theme.muted.gamma_multiply(alpha));
-
-                    // Dismiss button
-                    let xc = if xresp.hovered() { theme.text } else { theme.muted.gamma_multiply(0.65) };
-                    crate::icons::draw(p, crate::icons::Icon::Close, crate::icons::center_rect(xr.center(), 10.0), xc.gamma_multiply(alpha));
-
-                    // Subtle bottom countdown bar
-                    if progress > 0.0 {
-                        let bar_w = (r.width() - 24.0) * progress;
-                        let br = Rect::from_min_size(egui::pos2(r.min.x + 12.0, r.max.y - 3.0), vec2(bar_w, 2.0));
-                        p.rect_filled(br, 1.0, dot_col.gamma_multiply(0.55 * alpha));
-                    }
-
-                    if xresp.clicked() {
-                        dismiss = Some(idx);
-                    } else if resp.clicked() {
-                        jump = Some(pane_id);
-                    }
-                });
+                    None => drop(p.circle_filled(c, 4.0, dot_col)),
+                }
+                let y = r.center().y - text_h / 2.0;
+                let under = y + title.size().y + 3.0;
+                p.galley(egui::pos2(r.min.x + LEFT, y), title, look.ink1);
+                if let Some(b) = body {
+                    p.galley(egui::pos2(r.min.x + LEFT, under), b, look.ink2);
+                }
+                if xresp.hovered() {
+                    p.rect_filled(xr, 6.0, look.raised2);
+                }
+                crate::icons::draw(p, crate::icons::Icon::Close, crate::icons::center_rect(xr.center(), 11.0), if xresp.hovered() { look.ink1 } else { look.ink3 });
+                if xresp.clicked() {
+                    dismiss = Some(idx);
+                } else if resp.clicked() {
+                    jump = Some(pane_id);
+                }
+            });
 
             if !hovered {
                 self.toasts[idx].remaining -= dt;

@@ -1,7 +1,7 @@
-//! What a new pane offers until something is typed into it. With room for it, a page under the prompt: the project the pane
-//! is in, with the agents to start there and its last conversations, then the other projects as cards, the open ones and those
-//! worked in lately (from the History), each with its branch, what isn't committed and what was talked about last; for
-//! somebody new, three things to try instead. In a small pane, a short form: agents, conversations, folders, launchers.
+//! What a new pane offers until something is typed into it, under its prompt: what can be gone on with in the project it is in
+//! (its last conversations and closed tabs), what can be started (the agents, a task, the project's launchers), then the other
+//! projects, the open ones and those worked in lately. The project itself isn't named: the roster and the prompt say where one
+//! is. For somebody new, three things to try instead of the last two. A small pane shows the first of each.
 //! Every click only types what one would type oneself (`cd …`, `claude --resume …`), so what it did is in view. Off with
 //! `Config::start_page`.
 
@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use egui::{pos2, vec2, Align2, Id, Pos2, Rect, Sense, Stroke};
+use egui::{pos2, vec2, Align2, Color32, Id, Pos2, Rect, Sense, Stroke};
 
 use super::blocks::Place;
 use super::look::{self, Look, W};
@@ -33,40 +33,39 @@ pub(super) enum StartAct {
     Never,
 }
 
-struct Row {
-    tool: Option<&'static str>,
-    icon: Icon,
-    label: String,
-    detail: String,
-    tip: String,
-    act: StartAct,
-}
-
-/// A conversation of a project: closed, to go on with, or open in a pane.
+/// A conversation of a project, closed or open in a pane, or tabs of it that were closed.
 #[derive(Clone)]
 struct Talk {
-    tool: &'static str,
+    /// The agent's; None: tabs.
+    tool: Option<&'static str>,
+    /// The colour of an open one.
+    hue: Option<Color32>,
     title: String,
-    /// "2h ago", or "open".
-    when: String,
+    /// When it closed (unix seconds). None: it is open.
+    closed: Option<i64>,
     tip: String,
     act: StartAct,
 }
 
-/// A project on the page.
+/// A project, with what there is of it to go on with, the newest first.
 struct Card {
     root: PathBuf,
     name: String,
-    /// Its folder, from home.
-    path: String,
     /// None outside a repository.
     branch: Option<String>,
-    /// None while git hasn't said.
+    /// The files that aren't committed. None while git hasn't said.
     changed: Option<usize>,
-    lines: (u32, u32),
-    /// When it was last worked in: "open", "2h ago".
-    when: String,
+    /// When it was last worked in (unix seconds). None: it is open.
+    closed: Option<i64>,
     talks: Vec<Talk>,
+}
+
+/// A saved launcher, and the folder it runs in.
+struct Launch {
+    id: u64,
+    name: String,
+    tip: String,
+    dir: Option<PathBuf>,
 }
 
 /// Something to try, for who has no projects here yet.
@@ -90,29 +89,24 @@ struct Past {
 pub(super) struct Start {
     /// The project each new pane on show is in, and the others: the open ones in the roster's order, then the last worked in.
     here: HashMap<PaneId, Card>,
-    cards: Vec<Card>,
+    others: Vec<Card>,
     tries: Vec<Try>,
     /// Screenshot mode's sample, for any pane.
     sample: Option<Card>,
     /// Programs of the agents that are installed, and their names.
     agents: Vec<(&'static str, &'static str)>,
-    talks: Vec<Row>,
-    folders: Vec<Row>,
-    launchers: Vec<Row>,
+    launchers: Vec<Launch>,
+    /// The keys of New task.
+    task_keys: Option<String>,
     read: Option<Instant>,
 }
 
-const ROW: f32 = 28.0;
 const READ_EVERY: Duration = Duration::from_secs(1);
 
-/// How many projects the page has, at most.
-const MAX_CARDS: usize = 12;
-
-/// The line that goes on with `e`'s conversation from any folder, when it is a single pane's.
-fn resume(e: &Entry) -> Option<String> {
-    let [p] = e.panes()[..] else { return None };
-    resume_pane(p)
-}
+/// How many conversations and other projects the page has, at most.
+const MAX_TALKS: usize = 6;
+const MAX_TABS: usize = 2;
+const MAX_OTHERS: usize = 6;
 
 fn resume_pane(p: &PaneRec) -> Option<String> {
     p.agent.as_ref()?;
@@ -123,10 +117,12 @@ fn resume_pane(p: &PaneRec) -> Option<String> {
     })
 }
 
-fn ago_words(closed: i64) -> String {
-    match hist::ago(closed) {
-        now if now == "now" => "just now".to_string(),
-        t => format!("{t} ago"),
+/// "just now", "2 h ago"; "open" for what is.
+fn when(closed: Option<i64>, now: i64) -> String {
+    match closed.map(|t| crate::words::ago(now - t)) {
+        None => "open".into(),
+        Some(t) if t == "now" => "just now".into(),
+        Some(t) => t,
     }
 }
 
@@ -141,7 +137,8 @@ fn topic(p: &PaneRec, a: &hist::Agent) -> String {
 }
 
 /// The projects among `entries` (the last closed first), the last worked in first: `root` says which one a folder is in. Its
-/// conversations each once, but for those in `open`, which go on in a pane. Folders that are gone count for nothing.
+/// conversations each once, but for those in `open`, which go on in a pane, and the last closed tabs that held more than a prompt
+/// (`MAX_TABS` of them, so that they push no conversation out). Folders that are gone count for nothing.
 fn by_project(entries: &[Entry], open: &HashSet<String>, mut root: impl FnMut(&Path) -> PathBuf) -> Vec<Past> {
     let mut seen = open.clone();
     let mut out: Vec<Past> = Vec::new();
@@ -157,7 +154,24 @@ fn by_project(entries: &[Entry], open: &HashSet<String>, mut root: impl FnMut(&P
                 }
             };
             if let Some((a, line)) = p.agent.as_ref().zip(resume_pane(p)).filter(|(a, _)| seen.insert(a.session.clone())) {
-                out[i].talks.push(Talk { tool: a.kind.id(), title: topic(p, a), when: ago_words(e.closed), tip: line.clone(), act: StartAct::Run(line) });
+                out[i].talks.push(Talk { tool: Some(a.kind.id()), hue: None, title: topic(p, a), closed: Some(e.closed), tip: line.clone(), act: StartAct::Run(line) });
+            }
+        }
+        // (A tab with one pane at its prompt is only a folder.)
+        let panes = e.panes();
+        if panes.len() < 2 && panes.iter().all(|p| p.command.is_empty() || p.agent.is_some()) {
+            continue;
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for dir in panes.iter().filter_map(|p| p.cwd.as_ref()).filter(|d| d.is_dir()) {
+            let at = root(dir);
+            if !roots.contains(&at) {
+                roots.push(at);
+            }
+        }
+        for at in &roots {
+            if let Some(o) = out.iter_mut().find(|o| o.root == *at).filter(|o| o.talks.iter().filter(|t| t.tool.is_none()).count() < MAX_TABS) {
+                o.talks.push(Talk { tool: None, hue: None, title: tabs_said(e, &roots, at), closed: Some(e.closed), tip: "Opens again as it was".into(), act: StartAct::Reopen(e.id) });
             }
         }
     }
@@ -170,9 +184,16 @@ fn root_of(projects: &mut crate::projects::Projects, dir: &Path) -> PathBuf {
     if p.repo { p.root } else { dir.to_path_buf() }
 }
 
-/// A session's two parts: the folders its panes were in, then how many tabs it had and when it closed.
-fn session_words(e: &Entry, ago: &str) -> (String, String) {
-    (e.describe().1, format!("{} · {ago}", hist::plural(e.tabs.len(), "tab")))
+/// What closed tabs are called in the project at `here`: the program that ran in the one pane, else how many they were, and the
+/// other projects (of `roots`) that come with them.
+fn tabs_said(e: &Entry, roots: &[PathBuf], here: &Path) -> String {
+    let panes = e.panes();
+    if let [p] = panes[..] {
+        return super::ident::brief(&super::ident::command_line(&p.command));
+    }
+    let many = if e.kind == Kind::Session && e.tabs.len() > 1 { format!("A session of {} tabs", e.tabs.len()) } else { format!("A tab with {}", crate::words::count(panes.len(), "pane")) };
+    let with: Vec<String> = roots.iter().filter(|r| *r != here).filter_map(|r| Some(r.file_name()?.to_string_lossy().into_owned())).take(3).collect();
+    if with.is_empty() { many } else { format!("{many}, with {}", with.join(", ")) }
 }
 
 impl STerm {
@@ -182,36 +203,13 @@ impl STerm {
         if self.start.sample.is_some() || self.start.read.is_some_and(|t| t.elapsed() < every) {
             return;
         }
-        // Started from the desktop, S-term may not have the shell's PATH: a tool that was used here counts too.
-        let paths: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-        let (claude, codex, agy) = super::setup::installed();
         let c = &self.config;
-        let agents = [(c.show_claude, claude, "claude", "Claude Code"), (c.show_codex, codex, "codex", "Codex"), (c.show_antigravity, agy, "agy", "Antigravity")];
-        let mut start = Start { read: Some(Instant::now()), ..Default::default() };
-        start.agents = agents.into_iter().filter(|a| a.0 && (a.1 || paths.iter().any(|d| d.join(a.2).is_file()))).map(|a| (a.2, a.3)).collect();
-        for e in self.hist.store.entries.iter() {
-            let (label, detail) = e.describe();
-            let ago = ago_words(e.closed);
-            if let Some(line) = resume(e) {
-                let tool = e.panes()[0].agent.as_ref().map(|a| a.kind.id());
-                start.talks.push(Row { tool, icon: Icon::History, label, detail: ago, tip: format!("{detail}\n{line}"), act: StartAct::Run(line) });
-            } else if e.kind == Kind::Session {
-                // Its folders name it, as they do in the History panel; how much it was comes after.
-                let (label, detail) = session_words(e, &ago);
-                start.talks.push(Row { tool: None, icon: Icon::History, tip: format!("{label}\nOpens its tabs again"), label, detail, act: StartAct::Reopen(e.id) });
-            }
-            if start.talks.len() >= 5 {
-                break;
-            }
-        }
-        start.folders = self.recent_folders().into_iter().take(5).map(|d| {
-            let line = cd(&d);
-            let place = super::branches::tilde(&d);
-            let (up, name) = place.rsplit_once('/').unwrap_or(("", &place));
-            Row { tool: None, icon: Icon::Folder, label: name.to_string(), detail: up.to_string(), tip: line.clone(), act: StartAct::Run(line) }
-        }).collect();
+        let agents = [(c.show_claude, "claude", "Claude Code"), (c.show_codex, "codex", "Codex"), (c.show_antigravity, "agy", "Antigravity")];
+        let mut start = Start { read: Some(Instant::now()), task_keys: self.keys_for("new-branch"), ..Default::default() };
+        start.agents = agents.into_iter().zip(super::setup::on_this_computer()).filter(|(a, here)| a.0 && *here).map(|(a, _)| (a.1, a.2)).collect();
         // (One whose folder is gone can't do what it was made for; the Launchpad says so.)
-        start.launchers = c.launchers.iter().filter(|l| crate::launchpad::expand(&l.dir).is_none_or(|d| d.is_dir())).take(4).map(|l| Row { tool: None, icon: Icon::PlaySolid, label: l.name.clone(), detail: String::new(), tip: l.commands.join("\n"), act: StartAct::Launcher(l.id) }).collect();
+        let dirs = c.launchers.iter().map(|l| (l, crate::launchpad::expand(&l.dir))).filter(|(_, d)| d.as_ref().is_none_or(|d| d.is_dir()));
+        start.launchers = dirs.map(|(l, dir)| Launch { id: l.id, name: l.name.clone(), tip: l.commands.join("\n"), dir }).collect();
         start.tries = self.tries();
         self.read_projects(&mut start, fresh);
         self.start = start;
@@ -238,42 +236,41 @@ impl STerm {
         let mut going: Vec<(PathBuf, Talk)> = Vec::new();
         for (id, p, a) in live {
             let Some(dir) = &p.cwd else { continue };
-            going.push((root_of(projects, dir), Talk { tool: a.kind.id(), title: topic(p, a), when: "open".into(), tip: "It goes on in a pane of this window: go there".into(), act: StartAct::Pane(id) }));
+            let hue = self.idents.by_pane.get(&id).and_then(|w| w.hue);
+            going.push((root_of(projects, dir), Talk { tool: Some(a.kind.id()), hue, title: topic(p, a), closed: None, tip: "It goes on in a pane of this window: go there".into(), act: StartAct::Pane(id) }));
         }
-        let card = |projects: &crate::projects::Projects, root: &Path, when: Option<&str>| {
+        let card = |projects: &crate::projects::Projects, root: &Path, open: bool| {
             let past = past.iter().find(|p| p.root == root);
             let mine = going.iter().filter(|g| g.0 == root).map(|g| &g.1);
-            let talks: Vec<Talk> = mine.chain(past.iter().flat_map(|p| &p.talks)).take(5).cloned().collect();
+            let talks: Vec<Talk> = mine.chain(past.iter().flat_map(|p| &p.talks)).take(MAX_TALKS).cloned().collect();
             let info = projects.info(root).filter(|p| p.root == root && p.branch.is_some());
             let folder = || if home.as_deref() == Some(root) { "Home".to_string() } else { root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned()) };
             Card {
                 root: root.to_path_buf(),
                 name: info.as_ref().map_or_else(folder, |p| p.name.clone()),
-                path: crate::launchpad::tilde(root),
                 changed: info.as_ref().filter(|p| p.counted).map(|p| p.changed),
-                lines: info.as_ref().map_or((0, 0), |p| (p.adds, p.dels)),
                 branch: info.and_then(|p| p.branch),
-                when: when.map(String::from).or(past.map(|p| ago_words(p.closed))).unwrap_or_default(),
+                closed: past.map(|p| p.closed).filter(|_| !open),
                 talks,
             }
         };
         for (id, dir) in fresh {
             let root = root_of(projects, &dir);
-            start.here.insert(id, card(projects, &root, Some("open")));
+            start.here.insert(id, card(projects, &root, true));
         }
         let mine: Vec<PathBuf> = start.here.values().map(|c| c.root.clone()).collect();
         let opened: Vec<PathBuf> = projects.list().iter().filter(|p| p.branch.is_some()).map(|p| p.root.clone()).collect();
         let mut roots: Vec<(PathBuf, bool)> = opened.into_iter().map(|r| (r, true)).collect();
         roots.extend(lately.into_iter().map(|r| (r, false)));
         for (root, open) in roots {
-            if start.cards.len() >= MAX_CARDS {
+            if start.others.len() >= MAX_OTHERS {
                 break;
             }
-            if !mine.contains(&root) && home.as_ref() != Some(&root) && !start.cards.iter().any(|c| c.root == root) {
-                start.cards.push(card(projects, &root, open.then_some("open")));
+            if !mine.contains(&root) && home.as_ref() != Some(&root) && !start.others.iter().any(|c| c.root == root) {
+                start.others.push(card(projects, &root, open));
             }
         }
-        projects.also(start.cards.iter().filter(|c| c.branch.is_some()).map(|c| c.root.clone()).collect());
+        projects.also(start.others.iter().filter(|c| c.branch.is_some()).map(|c| c.root.clone()).collect());
     }
 
     /// The projects to go to: the open ones, then those worked in lately (their folder, name and branch); without the one the
@@ -296,7 +293,7 @@ impl STerm {
     fn tries(&self) -> Vec<Try> {
         let t = |icon, title, words, id: &str, act| Try { icon, title, words, keys: self.keys_for(id), act };
         vec![
-            t(Icon::Sparkle, "Start a task", "Say what should be done: an agent works on it on a branch in a folder of its own, and you review what it did.", "new-branch", Action::NewBranch),
+            t(Icon::Sparkle, "Give a task", "Say what should be done: an agent works on it on a branch in a folder of its own, and you review what it did.", "new-branch", Action::NewBranch),
             t(Icon::Search, "Find anything", "One box for files, panes, branches, past commands, settings and what was printed.", "palette", Action::OpenPalette),
             t(Icon::SplitRight, "Split the pane", "Two shells side by side, in the same folder. Alt and the arrows go from one to the other.", "split-right", Action::SplitSideBySide),
         ]
@@ -305,7 +302,7 @@ impl STerm {
     /// Screenshot mode: sample projects; `new`: what somebody who just installed it sees.
     pub(super) fn start_demo(&mut self, new: bool) {
         let mut start = sample(new);
-        start.tries = self.tries();
+        (start.tries, start.task_keys) = (self.tries(), self.keys_for("new-branch"));
         self.start = start;
     }
 
@@ -334,43 +331,42 @@ impl STerm {
     }
 }
 
-/// One row in `r`. Only its icon and words are clickable, with a little room around them: the rest of the pane is for giving
-/// it the keyboard. With `sense` a hover (the pane doesn't have the keyboard yet), the click goes through to the pane.
-fn row(ui: &egui::Ui, look: &Look, r: Rect, w: &Row, id: Id, sense: Sense) -> bool {
-    let wide = |s: &str, font: egui::FontId| ui.painter().layout_no_wrap(s.to_string(), font, look.ink1).size().x;
-    let dw = if w.detail.is_empty() { 0.0 } else { (wide(&w.detail, look::ui(12.0, W::Regular)) + 10.0).min(r.width() * 0.45) };
-    let r = r.with_max_x((r.min.x + 34.0 + wide(&w.label, look::ui(13.0, W::Medium)) + dw + 12.0).min(r.max.x));
-    let resp = ui.interact(r, id, sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &w.label));
-    let t = ui.ctx().animate_bool_with_time(id, resp.hovered() && sense.click, 0.08);
-    let p = ui.painter();
-    if t > 0.0 {
-        p.rect_filled(r, 7.0, look.raised2.gamma_multiply(t));
+// ---------------------------------------------------------------------------------------------------- the page
+
+/// No wider than this, so that what a row says and when it was are read together.
+const WIDE: f32 = 720.0;
+/// A row, a section's title with the room under it, a button, and the room between two sections.
+const ROW: f32 = 32.0;
+const TITLE: f32 = 32.0;
+const BUTTON: f32 = 36.0;
+const GAP: f32 = 22.0;
+const TRY_H: f32 = 66.0;
+
+/// How many conversations and how many other projects there is room for in `h`, beside what else is there (`rest`): the
+/// conversations first, but not the last one before the first project.
+fn share(h: f32, rest: f32, talks: usize, others: usize) -> (usize, usize) {
+    let high = |t: usize, o: usize| rest + [t, o].into_iter().filter(|n| *n > 0).map(|n| TITLE + ROW * n as f32 + GAP).sum::<f32>();
+    let (mut t, mut o) = (0, 0);
+    loop {
+        let more = [(t + 1, o), (t, o + 1)].map(|(t, o)| t <= talks && o <= others && high(t, o) <= h);
+        match more {
+            [true, false] => t += 1,
+            [false, true] => o += 1,
+            // (Three conversations before the first project, then two of them to one.)
+            [true, true] if t < 3 || t < 3 + 2 * o => t += 1,
+            [true, true] => o += 1,
+            _ => return (t, o),
+        }
     }
-    let c = pos2(r.min.x + 16.0, r.center().y);
-    match w.tool {
-        Some(tool) => drop(crate::usage_ui::tool_glyph(tool, p, c, 6.0, look.ink2, 1.0)),
-        None => icons::draw(p, w.icon, icons::center_rect(c, 13.0), crate::theme::lerp_color(look.ink3, look.ink1, t)),
-    }
-    let x = r.min.x + 34.0;
-    let l = look::text_cut(p, pos2(x, r.center().y), &w.label, look::ui(13.0, W::Medium), crate::theme::lerp_color(look.ink2, look.ink1, t), r.max.x - 8.0 - x - dw);
-    look::text_cut(p, pos2(l.max.x + 10.0, r.center().y), &w.detail, look::ui(12.0, W::Regular), look.ink3, r.max.x - 8.0 - l.max.x - 10.0);
-    if resp.hovered() && sense.click {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(&w.tip).clicked()
 }
 
-/// Draws the offers in the pane at `at`, from `top` (under its prompt) down; only what there is room for. Returns what was
+/// Draws the page in the pane at `at`, from `top` (under its prompt) down; only what there is room for. Returns what was
 /// clicked: nothing unless the pane is `focused`, as the first click in another pane only gives it the keyboard.
 pub(super) fn paint(ui: &mut egui::Ui, look: &Look, at: &Place, top: f32, keys: Option<&str>, start: &Start, focused: bool) -> Option<StartAct> {
-    let sense = if focused { CLICK } else { Sense::hover() };
-    let room = Rect::from_min_max(pos2(at.origin.x - 4.0, top), pos2(at.body.max.x - 16.0, at.body.max.y - 16.0));
-    let here = start.here.get(&at.id).or(start.sample.as_ref());
-    // The page's two edges are as far from the pane's as the prompt is.
-    let full = Rect::from_min_max(pos2(at.origin.x, top + 12.0), pos2(at.body.max.x - (at.origin.x - at.body.min.x).max(16.0), room.max.y));
-    let page_fits = here.is_some() && full.width() >= 600.0 && full.height() >= 300.0;
-    if !page_fits && (room.width() < 300.0 || room.height() < 120.0 || (start.agents.is_empty() && start.talks.is_empty() && start.folders.is_empty() && start.launchers.is_empty())) {
+    let here = start.here.get(&at.id).or(start.sample.as_ref())?;
+    // Its two edges are as far from the pane's as the prompt is.
+    let room = Rect::from_min_max(pos2(at.origin.x, top + 12.0), pos2(at.body.max.x - (at.origin.x - at.body.min.x).max(16.0), at.body.max.y - 16.0));
+    if room.width() < 280.0 || room.height() < 100.0 {
         return None;
     }
     // In by a fade once the pane has stood empty for a moment, so that a tab that is typed into at once shows nothing.
@@ -386,305 +382,171 @@ pub(super) fn paint(ui: &mut egui::Ui, look: &Look, at: &Place, top: f32, keys: 
     }
     let opacity = ui.opacity();
     ui.multiply_opacity(t.min(1.0));
-    if let Some(here) = here.filter(|_| page_fits) {
-        let act = page(ui, look, full, id, keys, start, here, sense);
-        ui.set_opacity(opacity);
-        return act;
-    }
+    let act = page(ui, look, room, id, keys, start, here, if focused { CLICK } else { Sense::hover() });
+    ui.set_opacity(opacity);
+    act
+}
+
+/// The page in `room`, its left edge under the prompt's.
+#[allow(clippy::too_many_arguments)]
+fn page(ui: &egui::Ui, look: &Look, room: Rect, id: Id, keys: Option<&str>, start: &Start, here: &Card, sense: Sense) -> Option<StartAct> {
+    let w = room.width().min(WIDE);
+    let (x, now) = (room.min.x, hist::now());
+    let others: Vec<&Card> = start.others.iter().filter(|c| c.root != here.root).collect();
+    let new = here.talks.is_empty() && others.is_empty() && start.launchers.is_empty();
     let mut act = None;
-    let wide = room.width().min(760.0);
-    let two = wide >= 560.0;
-    let col = if two { (wide - 24.0) / 2.0 } else { wide };
+
+    // ---- what can be started: the agents, a task, this project's launchers
+    let mut offers: Vec<Offer> = start.agents.iter().map(|(bin, name)| Offer { tool: Some(bin), icon: Icon::Terminal, label: name.to_string(), keys: None, tip: format!("Starts {name} in this folder"), act: StartAct::Run(bin.to_string()) }).collect();
+    if !new {
+        offers.push(Offer { tool: None, icon: Icon::Sparkle, label: "New task".into(), keys: start.task_keys.clone(), tip: "Say what should be done, and an agent starts on it, on a branch of its own".into(), act: StartAct::Do(Action::NewBranch) });
+        offers.extend(start.launchers.iter().filter(|l| l.dir.as_ref().is_none_or(|d| d.starts_with(&here.root))).take(3).map(|l| Offer { tool: None, icon: Icon::PlaySolid, label: l.name.clone(), keys: None, tip: l.tip.clone(), act: StartAct::Launcher(l.id) }));
+    }
+    let places = flow(ui, w, &offers);
+    let started = if offers.is_empty() { 0.0 } else { TITLE + places.last().map_or(0.0, |r| r.max.y) + GAP };
+    let tries = if new { start.tries.len() } else { 0 };
+    let (talks, projects) = share(room.height() - 16.0, started, here.talks.len(), others.len());
+
     let mut y = room.min.y;
+    let title = |y: &mut f32, s: &str| {
+        look::text_cut(ui.painter(), pos2(x, *y + 10.0), s, look::ui(15.0, W::SemiBold), look.ink1, w);
+        *y += TITLE;
+    };
+    // (What lights up reaches a little past the words, which stand under the prompt.)
+    let line = |y: f32| Rect::from_min_max(pos2(x - 8.0, y), pos2(x + w, y + ROW));
 
-    // ---- an agent, here
-    let mut x = room.min.x;
-    if !start.agents.is_empty() {
-        look::overline(ui.painter(), pos2(x + 8.0, y + 8.0), "Start here", look.ink3, col);
-        y += 24.0;
-    }
-    for (bin, name) in &start.agents {
-        let w = ui.painter().layout_no_wrap(name.to_string(), look::ui(13.0, W::Medium), look.ink1).size().x + 50.0;
-        if x + w > room.max.x {
-            break;
-        }
-        let r = Rect::from_min_size(pos2(x, y), vec2(w, 34.0));
-        let bid = id.with(("agent", *bin));
-        let resp = ui.interact(r, bid, sense);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *name));
-        let hot = ui.ctx().animate_bool_with_time(bid, resp.hovered() && focused, 0.08);
-        ui.painter().rect(r, 9.0, crate::theme::lerp_color(look.raised, look.raised2, hot), Stroke::new(1.0_f32, look.line));
-        crate::usage_ui::tool_glyph(bin, ui.painter(), pos2(r.min.x + 20.0, r.center().y), 6.0, look.ink2, 1.0);
-        ui.painter().text(pos2(r.min.x + 38.0, r.center().y), Align2::LEFT_CENTER, name, look::ui(13.0, W::Medium), crate::theme::lerp_color(look.ink2, look.ink1, hot));
-        if resp.hovered() && focused {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.on_hover_text(format!("Start {name} in this folder")).clicked() {
-            act = Some(StartAct::Run(bin.to_string()));
-        }
-        x = r.max.x + 8.0;
-    }
-    if !start.agents.is_empty() {
-        y += 34.0 + 18.0;
-    }
-
-    // ---- the lists: side by side where there is room
-    let mut list = |ui: &egui::Ui, min: Pos2, title: &str, rows: &[Row]| -> f32 {
-        let fit = ((room.max.y - min.y - 22.0 - 26.0) / ROW).floor().max(0.0) as usize;
-        if rows.is_empty() || fit == 0 {
-            return min.y;
-        }
-        look::overline(ui.painter(), pos2(min.x + 8.0, min.y + 8.0), title, look.ink3, col);
-        let mut y = min.y + 22.0;
-        for (i, r) in rows.iter().take(fit).enumerate() {
-            if row(ui, look, Rect::from_min_size(pos2(min.x, y), vec2(col, ROW)), r, id.with((title, i)), sense) {
-                act = Some(r.act.clone());
+    if talks > 0 {
+        title(&mut y, "Go on with");
+        for (i, t) in here.talks.iter().take(talks).enumerate() {
+            if talk(ui, look, line(y), t, now, id.with(("talk", i)), sense) {
+                act = Some(t.act.clone());
             }
             y += ROW;
         }
-        y + 14.0
-    };
-    let left = list(ui, pos2(room.min.x, y), "Go on with", &start.talks);
-    let (x2, y2) = if two && left > y { (room.min.x + col + 24.0, y) } else { (room.min.x, left) };
-    let right = list(ui, pos2(x2, y2), "Folders", &start.folders);
-    let right = list(ui, pos2(x2, right), "Launchers", &start.launchers);
-    y = left.max(right);
-
-    if y + 16.0 <= room.max.y && foot(ui, look, pos2(room.min.x + 8.0, y + 6.0), room.width() - 90.0, keys, id, sense) {
+        y += GAP;
+    }
+    if !offers.is_empty() && y + TITLE + BUTTON <= room.max.y {
+        title(&mut y, "Start");
+        for (i, (o, r)) in offers.iter().zip(&places).enumerate() {
+            let r = r.translate(vec2(x, y));
+            if r.max.y <= room.max.y && offer(ui, look, r, o, id.with(("start", i)), sense) {
+                act = Some(o.act.clone());
+            }
+        }
+        y += started - TITLE;
+    }
+    if projects > 0 {
+        title(&mut y, "Other projects");
+        for (i, c) in others.iter().take(projects).enumerate() {
+            if other(ui, look, line(y), c, now, id.with(("other", i)), sense) {
+                act = Some(StartAct::Run(cd(&c.root)));
+            }
+            y += ROW;
+        }
+        y += GAP;
+    }
+    if tries > 0 && y + TITLE + TRY_H <= room.max.y {
+        title(&mut y, "Three things to try");
+        for (i, t) in start.tries.iter().enumerate() {
+            if y + TRY_H <= room.max.y && try_row(ui, look, Rect::from_min_max(pos2(x - 8.0, y), pos2(x + w, y + TRY_H - 6.0)), t, id.with(("try", i)), sense) {
+                act = Some(StartAct::Do(t.act));
+            }
+            y += TRY_H;
+        }
+        y += GAP - 8.0;
+    }
+    if y + 16.0 <= room.max.y && foot(ui, look, pos2(x, y + 6.0), w - 60.0, keys, id, sense) {
         act = Some(StartAct::Never);
     }
-    ui.set_opacity(opacity);
     act
 }
 
 /// The last line, its left end at `at`: that one may simply type, and the way to have no offers. True when that was clicked.
 fn foot(ui: &egui::Ui, look: &Look, at: Pos2, w: f32, keys: Option<&str>, id: Id, sense: Sense) -> bool {
     let p = ui.painter();
-    let says = keys.map_or("Just type to start".to_string(), |k| format!("Just type to start, or {k} to find anything"));
-    let r = look::text_cut(p, at, &says, look::ui(12.0, W::Regular), look.ink3, w);
+    let says = keys.map_or("Or just type".to_string(), |k| format!("Or just type. {k} finds anything"));
+    let r = look::text_cut(p, at, &says, look::ui(12.5, W::Regular), look.ink3, w);
     let hide = Rect::from_min_size(pos2(r.max.x + 12.0, at.y - 10.0), vec2(34.0, 20.0));
     let resp = ui.interact(hide, id.with("hide"), sense);
-    p.text(hide.center(), Align2::CENTER_CENTER, "Hide", look::ui(12.0, W::Medium), if resp.hovered() && sense.click { look.ink1 } else { look.ink3 });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Hide"));
+    p.text(hide.center(), Align2::CENTER_CENTER, "Hide", look::ui(12.5, W::Medium), if resp.hovered() && sense.click { look.ink1 } else { look.ink3 });
     resp.on_hover_cursor(if sense.click { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text }).on_hover_text("Don't show this in new panes").clicked()
 }
 
-// ---------------------------------------------------------------------------------------------------- the page
-
-/// Between two cards, and between a card's edge and its words.
-const GAP: f32 = 12.0;
-const PAD: f32 = 16.0;
-/// A card's head (its name and how it stands), a conversation on it, and the room round those.
-const HEAD: f32 = 70.0;
-const TALK: f32 = 30.0;
-const ROUND: f32 = 12.0;
-
-/// How many cards stand side by side in `w`.
-fn columns(w: f32) -> usize {
-    match w {
-        w if w >= 1240.0 => 4,
-        w if w >= 880.0 => 3,
-        w if w >= 560.0 => 2,
-        _ => 1,
-    }
-}
-
-/// How high a card with `talks` conversations is.
-fn card_h(talks: usize) -> f32 {
-    HEAD + 12.0 + TALK * talks as f32
-}
-
-/// How many conversations each card shows (`most` at most) and how many lines of cards there is room for in `h`: more of the
-/// last ones where it is high, fewer lines only when even one conversation each doesn't fit.
-fn fill(lines: usize, most: usize, h: f32) -> (usize, usize) {
-    let high = |n: usize| card_h(n) + GAP;
-    let talks = (1..=most.max(1)).rev().find(|&n| lines as f32 * high(n) - GAP <= h).unwrap_or(1);
-    (talks, lines.min(((h + GAP) / high(talks)).floor().max(0.0) as usize))
-}
-
-/// The page in `room`, its left edge under the prompt's: the project here, the others as cards on one grid with it, what else
-/// can be started.
-#[allow(clippy::too_many_arguments)]
-fn page(ui: &egui::Ui, look: &Look, room: Rect, id: Id, keys: Option<&str>, start: &Start, here: &Card, sense: Sense) -> Option<StartAct> {
-    let others: Vec<&Card> = start.cards.iter().filter(|c| c.root != here.root).collect();
-    let fit = columns(room.width());
-    let cols = if others.is_empty() { fit.min(3) } else { fit.min(others.len().max(2)) };
-    let col = (room.width() - GAP * (cols - 1) as f32) / cols as f32;
-    let span = |n: usize| (col + GAP) * n as f32 - GAP;
-    let x = room.min.x;
-    let mut act = None;
-
-    // ---- the project here: its name, how it stands, the agents to start in it; beside them, its last conversations
-    let left = cols.div_ceil(2);
-    let beside = cols > 1 && !here.talks.is_empty();
-    let w = if beside { span(left) - GAP } else { room.width() };
-    let mut y = room.min.y;
-    look::text_cut(ui.painter(), pos2(x, y + 17.0), &here.name, look::display(28.0), look.ink1, w);
-    facts(ui.painter(), look, pos2(x, y + 48.0), here, 13.0, w, true);
-    y += 70.0;
-    if !start.agents.is_empty() {
-        let offers = |long: bool| start.agents.iter().map(|(bin, name)| Offer { tool: Some(*bin), icon: Icon::Terminal, label: if long { format!("Start {name}") } else { name.to_string() }, tip: format!("Start {name} in this folder"), act: StartAct::Run(bin.to_string()) }).collect::<Vec<_>>();
-        let all = offers(true);
-        let all = if all.iter().map(|o| o.width(ui) + 8.0).sum::<f32>() - 8.0 <= w { all } else { offers(false) };
-        y = flow(ui, look, pos2(x, y), w, room.max.y, &all, id.with("agents"), sense, &mut act);
-    }
-    if !here.talks.is_empty() {
-        let (min, w) = if beside { (pos2(x + span(left) + GAP, room.min.y), span(cols - left)) } else { (pos2(x, y + 18.0), room.width()) };
-        look::text_cut(ui.painter(), pos2(min.x, min.y + 17.0), "Go on with", look::ui(13.0, W::Regular), look.ink3, w);
-        let mut ty = min.y + 34.0;
-        for (i, t) in here.talks.iter().take(if room.height() >= 640.0 { 4 } else { 3 }).enumerate() {
-            // (The glyphs stand on the grid's line; what lights up reaches a little past it.)
-            if talk(ui, look, Rect::from_min_max(pos2(min.x - 8.0, ty), pos2(min.x + w, ty + TALK - 2.0)), t, false, id.with(("here", i)), sense) {
-                act = Some(t.act.clone());
-            }
-            ty += TALK;
-        }
-        y = y.max(ty);
-    }
-    y += 30.0;
-
-    // ---- the other projects, or what to try
-    let mut more: Vec<Offer> = start.launchers.iter().map(Offer::of).collect();
-    more.extend(start.talks.iter().filter(|r| matches!(r.act, StartAct::Reopen(_))).take(2).map(Offer::of));
-    let end = room.max.y - 30.0 - if more.is_empty() { 0.0 } else { 74.0 };
-    if y + 24.0 + card_h(1) <= end {
-        look::overline(ui.painter(), pos2(x, y + 6.0), if others.is_empty() { "Three things to try" } else { "Projects" }, look.ink3, room.width());
-        y += 24.0;
-        let place = |i: usize, h: f32| Rect::from_min_size(pos2(x + (col + GAP) * (i % cols) as f32, y + (h + GAP) * (i / cols) as f32), vec2(col, h));
-        if others.is_empty() {
-            let shown = start.tries.len().min(((end - y + GAP) / (TRY_H + GAP)).floor() as usize * cols);
-            for (i, t) in start.tries.iter().take(shown).enumerate() {
-                if try_card(ui, look, place(i, TRY_H), t, id.with(("try", i)), sense) {
-                    act = Some(StartAct::Do(t.act));
-                }
-            }
-            y += shown.div_ceil(cols) as f32 * (TRY_H + GAP);
-        } else {
-            let most = others.iter().map(|c| c.talks.len()).max().unwrap_or(0).min(3);
-            let (talks, lines) = fill(others.len().div_ceil(cols), most, end - y);
-            for (i, c) in others.iter().take(lines * cols).enumerate() {
-                if let Some(a) = card(ui, look, place(i, card_h(talks)), c, talks, id.with(("card", i)), sense) {
-                    act = Some(a);
-                }
-            }
-            y += lines as f32 * (card_h(talks) + GAP);
-        }
-        y += 14.0;
-    }
-
-    // ---- launchers, and the last sessions
-    if !more.is_empty() && y + 58.0 <= room.max.y {
-        look::overline(ui.painter(), pos2(x, y + 6.0), if start.launchers.is_empty() { "Open again" } else { "Run" }, look.ink3, room.width());
-        y = flow(ui, look, pos2(x, y + 22.0), room.width(), room.max.y, &more, id.with("more"), sense, &mut act) + 18.0;
-    }
-    if y + 16.0 <= room.max.y && foot(ui, look, pos2(x, y + 6.0), room.width() - 60.0, keys, id, sense) {
-        act = Some(StartAct::Never);
-    }
-    act
-}
-
-/// Where a project is and how it stands, from `at` on, at most `w` wide: "~/code/tesi  ⎇ main  5 changed". `whole`: with its
-/// folder, and the lines added and removed.
-fn facts(p: &egui::Painter, look: &Look, at: Pos2, c: &Card, size: f32, w: f32, whole: bool) {
-    let (mut x, end) = (at.x, at.x + w);
-    let font = || look::ui(size, W::Regular);
-    if whole || c.branch.is_none() {
-        let room = if c.branch.is_some() { w * 0.45 } else { w };
-        x = look::text_cut(p, at, &look::path_fit(p, &c.path, &font(), room), font(), look.ink3, room).max.x + 16.0;
-    }
-    let Some(branch) = &c.branch else { return };
-    let changed = match c.changed {
-        None => String::new(),
-        Some(0) => "clean".to_string(),
-        Some(n) => format!("{n} changed"),
-    };
-    let need = p.layout_no_wrap(changed.clone(), font(), look.ink2).size().x + 14.0;
-    icons::draw(p, Icon::Git, icons::center_rect(pos2(x + 6.0, at.y), 12.0), look.ink3);
-    x = look::text_cut(p, pos2(x + 17.0, at.y), branch, font(), look.ink2, end - need - x - 17.0).max.x + 14.0;
-    x = look::text_cut(p, pos2(x, at.y), &changed, font(), if c.changed == Some(0) { look.ink3 } else { look.ink1 }, end - x).max.x + 10.0;
-    if whole && c.changed.is_some_and(|n| n > 0) {
-        for (n, sign, ink) in [(c.lines.0, '+', look.good), (c.lines.1, '−', look.bad)] {
-            if n > 0 && x + 60.0 <= end {
-                x = look::text_cut(p, pos2(x, at.y), &format!("{sign}{n}"), font(), ink, end - x).max.x + 8.0;
-            }
-        }
-    }
-}
-
-/// A conversation in `r`: its agent's glyph and what it is about; at the right when it was, or what a click does while the
-/// pointer is on it (or always, with `say`).
-fn talk(ui: &egui::Ui, look: &Look, r: Rect, t: &Talk, say: bool, id: Id, sense: Sense) -> bool {
-    let resp = ui.interact(r, id, sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &t.title));
-    let hot = ui.ctx().animate_bool_with_time(id, resp.hovered() && sense.click, 0.08);
-    let p = ui.painter();
-    if hot > 0.0 {
-        p.rect_filled(r, 7.0, crate::theme::lerp_color(look.raised2, look.line, 0.4).gamma_multiply(hot));
-    }
-    let y = r.center().y;
-    crate::usage_ui::tool_glyph(t.tool, p, pos2(r.min.x + 15.0, y), 6.0, look.ink2, 1.0);
-    let on = resp.hovered() && sense.click;
-    let verb = if matches!(t.act, StartAct::Pane(_)) { "Go there" } else { "Go on" };
-    let (word, ink) = if on { (verb, look.ink1) } else if say { (verb, look.ink2) } else { (t.when.as_str(), look.ink3) };
-    let right = p.text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, word, look::ui(12.5, if on || say { W::SemiBold } else { W::Regular }), ink).min.x;
-    let x = r.min.x + 30.0;
-    look::text_cut(p, pos2(x, y), &t.title, look::ui(12.5, W::Medium), crate::theme::lerp_color(look.ink2, look.ink1, if say { hot } else { 0.5 + 0.5 * hot }), right - 12.0 - x);
-    if on {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(&t.tip).clicked()
-}
-
-/// A project's card in `r`: a click goes to it, one on a conversation goes on with that.
-fn card(ui: &egui::Ui, look: &Look, r: Rect, c: &Card, talks: usize, id: Id, sense: Sense) -> Option<StartAct> {
-    let resp = ground(ui, look, r, &c.name, id, sense);
-    let p = ui.painter();
-    let (x, w) = (r.min.x + PAD, r.width() - 2.0 * PAD);
-    let when = p.text(pos2(r.max.x - PAD, r.min.y + 26.0), Align2::RIGHT_CENTER, &c.when, look::ui(12.5, W::Regular), look.ink3).min.x;
-    look::text_cut(p, pos2(x, r.min.y + 26.0), &c.name, look::display(17.0), look.ink1, when - 12.0 - x);
-    facts(p, look, pos2(x, r.min.y + 50.0), c, 12.5, w, false);
-    p.hline(x..=x + w, r.min.y + HEAD, Stroke::new(1.0_f32, look.line));
-    let line = cd(&c.root);
-    let mut act = resp.on_hover_text(&line).clicked().then_some(StartAct::Run(line));
-    for (i, t) in c.talks.iter().take(talks).enumerate() {
-        let min = pos2(r.min.x + 9.0, r.min.y + HEAD + 7.0 + TALK * i as f32);
-        if talk(ui, look, Rect::from_min_size(min, vec2(r.width() - 18.0, TALK - 2.0)), t, i == 0, id.with(i), sense) {
-            act = Some(t.act.clone());
-        }
-    }
-    if c.talks.is_empty() {
-        look::text_cut(ui.painter(), pos2(x, r.min.y + HEAD + 7.0 + TALK / 2.0 - 1.0), "No conversations yet", look::ui(12.5, W::Regular), look.ink3, w);
-    }
-    act
-}
-
-const TRY_H: f32 = 112.0;
-
-/// Something to try in `r`: what, its keys, and what it is good for.
-fn try_card(ui: &egui::Ui, look: &Look, r: Rect, t: &Try, id: Id, sense: Sense) -> bool {
-    let resp = ground(ui, look, r, t.title, id, sense);
-    let p = ui.painter();
-    icons::draw(p, t.icon, icons::center_rect(pos2(r.min.x + PAD + 8.0, r.min.y + 27.0), 16.0), look.accent);
-    let keys = t.keys.as_ref().map_or(r.max.x - PAD, |k| look::key_hint(p, look, pos2(r.max.x - PAD, r.min.y + 27.0), k, 20.0).min.x - 10.0);
-    let x = r.min.x + PAD + 26.0;
-    look::text_cut(p, pos2(x, r.min.y + 26.0), t.title, look::display(15.0), look.ink1, keys - x);
-    let mut job = egui::text::LayoutJob::simple(t.words.to_string(), look::ui(12.5, W::Regular), look.ink2, r.width() - 2.0 * PAD);
-    job.wrap.max_rows = 3;
-    let g = p.layout_job(job);
-    p.galley(pos2(r.min.x + PAD, r.min.y + 48.0), g, look.ink2);
-    resp.clicked()
-}
-
-/// A solid card under what can be clicked whole.
-fn ground(ui: &egui::Ui, look: &Look, r: Rect, name: &str, id: Id, sense: Sense) -> egui::Response {
+/// What a row does under the pointer: it lights up, with the hand. Returns the response, and how lit it is.
+fn lit(ui: &egui::Ui, look: &Look, r: Rect, name: &str, id: Id, sense: Sense) -> (egui::Response, f32) {
     let resp = ui.interact(r, id, sense);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
     let on = resp.hovered() && sense.click;
-    let hot = ui.ctx().animate_bool_with_time(id, on, 0.1);
-    ui.painter().rect(r, ROUND, crate::theme::lerp_color(look.raised, look.raised2, 0.6 * hot), Stroke::new(1.0_f32, crate::theme::lerp_color(look.line, look.ink3, 0.5 * hot)));
+    let hot = ui.ctx().animate_bool_with_time(id, on, 0.08);
+    if hot > 0.0 {
+        ui.painter().rect_filled(r, 8.0, look.raised2.gamma_multiply(hot));
+    }
     if on {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp
+    (resp, hot)
+}
+
+/// A conversation (or closed tabs) in `r`: its agent's tile, in its colour while it is open, and what it is about; at the right when it
+/// was, or what a click does while the pointer is on it.
+fn talk(ui: &egui::Ui, look: &Look, r: Rect, t: &Talk, now: i64, id: Id, sense: Sense) -> bool {
+    let (resp, hot) = lit(ui, look, r, &t.title, id, sense);
+    let (p, y) = (ui.painter(), r.center().y);
+    let c = pos2(r.min.x + 18.0, y);
+    match t.tool {
+        Some(tool) => look::tile(p, look, tool, t.hue.unwrap_or(look.ink3), t.hue.is_none(), c, 20.0),
+        None => icons::draw(p, Icon::History, icons::center_rect(c, 15.0), look.ink3),
+    }
+    let verb = match t.act {
+        StartAct::Pane(_) => "Go there",
+        StartAct::Reopen(_) => "Open again",
+        _ => "Go on",
+    };
+    let word = if hot > 0.5 { verb.to_string() } else { when(t.closed, now) };
+    let right = p.text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, word, look::ui(12.5, W::Regular), crate::theme::lerp_color(look.ink3, look.ink1, hot)).min.x;
+    look::text_cut(p, pos2(r.min.x + 38.0, y), &t.title, look::ui(13.0, W::Medium), look.ink1, right - r.min.x - 54.0);
+    resp.on_hover_text(&t.tip).clicked()
+}
+
+/// Another project in `r`, quietly: its name, its branch, what isn't committed there, and when it was last worked in.
+fn other(ui: &egui::Ui, look: &Look, r: Rect, c: &Card, now: i64, id: Id, sense: Sense) -> bool {
+    let (resp, hot) = lit(ui, look, r, &c.name, id, sense);
+    let (p, y, font) = (ui.painter(), r.center().y, || look::ui(12.5, W::Regular));
+    icons::draw(p, Icon::Folder, icons::center_rect(pos2(r.min.x + 18.0, y), 15.0), look.ink3);
+    let word = if hot > 0.5 { "Go there".to_string() } else { when(c.closed, now) };
+    let mut right = p.text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, word, font(), crate::theme::lerp_color(look.ink3, look.ink1, hot)).min.x.min(r.max.x - 70.0);
+    if let Some(n) = c.changed.filter(|n| *n > 0) {
+        right = p.text(pos2(right - 16.0, y), Align2::RIGHT_CENTER, crate::words::count(n, "change"), font(), look.ink3).min.x;
+    }
+    let end = right - 16.0;
+    let name = look::text_cut(p, pos2(r.min.x + 38.0, y), &c.name, look::ui(13.0, W::Medium), crate::theme::lerp_color(look.ink2, look.ink1, hot), (end - r.min.x - 38.0).min(280.0)).max.x;
+    if let Some(b) = c.branch.as_ref().filter(|_| end - name > 60.0) {
+        icons::draw(p, Icon::Git, icons::center_rect(pos2(name + 18.0, y), 12.0), look.ink3);
+        look::text_cut(p, pos2(name + 28.0, y), b, font(), look.ink3, end - name - 28.0);
+    }
+    let line = cd(&c.root);
+    resp.on_hover_text(line).clicked()
+}
+
+/// Something to try in `r`: what, its keys, and what it is good for.
+fn try_row(ui: &egui::Ui, look: &Look, r: Rect, t: &Try, id: Id, sense: Sense) -> bool {
+    let (resp, _) = lit(ui, look, r, t.title, id, sense);
+    let p = ui.painter();
+    icons::draw(p, t.icon, icons::center_rect(pos2(r.min.x + 18.0, r.min.y + 16.0), 16.0), look.accent);
+    let x = r.min.x + 38.0;
+    let name = look::text_cut(p, pos2(x, r.min.y + 16.0), t.title, look::ui(13.0, W::SemiBold), look.ink1, r.max.x - x - 8.0);
+    if let Some(k) = &t.keys {
+        let w = p.layout_no_wrap(k.clone(), look::mono(11.0), look.ink2).size().x + 12.0;
+        if name.max.x + 12.0 + w <= r.max.x {
+            look::key_hint(p, look, pos2(name.max.x + 12.0 + w, r.min.y + 16.0), k, 20.0);
+        }
+    }
+    let mut job = egui::text::LayoutJob::simple(t.words.to_string(), look::ui(12.5, W::Regular), look.ink2, r.max.x - x - 8.0);
+    job.wrap.max_rows = 2;
+    let g = p.layout_job(job);
+    p.galley(pos2(x, r.min.y + 27.0), g, look.ink2);
+    resp.clicked()
 }
 
 /// A button that says what it starts.
@@ -692,82 +554,69 @@ struct Offer {
     tool: Option<&'static str>,
     icon: Icon,
     label: String,
+    keys: Option<String>,
     tip: String,
     act: StartAct,
 }
 
 impl Offer {
-    fn of(r: &Row) -> Self {
-        let label = if r.detail.is_empty() { r.label.clone() } else { format!("{} · {}", r.label, r.detail) };
-        Offer { tool: r.tool, icon: r.icon, label, tip: r.tip.clone(), act: r.act.clone() }
-    }
-
     fn width(&self, ui: &egui::Ui) -> f32 {
-        ui.painter().layout_no_wrap(self.label.clone(), look::ui(13.0, W::Medium), egui::Color32::WHITE).size().x + 52.0
+        let wide = |s: &str, f: egui::FontId| ui.painter().layout_no_wrap(s.to_string(), f, Color32::WHITE).size().x;
+        wide(&self.label, look::ui(13.0, W::Medium)) + 52.0 + self.keys.as_ref().map_or(0.0, |k| wide(k, look::mono(11.0)) + 18.0)
     }
 }
 
-/// Buttons side by side from `min`, on further lines when they don't fit in `w`, and none below `bottom`. Returns where they end.
-#[allow(clippy::too_many_arguments)]
-fn flow(ui: &egui::Ui, look: &Look, min: Pos2, w: f32, bottom: f32, offers: &[Offer], id: Id, sense: Sense, act: &mut Option<StartAct>) -> f32 {
-    const H: f32 = 36.0;
-    let mut at = min;
-    for (i, o) in offers.iter().enumerate() {
+/// Where buttons stand side by side in `w`, on further lines when they don't fit: from (0, 0) on.
+fn flow(ui: &egui::Ui, w: f32, offers: &[Offer]) -> Vec<Rect> {
+    let mut at = Pos2::ZERO;
+    offers.iter().map(|o| {
         let wide = o.width(ui).min(w);
-        if at.x > min.x && at.x + wide > min.x + w {
-            at = pos2(min.x, at.y + H + 8.0);
+        if at.x > 0.0 && at.x + wide > w {
+            at = pos2(0.0, at.y + BUTTON + 8.0);
         }
-        if at.y + H > bottom {
-            return at.y - 8.0;
-        }
-        let r = Rect::from_min_size(at, vec2(wide, H));
-        let oid = id.with(i);
-        let resp = ui.interact(r, oid, sense);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &o.label));
-        let on = resp.hovered() && sense.click;
-        let hot = ui.ctx().animate_bool_with_time(oid, on, 0.08);
-        let p = ui.painter();
-        p.rect(r, 9.0, crate::theme::lerp_color(look.raised, look.raised2, hot), Stroke::new(1.0_f32, look.line));
-        let c = pos2(r.min.x + 20.0, r.center().y);
-        match o.tool {
-            Some(tool) => drop(crate::usage_ui::tool_glyph(tool, p, c, 6.0, look.ink2, 1.0)),
-            None => icons::draw(p, o.icon, icons::center_rect(c, 13.0), look.ink3),
-        }
-        look::text_cut(p, pos2(r.min.x + 38.0, r.center().y), &o.label, look::ui(13.0, W::Medium), crate::theme::lerp_color(look.ink2, look.ink1, hot), r.width() - 50.0);
-        if on {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.on_hover_text(&o.tip).clicked() {
-            *act = Some(o.act.clone());
-        }
+        let r = Rect::from_min_size(at, vec2(wide, BUTTON));
         at.x = r.max.x + 8.0;
+        r
+    }).collect()
+}
+
+fn offer(ui: &egui::Ui, look: &Look, r: Rect, o: &Offer, id: Id, sense: Sense) -> bool {
+    let resp = ui.interact(r, id, sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &o.label));
+    let on = resp.hovered() && sense.click;
+    let hot = ui.ctx().animate_bool_with_time(id, on, 0.08);
+    let p = ui.painter();
+    p.rect(r, 9.0, crate::theme::lerp_color(look.raised, look.raised2, hot), Stroke::new(1.0_f32, look.line));
+    let c = pos2(r.min.x + 20.0, r.center().y);
+    match o.tool {
+        Some(tool) => drop(crate::usage_ui::tool_glyph(tool, p, c, 6.0, look.ink2, 0.0)),
+        None => icons::draw(p, o.icon, icons::center_rect(c, 14.0), look.ink2),
     }
-    at.y + H
+    let end = o.keys.as_ref().map_or(r.max.x, |k| look::key_hint(p, look, pos2(r.max.x - 8.0, r.center().y), k, 20.0).min.x);
+    look::text_cut(p, pos2(r.min.x + 38.0, r.center().y), &o.label, look::ui(13.0, W::Medium), look.ink1, end - r.min.x - 46.0);
+    if on {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(&o.tip).clicked()
 }
 
 /// The sample page of the screenshots and the tests; `new`: what somebody who just installed S-term sees.
 fn sample(new: bool) -> Start {
-    let talk = |tool: &'static str, title: &str, when: &str| Talk { tool, title: title.into(), when: when.into(), tip: format!("{tool} --resume …"), act: if when == "open" { StartAct::Pane(1) } else { StartAct::Run(format!("echo {tool}")) } };
-    let card = |name: &str, branch: &str, changed: usize, lines: (u32, u32), when: &str, talks: Vec<Talk>| Card {
-        root: format!("/home/user/code/{name}").into(), name: name.into(), path: format!("~/code/{name}"), branch: (!branch.is_empty()).then(|| branch.to_string()), changed: Some(changed), lines, when: when.into(), talks,
-    };
+    let now = hist::now();
+    let (h, d) = (3600, 86400);
+    let talk = |tool: &'static str, title: &str, ago: Option<i64>| Talk { tool: Some(tool), hue: ago.is_none().then(|| crate::theme::agent_hue(&crate::theme::preset("neon"), 0)), title: title.into(), closed: ago.map(|s| now - s), tip: format!("{tool} --resume …"), act: if ago.is_none() { StartAct::Pane(1) } else { StartAct::Run(format!("echo {tool}")) } };
+    let card = |name: &str, branch: &str, changed: usize, ago: Option<i64>, talks: Vec<Talk>| Card { root: format!("/home/user/code/{name}").into(), name: name.into(), branch: (!branch.is_empty()).then(|| branch.to_string()), changed: Some(changed), closed: ago.map(|s| now - s), talks };
     let agents = vec![("claude", "Claude Code"), ("codex", "Codex"), ("agy", "Antigravity")];
     if new {
-        return Start { agents, sample: Some(Card { path: "~".into(), ..card("Home", "", 0, (0, 0), "open", vec![]) }), ..Default::default() };
+        return Start { agents, sample: Some(card("Home", "", 0, None, vec![])), ..Default::default() };
     }
-    let row = |icon, label: &str, detail: &str, act| Row { tool: None, icon, label: label.into(), detail: detail.into(), tip: label.into(), act };
+    let tabs = Talk { tool: None, hue: None, title: "A session of 3 tabs, with s-term".into(), closed: Some(now - d), tip: String::new(), act: StartAct::Reopen(0) };
+    let launch = |id, name: &str| Launch { id, name: name.into(), tip: name.into(), dir: None };
     Start {
         agents,
-        sample: Some(card("tesi-attention", "feat/reranker", 5, (120, 8), "open", vec![talk("claude", "Rerank with squared attention weights", "2h ago"), talk("codex", "Why does the loss go up after epoch 12?", "1d ago"), talk("claude", "Write the related work section", "3d ago"), talk("agy", "Plot the ablation as one figure", "5d ago")])),
-        cards: vec![
-            card("guitarra-tuner", "main", 4, (61, 12), "open", vec![talk("claude", "Fix the octave jumps on the low E", "open"), talk("claude", "Show cents beside the needle", "6h ago")]),
-            card("s-term", "night", 0, (0, 0), "3h ago", vec![talk("claude", "The first screen is worth looking at", "3h ago"), talk("codex", "Speed up the glyph cache", "2d ago"), talk("claude", "Drag a pane to another tab", "4d ago")]),
-            card("apuntes", "main", 1, (14, 0), "1d ago", vec![talk("agy", "Summarise the lecture on state space models", "1d ago")]),
-            card("s-study", "main", 0, (0, 0), "4d ago", vec![talk("claude", "Cards that come back when they are due", "4d ago")]),
-            card("web-del-trio", "gh-pages", 0, (0, 0), "6d ago", vec![]),
-        ],
-        talks: vec![row(Icon::History, "tesi-attention, s-term", "3 tabs · 1d ago", StartAct::Reopen(0))],
-        launchers: vec![row(Icon::PlaySolid, "Dev server", "", StartAct::Launcher(1)), row(Icon::PlaySolid, "Train on the small set", "", StartAct::Launcher(2))],
+        sample: Some(card("tesi-attention", "feat/reranker", 5, None, vec![talk("claude", "Rerank with squared attention weights", None), talk("codex", "Why does the loss go up after epoch 12?", Some(2 * h)), tabs, talk("claude", "Write the related work section", Some(3 * d)), talk("agy", "Plot the ablation as one figure", Some(5 * d))])),
+        others: vec![card("guitarra-tuner", "main", 4, None, vec![]), card("s-term", "night", 0, Some(3 * h), vec![]), card("apuntes", "main", 1, Some(d), vec![]), card("s-study", "main", 0, Some(4 * d), vec![]), card("web-del-trio", "gh-pages", 0, Some(6 * d), vec![])],
+        launchers: vec![launch(1, "Dev server"), launch(2, "Train on the small set")],
         ..Default::default()
     }
 }
@@ -784,44 +633,19 @@ mod tests {
         Entry { tabs: vec![TabRec { layout: Layout::Pane(PaneRec { cwd: Some(cwd.into()), agent, command, ..Default::default() }), focus: 0, title: None }], ..Default::default() }
     }
 
+    /// Closed tabs are named by what one can't see where one is: the other projects that come with them.
     #[test]
-    fn a_session_is_named_by_its_folders() {
+    fn closed_tabs_say_what_comes_with_them() {
         let tab = |d: &str| entry(d, None).tabs.remove(0);
+        let roots = ["/srv/tesi-attention", "/srv/s-term"].map(PathBuf::from);
         let e = Entry { kind: Kind::Session, tabs: vec![tab("/srv/tesi-attention"), tab("/srv/s-term"), tab("/srv/s-term")], ..Default::default() };
-        assert_eq!(session_words(&e, "1d ago"), ("tesi-attention, s-term".into(), "3 tabs · 1d ago".into()));
-    }
-
-    /// Real egui frames: a click beside a row's words isn't the row's, and in a pane without the keyboard none is.
-    #[test]
-    fn only_the_words_of_a_row_react() {
-        use egui::{Event, PointerButton, RawInput};
-        let ctx = egui::Context::default();
-        let mut fonts = s_style::fonts::definitions();
-        s_style::fonts::add_weights(&mut fonts);
-        ctx.set_fonts(fonts);
-        let look = Look::default();
-        let w = Row { tool: None, icon: Icon::PlaySolid, label: "HMI".into(), detail: String::new(), tip: "make".into(), act: StartAct::Launcher(1) };
-        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(370.0, ROW));
-        let frame = |events: Vec<Event>, sense: Sense| {
-            let mut hit = false;
-            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), events, ..Default::default() };
-            let _ = ctx.run(input, |ctx| drop(egui::CentralPanel::default().show(ctx, |ui| hit |= row(ui, &look, r, &w, Id::new("row"), sense))));
-            hit
-        };
-        let click = |x: f32, sense: Sense| {
-            let pos = pos2(x, r.center().y);
-            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
-            frame(vec![Event::PointerMoved(pos)], sense);
-            frame(vec![button(true)], sense);
-            frame(vec![button(false)], sense)
-        };
-        assert!(click(r.min.x + 40.0, CLICK), "on its words");
-        assert!(!click(r.min.x + 300.0, CLICK), "far to the right of them");
-        assert!(!click(r.min.x + 40.0, Sense::hover()), "the pane hasn't the keyboard");
+        assert_eq!(tabs_said(&e, &roots, &roots[0]), "A session of 3 tabs, with s-term");
+        assert_eq!(tabs_said(&e, &roots[..1], &roots[0]), "A session of 3 tabs");
+        assert!(tabs_said(&entry("/srv/s-term", None), &roots, &roots[1]).starts_with("vim "));
     }
 
     /// The page's own frame, `size` large: what a click at `at` does, and that nothing is drawn outside the page.
-    fn page_at(start: &Start, size: Vec2, at: Option<Pos2>) -> (Option<StartAct>, Vec<(String, Rect)>) {
+    fn page_at(start: &Start, size: Vec2, at: Option<Pos2>, sense: Sense) -> (Option<StartAct>, Vec<(String, Rect)>) {
         use egui::{Event, PointerButton, RawInput};
         let ctx = egui::Context::default();
         let mut fonts = s_style::fonts::definitions();
@@ -842,7 +666,7 @@ mod tests {
             let out = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
                     let here = start.sample.as_ref().unwrap();
-                    act = page(ui, &look, room, Id::new("page"), Some("Ctrl+Shift+P"), start, here, CLICK).or(act.take());
+                    act = page(ui, &look, room, Id::new("page"), Some("Ctrl+Shift+P"), start, here, sense).or(act.take());
                 });
             });
             words = out.shapes.iter().filter_map(|s| match &s.shape { egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() => Some((t.galley.job.text.clone(), t.visual_bounding_rect())), _ => None }).collect();
@@ -854,40 +678,66 @@ mod tests {
         (act, words)
     }
 
+    const SIZES: [Vec2; 7] = [vec2(300.0, 110.0), vec2(420.0, 240.0), vec2(600.0, 300.0), vec2(700.0, 420.0), vec2(900.0, 640.0), vec2(1270.0, 860.0), vec2(1600.0, 1100.0)];
+
+    /// Whatever the pane's size, it starts with what can be gone on with and never says the project one is in; the things to try are
+    /// only for who has nothing else here.
     #[test]
-    fn the_page_keeps_to_its_room_at_any_size() {
+    fn the_page_begins_with_what_helps_to_begin() {
         for new in [false, true] {
             let start = Start { tries: vec![Try { icon: Icon::Search, title: "Find anything", words: "One box for files, panes, branches, past commands, settings and what was printed.", keys: Some("Ctrl+Shift+P".into()), act: Action::OpenPalette }], ..sample(new) };
-            for size in [vec2(600.0, 300.0), vec2(700.0, 420.0), vec2(900.0, 640.0), vec2(1270.0, 860.0), vec2(1600.0, 1100.0)] {
-                let (_, words) = page_at(&start, size, None);
-                assert!(words.iter().any(|w| w.0.starts_with(if new { "Home" } else { "tesi" })), "{size:?}");
+            for size in SIZES {
+                let (_, words) = page_at(&start, size, None, CLICK);
+                assert!(!words.iter().any(|w| w.0.contains("tesi-attention") || w.0 == "Home"), "{size:?}");
+                assert_eq!(words.first().map(|w| w.0.as_str()), Some(if new || size.y < 120.0 { "Start" } else { "Go on with" }), "{size:?}");
             }
-            let (_, words) = page_at(&start, vec2(1270.0, 860.0), None);
+            let (_, words) = page_at(&start, vec2(1270.0, 860.0), None, CLICK);
             assert_eq!(words.iter().any(|w| w.0 == "guitarra-tuner"), !new);
             assert_eq!(words.iter().any(|w| w.0 == "Find anything"), new);
         }
+        // Somebody with history but no other project has nothing to try pushed on them.
+        let start = Start { others: vec![], launchers: vec![], tries: sample(true).tries, ..sample(false) };
+        assert!(!page_at(&start, vec2(1270.0, 860.0), None, CLICK).1.iter().any(|w| w.0.contains("things to try")));
     }
 
-    /// On a card: its project; on the conversation in it: that.
+    /// A row does what it says, with the keyboard in the pane; without, the click only gives it that.
     #[test]
-    fn a_card_goes_to_its_project_and_its_row_on_with_the_talk() {
-        let start = sample(false);
-        let size = vec2(1270.0, 860.0);
-        let (_, words) = page_at(&start, size, None);
+    fn a_click_types_what_its_row_says() {
+        let (start, size) = (sample(false), vec2(1270.0, 860.0));
+        let (_, words) = page_at(&start, size, None, CLICK);
         let on = |what: &str| words.iter().find(|w| w.0.starts_with(what)).unwrap().1.center();
-        assert_eq!(page_at(&start, size, Some(on("s-term"))).0, Some(StartAct::Run(cd(Path::new("/home/user/code/s-term")))));
-        assert_eq!(page_at(&start, size, Some(on("The first screen"))).0, Some(StartAct::Run("echo claude".into())));
-        assert_eq!(page_at(&start, size, Some(on("Fix the octave"))).0, Some(StartAct::Pane(1)));
-        assert_eq!(page_at(&start, size, Some(on("Start Codex"))).0, Some(StartAct::Run("codex".into())));
+        for (what, act) in [
+            ("s-term", StartAct::Run(cd(Path::new("/home/user/code/s-term")))),
+            ("Why does", StartAct::Run("echo codex".into())),
+            ("Rerank", StartAct::Pane(1)),
+            ("A session", StartAct::Reopen(0)),
+            ("Codex", StartAct::Run("codex".into())),
+            ("New task", StartAct::Do(Action::NewBranch)),
+            ("Dev server", StartAct::Launcher(1)),
+            ("Hide", StartAct::Never),
+        ] {
+            assert_eq!(page_at(&start, size, Some(on(what)), CLICK).0, Some(act), "{what}");
+            assert_eq!(page_at(&start, size, Some(on(what)), Sense::hover()).0, None, "{what}");
+        }
     }
 
     #[test]
-    fn cards_grow_with_the_room_and_lines_go_last() {
-        assert_eq!((columns(1270.0), columns(900.0), columns(600.0), columns(400.0)), (4, 3, 2, 1));
-        assert_eq!(fill(2, 3, 2.0 * card_h(3) + GAP), (3, 2));
-        assert_eq!(fill(2, 3, 2.0 * card_h(3) + GAP - 1.0), (2, 2));
-        assert_eq!(fill(3, 2, 2.0 * card_h(1) + GAP), (1, 2));
-        assert_eq!(fill(1, 0, 10.0), (1, 0));
+    fn a_launcher_of_another_project_isnt_offered() {
+        let dir = |d: &str| Some(PathBuf::from("/home/user/code").join(d));
+        let launch = |id, name: &str, dir| Launch { id, name: name.into(), tip: String::new(), dir };
+        let start = Start { launchers: vec![launch(1, "Mine", dir("tesi-attention/web")), launch(2, "Theirs", dir("s-term"))], ..sample(false) };
+        let (_, words) = page_at(&start, vec2(1270.0, 860.0), None, CLICK);
+        assert!(words.iter().any(|w| w.0 == "Mine") && !words.iter().any(|w| w.0 == "Theirs"));
+    }
+
+    #[test]
+    fn conversations_come_before_projects_when_there_is_little_room() {
+        let h = |t: usize, o: usize| [t, o].iter().filter(|n| **n > 0).map(|n| TITLE + ROW * *n as f32 + GAP).sum::<f32>();
+        assert_eq!(share(2000.0, 0.0, 6, 6), (6, 6));
+        assert_eq!(share(h(3, 0), 0.0, 6, 6), (3, 0));
+        assert_eq!(share(h(3, 1), 0.0, 6, 6), (3, 1));
+        assert_eq!(share(h(3, 1), 100.0, 6, 6), (2, 0));
+        assert_eq!((share(h(0, 2), 0.0, 0, 6), share(10.0, 0.0, 6, 6)), ((0, 2), (0, 0)));
     }
 
     /// The conversations of a project come together whatever folder of it they were in, the last first and each once; one that
@@ -902,8 +752,9 @@ mod tests {
         let entries = [e("app/src", Some("aa-1"), 90), e("gone", Some("aa-9"), 80), e("notes", None, 70), e("app", Some("aa-2"), 60), e("app", Some("aa-1"), 50), e("app", Some("aa-3"), 40)];
         let app = base.join("app");
         let past = by_project(&entries, &HashSet::from(["aa-3".to_string()]), |d| if d.starts_with(&app) { app.clone() } else { d.to_path_buf() });
-        assert_eq!(past.iter().map(|p| (p.root.clone(), p.closed, p.talks.len())).collect::<Vec<_>>(), [(app.clone(), 90, 2), (base.join("notes"), 70, 0)]);
+        assert_eq!(past.iter().map(|p| (p.root.clone(), p.closed, p.talks.len())).collect::<Vec<_>>(), [(app.clone(), 90, 2), (base.join("notes"), 70, 1)]);
         assert!(past[0].talks[0].tip.ends_with("claude --resume aa-1") && past[0].talks[1].tip.ends_with("claude --resume aa-2"));
+        assert!(past[1].talks[0].title.starts_with("vim "));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -912,6 +763,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("s-term start {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let d = dir.to_string_lossy().into_owned();
+        let resume = |e: &Entry| resume_pane(e.panes()[0]);
         assert_eq!(resume(&entry(&d, Some("0a1b-2c"))).unwrap(), format!("cd {} && claude --resume 0a1b-2c", crate::sidebar::quote(&d)));
         assert!(crate::sidebar::quote(&d).starts_with('\''), "a folder with a space is quoted");
         assert_eq!(resume(&entry("/no/such/folder", Some("0a1b-2c"))).unwrap(), "claude --resume 0a1b-2c");
