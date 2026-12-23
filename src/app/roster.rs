@@ -89,7 +89,8 @@ pub(super) struct Foot {
     pub context: Option<f32>,
     /// The tool and its tokens in the last 5 hours, when it has no limits.
     pub tokens: Option<(&'static str, u64)>,
-    pub today: Option<f64>,
+    /// What today has cost, as `usage_ui::Spend::today` tells it: the figure and the words after it.
+    pub today: Option<(String, &'static str)>,
     pub tip: Vec<String>,
 }
 
@@ -273,17 +274,13 @@ impl STerm {
         let Some(s) = self.sidebar.usage.snapshot() else { return Foot::default() };
         let cfg = &self.config;
         let fg = self.focused().and_then(|p| p.ai_tool());
-        let today: f64 = [(cfg.show_claude, &s.claude), (cfg.show_codex, &s.codex), (cfg.show_antigravity, &s.agy)]
-            .into_iter()
-            .filter(|(on, _)| *on)
-            .filter_map(|(_, t)| t.windows.get(&crate::usage::Window::Today))
-            .flatten()
-            .filter_map(|m| m.cost.map(|c| c.total()))
-            .sum();
-        let today = cfg.any_ai_tool().then_some(today);
+        let used = [(cfg.show_claude, &s.claude), (cfg.show_codex, &s.codex), (cfg.show_antigravity, &s.agy)];
+        let spend = crate::usage_ui::Spend::of(used.into_iter().filter(|(on, _)| *on).filter_map(|(_, t)| t.windows.get(&crate::usage::Window::Today)).flatten());
+        let today = cfg.any_ai_tool().then(|| spend.today());
+        let notes = spend.notes();
         match crate::usage_ui::meter(&s, cfg, fg) {
-            Some(m) => Foot { plan: m.five_hour.map(|l| (l.pct, l.resets_at)), week: m.week.map(|l| l.pct), context: m.context, tokens: m.tokens.map(|(h5, _)| (m.tool, h5)), today, tip: m.tip },
-            None => Foot { today, ..Default::default() },
+            Some(m) => Foot { plan: m.five_hour.map(|l| (l.pct, l.resets_at)), week: m.week.map(|l| l.pct), context: m.context, tokens: m.tokens.map(|(h5, _)| (m.tool, h5)), today, tip: m.tip.into_iter().chain(notes).collect() },
+            None => Foot { today, tip: notes, ..Default::default() },
         }
     }
 
@@ -740,17 +737,19 @@ impl STerm {
             p.text(pos2(x1, y), Align2::RIGHT_CENTER, format!("{} in 5 h", crate::usage_ui::tokens(h5)), look::ui(12.5, W::Regular), look.ink2);
         }
         let y = if self.config.status_bar { r.min.y + 69.0 } else { r.center().y };
-        if let Some(c) = f.today {
-            let cr = p.text(pos2(x0, y), Align2::LEFT_CENTER, crate::usage_ui::usd(c), look::mono(12.5), look.ink1);
-            let tr = p.text(pos2(cr.max.x + 6.0, y + 0.5), Align2::LEFT_CENTER, "today", look::ui(12.5, W::Regular), look.ink2);
+        if let Some((cost, words)) = &f.today {
+            let cr = p.text(pos2(x0, y), Align2::LEFT_CENTER, cost, look::mono(12.5), look.ink1);
+            let tr = p.text(pos2(cr.max.x + 6.0, y + 0.5), Align2::LEFT_CENTER, *words, look::ui(12.5, W::Regular), look.ink2);
             // The focused agent's context, else the week's use: what runs out next.
             let more = match (f.context, f.week) {
                 (Some(c), _) => Some((format!("· context {c:.0} %"), if c >= 75.0 { look.bad } else if c >= 50.0 { look.warn } else { look.ink3 })),
                 (None, Some(w)) => Some((format!("· week {w:.0} %"), if w >= 90.0 { look.bad } else if w >= 75.0 { look.warn } else { look.ink3 })),
                 _ => None,
             };
-            if let Some((t, ink)) = more {
-                look::text_cut(&p, pos2(tr.max.x + 6.0, y + 0.5), &t, look::ui(12.5, W::Regular), ink, r.max.x - 48.0 - tr.max.x - 6.0);
+            // (A cost told with its unpriced tokens can take all the room.)
+            let room = r.max.x - 48.0 - tr.max.x - 6.0;
+            if let Some((t, ink)) = more.filter(|_| room > 56.0) {
+                look::text_cut(&p, pos2(tr.max.x + 6.0, y + 0.5), &t, look::ui(12.5, W::Regular), ink, room);
             }
             tip.push("Today's use, at API prices".into());
         } else if !self.config.any_ai_tool() && self.config.status_bar {

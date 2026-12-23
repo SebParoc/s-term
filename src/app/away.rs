@@ -174,7 +174,7 @@ impl STerm {
                 if w.replies > 0 {
                     facts.push(format!("{} repl{}", w.replies, if w.replies == 1 { "y" } else { "ies" }));
                 }
-                facts.extend(w.cost.map(crate::usage_ui::usd));
+                facts.extend(w.cost.and_then(|c| crate::usage_ui::Spend::of(&live?.totals).amount(c)));
             }
             let files = what.map(|w| w.files).unwrap_or_default();
             let away = back.since.duration_since(back.left.at).as_secs();

@@ -549,6 +549,8 @@ pub enum UiAction {
     Reveal(PathBuf),
     /// A shell in this folder, beside the focused pane.
     Terminal(PathBuf),
+    /// A shell beside the focused pane that runs this command line.
+    Run(String),
     /// Files were dragged out of the panel and released at this screen position.
     Drop(Vec<PathBuf>, egui::Pos2),
     /// Run, stop, show… a Launchpad launcher (by id).
@@ -629,7 +631,7 @@ pub struct Sidebar {
     pub usage_ui: crate::usage_ui::UsageUi,
     /// The AI CLIs in S-term's panes, this window's first, for the AI view (kept up to date by the app).
     pub agents: Vec<crate::usage_ui::AgentPane>,
-    /// The focused pane, for the AI view's agent list.
+    /// The focused pane.
     pub focused_pane: Option<crate::pane::PaneId>,
     launchpad: crate::launchpad::LaunchpadUi,
     history_ui: crate::history::HistoryUi,
@@ -996,8 +998,9 @@ impl Sidebar {
         if self.tab == Tab::Ai {
             let usage = self.usage.snapshot();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                match crate::usage_ui::tab(ui, theme, usage.as_deref(), &mut self.usage_ui, cfg, &self.agents, self.focused_pane) {
-                    Some(crate::usage_ui::Pick::Go(a)) => actions.push(UiAction::FocusPane(a.window, a.pane)),
+                match crate::usage_ui::tab(ui, theme, usage.as_deref(), &mut self.usage_ui, cfg, &self.agents) {
+                    Some(crate::usage_ui::Pick::SignIn) => actions.push(UiAction::Run("agy".into())),
+                    Some(crate::usage_ui::Pick::AskAgain) => self.usage.retry_agy(),
                     None => {}
                 }
             });

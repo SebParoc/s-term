@@ -198,8 +198,8 @@ fn demo_launchers() -> Vec<crate::config::Launcher> {
 }
 
 impl STerm {
-    /// `n` sample agents in the AI view (up to ten): one per pane in tab order, the rest in another
-    /// window. The first six are in every state the Now list shows: two wait with different questions,
+    /// `n` sample agents (up to ten): one per pane in tab order, the rest in another
+    /// window. The first six are in every state the roster shows: two wait with different questions,
     /// one works, one finished and one failed while the user wasn't looking, one is idle (it never
     /// reported). The next four add a long run with a full context, one with no reply yet, one finished
     /// and seen, and one that says what it does.
@@ -269,7 +269,7 @@ impl STerm {
         let local = now + crate::usage::local_offset(now);
         let noon = local - local.rem_euclid(86400) + 12 * 3600;
         let noon = if noon <= local { noon + 86400 } else { noon };
-        self.foot_demo = Some(super::roster::Foot { plan: Some((41.0, Some(noon - (local - now)))), week: Some(12.0), today: Some(1.04), ..Default::default() });
+        self.foot_demo = Some(super::roster::Foot { plan: Some((41.0, Some(noon - (local - now)))), week: Some(12.0), today: Some(("$1.04".into(), "today")), ..Default::default() });
     }
 
     pub(super) fn devshot(&mut self, ctx: &egui::Context) {
@@ -286,6 +286,7 @@ impl STerm {
             for step in d.demo.clone() {
                 match step.as_str() {
                     "ai" => self.sidebar.show_view(View::Ai),
+                    "activity" => self.sidebar.usage_ui.activity = true,
                     s if s == "agents" || s.starts_with("agents=") => self.agents_demo(d.agents().unwrap_or(6)),
                     "changes" => self.sidebar.show_view(View::Changes),
                     "files" => self.sidebar.show_view(View::Files),

@@ -396,33 +396,40 @@ It works in panes opened after S-term was updated, so restart windows that were 
 ### AI usage
 
 Usage tracking is optional. During setup, S-term asks which AI coding tools you use (Claude Code, Codex, Antigravity)
-and turns on the ones it finds. You can change them in Settings → AI tools. The AI view has four sections:
+and turns on the ones it finds. You can change them in Settings → AI tools. Who runs where, and what each agent does or
+asks, is in the [roster](#the-window). The AI view has the numbers, in three sections:
 
-- **Now:** the agents running in S-term, in any tab or pane of any S-term window, grouped by what they need from you:
-  **Needs you** (waiting for a permission, an answer or a sign-in, the longest waiting first, then a failure you
-  haven't looked at yet), **Working** (the longest running first), **Done** (finished, or failed and seen, the ones
-  you haven't looked at yet first) and **Idle**. Each
-  agent has its tool's icon, with the same mark as in the roster (a turning arc while
-  it works; a dot in amber while it waits, red when it failed, green when it finished and you haven't looked yet;
-  you answer from its card in the roster), what its pane is about, and what its
-  conversation has cost so far at API prices (its tokens when no price is known for its model). Below that, what it
-  asks (in amber), says it is doing or finished, with how long it has waited or worked, or how long ago it stopped;
-  then where it is (its tab, or another window), the files it edited (Claude Code: the last one's name and how many
-  more, its subagents' edits included), how full its context window is and its model; a narrow panel leaves out the
-  model first, then the context, unless it is nearly full. The states are what
-  the agents report themselves (OSC 7501); for one that doesn't, S-term guesses working or idle. Click an agent to go
-  to its pane, or a group to fold it. A tool with no agent in S-term says when it was last active. An agent in another
-  window switches that window to its pane and asks the desktop to bring the window forward; GNOME on Wayland may only
-  show an "S-term is ready" notice instead.
 - **Plan limits:** Claude Code's 5-hour and weekly limits, and Antigravity's for each of its model groups, with reset
   countdowns
-- **Usage:** tokens per model across the tools you turned on, for the last 5 hours, today or the last 7 days, plus a
-  chart of the last 24 hours with output tokens per hour above the line and input tokens (cache included) mirrored
-  below it. Each half has its own scale and shows its peak. Next to the tokens is what they would cost on the providers' pay-as-you-go APIs, in USD, at
+- **Usage:** tokens per model across the tools you turned on, for the last 5 hours, today or the last 7 days. Next to
+  them is what they would cost on the providers' pay-as-you-go APIs, in USD, at
   Anthropic's, OpenAI's and Google's list prices (Claude Code's 1-hour cache writes and fast mode included). It's an
   equivalent: your plan bills differently. Hover a model for its breakdown by kind of token.
-- **Activity:** a calendar heatmap of daily tokens (output tokens or all tokens, see Settings → AI tools). Pick a
-  model to see only that model, and hover a day for its details.
+- **Activity**, folded until you click it: a chart of the last 24 hours, with output tokens per hour above the line and
+  input tokens (cache included) mirrored below it, each half with its own scale and its peak; and a calendar heatmap of
+  daily tokens (output tokens or all tokens, see Settings → AI tools). Pick a model to see only that model, and hover a
+  day for its details.
+
+A model newer than S-term's price list goes by the nearest older model of its line (Opus 5.7 by Opus 5.6), and every
+amount with such a price in it has a `≈`; its tooltip says whose price stands in. Tokens of a model with no line to go
+by are never left out in silence: `$0.02 + 2.7M tokens unpriced`, or `5.3M tokens, no price yet`. That holds for the
+roster's foot, each agent's cost and `s-term usage` too.
+
+#### Your own prices
+
+When a price is missing or changed, put it in `~/.config/s-term/prices.json`, in USD per million tokens:
+
+```json
+{
+  "claude-opus-5-6": { "input": 4, "output": 20, "cache_write": 8, "cache_read": 0.2 },
+  "gpt-6.4*": { "input": 2, "output": 10, "cache_read": 0.1 }
+}
+```
+
+The key is a model's id as `s-term usage` prints it (a snapshot's date or an effort level after it don't matter), or the
+start of one and `*`, for all that begin so; the longest that fits wins. `cache_write` may be left out: it is then what
+`input` is. (Claude Code writes its cache for an hour, so for Claude give that price.) Your prices win over S-term's own,
+and open windows take them in within seconds. An entry that can't be read is left out, and the AI view says which.
 
 The roster's foot follows the tool running in the focused pane (or, when that pane runs none, whichever is
 running: Claude Code, then Codex, then Antigravity). It shows the tool's context and its 5-hour and weekly limits: Claude
@@ -451,10 +458,15 @@ S-term read them, add this to `~/.claude/settings.json`:
 #### Antigravity plan limits
 
 Antigravity keeps its quota on Google's servers, not on disk, so S-term runs the CLI's own report,
-`agy -p /usage --output-format json`, in the background: about once a minute while `agy` is running, and every 10
+`agy -p /usage --output-format json`, in the background: about once a minute while `agy` runs in a pane, and every 10
 minutes otherwise. It's the same check `/usage` does inside `agy`. It uses no quota, and `--log-file /dev/null` keeps
 it from leaving a log file each time. S-term never reads Antigravity's login. Turning Antigravity off in
 Settings → AI tools stops it.
+
+That check can't open a window over your work: it runs without a display and with programs in place of `xdg-open` and
+the browsers that only fail (`~/.cache/s-term/no-browser`), for at most 20 seconds. If you aren't signed in, the AI view
+says so, and S-term doesn't ask again by itself: **Sign in** runs `agy` in a new pane, and the limits show up within a
+minute or so of signing in there. **Try again** asks once more.
 
 ## The box
 
@@ -567,6 +579,7 @@ and middle-click a tab to close it.
 | Path | What's in it |
 |---|---|
 | `~/.config/s-term/config.json` | Settings and launchers (`config.lock` beside it lets one window at a time save). It can be a link into your dotfiles: saves go to the file it points to |
+| `~/.config/s-term/prices.json` | [Your own prices](#your-own-prices) per model, if you write one |
 | `~/.config/s-term/keys.json` | API keys, readable only by you |
 | `~/.config/s-term/prompt-dir`, `prompt-user` | Flags the [prompt script](#shell-prompt) checks |
 | `~/.local/share/s-term/history.json` | [History](#history), readable only by you |
@@ -575,6 +588,7 @@ and middle-click a tab to close it.
 | `~/.local/share/s-term/s-term-prompt.sh` | The prompt script, when you don't have `~/.bashrc.d` |
 | `~/.cache/s-term/claude-status/` | What Claude Code's status line last reported |
 | `~/.cache/s-term/usage-claude.json` | How far each Claude Code transcript was read, and its token counts (safe to delete) |
+| `~/.cache/s-term/no-browser/` | Links to `false` named like the programs that open web pages, for [Antigravity's quota check](#antigravity-plan-limits) |
 | `~/.cache/s-term/usage-agy.json` | Each Antigravity conversation database's token counts, and the stamp they were read at (safe to delete) |
 
 S-term follows `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` when they're set. Settings → About opens
@@ -683,8 +697,8 @@ glibc as new as yours.
 | `src/launchpad.rs` | Launchpad view: the launcher list and editor, and the command lines they type |
 | `src/history.rs` | History: entries and their files, reading what a pane runs (agent conversation ids), the History view |
 | `src/usage.rs` | Claude Code, Codex and Antigravity usage readers |
-| `src/pricing.rs` | API list prices per model, for the AI view's USD cost |
-| `src/usage_ui.rs` | AI view, its icons and the status-bar meter |
+| `src/pricing.rs` | API list prices per model, the user's own (`prices.json`), and which price stands in for a newer model's |
+| `src/usage_ui.rs` | AI view, how a cost is told (`Spend`), an agent's hover card, the tools' icons and the foot's meter |
 | `src/config.rs` | Settings file |
 | `../s-style` | Its own repo, shared with S-study: color themes, glass surfaces, line icons, bundled fonts, the scorpion mark, window chrome |
 | `src/theme.rs` | Terminal color lookups on the shared themes (256 colors, OSC overrides) |
