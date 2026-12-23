@@ -651,6 +651,56 @@ pub fn mouse_mods(m: Modifiers) -> u8 {
     8 * m.alt as u8 + 16 * m.ctrl as u8
 }
 
+/// The rest of what was being typed in a field that went away under the user's hands: its agent began to ask something, the
+/// file it was about was committed. For as long as the typing goes on without a pause its keys are nobody's; without this they,
+/// and the Enter that ends them, would go to the pane, where an agent or a shell takes them as meant for it.
+#[derive(Default)]
+pub struct Tail {
+    typing: bool,
+    /// Frames in which a way out of a field still counts: it is told of one frame after it went.
+    left: u8,
+    keyed: Option<std::time::Instant>,
+    on: bool,
+}
+
+impl Tail {
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(700);
+
+    /// Whether this frame's keys are such a rest. Asked once a frame; `typing`: a field had the keyboard in the last one.
+    pub fn takes(&mut self, typing: bool, events: &[egui::Event], now: std::time::Instant) -> bool {
+        use egui::Event;
+        let pointer = events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }));
+        let shortcut = events.iter().any(|e| matches!(e, Event::Key { pressed: true, modifiers: m, .. } if m.ctrl || m.alt || m.command));
+        let ends = |keys: &[Key]| events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, .. } if keys.contains(key)));
+        let typed = events.iter().any(|e| matches!(e, Event::Text(_) | Event::Paste(_) | Event::Key { pressed: true, .. }));
+        if typing {
+            (self.typing, self.on) = (true, false);
+            if pointer || shortcut || ends(&[Key::Enter, Key::Escape, Key::Tab]) {
+                (self.left, self.keyed) = (2, None);
+            } else {
+                self.left = self.left.saturating_sub(1);
+                if typed {
+                    self.keyed = Some(now);
+                }
+            }
+            return false;
+        }
+        let fresh = self.keyed.is_some_and(|t| now.duration_since(t) < Self::PAUSE);
+        if std::mem::take(&mut self.typing) {
+            self.on = self.left == 0;
+            self.left = 0;
+        }
+        self.on &= fresh && !pointer && !shortcut;
+        if self.on && typed {
+            self.keyed = Some(now);
+        }
+        // (An Esc is for what is gone too, and the last of it.)
+        let took = self.on;
+        self.on &= !ends(&[Key::Escape]);
+        took
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +932,36 @@ mod tests {
         let search = KeyTarget { search_open: true, ..Default::default() };
         assert_eq!(frame(&[press(Key::Escape, Modifiers::NONE, None)], Modifiers::NONE, search), vec![KeyOut::CloseSearch]);
         assert_eq!(frame(&[press(Key::Escape, Modifiers::NONE, None)], Modifiers::NONE, plain), vec![KeyOut::Bytes(vec![0x1b])]);
+    }
+
+    #[test]
+    fn the_rest_of_a_word_whose_field_went_away_is_nobodys() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let l = [press(Key::L, Modifiers::NONE, Some("l")), vec![egui::Event::Text("l".into())]].concat();
+        let key = |k| press(k, Modifiers::NONE, None);
+        // It went while a word was typed: the rest of the word and its Enter go nowhere, until the typing pauses.
+        let mut t = Tail::default();
+        assert!(!t.takes(true, &l, at(0)) && !t.takes(true, &[], at(16)));
+        assert!(t.takes(false, &l, at(32)) && t.takes(false, &[], at(48)) && t.takes(false, &key(Key::Enter), at(600)));
+        assert!(!t.takes(false, &l, at(1400)), "after a pause it is meant for the pane");
+        assert!(!t.takes(false, &l, at(1416)));
+        // Sent with Enter, left with Esc or a click, or with a shortcut: what follows is the pane's at once.
+        let click = vec![egui::Event::PointerButton { pos: Default::default(), button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }];
+        let ctrl = press(Key::K, Modifiers { ctrl: true, command: true, ..Default::default() }, None);
+        for way in [key(Key::Enter), key(Key::Escape), click, ctrl] {
+            let mut t = Tail::default();
+            assert!(!t.takes(true, &l, at(0)) && !t.takes(true, &way, at(16)));
+            // (The field may report the keyboard for one more frame.)
+            assert!(!t.takes(true, &[], at(32)) && !t.takes(false, &l, at(48)), "{way:?}");
+        }
+        // A click or a shortcut in the middle of it gives the keyboard back; one Esc is still the field's.
+        let mut t = Tail::default();
+        assert!(!t.takes(true, &l, at(0)) && t.takes(false, &key(Key::Escape), at(16)) && !t.takes(false, &l, at(32)));
+        // Nothing typed lately: nothing is kept from the pane.
+        let mut t = Tail::default();
+        assert!(!t.takes(true, &l, at(0)) && !t.takes(true, &[], at(900)) && !t.takes(false, &l, at(916)));
     }
 
     #[test]

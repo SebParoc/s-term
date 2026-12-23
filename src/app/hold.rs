@@ -19,6 +19,8 @@ const TELL_EVERY: Duration = Duration::from_millis(500);
 const BUILD_EVERY: Duration = Duration::from_secs(3);
 /// A new build counts once its file has been left alone for so long: the linker writes it for a while.
 const SETTLED: Duration = Duration::from_secs(4);
+/// A window that has shown what it took over for so long isn't brought down by it.
+const STOOD: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct Holding {
@@ -27,6 +29,8 @@ pub(super) struct Holding {
     /// The window goes and what is in it stays.
     pub(super) leave: bool,
     told: Option<Instant>,
+    /// When it took panes over, until it has stood for a while (`hold::stood`).
+    took: Option<Instant>,
     looked: Option<Instant>,
     /// The program's file is another than the one that runs: its inode, once it is settled. And one that was refused.
     build: Option<u64>,
@@ -142,6 +146,10 @@ impl STerm {
             // Its session file would offer the same again.
             crate::history::forget_session(w.pid);
             w.taken();
+            self.holding.took = Some(Instant::now());
+        }
+        if hold::LEFT_ALONE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.say("Your panes run on, but aren't shown", "S-term fell twice opening them. Open it again to retry");
         }
         !self.tabs.is_empty()
     }
@@ -192,6 +200,9 @@ impl STerm {
         if self.holding.holder.is_none() {
             return;
         }
+        if self.holding.took.take_if(|t| t.elapsed() >= STOOD).is_some() {
+            hold::stood();
+        }
         if self.holding.told.is_none_or(|t| t.elapsed() >= TELL_EVERY) {
             self.tell_holder();
         }
@@ -204,6 +215,9 @@ impl STerm {
 
     /// On the way out: true when all in the window goes on without it.
     pub(super) fn leave_running(&mut self) -> bool {
+        if self.holding.took.take().is_some() {
+            hold::stood();
+        }
         let stays = self.holding.leave && self.tell_holder();
         if let (false, Some(h)) = (stays, &self.holding.holder) {
             h.end();
@@ -233,8 +247,7 @@ impl STerm {
     }
 
     fn say(&mut self, summary: &str, body: &str) {
-        let pane = self.tab().map_or(0, |t| t.focus);
-        self.toasts.push(super::Toast { pane, att: crate::pane::Attention::Agent(summary.into()), summary: summary.into(), body: body.into(), age: 0.0, remaining: 6.0 });
+        self.toasts.push(super::Toast { pane: super::NO_PANE, att: crate::pane::Attention::Agent(summary.into()), summary: summary.into(), body: body.into(), age: 0.0, remaining: 6.0 });
     }
 
     /// "A new build of S-term is ready", at the bottom of the terminal area once its file has changed.

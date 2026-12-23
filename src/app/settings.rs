@@ -417,6 +417,7 @@ impl STerm {
                                 if resp.clicked() {
                                     self.settings.section = sec;
                                     self.settings.confirm_reset = false;
+                                    self.settings.capturing_key = None;
                                 }
                             }
                             if !page {

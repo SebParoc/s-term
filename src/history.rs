@@ -892,7 +892,8 @@ impl History {
                 continue;
             }
             let Some(pid) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()) else { continue };
-            if pid == me || s_term_alive(pid) {
+            // (Nor one whose panes run on without it: they come back themselves.)
+            if pid == me || s_term_alive(pid) || crate::hold::held(pid) {
                 continue;
             }
             if let Some(s) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<SessionFile>(&b).ok()) {
@@ -944,6 +945,14 @@ impl History {
         (self.session_full, self.session_key, self.session_at) = (String::new(), String::new(), None);
         if let Some(p) = self.session_file() {
             let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// The window goes and its panes run on: its session file stays, for when they end before another window has them (the PC is
+    /// turned off). The window that takes them over removes it (`forget_session`).
+    pub fn leave_session(&mut self) {
+        if let Some(k) = self.keeper.take() {
+            k.stop();
         }
     }
 
@@ -1446,6 +1455,10 @@ mod tests {
         let e = next.offer().expect("offered").clone();
         let texts: Vec<&str> = e.panes().iter().map(|p| p.scrollback.as_str()).collect();
         assert_eq!((texts, e.active, e.tabs[0].focus), (vec!["", "ready on :3000", "$ make\nok"], 1, 1));
+        // Closed with all of it running on: the file stays, should the PC be turned off before another window has the panes.
+        h.leave_session();
+        assert!(mine.exists());
+        h.keep_session(vec![TabRec { layout: Layout::Pane(pane("/srv/web", &[])), focus: 0, title: None }], 0, vec![]);
         // Not to be kept any more (Settings): the file goes, and nothing writes it again.
         h.drop_session();
         std::thread::sleep(Duration::from_millis(50));

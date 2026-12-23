@@ -262,8 +262,8 @@ the panes. There is no title bar, tab strip or status bar.
   Paste, Split, Find, Clear scrollback and **Ask S-term about selection** (`Ctrl+Shift+A`).
 - `Shift+Enter` types a newline without submitting, in Claude Code and tools like it.
 
-Each pane can have a title bar showing what runs in it (or ran last, and how that ended), with the icon of Claude Code,
-Codex or Antigravity when one of them does: always, only when the tab has splits, or never. Panes
+Each pane can have a title bar with the tile and the name of its row in the roster (and its place, when that isn't the one at
+the top): always, only when the tab has splits, or never. Panes
 without focus can be dimmed. Both are in Settings → Appearance.
 
 ## Ask S-term
@@ -630,7 +630,7 @@ controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change 
 
 S-term gives bash, zsh and fish its prompt script (`scripts/s-term-prompt.*`) as it starts them, after your own startup
 files. There is nothing to install, and none of your files change. Inside S-term the script turns the shell's default
-prompt into a plain `❯` that goes red after a failed command, since the pane's title bar already shows the folder. A
+prompt into a plain `❯` that goes red after a failed command, since the head of the window and the roster already say the folder. A
 prompt you made yourself (starship, your own `PS1`) stays as it is, and other terminals keep your usual prompt. What a
 Python or conda environment puts before the prompt, like `(venv)`, stays there too.
 

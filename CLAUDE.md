@@ -171,7 +171,9 @@ To move or replace one:
   nothing: they act on this frame's pane rects, and the popups after them show what they did in the same frame.
   Keep them after the `CentralPanel` and in that order.
 - Keyboard: a text field in a region must set a flag that `handle_keyboard` checks (`Sidebar::typing()`,
-  `tab_typing`, `search.typing`, `telling.typing()` for the roster's fields), or its keys also reach the shell. A dialog that Tab goes round is named by its Area
+  `tab_typing`, `search.typing`, `telling.typing()` for the roster's fields), or its keys also reach the shell. A field that goes
+  away while it is typed in (its agent asks something, its file is committed) would hand the rest of the word, and its Enter, to the
+  pane: `input::Tail` keeps those until the typing pauses, by the same flags. A dialog that Tab goes round is named by its Area
   id in `dialog_layer` (`"s-term-settings"`, `"s-term-setup"`, `"s-term-new-branch"`, `"s-term-closing"`), and `modal_open` lists what takes the keyboard. The
   viewer isn't in it: the pane beside it has the keyboard, Esc too (it stops an agent). `Viewer::takes` is the one list of the
   keys it has of its own (few, and only while it was clicked last, `held`; more with the stage to itself, `alone`), and
@@ -214,6 +216,8 @@ To move or replace one:
 - **Moving panes** (`app/moving.rs`) only changes the split tree, through `Node::dock`, `swap`, `to_edge` and `take_out`, none of which
   can lose a leaf. A press on a pane's header is `Press::Link` (it selects nothing), and a drag from there sets `STerm::moving`; not
   beside Review nor maximized, where one pane shows. A tab made for a pane needs a new `Tab::id`: the old tab may have the pane's.
+- What S-term does to a pane's scrollback by itself goes into its `Ring` too (`seed_scrollback`, `clear_scrollback`), or the next window
+  shows it as it was.
 - `Pane::write` is for what the user (or S-term for them) types: it counts (`typed`, `untouched`), and the new pane's
   offers and the away note go by that. At a `\r` it notes the line at the prompt (`note_entered`; it locks the `Term`, so don't call
   `write` with the lock held), which names a command whose output pushed its prompt out of the scrollback. What a program asked for (focus reports, `PtyWrite`) goes through `Pane::answer`.
@@ -239,6 +243,12 @@ To move or replace one:
   (`ScanPty::replay`) with the times it had, while `Shared::replaying` keeps bells, notices and answers to queries back.
 - A pane that was taken over has no child process here: its end comes by pidfd, its exit code from the file its shell integration
   leaves. `held/<window>-<pane>.pane` maps the names programs know (`S_TERM_PANE`) to where the pane is now.
+- A window that leaves its panes running keeps its `sessions/<pid>.json` (`History::leave_session`): when the login ends before another
+  window takes them, that is all there is of them. The one that takes them removes it, and `adopt_orphans` leaves the file of a
+  window alone whose `held/<pid>.sock` is there.
+- An end nobody asked for (`ends_unasked`: the graphics or the compositor went) leaves everything running too, and a panic hangs no
+  shell up (`Drop for Pane`). `held/taking` counts the windows that fell while they took panes over: after two, the next opens without
+  them (`may_take`), so that output that brings a window down can't keep S-term from opening.
 - `Ring` and the messages are read by another build of S-term after a restart: a change to their layout needs a new version number, and
   the old one must still be taken over or left alone, never misread.
 - `Config::window_close` says what closing does (`Ask`, `Keep`, `End`); `leave_running()` decides in `on_exit`. `restart()` starts the
@@ -331,7 +341,8 @@ or sends on a channel, then calls `ctx.request_repaint()`:
   each frame, and only those in view are painted. It never takes the keyboard except in its text fields: the panes keep it.
   Remarks (`Note`) find their lines again by what they say when the file changes. It shows the
   project of the followed folder, unless `Sidebar::pin` holds it at another one (`pin_review`, `STerm::review_project`): `watching` is
-  that project then and `cwd` stays the pane's, until Review closes or a pane of another project gets the focus. What it shows is a `Range`: `Open` (not committed),
+  that project then and `cwd` stays the pane's, until Review closes or a pane of another project gets the focus; `back_to` ends that, and any browsing in Files, before something
+  of the pane's own project is shown. What it shows is a `Range`: `Open` (not committed),
   `Branch` or `Commit`. `Sidebar::show_range` sets `Review::next`, which `follow` takes; the worker's `find_range` lists the files and
   `viewer::load_between` reads a diff between two commits, or a commit and the disk (`load_diff` stays for what isn't committed).
   `worktrees::OwnWork` says what a branch has of its own. Marks and remarks are kept by project and range (`Kept`). Only

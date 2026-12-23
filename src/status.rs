@@ -1119,7 +1119,7 @@ impl Read for Source {
 /// gone (`hold.rs`).
 enum End {
     Own(tty::Pty),
-    Taken { file: File, shell: u32, ended: std::os::fd::OwnedFd },
+    Taken { file: File, ended: std::os::fd::OwnedFd },
 }
 
 /// alacritty's PTY, read through a `ScanReader`: the scanning runs on the pane's I/O thread, before
@@ -1141,7 +1141,7 @@ impl ScanPty {
     pub fn taken(master: std::os::fd::OwnedFd, shell: u32, shared: Arc<Shared>, ring: Arc<Mutex<Ring>>) -> io::Result<Self> {
         let file = File::from(master);
         let ended = crate::hold::pidfd(shell)?;
-        Ok(Self { end: End::Taken { file: file.try_clone()?, shell, ended }, reader: ScanReader::new(Source { before: Default::default(), file, ring: Some(ring) }, shared) })
+        Ok(Self { end: End::Taken { file: file.try_clone()?, ended }, reader: ScanReader::new(Source { before: Default::default(), file, ring: Some(ring) }, shared) })
     }
 
     /// Prints what the ring kept into `term`, through the same scanner, in the sizes the pane had; `term` is left in the last
@@ -1187,8 +1187,10 @@ impl ScanPty {
 impl Drop for End {
     fn drop(&mut self) {
         // (alacritty's own does this for a child.)
-        if let End::Taken { shell, .. } = self {
-            unsafe { libc::kill(*shell as i32, libc::SIGHUP) };
+        // (By its pidfd: a shell that has ended was reaped, and its number may be another program's by now.)
+        if let End::Taken { ended, .. } = self {
+            use std::os::fd::AsRawFd;
+            unsafe { libc::syscall(libc::SYS_pidfd_send_signal, ended.as_raw_fd(), libc::SIGHUP, std::ptr::null::<libc::siginfo_t>(), 0) };
         }
     }
 }

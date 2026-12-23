@@ -138,6 +138,11 @@ impl Handle {
             }
         }
         self.write("\r".into());
+        // (Until the agent has taken it, another click on the same card must not press Enter again: that could answer its next question.)
+        let pressed = Instant::now();
+        while now().is_some() && pressed.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
         Ok(())
     }
 

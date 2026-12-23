@@ -113,6 +113,11 @@ impl STerm {
         }
     }
 
+    /// On the way out: whether the window goes with something running in it that the user was never asked about.
+    pub(super) fn ends_unasked(&self) -> bool {
+        !self.closing.sure && self.config.window_close != WindowClose::End && !self.running_in(&What::Window).is_empty()
+    }
+
     /// Opens the question if closing `what` would end something; false when there is nothing to ask.
     fn ask_first(&mut self, what: &What) -> bool {
         let window = *what == What::Window;

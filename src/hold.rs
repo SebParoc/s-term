@@ -113,9 +113,10 @@ impl Ring {
         self.fd.as_raw_fd()
     }
 
-    /// The header's words: 0 what it is, 1 the bytes ever written, 2 the events ever noted, 3 the last time noted.
+    /// The header's words: 0 what it is, 1 the bytes ever written, 2 the events ever noted, 3 the last time noted, 4 the size
+    /// noted last (columns in the high half; 0 in a ring of a build that didn't write it).
     fn word(&self, i: usize) -> &AtomicU64 {
-        debug_assert!(i < 4);
+        debug_assert!(i < 5);
         unsafe { &*self.map.add(i * 8).cast::<AtomicU64>() }
     }
 
@@ -147,6 +148,7 @@ impl Ring {
     /// The pane has this size for what is printed next.
     pub fn resized(&mut self, cols: usize, rows: usize) {
         self.note(self.written(), SIZE, cols as u32, rows as u64);
+        self.word(4).store((cols as u64) << 32 | rows as u64 & 0xffff_ffff, Ordering::Release);
     }
 
     /// Keeps what the program printed.
@@ -255,6 +257,11 @@ impl Ring {
         let mut parts = Vec::new();
         let noted = self.word(2).load(Ordering::Acquire);
         let events: Vec<_> = (noted.saturating_sub(EVENTS as u64)..noted).map(|n| self.event(n)).collect();
+        // (Hours of output bring so many times that the size, noted once, isn't among the events any more.)
+        let size = self.word(4).load(Ordering::Acquire);
+        if size != 0 && !events.iter().any(|e| e.1 == SIZE) {
+            parts.push(Part::Size((size >> 32) as u16, size as u16));
+        }
         // The size and the time it began with.
         for kind in [SIZE, TIME] {
             let before = events.iter().rev().find(|e| e.1 == kind && e.0 <= start);
@@ -531,16 +538,57 @@ impl Window {
 pub fn windows(after: Option<u32>) -> Vec<Window> {
     let Some(dir) = dir() else { return Vec::new() };
     if let Some(pid) = after {
-        let until = Instant::now() + Duration::from_secs(5);
-        while !dir.join(format!("{pid}.sock")).exists() && Instant::now() < until {
+        // (A window that saves on a busy disk can take its time to go.)
+        let (since, there) = (Instant::now(), std::path::PathBuf::from(format!("/proc/{pid}")));
+        let mut last = since;
+        while !dir.join(format!("{pid}.sock")).exists() && since.elapsed() < Duration::from_secs(30) && last.elapsed() < Duration::from_secs(5) {
+            if there.exists() {
+                last = Instant::now();
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "sock")).collect();
     paths.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    let found = paths.iter().filter_map(|p| take(p)).collect();
+    if !paths.is_empty() && !may_take(&dir) {
+        LEFT_ALONE.store(true, Ordering::Relaxed);
+        return Vec::new();
+    }
+    let found: Vec<Window> = paths.iter().filter_map(|p| take(p)).collect();
+    if found.is_empty() && !paths.is_empty() {
+        stood();
+    }
     forget_gone(&dir);
     found
+}
+
+/// Set when this window left the panes there were where they are (`may_take`).
+pub static LEFT_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Output that brings a window down is printed again in the next one. So each window that is to take panes over says so
+/// first, in a file that goes once it has stood for a while (`stood`): after two that fell, the next leaves them alone, and
+/// S-term still opens. The one after that tries again.
+fn may_take(dir: &std::path::Path) -> bool {
+    let file = dir.join("taking");
+    let fell = std::fs::read_to_string(&file).ok().and_then(|n| n.trim().parse::<u32>().ok()).unwrap_or(0);
+    if fell >= 2 {
+        let _ = std::fs::remove_file(&file);
+        return false;
+    }
+    let _ = std::fs::write(&file, (fell + 1).to_string());
+    true
+}
+
+/// This window has been there for a while, or was closed as windows are: what it took over does it no harm.
+pub fn stood() {
+    if let Some(d) = dir() {
+        let _ = std::fs::remove_file(d.join("taking"));
+    }
+}
+
+/// Whether the panes of the window `pid` run on with nobody but its holder.
+pub fn held(pid: u32) -> bool {
+    dir().is_some_and(|d| d.join(format!("{pid}.sock")).exists())
 }
 
 /// Names (`moved`) of panes whose window is gone, with nobody holding them. (A pane that is taken over is named again.)
@@ -812,7 +860,9 @@ fn same_user(sock: RawFd) -> bool {
 fn hand_over(panes: &[Kept], state: &str, window: u32, sock: RawFd) -> bool {
     panes.iter().all(|p| send(sock, &Msg::Pane(p.info.clone()), &[p.master.as_raw_fd(), p.ring.fd()]).is_ok())
         && send(sock, &Msg::Window { pid: window, state: state.to_string() }, &[]).is_ok()
-        && matches!(receive(sock, Some(Duration::from_secs(20))), Some((Msg::Taken, _)))
+        // (However long it takes: that window reads the terminals from here on, and two must never read one. If it goes, its
+        // end of the socket does too.)
+        && matches!(receive(sock, None), Some((Msg::Taken, _)))
 }
 
 #[cfg(test)]
@@ -845,6 +895,27 @@ mod tests {
         let other = Ring::from_fd(r.fd.try_clone().unwrap()).unwrap();
         r.append(b"three");
         assert_eq!(text(&other), "<80x24>one\r\n<100x30>two\r\nthree|");
+    }
+
+    #[test]
+    fn the_size_outlives_hours_of_output() {
+        let mut r = Ring::new().unwrap();
+        r.resized(150, 45);
+        for i in 0..EVENTS as u64 + 10 {
+            r.append_at(b".", 1000 + i * TIME_EVERY_MS);
+        }
+        assert!(matches!(r.replay().0.first(), Some(Part::Size(150, 45))));
+    }
+
+    #[test]
+    fn panes_that_bring_windows_down_are_left_alone_once() {
+        let dir = std::env::temp_dir().join(format!("s-term-taking-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!([may_take(&dir), may_take(&dir), may_take(&dir), may_take(&dir)], [true, true, false, true]);
+        // (`stood`, for this folder.)
+        std::fs::remove_file(dir.join("taking")).unwrap();
+        assert!(may_take(&dir) && may_take(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -78,6 +78,9 @@ struct Tab {
 }
 
 /// In-app glass notification toast (shown for 5 s with smooth fade-in / fade-out).
+/// The pane of a toast that is about S-term itself.
+const NO_PANE: PaneId = PaneId::MAX;
+
 struct Toast {
     pane: PaneId,
     att: crate::pane::Attention,
@@ -221,6 +224,8 @@ pub struct STerm {
     toasts: Vec<Toast>,
     /// Inline tab rename state: `(tab_index, draft_text, focus_once)`.
     renaming_tab: Option<(usize, String, bool)>,
+    /// The keys of a field that went away while it was typed in.
+    tail: input::Tail,
     /// It is this pane of a split tab that gets the name, not the tab.
     renaming_pane: Option<PaneId>,
     /// Where the roster's rows are, by their tab: a pane dragged onto one goes there.
@@ -346,6 +351,7 @@ impl STerm {
             desk: Default::default(),
             toasts: Vec::new(),
             renaming_tab: None,
+            tail: Default::default(),
             renaming_pane: None,
             roster_rows: Vec::new(),
             tab_typing: false,
@@ -620,6 +626,12 @@ impl STerm {
                     self.active -= 1;
                 }
                 self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                // (A name being written stays with its tab, or goes with it.)
+                if self.renaming_tab.as_ref().is_some_and(|r| r.0 == ti) {
+                    (self.renaming_tab, self.renaming_pane) = (None, None);
+                } else if let Some(r) = self.renaming_tab.as_mut().filter(|r| r.0 > ti) {
+                    r.0 -= 1;
+                }
             }
         }
     }
@@ -769,7 +781,7 @@ impl STerm {
 
     fn clear_scrollback(&self) {
         if let Some(p) = self.focused() {
-            p.term.lock().grid_mut().clear_history();
+            p.clear_scrollback();
         }
     }
 
@@ -1014,7 +1026,7 @@ impl STerm {
         }
 
         // Drop toasts whose pane was closed or just became focused.
-        self.toasts.retain(|t| self.panes.contains_key(&t.pane) && !(win_focused && active_pane == Some(t.pane)));
+        self.toasts.retain(|t| t.pane == NO_PANE || self.panes.contains_key(&t.pane) && !(win_focused && active_pane == Some(t.pane)));
         if self.toasts.is_empty() {
             return;
         }
@@ -1072,7 +1084,7 @@ impl STerm {
                     // Summary + subtitle
                     let text_clip = p.with_clip_rect(Rect::from_min_max(egui::pos2(r.min.x + 32.0, r.min.y), egui::pos2(r.max.x - 28.0, r.max.y)));
                     text_clip.text(egui::pos2(r.min.x + 34.0, r.min.y + 19.0), egui::Align2::LEFT_CENTER, &summary, FontId::proportional(13.0), theme.text.gamma_multiply(alpha));
-                    let sub = if body.is_empty() { "Click to open pane".into() } else { format!("{body}  ·  Click to open") };
+                    let sub = if pane_id == NO_PANE { body } else if body.is_empty() { "Click to open pane".into() } else { format!("{body}  ·  Click to open") };
                     text_clip.text(egui::pos2(r.min.x + 34.0, r.min.y + 38.0), egui::Align2::LEFT_CENTER, sub, FontId::proportional(11.0), theme.muted.gamma_multiply(alpha));
 
                     // Dismiss button
@@ -1157,6 +1169,10 @@ impl STerm {
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        if !self.settings_open {
+            // (Left while it waited for a shortcut's keys: it doesn't go on waiting.)
+            self.settings.capturing_key = None;
+        }
         self.sidebar.viewer_copied(ctx);
         let image_ctrl_v = std::mem::take(&mut self.image_v);
         if menu_takes_keys(ctx, &events) {
@@ -1167,6 +1183,10 @@ impl STerm {
         }
         if self.moving.is_some() {
             return self.moving_keys(&events);
+        }
+        let field = self.sidebar.typing() || self.search.typing || self.tab_typing || self.telling.typing();
+        if self.tail.takes(field, &events, Instant::now()) {
+            return;
         }
         // So does a text field in the side panel, search bar, or tab rename (they report this from the last frame).
         // And while files are dragged, Esc lets go of them.
@@ -1847,9 +1867,14 @@ impl eframe::App for STerm {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Nobody asked for this end (the graphics or the compositor went): what runs goes on, as after a crash.
+        if self.ends_unasked() {
+            self.holding.leave = true;
+        }
         if self.leave_running() {
-            // All of it goes on (`hold.rs`). The panes aren't dropped, which would hang their shells up.
-            self.hist.store.drop_session();
+            // All of it goes on (`hold.rs`). The panes aren't dropped, which would hang their shells up. The session file stays
+            // for the case that the login ends before another window has them.
+            self.hist.store.leave_session();
         } else {
             // The open tabs become the "last session" in the History.
             self.history_exit();

@@ -336,6 +336,8 @@ impl Pane {
             }
         }
         let term = Arc::new(FairMutex::new(term));
+        // (What its agent said last was heard in the window before.)
+        let status_seq = if again { status.summary().map_or(0, |s| s.seq) } else { 0 };
 
         let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
         let notifier = Notifier(event_loop.channel());
@@ -367,7 +369,7 @@ impl Pane {
             out_events: 0,
             last_notified: None,
             status,
-            status_seq: 0,
+            status_seq,
             marks: Default::default(),
             output: 0,
             // (One that was taken over is in use: it offers nothing to start.)
@@ -684,6 +686,15 @@ impl Pane {
         }
         if let Some(r) = &self.ring {
             r.lock().unwrap_or_else(|e| e.into_inner()).append(text.as_bytes());
+        }
+    }
+
+    /// Forgets what scrolled away, also for a window that takes the pane over.
+    pub fn clear_scrollback(&self) {
+        let mut term = self.term.lock();
+        term.grid_mut().clear_history();
+        if let Some(r) = &self.ring {
+            r.lock().unwrap_or_else(|e| e.into_inner()).append(b"\x1b[3J");
         }
     }
 
@@ -1051,6 +1062,10 @@ fn is_prompt_line(line: &str) -> bool {
 
 impl Drop for Pane {
     fn drop(&mut self) {
+        // The window is falling: what runs here outlives it (`hold.rs`), so nothing may hang it up on the way down.
+        if std::thread::panicking() {
+            return;
+        }
         // Stops the IO thread; dropping the PTY there hangs up the shell.
         let _ = self.notifier.0.send(Msg::Shutdown);
         if let Some(p) = &self.exit_file {
@@ -1105,6 +1120,24 @@ mod tests {
             proc.advance(&mut term, b);
         }
         term
+    }
+
+    /// A panic on the window's thread drops the panes on its way out: what runs in them must not notice.
+    #[test]
+    fn a_falling_window_hangs_nobody_up() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let p = Pane::spawn(77_002, tx, egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), "sleep 30", 100, Default::default(), false).unwrap();
+        let pid = p.child_pid;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let fell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _p = p;
+            panic!("(as a test)");
+        }));
+        assert!(fell.is_err());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let there = std::path::Path::new(&format!("/proc/{pid}/exe")).exists();
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        assert!(there);
     }
 
     /// A real bash with S-term's prompt script in a real PTY: what ran, how it ended, its output, and folding it.
