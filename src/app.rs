@@ -77,10 +77,15 @@ struct Tab {
     custom_title: Option<String>,
 }
 
-/// In-app glass notification toast (shown for 5 s with smooth fade-in / fade-out).
+/// Of the tabs in the folder S-term was started in (`there`), the one to show: the one that was in front, else the first.
+fn in_front(there: &[bool], active: usize) -> Option<usize> {
+    if there.get(active) == Some(&true) { Some(active) } else { there.iter().position(|t| *t) }
+}
+
 /// The pane of a toast that is about S-term itself.
 const NO_PANE: PaneId = PaneId::MAX;
 
+/// In-app glass notification toast (shown for 5 s with smooth fade-in / fade-out).
 struct Toast {
     pane: PaneId,
     att: crate::pane::Attention,
@@ -377,7 +382,8 @@ impl STerm {
         if !back {
             app.new_tab();
         } else if let Some(d) = here {
-            match app.tabs.iter().position(|t| app.panes.get(&t.focus).and_then(|p| p.cwd()).is_some_and(|c| c == d)) {
+            let there: Vec<bool> = app.tabs.iter().map(|t| app.panes.get(&t.focus).and_then(|p| p.cwd()).is_some_and(|c| c == d)).collect();
+            match in_front(&there, app.active) {
                 Some(i) => app.active = i,
                 None => drop(app.open_tab_at(Some(d))),
             }
@@ -2124,6 +2130,15 @@ mod tests {
         here(vec![], false);
         here(vec![], false);
         assert!(!here(key(Key::Enter), false));
+    }
+
+    #[test]
+    fn a_window_that_comes_back_in_a_folder_shows_the_tab_that_was_in_front() {
+        use super::in_front;
+        assert_eq!(in_front(&[true, false, true], 2), Some(2), "not the first one there");
+        assert_eq!(in_front(&[false, true, true], 0), Some(1));
+        assert_eq!(in_front(&[false, false], 1), None);
+        assert_eq!(in_front(&[], 0), None);
     }
 
     #[test]
