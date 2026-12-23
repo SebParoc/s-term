@@ -5,7 +5,6 @@
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, ViewportCommand};
 
-use super::roster::{NARROW, RAIL_W, ROSTER_W};
 use super::stage::HEAD_H;
 use super::{STerm, CLICK, CLICK_DRAG};
 use crate::theme::c32;
@@ -34,9 +33,9 @@ impl STerm {
 
         // ---- the roster: the window's left edge, full height; a rail of discs and icons when the window is narrow
         self.ai_view_fallback();
-        let narrow = screen.width() < NARROW;
+        let narrow = self.roster_narrow(screen.width());
         let acts = egui::SidePanel::left("s-term-roster")
-            .exact_width(if narrow { RAIL_W } else { ROSTER_W })
+            .exact_width(self.roster_width(narrow))
             .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::none())

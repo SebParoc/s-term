@@ -130,9 +130,10 @@ pub struct STerm {
     ask: ask::Ask,
     /// First-run setup screen.
     setup: Option<setup::Setup>,
-    /// The dialog for a new branch, and what was started in the last one.
+    /// The dialog for a new task (on a branch of its own, or here).
     branching: Option<branches::NewBranch>,
-    branch_starts: Option<usize>,
+    /// What the user writes to agents from the roster.
+    telling: roster::Telling,
     leftovers: branches::Leftovers,
     settings_open: bool,
     settings: settings::SettingsUi,
@@ -273,7 +274,7 @@ impl STerm {
             ask: Default::default(),
             setup: None,
             branching: None,
-            branch_starts: None,
+            telling: Default::default(),
             leftovers: Default::default(),
             settings_open: false,
             settings: Default::default(),
@@ -863,6 +864,7 @@ impl STerm {
             Action::ToggleSidebar => self.sidebar.toggle(),
             Action::ReopenClosed => self.reopen_last(),
             Action::NextWaiting => self.next_waiting(),
+            Action::WriteToAgent => self.write_to_agent(),
             Action::GoToFile => self.sidebar.go_to_file(),
             Action::Review => self.sidebar.toggle_review(),
             Action::ReviewNext => self.sidebar.step_review(1),
@@ -1081,7 +1083,7 @@ impl STerm {
         let image_ctrl_v = std::mem::take(&mut self.image_v);
         // So does a text field in the side panel, search bar, or tab rename (they report this from the last frame).
         // And while files are dragged, Esc lets go of them.
-        if self.modal_open() || self.sidebar.typing() || self.sidebar.dragging().is_some() || self.search.typing || self.tab_typing {
+        if self.modal_open() || self.sidebar.typing() || self.sidebar.dragging().is_some() || self.search.typing || self.tab_typing || self.telling.typing() {
             // Overlays own the keyboard: Esc closes the top one, nothing reaches the shell.
             for (i, ev) in events.into_iter().enumerate() {
                 if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
@@ -1119,7 +1121,7 @@ impl STerm {
                                 }
                             } else if self.palette.open {
                                 self.palette.open = false;
-                            } else if self.sidebar.typing() {
+                            } else if self.sidebar.typing() || self.telling.typing() {
                                 // (The field takes it.)
                             } else if self.sidebar.viewer_active() {
                                 self.sidebar.viewer_escape();
@@ -1181,7 +1183,7 @@ impl STerm {
     /// fields get it as typed. A page or a question gets none of it, since nobody has seen it yet.
     fn keys_moved(&mut self, ctx: &egui::Context, next: usize, a: Action) -> bool {
         let the_box = self.palette.open && self.palette.mode == palette::Mode::Commands;
-        if the_box || self.branching.is_some() || a == Action::GoToFile || (a == Action::Find && self.search.open) {
+        if the_box || self.branching.is_some() || self.telling.opening() || a == Action::GoToFile || (a == Action::Find && self.search.open) {
             self.hold_keys(ctx, next, true);
             return true;
         }

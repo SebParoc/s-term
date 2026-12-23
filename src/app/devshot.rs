@@ -272,6 +272,8 @@ impl STerm {
         let edits = [(0, 4, Some((120, 8))), (1, 1, Some((34, 12))), (2, 6, Some((212, 97))), (4, 1, Some((18, 0))), (6, 3, None), (8, 1, Some((6, 2)))];
         self.idents.edits_demo = Some(edits.map(|(i, files, lines)| (990_000 + i, super::ident::Edits { files, lines, at: now - 200 })).into_iter().collect());
         self.sidebar.agents_demo(list, data, here);
+        // (So that those in the other window can be written to as well.)
+        self.config.agent_messages = true;
         // The roster's foot: a plan at 41 % that resets at the next noon, and a day's cost.
         let local = now + crate::usage::local_offset(now);
         let noon = local - local.rem_euclid(86400) + 12 * 3600;
@@ -315,6 +317,9 @@ impl STerm {
                     "branches" => self.sidebar.show_branches(false, None),
                     "cleanup" => self.sidebar.show_branches(true, None),
                     s if s.starts_with("removetree=") => self.sidebar.show_branches(false, Some(s[11..].into())),
+                    // The dialog for a new task with this typed, and the first finished agent's field with this in it (after `agents`).
+                    s if s.starts_with("newtask=") => self.new_task_demo(&s[8..]),
+                    s if s.starts_with("reply=") => self.reply_demo(&s[6..]),
                     s if s == "newbranch" || s.starts_with("newbranch=") => self.new_branch(s.strip_prefix("newbranch=").map(String::from)),
                     "launch" => self.sidebar.show_view(View::Launch),
                     "history" => self.sidebar.show_view(View::History),

@@ -154,6 +154,9 @@ impl NotificationTone {
     }
 }
 
+/// How narrow and how wide the roster can be.
+pub const ROSTER_W: (f32, f32) = (220.0, 480.0);
+
 /// Where a launcher runs its commands.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -266,6 +269,12 @@ pub struct Config {
     pub launchers: Vec<Launcher>,
     /// Keep closed tabs and the last session in the History view (`~/.local/share/s-term/history.json`).
     pub keep_history: bool,
+    /// How wide the roster is, as its edge was last dragged (`app/roster.rs`).
+    pub roster_width: f32,
+    /// What the last new task was given to ("claude", "codex", "agy" or "none" for only a terminal; empty: the first there is),
+    /// and whether it began in the focused pane's folder and not on a branch of its own.
+    pub task_agent: String,
+    pub task_here: bool,
     /// Reopen the last session at startup. Off: a popup offers it until something is typed.
     pub restore_session: bool,
     /// Ask before closing a pane or tab where something runs (and the window, with `window_close`).
@@ -376,6 +385,9 @@ impl Default for Config {
             review_cols: 0.0,
             launchers: Vec::new(),
             keep_history: true,
+            roster_width: 288.0,
+            task_agent: String::new(),
+            task_here: false,
             restore_session: false,
             confirm_close: true,
             window_close: WindowClose::Ask,
@@ -466,13 +478,14 @@ impl Config {
         c.ui_scale = c.ui_scale.clamp(0.5, 2.5);
         c.scrollback = c.scrollback.min(1_000_000);
         c.scroll_speed = c.scroll_speed.clamp(0.25, 5.0);
+        c.roster_width = c.roster_width.clamp(ROSTER_W.0, ROSTER_W.1);
         (c, odd)
     }
 
-    /// Settings each window keeps for itself: zoom (Ctrl+= changes the font size or the UI scale) and the
-    /// size of the Ask popup. They are saved, for the next window, but another window's change doesn't
-    /// zoom this one.
-    const PER_WINDOW: [&'static str; 3] = ["font_size", "ui_scale", "ask_size"];
+    /// Settings each window keeps for itself: zoom (Ctrl+= changes the font size or the UI scale), the size of
+    /// the Ask popup and the roster's width. They are saved, for the next window, but another window's change
+    /// doesn't zoom this one, or move its panes.
+    const PER_WINDOW: [&'static str; 4] = ["font_size", "ui_scale", "ask_size", "roster_width"];
 
     /// Settings that are tables: an entry this version can't read (a newer S-term's) costs only itself, as an
     /// item of a list does, and is kept in the file.

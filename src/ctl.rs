@@ -21,6 +21,8 @@ use crate::peers;
 pub const MAX_TEXT: usize = 64 * 1024;
 /// How long a message may take to show up in the agent's input box.
 const SHOWN: Duration = Duration::from_secs(3);
+/// How long an agent that was just started may take to show its input box (a sign-in or a question may come first).
+const STARTS: Duration = Duration::from_secs(90);
 /// Between the text and its Enter: agents take an Enter that comes right with a paste for a line break.
 const BEFORE_ENTER: Duration = Duration::from_millis(200);
 
@@ -84,6 +86,23 @@ impl Handle {
         }
         self.write("\r".into());
         Ok(format!("Sent to {name}."))
+    }
+
+    /// `send`, to an agent that was just started: once it runs and shows an input box, and its first drawing is over.
+    pub fn send_first(&self, text: &str) -> Result<String, String> {
+        let start = Instant::now();
+        loop {
+            let takes = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+            if takes && self.agent().is_ok() && has_box(&pane::lines_from(&self.term.lock(), 0)) {
+                break;
+            }
+            if start.elapsed() > STARTS {
+                return Err("It showed no input box to write in (it may be asking something), so nothing was typed.".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        self.send(text)
     }
 
     /// Picks option `pick` of the menu the agent shows (its question, answered from S-term's own buttons), as a
@@ -261,6 +280,13 @@ fn prompt_rows(rows: &[String]) -> Vec<String> {
         r.strip_prefix(['>', '❯', '›']).map(squash).filter(|r| !r.is_empty())
     };
     rows.iter().filter_map(row).collect()
+}
+
+/// Whether an input box shows: a line that begins with a prompt character, empty or not, and no menu, whose selected option
+/// begins with one too.
+fn has_box(rows: &[String]) -> bool {
+    let at = |r: &String| r.trim_start_matches(|c: char| c.is_whitespace() || c == '│').starts_with(['>', '❯', '›']);
+    rows.iter().any(at) && menu(rows).is_none()
 }
 
 /// What agents show in place of a long paste: `[Pasted text #1 +71 lines]`.
@@ -517,6 +543,13 @@ mod tests {
         assert!(!in_input_box(&empty, &screen("> half a draft [Pasted text #1 +71 lines]"), msg));
         assert!(!in_input_box(&screen("!"), &screen("! [From Claude Code in pane 5] please look"), msg));
         assert!(appeared(&screen("!"), &screen("! [From Claude Code in pane 5] please look"), msg));
+    }
+
+    #[test]
+    fn a_first_message_waits_for_the_box() {
+        assert!(has_box(&screen(">")) && has_box(&rows("╭────╮\n│ > Type your message │\n╰────╯")));
+        assert!(!has_box(&rows("  Loading…\n")) && !has_box(&[]));
+        assert!(!has_box(&rows("Do you trust this folder?\n❯ 1. Yes\n  2. No")), "a question comes first");
     }
 
     #[test]
