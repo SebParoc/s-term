@@ -1064,6 +1064,8 @@ impl Drop for Pane {
     fn drop(&mut self) {
         // The window is falling: what runs here outlives it (`hold.rs`), so nothing may hang it up on the way down.
         if std::thread::panicking() {
+            // (Without its channel the I/O thread would fall too, and hang the shell up.)
+            std::mem::forget(self.notifier.0.clone());
             return;
         }
         // Stops the IO thread; dropping the PTY there hangs up the shell.
@@ -1125,8 +1127,11 @@ mod tests {
     /// A panic on the window's thread drops the panes on its way out: what runs in them must not notice.
     #[test]
     fn a_falling_window_hangs_nobody_up() {
+        // (One that prints, so its I/O thread wakes up all the time.)
+        let sh = std::env::temp_dir().join(format!("s-term-falling-{}.sh", std::process::id()));
+        std::fs::write(&sh, "for i in $(seq 300); do echo $i; sleep 0.05; done\n").unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
-        let p = Pane::spawn(77_002, tx, egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), "sleep 30", 100, Default::default(), false).unwrap();
+        let p = Pane::spawn(77_002, tx, egui::Context::default(), None, GridSize { cols: 40, rows: 5 }, egui::vec2(8.0, 16.0), &format!("sh {}", sh.display()), 100, Default::default(), false).unwrap();
         let pid = p.child_pid;
         std::thread::sleep(std::time::Duration::from_millis(200));
         let fell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -1137,6 +1142,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let there = std::path::Path::new(&format!("/proc/{pid}/exe")).exists();
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let _ = std::fs::remove_file(&sh);
         assert!(there);
     }
 

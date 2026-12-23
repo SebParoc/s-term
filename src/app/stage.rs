@@ -523,11 +523,13 @@ impl STerm {
         let mut done: Option<Option<String>> = None;
         let Some((ri, draft, focus_once)) = self.renaming_tab.as_mut() else { return };
         let ri = *ri;
+        // (By the tab, not by its place: that changes when one before it closes, and the field would lose the keyboard.)
+        let tab = self.tabs.get(ri).map(|t| t.id);
         ui.painter().rect_filled(r, 8.0, look.sunk);
         ui.painter().rect_stroke(r.shrink(0.5), 8.0, Stroke::new(1.0_f32, look.accent));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 0.0))), |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let edit = egui::TextEdit::singleline(draft).id(Id::new(("s-term-tab-rename", ri))).frame(false).font(look::ui(14.0, W::Medium)).text_color(look.ink1).desired_width(r.width() - 12.0);
+                let edit = egui::TextEdit::singleline(draft).id(Id::new(("s-term-tab-rename", tab))).frame(false).font(look::ui(14.0, W::Medium)).text_color(look.ink1).desired_width(r.width() - 12.0);
                 let resp = ui.add(edit);
                 if std::mem::take(focus_once) {
                     resp.request_focus();

@@ -61,7 +61,8 @@ struct Card {
     path: String,
     /// None outside a repository.
     branch: Option<String>,
-    changed: usize,
+    /// None while git hasn't said.
+    changed: Option<usize>,
     lines: (u32, u32),
     /// When it was last worked in: "open", "2h ago".
     when: String,
@@ -249,7 +250,7 @@ impl STerm {
                 root: root.to_path_buf(),
                 name: info.as_ref().map_or_else(folder, |p| p.name.clone()),
                 path: crate::launchpad::tilde(root),
-                changed: info.as_ref().map_or(0, |p| p.changed),
+                changed: info.as_ref().filter(|p| p.counted).map(|p| p.changed),
                 lines: info.as_ref().map_or((0, 0), |p| (p.adds, p.dels)),
                 branch: info.and_then(|p| p.branch),
                 when: when.map(String::from).or(past.map(|p| ago_words(p.closed))).unwrap_or_default(),
@@ -591,12 +592,16 @@ fn facts(p: &egui::Painter, look: &Look, at: Pos2, c: &Card, size: f32, w: f32, 
         x = look::text_cut(p, at, &look::path_fit(p, &c.path, &font(), room), font(), look.ink3, room).max.x + 16.0;
     }
     let Some(branch) = &c.branch else { return };
-    let changed = if c.changed == 0 { "clean".to_string() } else { format!("{} changed", c.changed) };
+    let changed = match c.changed {
+        None => String::new(),
+        Some(0) => "clean".to_string(),
+        Some(n) => format!("{n} changed"),
+    };
     let need = p.layout_no_wrap(changed.clone(), font(), look.ink2).size().x + 14.0;
     icons::draw(p, Icon::Git, icons::center_rect(pos2(x + 6.0, at.y), 12.0), look.ink3);
     x = look::text_cut(p, pos2(x + 17.0, at.y), branch, font(), look.ink2, end - need - x - 17.0).max.x + 14.0;
-    x = look::text_cut(p, pos2(x, at.y), &changed, font(), if c.changed == 0 { look.ink3 } else { look.ink1 }, end - x).max.x + 10.0;
-    if whole && c.changed > 0 {
+    x = look::text_cut(p, pos2(x, at.y), &changed, font(), if c.changed == Some(0) { look.ink3 } else { look.ink1 }, end - x).max.x + 10.0;
+    if whole && c.changed.is_some_and(|n| n > 0) {
         for (n, sign, ink) in [(c.lines.0, '+', look.good), (c.lines.1, '−', look.bad)] {
             if n > 0 && x + 60.0 <= end {
                 x = look::text_cut(p, pos2(x, at.y), &format!("{sign}{n}"), font(), ink, end - x).max.x + 8.0;
@@ -744,7 +749,7 @@ fn flow(ui: &egui::Ui, look: &Look, min: Pos2, w: f32, bottom: f32, offers: &[Of
 fn sample(new: bool) -> Start {
     let talk = |tool: &'static str, title: &str, when: &str| Talk { tool, title: title.into(), when: when.into(), tip: format!("{tool} --resume …"), act: if when == "open" { StartAct::Pane(1) } else { StartAct::Run(format!("echo {tool}")) } };
     let card = |name: &str, branch: &str, changed: usize, lines: (u32, u32), when: &str, talks: Vec<Talk>| Card {
-        root: format!("/home/user/code/{name}").into(), name: name.into(), path: format!("~/code/{name}"), branch: (!branch.is_empty()).then(|| branch.to_string()), changed, lines, when: when.into(), talks,
+        root: format!("/home/user/code/{name}").into(), name: name.into(), path: format!("~/code/{name}"), branch: (!branch.is_empty()).then(|| branch.to_string()), changed: Some(changed), lines, when: when.into(), talks,
     };
     let agents = vec![("claude", "Claude Code"), ("codex", "Codex"), ("agy", "Antigravity")];
     if new {

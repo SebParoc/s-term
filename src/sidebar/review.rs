@@ -661,7 +661,10 @@ impl Review {
                 match find_again(&d.v, &dr.lines, dr.at.0) {
                     Some(at) if !dr.lines.is_empty() => (dr.at, dr.nums) = ((at, at + dr.lines.len() - 1), d.v.numbers(at, at + dr.lines.len() - 1)),
                     // (Its lines changed: the field stays about where it was, and the remark goes out with what they said.)
-                    _ => dr.at = (dr.at.0.min(last), dr.at.1.min(last)),
+                    _ => {
+                        let at = near(&d.v, dr.at.1.min(last));
+                        dr.at = (dr.at.0.min(at), at);
+                    }
                 }
             }
         }
@@ -752,6 +755,12 @@ fn is_code(k: LineKind) -> bool {
 pub(super) fn find_again(v: &FileView, lines: &[String], was: usize) -> Option<usize> {
     let n = lines.len();
     (0..(v.lines.len() + 1).saturating_sub(n)).filter(|&i| v.lines[i..i + n].iter().zip(lines).all(|(a, b)| a.1 == *b)).min_by_key(|&i| i.abs_diff(was))
+}
+
+/// The line of the file nearest to `at`, from there up, else down: what git says about the file shows no remark under it.
+fn near(v: &FileView, at: usize) -> usize {
+    let line = |l: &(LineKind, String)| !matches!(l.0, LineKind::Meta | LineKind::Hunk);
+    (0..v.lines.len().min(at + 1)).rfind(|&i| line(&v.lines[i])).or_else(|| (at..v.lines.len()).find(|&i| line(&v.lines[i]))).unwrap_or(at)
 }
 
 fn picture_size(d: &Diff, max_w: f32) -> egui::Vec2 {
@@ -2034,6 +2043,13 @@ mod tests {
 
     fn cut(s: &str, r: &[(u32, u32)]) -> Vec<String> {
         r.iter().map(|&(a, b)| s.chars().skip(a as usize).take((b - a) as usize).collect()).collect()
+    }
+
+    #[test]
+    fn a_remark_whose_line_is_gone_goes_to_a_line_that_shows_it() {
+        let v = super::super::viewer::classify("diff --git a/a b/a\n@@ -1,2 +1,2 @@\n one\n+two\n\\ No newline at end of file".lines().map(String::from), true);
+        assert!(matches!(v.lines[4].0, LineKind::Meta) && matches!(v.lines[1].0, LineKind::Hunk), "{:?}", v.lines.iter().map(|l| &l.1).collect::<Vec<_>>());
+        assert_eq!((near(&v, 4), near(&v, 3), near(&v, 0), near(&FileView::default(), 0)), (3, 3, 2, 0));
     }
 
     #[test]

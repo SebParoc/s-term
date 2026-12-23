@@ -101,10 +101,14 @@ impl STerm {
             let kept: Kept = serde_json::from_str(&w.state).unwrap_or_default();
             let mut ids: HashMap<u32, PaneId> = HashMap::new();
             let mut order = Vec::new();
-            for held in std::mem::take(&mut w.panes) {
+            // (All of them are read again before the first is this window's: if that brings it down, their holder still has each.)
+            let taken: Vec<_> = std::mem::take(&mut w.panes).into_iter().map(|held| {
                 let (id, shell) = (self.next_id, held.info.shell);
                 self.next_id += 1;
-                match Pane::take(id, self.tx.clone(), self.ctx.clone(), held, self.cell, self.config.scrollback, self.desk.clone()) {
+                (id, shell, Pane::take(id, self.tx.clone(), self.ctx.clone(), held, self.cell, self.config.scrollback, self.desk.clone()))
+            }).collect();
+            for (id, shell, pane) in taken {
+                match pane {
                     Ok(mut p) => {
                         if let Some((_, t)) = kept.titles.iter().find(|(s, _)| *s == shell) {
                             p.title = t.clone();

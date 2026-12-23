@@ -1186,8 +1186,11 @@ impl ScanPty {
 
 impl Drop for End {
     fn drop(&mut self) {
-        // (alacritty's own does this for a child.)
-        // (By its pidfd: a shell that has ended was reaped, and its number may be another program's by now.)
+        // (Not when the window is falling, as in `Drop for Pane`: its holder still has the terminal.)
+        if std::thread::panicking() {
+            return;
+        }
+        // (alacritty's own does this for a child. By its pidfd: a shell that has ended was reaped, and its number may be another program's by now.)
         if let End::Taken { ended, .. } = self {
             use std::os::fd::AsRawFd;
             unsafe { libc::syscall(libc::SYS_pidfd_send_signal, ended.as_raw_fd(), libc::SIGHUP, std::ptr::null::<libc::siginfo_t>(), 0) };

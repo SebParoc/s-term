@@ -685,6 +685,8 @@ impl Tail {
             }
             return false;
         }
+        // (Ctrl+C and Ctrl+X come without their key.)
+        let shortcut = shortcut || events.iter().any(|e| matches!(e, Event::Copy | Event::Cut));
         let fresh = self.keyed.is_some_and(|t| now.duration_since(t) < Self::PAUSE);
         if std::mem::take(&mut self.typing) {
             self.on = self.left == 0;
@@ -959,6 +961,9 @@ mod tests {
         // A click or a shortcut in the middle of it gives the keyboard back; one Esc is still the field's.
         let mut t = Tail::default();
         assert!(!t.takes(true, &l, at(0)) && t.takes(false, &key(Key::Escape), at(16)) && !t.takes(false, &l, at(32)));
+        // (Ctrl+C, which comes without its key.)
+        let mut t = Tail::default();
+        assert!(!t.takes(true, &l, at(0)) && !t.takes(false, &[egui::Event::Copy], at(16)) && !t.takes(false, &l, at(32)));
         // Nothing typed lately: nothing is kept from the pane.
         let mut t = Tail::default();
         assert!(!t.takes(true, &l, at(0)) && !t.takes(true, &[], at(900)) && !t.takes(false, &l, at(916)));

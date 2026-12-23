@@ -18,6 +18,8 @@ pub struct Project {
     pub name: String,
     /// None outside a repository.
     pub branch: Option<String>,
+    /// Whether git has said what isn't committed. Until then (or when it can't) nobody may call it clean.
+    pub counted: bool,
     /// The files that aren't committed, and the lines added and removed in them.
     pub changed: usize,
     pub adds: u32,
@@ -118,8 +120,9 @@ impl Projects {
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         let list: Vec<Project> = open.iter().filter_map(|root| {
             let p = places.iter().find(|p| p.root == *root)?;
-            let c = s.counts.get(root).and_then(|c| c.0).unwrap_or_default();
-            Some(Project { root: root.clone(), name: p.name.clone(), branch: p.branch.clone(), changed: c.changed, adds: c.adds, dels: c.dels })
+            let known = s.counts.get(root).and_then(|c| c.0);
+            let c = known.unwrap_or_default();
+            Some(Project { root: root.clone(), name: p.name.clone(), branch: p.branch.clone(), counted: known.is_some(), changed: c.changed, adds: c.adds, dels: c.dels })
         }).collect();
         let list = self.demo.clone().unwrap_or(list);
         if *self.list != list {
@@ -160,8 +163,9 @@ impl Projects {
             None => place_of(folder, std::env::var_os("HOME").map(PathBuf::from).as_deref()),
         };
         let s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        let c = s.counts.get(&p.root).or_else(|| s.counts.get(folder)).and_then(|c| c.0).unwrap_or_default();
-        Some(Project { root: p.root, name: p.name, branch: p.branch, changed: c.changed, adds: c.adds, dels: c.dels })
+        let c = s.counts.get(&p.root).or_else(|| s.counts.get(folder)).and_then(|c| c.0);
+        let (counted, c) = (c.is_some(), c.unwrap_or_default());
+        Some(Project { root: p.root, name: p.name, branch: p.branch, counted, changed: c.changed, adds: c.adds, dels: c.dels })
     }
 
     /// The side panel's count of the project it shows, which is fresher: the two never disagree on screen.
@@ -355,5 +359,17 @@ mod tests {
         r.write("a.txt", "one\nthree\nfour\n");
         r.write("new/b.txt", "x\n");
         assert_eq!(count(&r.root()), Some(Count { changed: 2, adds: 2, dels: 1 }));
+    }
+
+    #[test]
+    fn a_project_nobody_counted_is_not_called_clean() {
+        let r = crate::git::tests::Repo::new("projects-known");
+        let mut all = Projects::new(egui::Context::default());
+        let place = all.place(&r.root());
+        all.set_open(std::slice::from_ref(&place));
+        assert!(!all.list()[0].counted && !all.info(&r.root()).unwrap().counted);
+        all.counted(&r.root(), 0, 0, 0);
+        all.set_open(std::slice::from_ref(&place));
+        assert!(all.list()[0].counted && all.info(&r.root()).unwrap().counted);
     }
 }
