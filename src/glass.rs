@@ -10,6 +10,15 @@ use crate::theme::{is_light, Theme};
 
 pub use s_style::glass::*;
 
+/// The frame's ground and its light. On light themes the light is lighter than the frame, so at full strength it is seen
+/// as stains: a veil of the frame's colour leaves a hint of it (warm light needs more of one).
+pub fn backdrop(ctx: &Context, p: &Painter, screen: Rect, rounding: f32, theme: &Theme) {
+    s_style::glass::backdrop(ctx, p, screen, rounding, theme);
+    if is_light(theme) {
+        p.rect_filled(screen, rounding, theme.bar.gamma_multiply(if theme.id == "paper" { 0.72 } else { 0.3 }));
+    }
+}
+
 /// What floats over the content, in `fill`: s-style's `float`, or its counterpart on a light theme.
 pub fn float(p: &Painter, r: Rect, rounding: f32, fill: Color32, theme: &Theme) {
     if is_light(theme) {

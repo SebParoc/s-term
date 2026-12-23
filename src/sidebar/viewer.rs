@@ -944,7 +944,7 @@ impl Viewer {
                 todo.push(Do::Act(UiAction::ShowInFolder(v.abs.clone())));
             }
             let text = v.image.is_none() && !v.binary;
-            if text && labelled(ui, theme, Pic::I(Icon::Pencil), "Edit", "in your editor, in a pane beside this one (Settings → Explorer)", short) {
+            if text && labelled(ui, theme, Pic::I(Icon::Pencil), "Edit", "in your editor, in a pane beside this one (Settings → Files)", short) {
                 todo.push(Do::Act(UiAction::Edit(v.abs.clone(), (!self.rendered || v.markdown.is_none()).then(|| self.line_in_view()).flatten())));
             }
             if !tiny {

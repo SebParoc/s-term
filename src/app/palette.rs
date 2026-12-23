@@ -103,6 +103,8 @@ pub(super) enum Cmd {
     Theme(&'static str),
     /// From dark to light, or back.
     FlipTheme,
+    /// The program again, with the same panes (`hold.rs`).
+    Restart,
     ToggleAnimations,
     ToggleStatusBar,
     ToggleTitlebar,
@@ -227,6 +229,7 @@ pub(super) fn entries(app: &STerm) -> Vec<Entry> {
         Entry { label: if crate::theme::is_light(&app.theme) { "Switch to the dark theme" } else { "Switch to the light theme" }.into(), group: "Theme", keys: "", icon: Icon::Sun, cmd: Cmd::FlipTheme, search: "light and dark mode bright daylight lecture sun night" },
         e(&format!("Toggle cursor glide ({})", on_off(c.cursor_glide)), "Preferences", "", Icon::Text, Cmd::ToggleCursorGlide),
         e(&format!("Toggle cursor blink ({})", on_off(c.cursor_blink)), "Preferences", "", Icon::Text, Cmd::ToggleCursorBlink),
+        Entry { label: "Restart S-term (what runs goes on)".into(), group: "Window", keys: "", icon: Icon::Sync, cmd: Cmd::Restart, search: "reload relaunch update new build version" },
         Entry { label: format!("Toggle usage in the roster ({})", on_off(c.status_bar)), group: "Preferences", keys: "", icon: Icon::Panel, cmd: Cmd::ToggleStatusBar, search: "status bar plan cost foot" },
         e(&format!("Toggle system title bar ({})", on_off(c.system_titlebar)), "Preferences", "", Icon::Maximize, Cmd::ToggleTitlebar),
         e(&format!("Toggle dim inactive panes ({})", on_off(c.dim_inactive)), "Preferences", "", Icon::SplitRight, Cmd::ToggleDim),
@@ -260,7 +263,7 @@ fn section_group(section: &str) -> &'static str {
     match section {
         "Appearance" => "Settings · Appearance",
         "Terminal" => "Settings · Terminal",
-        "Explorer" => "Settings · Explorer",
+        "Files" => "Settings · Files",
         "Assistant" => "Settings · Assistant",
         "AI tools" => "Settings · AI tools",
         "Keybindings" => "Settings · Keybindings",
@@ -280,6 +283,7 @@ impl STerm {
                 self.settings_open = true;
             }
             Cmd::Theme(t) => self.config.wear_theme(t),
+            Cmd::Restart => self.restart(),
             Cmd::FlipTheme => self.config.flip_theme(crate::theme::is_light(&self.theme)),
             Cmd::ToggleAnimations => self.config.animations ^= true,
             Cmd::ToggleStatusBar => self.config.status_bar ^= true,

@@ -243,8 +243,11 @@ impl Ring {
         }
         let cut = start > 0;
         if cut {
-            // From the start of a line: before it may be the rest of a sequence.
-            let n = data.iter().take(1 << 20).position(|&b| b == b'\n').map_or(0, |n| n + 1);
+            // From the start of a line: before it may be the rest of a sequence. With none near (a picture's bytes have none,
+            // and full-screen programs print few) from the next sequence.
+            let line = |d: &[u8]| d.iter().position(|&b| b == b'\n').map(|n| n + 1);
+            let next = || data.iter().position(|&b| b == 0x1b).map(|n| if data.get(n + 1) == Some(&b'\\') { n + 2 } else { n });
+            let n = line(&data[..data.len().min(1 << 20)]).or_else(next).or_else(|| line(&data)).unwrap_or(0);
             data.drain(..n);
             start += n as u64;
         }
@@ -869,6 +872,11 @@ mod tests {
         assert_eq!(text(&r), "end|");
         r.append(b"ing");
         assert_eq!(text(&r), "ending|");
+        // A picture cut in its middle isn't printed as text.
+        let mut big = vec![b'A'; CAP + 10];
+        big.extend(b"\x1b\\seen");
+        r.append(&big);
+        assert_eq!(text(&r), "seen|");
     }
 
     #[test]

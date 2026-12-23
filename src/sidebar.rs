@@ -1077,7 +1077,7 @@ mod tests {
     fn an_empty_tree_says_why() {
         use explorer::empty_note;
         assert_eq!(empty_note(0, 0), Some("This folder is empty"));
-        assert_eq!(empty_note(3, 0), Some("Only files git ignores are here. Settings → Explorer → Hide ignored files shows them."));
+        assert_eq!(empty_note(3, 0), Some("Only files git ignores are here. Settings → Files → Hide ignored files shows them."));
         assert_eq!(empty_note(3, 1), None);
     }
 

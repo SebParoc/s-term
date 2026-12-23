@@ -1308,7 +1308,7 @@ fn entry_tip(ui: &mut egui::Ui, theme: &Theme, snap: &Snapshot, e: &Entry) {
 pub(super) fn empty_note(total: usize, shown: usize) -> Option<&'static str> {
     match (total, shown) {
         (0, 0) => Some("This folder is empty"),
-        (_, 0) => Some("Only files git ignores are here. Settings → Explorer → Hide ignored files shows them."),
+        (_, 0) => Some("Only files git ignores are here. Settings → Files → Hide ignored files shows them."),
         _ => None,
     }
 }

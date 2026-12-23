@@ -269,10 +269,13 @@ impl STerm {
             self.rename_field(ui, &look, Rect::from_min_max(pos2(left - 4.0, cy - 16.0), pos2(left + room.min(360.0), cy + 16.0)));
             Rect::from_min_max(pos2(left, cy - 14.0), pos2(left + room.min(360.0), cy + 14.0))
         } else {
-            let tmax = (room * 0.45).clamp(40.0, 420.0);
+            // Whole if it can be, before anything else has room: where it is, the roster says too.
+            let full = p.layout_no_wrap(title.clone(), look::display(22.0), look.ink1).size().x;
+            let tmax = if full > room * 0.45 { room - 76.0 } else { room * 0.45 }.clamp(40.0, 420.0);
+            let place_w = p.layout_no_wrap(place.clone(), look::ui(12.5, W::Regular), look.ink2).size().x;
             let tr = look::text_cut(&p, pos2(left, cy), &title, look::display(22.0), look.ink1, tmax);
             let (small, mut cr, mut x) = (look::ui(12.5, W::Regular), tr, tr.max.x + 12.0);
-            if !place.is_empty() && left + room - x > 40.0 {
+            if !place.is_empty() && left + room - x > place_w + 76.0 {
                 cr = look::place_cut(&p, pos2(x, cy + 2.0), &place, small.clone(), look.ink2, left + room - x);
                 x = cr.max.x + 12.0;
             }
@@ -391,7 +394,10 @@ impl STerm {
             rows.push((Icon::Pulse, "AI usage", String::new(), open == Some(View::Ai), Act::View(View::Ai)));
         }
         rows.push((Icon::Gear, "Settings", key("settings"), self.settings_open, Act::Settings));
-        egui::popup::popup_below_widget(ui, menu, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        // Its right end under the button's: it would touch the window's edge if it began there.
+        let mut under = resp.clone();
+        under.rect = Rect::from_min_max(pos2(r.max.x - 242.0, r.min.y), pos2(r.max.x, r.max.y + 4.0));
+        egui::popup::popup_below_widget(ui, menu, &under, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(228.0);
             ui.spacing_mut().item_spacing.y = 2.0;
             for (icon, name, keys, on, act) in rows {

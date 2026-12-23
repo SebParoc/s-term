@@ -39,7 +39,7 @@ pub struct SettingsUi {
 const SECTIONS: [(Section, Icon, &str); 7] = [
     (Section::Appearance, Icon::Palette, "Appearance"),
     (Section::Terminal, Icon::Terminal, "Terminal"),
-    (Section::Explorer, Icon::Files, "Explorer"),
+    (Section::Explorer, Icon::Files, "Files"),
     (Section::Assistant, Icon::Sparkle, "Assistant"),
     (Section::Ai, Icon::Panel, "AI tools"),
     (Section::Keys, Icon::Keyboard, "Keybindings"),
@@ -80,12 +80,12 @@ pub(super) const SETTINGS_INDEX: &[(&str, &str, &str, &str)] = &[
     ("terminal", "Terminal", "Desktop notifications", "bell finished agent alert notify"),
     ("terminal", "Terminal", "Notification sound", "chime audio bell sound"),
     ("terminal", "Terminal", "Sound preset", "bubble steam blip triad flourish rhodes audio"),
-    ("explorer", "Explorer", "Explorer folders", "add folder files"),
-    ("explorer", "Explorer", "Show hidden files", "dotfiles"),
-    ("explorer", "Explorer", "Hide ignored files", "gitignore"),
-    ("explorer", "Explorer", "Editor", "edit files vim nano code open"),
-    ("explorer", "Explorer", "Offer to clean up worktrees", "git branch remove leftover"),
-    ("explorer", "Explorer", "Open panel at startup", "sidebar"),
+    ("explorer", "Files", "Folders", "add folder files"),
+    ("explorer", "Files", "Show hidden files", "dotfiles"),
+    ("explorer", "Files", "Hide ignored files", "gitignore"),
+    ("explorer", "Files", "Editor", "edit files vim nano code open"),
+    ("explorer", "Files", "Offer to clean up worktrees", "git branch remove leftover"),
+    ("explorer", "Files", "Open panel at startup", "sidebar"),
     ("assistant", "Assistant", "Provider and key", "api key anthropic openai"),
     ("assistant", "Assistant", "Model", "assistant ai"),
     ("assistant", "Assistant", "Run commands without asking", "auto run approve"),
@@ -122,7 +122,7 @@ const TAGLINE: &str = "A modern terminal: splits and tabs, your repo at a glance
 const TOUR: [(Option<Icon>, &str, &str, &str, Go); 8] = [
     (Some(Icon::SplitRight), "Splits and tabs", "Split any pane, maximize one, or type into every pane of a tab at once.", "Ctrl+Shift+E", Go::Section(Section::Keys)),
     (Some(Icon::Search), "Command palette", "Every action, view, theme and setting, a few keystrokes away.", "Ctrl+Shift+P", Go::Palette),
-    (Some(Icon::Files), "Explorer", "The focused pane's project tree, with a file, Markdown and image viewer.", "", Go::View(View::Files)),
+    (Some(Icon::Files), "Files", "The focused pane's project tree, with a file, Markdown and image viewer.", "", Go::View(View::Files)),
     (Some(Icon::Git), "Source control", "Changed files with their diffs, and the branch's recent commits.", "", Go::View(View::Changes)),
     (Some(Icon::Play), "Launchpad", "Save the commands that start a project, then run them in one click.", "", Go::View(View::Launch)),
     (Some(Icon::History), "History", "Reopen closed tabs and your last session, with their folders and splits.", "Ctrl+Shift+H", Go::View(View::History)),
@@ -626,7 +626,7 @@ impl STerm {
                 });
             }
             Section::Explorer => {
-                heading(ui, theme, "Explorer", "The Files view. Extra folders are stacked under the focused pane's project.");
+                heading(ui, theme, "Files", "The project's tree. Extra folders are stacked under the focused pane's project.");
                 group(ui, theme, "Folders");
                 ui.add_space(8.0);
                 ui.label(RichText::new("The focused pane's project is always shown first.").size(11.5).color(theme.muted));
@@ -663,7 +663,7 @@ impl STerm {
                 };
                 let valid = !new.trim().is_empty() && full.is_dir();
                 let mut add = false;
-                row(ui, theme, "Add folder", if new.trim().is_empty() || valid { "A path. The Explorer's ⋯ menu can browse for one." } else { "Not a folder." }, |ui| {
+                row(ui, theme, "Add folder", if new.trim().is_empty() || valid { "A path. The Files view's ⋯ menu can browse for one." } else { "Not a folder." }, |ui| {
                     if ui.add_enabled(valid, egui::Button::new("Add")).clicked() {
                         add = true;
                     }

@@ -264,17 +264,6 @@ pub(super) fn key_hint(p: &Painter, look: &Look, right: Pos2, keys: &str, h: f32
     r
 }
 
-/// A count badge, 18 high: the waiting one in the warning fill with dark ink. Placed with its left end at `left`.
-pub(super) fn badge(p: &Painter, look: &Look, left: Pos2, n: &str, warn: bool) -> Rect {
-    let (fill, ink) = if warn { (look.warn_fill, look.on_warn) } else { (look.raised2, look.ink1) };
-    let g = p.layout_no_wrap(n.to_string(), FontId::new(11.0, FontFamily::Name(crate::fonts::MONO_BOLD.into())), ink);
-    let w = (g.size().x + 12.0).max(18.0);
-    let r = Rect::from_min_size(pos2(left.x, left.y - 9.0), vec2(w, 18.0));
-    p.rect_filled(r, 9.0, fill);
-    p.galley(r.center() - g.size() / 2.0, g, ink);
-    r
-}
-
 /// The waiting mark: a warning disc with a dark "!".
 pub(super) fn wait_disc(p: &Painter, look: &Look, c: Pos2, d: f32) {
     p.circle_filled(c, d / 2.0, look.warn_fill);

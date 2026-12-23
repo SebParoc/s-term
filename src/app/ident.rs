@@ -127,6 +127,16 @@ impl Idents {
     }
 }
 
+/// A command as a name: of a path in it only the last part, which is what tells it from others ("python3
+/// /home/ana/thesis/train.py" is python3 train.py).
+fn brief(line: &str) -> String {
+    let word = |w: &str| {
+        let path = (w.matches('/').count() > 1 || w.starts_with('/')) && !w.contains("://") && !w.contains(['\'', '"', '=', '\\', '$', '`', '(', '|', '>', '<', ';']);
+        path.then(|| w.trim_end_matches('/').rsplit('/').next().unwrap_or(w).to_string()).filter(|w| !w.is_empty()).unwrap_or_else(|| w.to_string())
+    };
+    line.split(' ').map(word).collect::<Vec<_>>().join(" ")
+}
+
 impl STerm {
     /// Makes `self.idents.by_pane` for this frame.
     pub(super) fn idents(&mut self) {
@@ -154,9 +164,9 @@ impl STerm {
             let ran = Some(command_line(&p.ran)).filter(|l| !l.is_empty() && *l != shell);
             let (name, was, bare) = match (agent, run.as_ref().and_then(|c| c.text.clone()), running) {
                 (Some(a), ..) => (a.name.clone(), false, false),
-                (None, Some(text), _) => (text, idle, false),
-                (None, None, Some(cmd)) => (command_line(cmd), false, false),
-                (None, None, None) => ran.map_or_else(|| (shell.clone(), false, true), |l| (l, idle, false)),
+                (None, Some(text), _) => (brief(&text), idle, false),
+                (None, None, Some(cmd)) => (brief(&command_line(cmd)), false, false),
+                (None, None, None) => ran.map_or_else(|| (shell.clone(), false, true), |l| (brief(&l), idle, false)),
             };
             // A pane the History hasn't read yet (it reads every 2 s) is asked once a frame until it has.
             let cwd = live.map_or_else(|| p.cwd(), |l| l.cwd.clone());
@@ -277,6 +287,16 @@ mod tests {
 
     /// A new agent takes the first of the colours no live agent wears, here or in another window, and keeps it; when all
     /// are worn, the one worn least.
+    #[test]
+    fn a_path_in_a_command_is_named_by_its_end() {
+        let b = super::brief;
+        assert_eq!(b("python3 /home/ana/thesis/train.py --lr 0.1"), "python3 train.py --lr 0.1");
+        assert_eq!((b("/bin/bash /tmp/tick.sh"), b("cd ~/a/b/")), ("bash tick.sh".into(), "cd b".into()));
+        for same in ["cargo test", "vim src/model.py", "curl https://a.org/b/c", "ls /", "grep -r 'a/b/c d' .", "x --out=/a/b/c"] {
+            assert_eq!(b(same), same);
+        }
+    }
+
     #[test]
     fn a_new_agent_takes_a_free_colour_and_keeps_it() {
         let mut ids = Idents::default();
