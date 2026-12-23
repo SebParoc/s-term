@@ -405,7 +405,11 @@ fn page(ui: &egui::Ui, look: &Look, room: Rect, id: Id, keys: Option<&str>, star
     let places = flow(ui, w, &offers);
     let started = if offers.is_empty() { 0.0 } else { TITLE + places.last().map_or(0.0, |r| r.max.y) + GAP };
     let tries = if new { start.tries.len() } else { 0 };
-    let (talks, projects) = share(room.height() - 16.0, started, here.talks.len(), others.len());
+    let (mut talks, projects) = share(room.height() - 16.0, started, here.talks.len(), others.len());
+    if talks == 0 && !offers.is_empty() {
+        // (A small pane: what can be gone on with is worth more than all that can be started; one line of that stays.)
+        talks = share(room.height() - 16.0, TITLE + BUTTON, here.talks.len(), 0).0;
+    }
 
     let mut y = room.min.y;
     let title = |y: &mut f32, s: &str| {

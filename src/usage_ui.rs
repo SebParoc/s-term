@@ -919,7 +919,7 @@ fn rest(p: &mut panel::Body, theme: &Theme, who: &[Eater], total: &Spend, mut ad
     let usd = total.usd.map(|x| (x - shown.iter().filter_map(|e| e.spend.usd).sum::<f64>()).max(0.0)).filter(|x| *x >= 0.005);
     let left = Spend { usd, tokens: of(|s| s.tokens), unpriced: of(|s| s.unpriced), ..total.clone() };
     let Some(value) = left.short() else { return };
-    let row = Row::new("Everything else").value(&value).quiet(true);
+    let row = Row::new("The rest").value(&value).quiet(true);
     if who.len() > EATERS {
         p.fold_row("rest", row, |p| who[EATERS..].iter().take(8).for_each(|e| add(p, e)));
     } else {

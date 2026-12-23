@@ -32,7 +32,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 6] = [
     ("Agents", &[("answer-1", "Answer who waits: 1, 2 or 3"), ("next-waiting", "Go to who waits"), ("write-to-agent", "Write to one"), ("new-branch", "New task")]),
     ("Panes", &[("new-tab", "New tab"), ("split-right", "Split right"), ("split-down", "Split down"), ("zoom-pane", "Maximize, or back"), ("close-pane", "Close"), ("reopen-closed", "Reopen the last closed")]),
     ("In this pane", &[("find", "Find in the output"), ("copy-last-output", "Copy the last output"), ("pick-text", "Pick text by a letter"), ("ask-selection", "Ask about the selection")]),
-    ("Beside the panes", &[("toggle-sidebar", "Files"), ("review", "Review"), ("review-next", "Review: the next change"), ("review-prev", "Review: the one before"), ("commit-message", "Review: write the message"), ("history", "History"), ("usage", "AI usage"), ("launchpad", "Launchpad"), ("file", "The file, away or back")]),
+    ("Beside the panes", &[("toggle-sidebar", "Files"), ("review", "Review"), ("review-next", "Next change"), ("review-prev", "The change before"), ("commit-message", "Commit message"), ("history", "History"), ("usage", "AI usage"), ("launchpad", "Launchpad"), ("file", "The file, away or back")]),
     ("Window", &[("new-window", "New window"), ("quit", "Quit S-term")]),
 ];
 
@@ -135,7 +135,7 @@ fn card(ctx: &egui::Context, look: &Look, theme: &crate::theme::Theme, area: Rec
                     look::text_cut(p, pos2(x, cy), what, look::ui(13.0, W::Regular), look.ink2, at.x + COL_W - 12.0 - x);
                 }
             }
-            look::text_cut(p, pos2(r.min.x, r.max.y - 8.0), "Alt+arrows: the next pane, with Shift to move it there   ·   Alt+1 to 9: a tab   ·   Ctrl+Alt+Up and Down: from command to command", look::ui(12.5, W::Regular), look.ink3, r.width() - 10.0);
+            look::text_cut(p, pos2(r.min.x, r.max.y - 8.0), "Alt+arrows: the next pane, with Shift to move it there   ·   Alt+1 to 9: a tab   ·   Ctrl+Alt+Up and Down: a command", look::ui(12.5, W::Regular), look.ink3, r.width() - 10.0);
         });
     });
 }

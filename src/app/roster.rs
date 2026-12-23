@@ -1675,7 +1675,7 @@ impl STerm {
                                     ui.painter().text(chip.center(), Align2::CENTER_CENTER, n.to_string(), look::ui(11.0, W::SemiBold), look.frame);
                                 }
                                 let whole = c.menu.as_ref().and_then(|m| m.options.get(i)).cloned().unwrap_or_else(|| match lay.labels[i].as_str() {
-                                    AGAIN => "Goes on with the same conversation".into(),
+                                    AGAIN => a.ended.iter().flatten().next().map_or(String::new(), |line| format!("Runs: {line}")),
                                     "Reply" => "Write to it from here".into(),
                                     _ => "Tells it: Try again".into(),
                                 });
@@ -1783,7 +1783,7 @@ impl STerm {
             }
             p.galley_with_override_text_color(pos2(rr.min.x + 6.0, rr.center().y - g.size().y / 2.0), g, if on_reply { look.ink1 } else { crate::theme::lerp_color(look.ink3, look.ink2, hot) });
             let keys = self.keys_for("write-to-agent").map(|k| format!("\n{k} writes to the agent that has waited longest")).unwrap_or_default();
-            let tip = if ended.is_some() { "Goes on with the same conversation".to_string() } else { format!("Tell it what's next without leaving this pane{keys}") };
+            let tip = if let Some(Some(line)) = ended { format!("Runs: {line}") } else { format!("Tell it what's next without leaving this pane{keys}") };
             if resp.on_hover_text(tip).clicked() {
                 if ended.is_some() {
                     self.try_again(row);

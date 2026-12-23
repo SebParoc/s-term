@@ -63,7 +63,7 @@ pub(super) struct Ended {
     run: Option<u64>,
     pub code: Option<i32>,
     pub at: i64,
-    /// The line that goes on with its conversation.
+    /// The line that goes on with its conversation, or when that isn't known the one that started it.
     pub again: Option<String>,
     /// Its command line: the History says for up to two seconds more that it runs.
     argv: Vec<String>,
@@ -259,7 +259,7 @@ impl STerm {
                         run: last.as_ref().map(|c| c.n),
                         code: last.as_ref().and_then(|c| c.code),
                         at: crate::history::now(),
-                        again: live.and_then(|l| crate::history::resume_line(l.agent.as_ref()?, &l.command)),
+                        again: live.and_then(|l| crate::history::resume_line(l.agent.as_ref()?, &l.command)).or_else(|| last.as_ref().and_then(|c| c.text.clone())),
                         argv: live.map(|l| l.command.clone()).unwrap_or_default(),
                     }),
                     (None, Some(e)) if still_ended(e, last.as_ref().map(|c| c.n), last.as_ref().map_or(running.is_some_and(|c| *c != e.argv), |c| c.running())) => {
