@@ -135,6 +135,10 @@ pub struct Grid<T> {
 
     /// Maximum number of lines in history.
     max_scroll_limit: usize,
+
+    /// How many lines went up past the screen's top so far, those the history has forgotten included.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    scrolled: u64,
 }
 
 impl<T: GridCell + Default + PartialEq> Grid<T> {
@@ -142,12 +146,18 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         Grid {
             raw: Storage::with_capacity(lines, columns),
             max_scroll_limit,
+            scrolled: 0,
             display_offset: 0,
             saved_cursor: Cursor::default(),
             cursor: Cursor::default(),
             lines,
             columns,
         }
+    }
+
+    /// The number of the screen's first line, counting every line that was printed: it goes on when the history is full.
+    pub fn scrolled(&self) -> u64 {
+        self.scrolled
     }
 
     /// Update the size of the scrollback history.
@@ -272,6 +282,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         if region.start == 0 {
             // Create scrollback for the new lines.
             self.increase_scroll_limit(positions);
+            self.scrolled += positions as u64;
 
             // Swap the lines fixed at the top to their target positions after rotation.
             //

@@ -222,6 +222,19 @@ impl STerm {
         }
     }
 
+    /// The projects open here, then those worked in last, for a phone that opens a pane.
+    pub(super) fn recent_roots(&mut self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.projects.list().iter().map(|p| p.root.clone()).collect();
+        let projects = &mut self.projects;
+        for p in by_project(&self.hist.store.entries, &HashSet::new(), |d| root_of(projects, d)) {
+            if !out.contains(&p.root) {
+                out.push(p.root);
+            }
+        }
+        out.truncate(16);
+        out
+    }
+
     /// The project of each of the panes `fresh`, and the others, with their conversations.
     fn read_projects(&mut self, start: &mut Start, fresh: &[PaneId]) {
         let home = std::env::var_os("HOME").map(PathBuf::from);

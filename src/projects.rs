@@ -256,7 +256,7 @@ fn shortstat(s: &str) -> (u32, u32) {
 /// Where `dir` belongs: the checkout it is in, named after its repository, with the branch checked out (a short hash when
 /// detached); else home; else the first folder of its path. A worktree's `.git` is a file naming its own git folder
 /// (`<repo>/.git/worktrees/<name>`), whose HEAD is the worktree's.
-fn place_of(dir: &Path, home: Option<&Path>) -> Place {
+pub fn place_of(dir: &Path, home: Option<&Path>) -> Place {
     if let Some(p) = repo_of(dir) {
         return p;
     }

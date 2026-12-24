@@ -6,7 +6,8 @@
 //! change, reads the others' every 400 ms, and deletes the files of windows that are gone.
 //!
 //! The socket also answers `read <pane> <lines>` and `send <pane>` (the text follows on the next
-//! lines) for the agents in this window's panes, while `Config::agent_messages` is on: see `ctl`.
+//! lines) for the agents in this window's panes, while `Config::agent_messages` is on: see `ctl`. A connection that begins with
+//! `phone` stays open and is `phone`'s, while `Config::phone_panes` is on.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctl::{self, Handle};
 use crate::notify::WaylandActivator;
+use crate::phone::Door;
 use crate::usage_ui::AgentPane;
 
 const POLL: Duration = Duration::from_millis(400);
@@ -72,16 +74,14 @@ impl Wire {
     }
 }
 
-/// This window's panes, for the socket's threads.
-type Handles = Arc<Mutex<HashMap<u64, Handle>>>;
-
 pub struct Peers {
     /// None when off (screenshot mode) or when the folder can't be made.
     dir: Option<PathBuf>,
     mine: Arc<Mutex<Vec<Wire>>>,
     others: Arc<Mutex<Arc<Vec<AgentPane>>>>,
     focus: Receiver<u64>,
-    handles: Handles,
+    /// This window's panes, for the socket's threads.
+    pub door: Arc<Door>,
     /// None on X11, where a window may raise itself.
     activator: Option<WaylandActivator>,
 }
@@ -114,7 +114,7 @@ impl Peers {
         let (tx, focus) = channel();
         let mine: Arc<Mutex<Vec<Wire>>> = Arc::default();
         let others: Arc<Mutex<Arc<Vec<AgentPane>>>> = Arc::default();
-        let handles = Handles::default();
+        let door: Arc<Door> = Arc::default();
         let dir = windows_dir().filter(|d| on && std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).is_ok());
         if let Some(d) = &dir {
             let me = std::process::id();
@@ -122,28 +122,28 @@ impl Peers {
             // A file left by an earlier process with this pid.
             let _ = std::fs::remove_file(&sock);
             if let Ok(listener) = UnixListener::bind(&sock) {
-                let (ctx, handles, activator) = (ctx.clone(), handles.clone(), activator.clone());
+                let (ctx, door, activator) = (ctx.clone(), door.clone(), activator.clone());
                 let _ = std::thread::Builder::new().name("s-term-peers-listen".into()).spawn(move || {
                     for stream in listener.incoming().flatten() {
                         // Sending a message takes a moment, and must not hold up the next request.
-                        let (tx, ctx, handles, activator) = (tx.clone(), ctx.clone(), handles.clone(), activator.clone());
-                        let _ = std::thread::Builder::new().name("s-term-peers-serve".into()).spawn(move || serve(stream, &tx, &ctx, &handles, activator.as_ref()));
+                        let (tx, ctx, door, activator) = (tx.clone(), ctx.clone(), door.clone(), activator.clone());
+                        let _ = std::thread::Builder::new().name("s-term-peers-serve".into()).spawn(move || serve(stream, &tx, &ctx, &door, activator.as_ref()));
                     }
                 });
             }
             let (d, m, o) = (d.clone(), mine.clone(), others.clone());
             let _ = std::thread::Builder::new().name("s-term-peers".into()).spawn(move || poll(d, me, m, o, ctx));
         }
-        Self { dir, mine, others, focus, handles, activator }
+        Self { dir, mine, others, focus, door, activator }
     }
 
     /// Makes a new pane reachable by agents in other panes.
     pub fn add_pane(&self, id: u64, handle: Handle) {
-        lock(&self.handles).insert(id, handle);
+        lock(&self.door.handles).insert(id, handle);
     }
 
     pub fn remove_pane(&self, id: u64) {
-        lock(&self.handles).remove(&id);
+        lock(&self.door.handles).remove(&id);
     }
 
     /// This window's agent panes, for the other windows.
@@ -207,8 +207,12 @@ enum Request {
 }
 
 /// Answers one connection: `focus` and `raise` get no reply, the others `ok` and their output or `error` and why.
-fn serve(mut s: UnixStream, focus: &Sender<u64>, ctx: &egui::Context, handles: &Handles, activator: Option<&WaylandActivator>) {
-    let Some(req) = read_request(&mut s) else { return };
+fn serve(mut s: UnixStream, focus: &Sender<u64>, ctx: &egui::Context, door: &Arc<Door>, activator: Option<&WaylandActivator>) {
+    let req = match read_request(&mut s) {
+        Some(Asked::Once(req)) => req,
+        Some(Asked::Phone(rest)) => return crate::phone::serve(s, rest, door, || crate::config::Config::load().phone_panes),
+        None => return,
+    };
     let pane = match req {
         Request::Focus(pane) => {
             if focus.send(pane).is_ok() {
@@ -225,7 +229,7 @@ fn serve(mut s: UnixStream, focus: &Sender<u64>, ctx: &egui::Context, handles: &
         }
         Request::Read { pane, .. } | Request::Send { pane, .. } => pane,
     };
-    let handle = lock(handles).get(&pane).cloned();
+    let handle = lock(&door.handles).get(&pane).cloned();
     // The setting is read from the file, so turning it off in one window turns it off in all of them.
     let res = if !crate::config::Config::load().agent_messages {
         Err("This is off. The user can turn on \"Let agents message each other\" in S-term's Settings > AI tools.".to_string())
@@ -240,16 +244,32 @@ fn serve(mut s: UnixStream, focus: &Sender<u64>, ctx: &egui::Context, handles: &
     let _ = s.write_all(match res { Ok(out) => format!("ok\n{out}"), Err(e) => format!("error\n{e}") }.as_bytes());
 }
 
-/// Reads a request, which ends where the client stops writing.
-fn read_request(s: &mut UnixStream) -> Option<Request> {
+/// What a connection is for.
+enum Asked {
+    Once(Request),
+    /// A phone's, with what it sent after its first line already.
+    Phone(Vec<u8>),
+}
+
+/// Reads a request, which ends where the client stops writing; a phone's connection begins at its first line.
+fn read_request(s: &mut UnixStream) -> Option<Asked> {
     let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
     let max = ctl::MAX_TEXT + 64;
-    let mut buf = Vec::new();
-    s.take(max as u64 + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() > max {
-        return None;
+    let hello = format!("{}\n", crate::phone::HELLO);
+    let (mut buf, mut part) = (Vec::new(), [0; 4096]);
+    loop {
+        let n = s.read(&mut part).ok()?;
+        buf.extend_from_slice(&part[..n]);
+        if buf.starts_with(hello.as_bytes()) {
+            return Some(Asked::Phone(buf.split_off(hello.len())));
+        }
+        if buf.len() > max {
+            return None;
+        }
+        if n == 0 {
+            return parse_request(std::str::from_utf8(&buf).ok()?).map(Asked::Once);
+        }
     }
-    parse_request(std::str::from_utf8(&buf).ok()?)
 }
 
 fn parse_request(s: &str) -> Option<Request> {
@@ -355,6 +375,22 @@ fn poll(dir: PathBuf, me: u32, mine: Arc<Mutex<Vec<Wire>>>, others: Arc<Mutex<Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phones_connection_begins_at_its_first_line() {
+        let read = |sent: &[&[u8]], end: bool| {
+            let (mut a, mut b) = UnixStream::pair().unwrap();
+            sent.iter().for_each(|s| a.write_all(s).unwrap());
+            if end {
+                a.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            match read_request(&mut b) { Some(Asked::Phone(rest)) => format!("phone {}", String::from_utf8(rest).unwrap()), Some(Asked::Once(r)) => format!("{r:?}"), None => "none".into() }
+        };
+        assert_eq!(read(&[b"phone\n"], false), "phone ", "it stays open");
+        assert_eq!(read(&[b"pho", b"ne\n{\"do\":\"close\"}\n"], false), "phone {\"do\":\"close\"}\n");
+        assert_eq!(read(&[b"focus 12\n"], true), "Focus(12)");
+        assert_eq!([read(&[b"focus 12\n"], false), read(&[b"phone"], true)], ["none", "none"]);
+    }
 
     #[test]
     fn requests_and_files() {

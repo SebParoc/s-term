@@ -48,6 +48,7 @@ and the PTY, and [`egui`/`eframe`](https://github.com/emilk/egui) for the window
 - [Ask S-term](#ask-s-term)
 - [Side panel](#side-panel): [Files](#files), [Review](#review), [Source control](#source-control), [Branches and worktrees](#branches-and-worktrees), [Launchpad](#launchpad),
   [History](#history), [Agents messaging each other](#agents-messaging-each-other), [AI usage](#ai-usage)
+- [On your phone](#on-your-phone)
 - [The box](#the-box)
 - [Settings](#settings)
 - [Shell prompt](#shell-prompt)
@@ -595,6 +596,19 @@ the browsers that only fail (`~/.cache/s-term/no-browser`), for at most 20 secon
 says so, and S-term doesn't ask again by itself: **Sign in** runs `agy` in a new pane, and the limits show up within a
 minute or so of signing in there. **Try again** asks once more.
 
+## On your phone
+
+[S-viewer](https://github.com/SebParoc/s-viewer), an Android app with a small program on this PC, has a section with S-term's
+panes: the list of them and what each is at, a pane with text that fits the phone, a line to write commands in, the keys a phone's
+keyboard doesn't have, and buttons that answer what an agent asks. What you type there runs here. It can open new panes too, and
+it starts S-term if no window is open.
+
+- **One size at a time:** while the phone shows a pane, the pane has the phone's size, and says so here at its lower right corner.
+  Type in it, or click that, and it has this window's size again. The phone then offers to take it back.
+- **Hidden windows answer too**, and so does a locked PC. A PC that is asleep doesn't.
+- **Who can do this:** S-viewer's program asks the phone for its PIN. On this PC, any program you run could use the same way in.
+  Settings → Terminal → *Panes in S-viewer* closes it.
+
 ## The box
 
 `Ctrl+Shift+P`, or a click on the island, opens one search over everything:
@@ -632,7 +646,7 @@ controls, `Space` or `Enter` flips a switch or picks, and the arrow keys change 
 | Section | What's in it |
 |---|---|
 | Appearance | Theme (dark: Neon, Midnight, Ember, Aurora, Graphite, Atelier, Full Moon; light: Daylight, Paper), dark, light or as the desktop has it, glass (off, a touch, middle, rich: light and depth on the frame, the stage's head, the island and what floats; the panes stay solid), font family, size, line height and ligatures, what zoom scales (terminal text or the whole interface), animations, cursor glide and blink, pane title bars, what a new pane offers, marking each command, dimming inactive panes, usage in the roster, the system title bar, minimize and maximize buttons |
-| Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, asking before something that runs is closed, what closing the window does with it, remembering closed tabs, reopening the last session at startup, what an agent did meanwhile, desktop notifications |
+| Terminal | Shell command, scrollback, where new tabs open, what goes before the `❯`, cursor style, scroll speed, copy on select, asking before something that runs is closed, what closing the window does with it, remembering closed tabs, reopening the last session at startup, what an agent did meanwhile, desktop notifications, the panes in S-viewer's [phone app](#on-your-phone) |
 | Files | Extra folders, hidden files, git-ignored files, the editor, offering to clean up worktrees, opening the panel at startup |
 | Assistant | Provider and API key, model, running commands without asking |
 | AI tools | Which tools to track, what the activity heatmap measures, letting agents message each other, the Claude Code status-line hook |
@@ -834,7 +848,8 @@ glibc as new as yours.
 | `src/shell.rs` | How bash, zsh and fish are started so that they read S-term's prompt script after your own files |
 | `src/commands.rs` | The commands run in a pane (OSC 133): their text, output, result and time, folding, what a click in the command line sends, and the shells' history files |
 | `src/status.rs` | The Program Status Protocol (OSC 7501): reads each pane's output on its I/O thread, answers the probe, keeps what each program says it is doing, and notifies while the window isn't drawn |
-| `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows. Its socket also answers `s-term read` and `send` |
+| `src/peers.rs` | The other S-term windows: shares each window's agent panes and passes "go to this pane" between windows. Its socket also answers `s-term read` and `send`, and lets a phone in |
+| `src/phone.rs` | The panes on a phone, through S-viewer: the list, a pane's screen as styled lines, what is typed there. S-viewer's `PROTOCOL.md` has the messages |
 | `src/layout.rs` | The split tree |
 | `src/search.rs` | Scrollback search across wrapped lines |
 | `src/links.rs` | Finding the web address, OSC 8 hyperlink, file (`path:line` and the like) or folder at a place in the text, and all that is worth picking on a screen |

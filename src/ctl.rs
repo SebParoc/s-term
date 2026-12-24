@@ -10,11 +10,11 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event_loop::{EventLoopSender, Msg};
-use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::event_loop::Msg;
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Term, TermMode};
 
-use crate::pane::{self, Listener, PaneId};
+use crate::pane::{self, Fit, PaneId};
 use crate::peers;
 
 /// Longest message `send` takes, in bytes.
@@ -24,31 +24,29 @@ const SHOWN: Duration = Duration::from_secs(3);
 /// How long an agent that was just started may take to show its input box (a sign-in or a question may come first).
 const STARTS: Duration = Duration::from_secs(90);
 /// Between the text and its Enter: agents take an Enter that comes right with a paste for a line break.
-const BEFORE_ENTER: Duration = Duration::from_millis(200);
+pub const BEFORE_ENTER: Duration = Duration::from_millis(200);
 
 /// What the control socket needs of a pane.
 #[derive(Clone)]
 pub struct Handle {
-    term: Arc<FairMutex<Term<Listener>>>,
-    io: EventLoopSender,
-    shell_pid: u32,
+    pub fit: Arc<Fit>,
 }
 
 impl Handle {
-    pub fn new(term: Arc<FairMutex<Term<Listener>>>, io: EventLoopSender, shell_pid: u32) -> Self {
-        Self { term, io, shell_pid }
+    pub fn new(fit: Arc<Fit>) -> Self {
+        Self { fit }
     }
 
     /// The agent in the foreground right now: its process group and tool. Never cached, since what's
     /// typed after it quits would go to the shell.
     fn agent(&self) -> Result<(u32, &'static str), String> {
-        let pgid = pane::foreground_pgid_of(self.shell_pid);
+        let pgid = pane::foreground_pgid_of(self.fit.shell);
         pgid.and_then(|pg| Some((pg, pane::ai_tool_of(pg)?))).ok_or_else(|| "No agent is running in that pane.".into())
     }
 
     pub fn read(&self, lines: usize) -> Result<String, String> {
         self.agent()?;
-        Ok(pane::text_tail_of(&self.term.lock(), lines))
+        Ok(pane::text_tail_of(&self.fit.term.lock(), lines))
     }
 
     /// Pastes `text` into the agent's input box and presses Enter, but only once the box shows exactly
@@ -63,10 +61,10 @@ impl Handle {
         if text.is_empty() {
             return Err("The message is empty.".into());
         }
-        if !self.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
+        if !self.fit.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
             return Err(format!("{name} isn't ready for input yet. Nothing was typed."));
         }
-        let screen = || pane::lines_from(&self.term.lock(), 0);
+        let screen = || pane::lines_from(&self.fit.term.lock(), 0);
         let before = screen();
         self.write(format!("\x1b[200~{text}\x1b[201~"));
         let start = Instant::now();
@@ -84,7 +82,7 @@ impl Handle {
         if self.agent() != Ok(agent) || !in_input_box(&before, &screen(), &text) {
             return Err(format!("Not sent: {name}'s screen changed before Enter was pressed. Check with `s-term read`."));
         }
-        self.write("\r".into());
+        self.write("\r");
         Ok(format!("Sent to {name}."))
     }
 
@@ -92,8 +90,8 @@ impl Handle {
     pub fn send_first(&self, text: &str) -> Result<String, String> {
         let start = Instant::now();
         loop {
-            let takes = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-            if takes && self.agent().is_ok() && has_box(&pane::lines_from(&self.term.lock(), 0)) {
+            let takes = self.fit.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+            if takes && self.agent().is_ok() && { let term = self.fit.term.lock(); has_box(&pane::lines_from(&term, 0), term.columns()) } {
                 break;
             }
             if start.elapsed() > STARTS {
@@ -114,20 +112,20 @@ impl Handle {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let name = tool_name(self.agent()?.1);
         let gone = || format!("{name}'s question changed or went away, so nothing more was pressed.");
-        let now = || menu(&pane::lines_from(&self.term.lock(), 0)).filter(|m| m.same_question(seen));
+        let now = || on_screen(&self.fit.term.lock()).filter(|m| m.same_question(seen));
         if pick >= seen.options.len() {
             return Err(gone());
         }
         let start = Instant::now();
         let mut m = now().ok_or_else(gone)?;
         while m.selected != pick {
-            let app = self.term.lock().mode().contains(TermMode::APP_CURSOR);
+            let app = self.fit.term.lock().mode().contains(TermMode::APP_CURSOR);
             self.write(match (m.selected < pick, app) {
                 (true, false) => "\x1b[B",
                 (false, false) => "\x1b[A",
                 (true, true) => "\x1bOB",
                 (false, true) => "\x1bOA",
-            }.into());
+            });
             let was = m.selected;
             while m.selected == was {
                 if start.elapsed() > SHOWN {
@@ -137,7 +135,7 @@ impl Handle {
                 m = now().ok_or_else(gone)?;
             }
         }
-        self.write("\r".into());
+        self.write("\r");
         // (Until the agent has taken it, another click on the same card must not press Enter again: that could answer its next question.)
         let pressed = Instant::now();
         while now().is_some() && pressed.elapsed() < Duration::from_secs(1) {
@@ -146,8 +144,8 @@ impl Handle {
         Ok(())
     }
 
-    fn write(&self, s: String) {
-        let _ = self.io.send(Msg::Input(s.into_bytes().into()));
+    pub fn write(&self, s: impl Into<Vec<u8>>) {
+        let _ = self.fit.io.send(Msg::Input(s.into().into()));
     }
 }
 
@@ -168,12 +166,19 @@ impl Menu {
     }
 }
 
+/// The menu a terminal shows now.
+pub fn on_screen<T>(term: &Term<T>) -> Option<Menu> {
+    menu(&pane::lines_from(term, 0), term.columns())
+}
+
 /// The menu at the bottom of the screen: the last rows numbered from 1 one after another ("❯ 1. Yes", "  2. No"),
 /// at least two, exactly one behind a prompt character. A numbered list in the conversation has none selected,
 /// and the input box sits between rules, so text typed there ("❯ 3. x") never joins a list above it.
-pub fn menu(rows: &[String]) -> Option<Menu> {
+/// An agent breaks an option that is longer than its `cols` columns itself, and goes on under where its words began.
+pub fn menu(rows: &[String], cols: usize) -> Option<Menu> {
+    let edge = |c: char| c.is_whitespace() || c == '│';
     let item = |r: &String| {
-        let r = r.trim_matches(|c: char| c.is_whitespace() || c == '│');
+        let r = r.trim_matches(edge);
         let (mark, r) = match r.strip_prefix(['>', '❯', '›']) {
             Some(r) => (true, r.trim_start()),
             None => (false, r),
@@ -186,8 +191,24 @@ pub fn menu(rows: &[String]) -> Option<Menu> {
     type Run = Vec<(bool, String)>;
     // The runs and the row each began on.
     let (mut last, mut run): ((Run, usize), (Run, usize)) = ((Vec::new(), 0), (Vec::new(), 0));
+    // Where the words of the last option began, and where its row ended.
+    let (mut words, mut end) = (0, 0);
     for (i, r) in rows.iter().enumerate() {
-        match item(r) {
+        let (text, full) = (r.trim_matches(edge), r.trim_end_matches(edge).chars().count());
+        let begins = full.saturating_sub(text.chars().count());
+        let found = item(r);
+        if let (None, Some((_, label)), Some(word)) = (&found, run.0.last_mut(), text.split(' ').next().filter(|w| !w.is_empty())) {
+            // Only where that word had no room (a box leaves up to four columns free): what an option means may follow it too.
+            if begins == words && end + 1 + word.chars().count() + 4 > cols {
+                *label = format!("{label} {text}");
+                end = full;
+                continue;
+            }
+        }
+        if let Some((.., label)) = &found {
+            (words, end) = (full - label.chars().count(), full);
+        }
+        match found {
             Some((n, mark, label)) if n == run.0.len() + 1 => {
                 if run.0.is_empty() {
                     run.1 = i;
@@ -289,9 +310,9 @@ fn prompt_rows(rows: &[String]) -> Vec<String> {
 
 /// Whether an input box shows: a line that begins with a prompt character, empty or not, and no menu, whose selected option
 /// begins with one too.
-fn has_box(rows: &[String]) -> bool {
+fn has_box(rows: &[String], cols: usize) -> bool {
     let at = |r: &String| r.trim_start_matches(|c: char| c.is_whitespace() || c == '│').starts_with(['>', '❯', '›']);
-    rows.iter().any(at) && menu(rows).is_none()
+    rows.iter().any(at) && menu(rows, cols).is_none()
 }
 
 /// What agents show in place of a long paste: `[Pasted text #1 +71 lines]`.
@@ -457,40 +478,51 @@ mod tests {
         rows(&format!("> [From Codex in pane 2] old one\n  Done.\n{RULE}\n{input}\n{RULE}\n  ? for shortcuts"))
     }
 
+    fn m_options(rows: &[String]) -> Vec<String> {
+        menu(rows, 200).unwrap().options
+    }
+
     #[test]
     fn a_menu_is_read_from_the_screen_only_when_it_is_one() {
         // Claude Code's permission dialog, with the hint line under it.
         let claude = rows(" Bash command\n\n   cargo test --locked usage::\n   Run the usage tests\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test commands in /x/s-term\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel · Tab to amend");
-        let m = menu(&claude).unwrap();
+        let m = menu(&claude, 200).unwrap();
         assert_eq!(m.options, ["Yes", "Yes, and don't ask again for cargo test commands in /x/s-term", "No, and tell Claude what to do differently (esc)"]);
         assert_eq!(m.selected, 0);
         // Codex's, selected further down, and one in a box.
-        let m = menu(&rows("  Would you like to run the following command?\n  $ cargo test\n  1. Yes, proceed (y)\n› 2. Yes, and don't ask again for this command (a)\n  3. No, and tell Codex what to do differently (esc)")).unwrap();
+        let m = menu(&rows("  Would you like to run the following command?\n  $ cargo test\n  1. Yes, proceed (y)\n› 2. Yes, and don't ask again for this command (a)\n  3. No, and tell Codex what to do differently (esc)"), 200).unwrap();
         assert_eq!((m.options.len(), m.selected), (3, 1));
-        assert_eq!(menu(&rows("│ Allow?          │\n│ ❯ 1. Yes        │\n│   2. No         │")).unwrap().options, ["Yes", "No"]);
+        assert_eq!(menu(&rows("│ Allow?          │\n│ ❯ 1. Yes        │\n│   2. No         │"), 200).unwrap().options, ["Yes", "No"]);
         // The last menu on the screen, not an older one above it.
-        let m = menu(&rows("❯ 1. Old\n  2. Older\nsome output\n  1. Allow\n❯ 2. Deny")).unwrap();
+        let m = menu(&rows("❯ 1. Old\n  2. Older\nsome output\n  1. Allow\n❯ 2. Deny"), 200).unwrap();
         assert_eq!((m.options[0].as_str(), m.selected), ("Allow", 1));
         // Not menus: a numbered list in the conversation (nothing selected), a lone item, the input box
         // holding "1. x", a gap in the numbers, two rows selected.
-        assert_eq!(menu(&rows("● Plan:\n  1. Read the file\n  2. Fix the test\n❯ ")), None);
-        assert_eq!(menu(&rows("❯ 1. Yes")), None);
-        assert_eq!(menu(&rows("  1. Read\n  2. Fix\n──────\n❯ 3. what I typed\n──────")), None);
-        assert_eq!(menu(&rows("❯ 1. Yes\n  3. No")), None);
-        assert_eq!(menu(&rows("❯ 1. Yes\n❯ 2. No")), None);
-        assert_eq!(menu(&[]), None);
+        assert_eq!(menu(&rows("● Plan:\n  1. Read the file\n  2. Fix the test\n❯ "), 200), None);
+        assert_eq!(menu(&rows("❯ 1. Yes"), 200), None);
+        assert_eq!(menu(&rows("  1. Read\n  2. Fix\n──────\n❯ 3. what I typed\n──────"), 200), None);
+        assert_eq!(menu(&rows("❯ 1. Yes\n  3. No"), 200), None);
+        assert_eq!(menu(&rows("❯ 1. Yes\n❯ 2. No"), 200), None);
+        assert_eq!(menu(&[], 200), None);
+        // On a phone's 54 columns: Claude Code breaks the longer options itself, in a box too.
+        let narrow = " Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test\n      commands in /x/s-term\n   3. No, and tell Claude what to do differently\n      (esc)\n\n Esc to cancel";
+        assert_eq!(menu(&rows(narrow), 48).unwrap().options, m_options(&claude));
+        let boxed: Vec<String> = narrow.lines().map(|l| format!("│{l:<47}│")).collect();
+        assert_eq!(menu(&boxed, 49).unwrap().options, m_options(&claude));
+        // What follows an option that had room for more is something else: what it means.
+        assert_eq!(menu(&rows("❯ 1. Red\n     Like a rose\n  2. Blue\n     Like the sea"), 54), None);
     }
 
     /// A click answers the question the card showed: two questions can offer the same options (two files to edit),
     /// so the rows above the options must match too. The selection may differ: choosing moves it.
     #[test]
     fn an_answer_is_for_the_question_it_was_given_for() {
-        let claude = menu(&rows(" Bash command\n\n   cargo test --locked usage::\n   Run the usage tests\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No")).unwrap();
+        let claude = menu(&rows(" Bash command\n\n   cargo test --locked usage::\n   Run the usage tests\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No"), 200).unwrap();
         assert_eq!(claude.question, ["Bash command", "cargo test --locked usage::", "Run the usage tests", "Do you want to proceed?"]);
         let edit = |file: &str, sel: usize| {
             let opts = ["Yes", "Yes, allow all edits during this session (shift+tab)", "No, and tell Claude what to do differently (esc)"];
             let list: Vec<String> = opts.iter().enumerate().map(|(i, o)| format!("{} {}. {o}", if i == sel { "❯" } else { " " }, i + 1)).collect();
-            menu(&rows(&format!("● Earlier output\n────────────\n Edit file\n {file}\n Do you want to make this edit to {file}?\n{}", list.join("\n")))).unwrap()
+            menu(&rows(&format!("● Earlier output\n────────────\n Edit file\n {file}\n Do you want to make this edit to {file}?\n{}", list.join("\n"))), 200).unwrap()
         };
         let (a, b) = (edit("src/a.rs", 0), edit("src/b.rs", 0));
         assert_eq!(a.options, b.options);
@@ -498,7 +530,7 @@ mod tests {
         assert!(!a.same_question(&b));
         assert!(a.same_question(&edit("src/a.rs", 2)));
         // At most six rows are taken, the nearest ones.
-        let long = menu(&rows("1\n2\n3\n4\n5\n6\n7\n8\n❯ 1. Yes\n  2. No")).unwrap();
+        let long = menu(&rows("1\n2\n3\n4\n5\n6\n7\n8\n❯ 1. Yes\n  2. No"), 200).unwrap();
         assert_eq!(long.question, ["3", "4", "5", "6", "7", "8"]);
     }
 
@@ -552,9 +584,9 @@ mod tests {
 
     #[test]
     fn a_first_message_waits_for_the_box() {
-        assert!(has_box(&screen(">")) && has_box(&rows("╭────╮\n│ > Type your message │\n╰────╯")));
-        assert!(!has_box(&rows("  Loading…\n")) && !has_box(&[]));
-        assert!(!has_box(&rows("Do you trust this folder?\n❯ 1. Yes\n  2. No")), "a question comes first");
+        assert!(has_box(&screen(">"), 200) && has_box(&rows("╭────╮\n│ > Type your message │\n╰────╯"), 200));
+        assert!(!has_box(&rows("  Loading…\n"), 200) && !has_box(&[], 200));
+        assert!(!has_box(&rows("Do you trust this folder?\n❯ 1. Yes\n  2. No"), 200), "a question comes first");
     }
 
     #[test]

@@ -45,6 +45,7 @@ mod pane;
 mod panels;
 mod status;
 mod peers;
+mod phone;
 mod pricing;
 mod primary;
 mod projects;

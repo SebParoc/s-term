@@ -580,6 +580,10 @@ impl STerm {
                     );
                 });
                 shell_note(ui, theme, &cfg.shell);
+                group(ui, theme, "On your phone");
+                row(ui, theme, "Panes in S-viewer", "The S-viewer app can show these panes and type in them, through its host on this PC. Any program you run could do the same while this is on.", |ui| {
+                    form::switch(ui, theme, "Panes in S-viewer", &mut cfg.phone_panes);
+                });
                 group(ui, theme, "Cursor & scrolling");
                 row(ui, theme, "Cursor style", "\"Auto\" is a thin bar unless the running app asks for a shape (vim, for example).", |ui| {
                     segmented(
@@ -814,7 +818,7 @@ impl STerm {
                     "Let agents message each other",
                     "Agents in S-term's panes can read each other's panes and send each other messages with s-term read and s-term send. Any program you run could do the same, but only in panes running an agent.",
                     |ui| {
-                        form::switch(ui, theme, "Activity heatmap", &mut cfg.agent_messages);
+                        form::switch(ui, theme, "Let agents message each other", &mut cfg.agent_messages);
                     },
                 );
                 group(ui, theme, "Claude Code plan limits");

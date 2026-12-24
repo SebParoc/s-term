@@ -263,6 +263,8 @@ pub struct Config {
     pub ai_auto_run: bool,
     /// AI agents in S-term's panes can read and message each other with `s-term read` and `s-term send`.
     pub agent_messages: bool,
+    /// The panes can be seen and used from S-viewer's phone app (`phone.rs`).
+    pub phone_panes: bool,
     /// The Ask popup's size as the user last resized it (the panel, not its shadow); 0 = default.
     pub ask_size: [f32; 2],
     /// The columns of the pane beside Review, as the user last dragged the edge between them; 0 = default.
@@ -384,6 +386,7 @@ impl Default for Config {
             ai_model_gemini: String::new(),
             ai_auto_run: false,
             agent_messages: false,
+            phone_panes: true,
             ask_size: [0.0, 0.0],
             review_cols: 0.0,
             launchers: Vec::new(),

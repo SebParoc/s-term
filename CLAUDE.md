@@ -390,9 +390,16 @@ or sends on a channel, then calls `ctx.request_repaint()`:
 - **Peers** (`peers.rs`, thread `s-term-peers`): each window is its own process. It writes its agent panes (from
   `track_agents`, every 500 ms) to `$XDG_RUNTIME_DIR/s-term/windows/<pid>.json`, reads the other windows' files every
   400 ms, and deletes those of windows that are gone. Each window listens on `<pid>.sock` for `focus <pane>`, `raise <token>`,
-  `read` and `send` (nothing else is accepted). On Wayland only the window the user is in can let another come to the front:
+  `read`, `send` and `phone` (nothing else is accepted). On Wayland only the window the user is in can let another come to the front:
   `Peers::focus` gets an `xdg_activation_v1` token for the click or key and sends it with `raise`, which the other window's
   socket thread uses itself, because a hidden window runs no `update()`. Screenshot mode stays out of it.
+- **A phone** (`phone.rs`): a connection to that socket whose first line is `phone` stays open and carries lines of JSON both
+  ways, for S-viewer's host (its `PROTOCOL.md`, "The terminal", has the messages: change both together). `Config::phone_panes` is
+  on by default and read from the file at each connection. Everything runs on the connection's own threads, from the same
+  `ctl::Handle`s, because a hidden window draws no frames; what only the UI knows (names, projects) is what `Door::tell` got with
+  the last frame. `phone::Bell` wakes a connection when its pane prints. A pane open on a phone has the phone's size
+  (`pane::Fit`): `Pane::resize` only notes the window's, and typing here gives it back. Lines are numbered from the first
+  one ever printed (`Grid::scrolled`, ours in `vendor/alacritty_terminal`), so that the phone can keep those it has.
 - **Agent messages** (`ctl.rs`): `read` and `send` are answered on the socket's own threads through a `ctl::Handle` per
   pane (registered in `spawn_pane`, dropped in `drop_pane`), not by the UI thread, so hidden windows answer too. Keep the
   guards: `Config::agent_messages` is off by default and read from the file on each request, the pane must be running an

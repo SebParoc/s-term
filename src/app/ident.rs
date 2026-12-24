@@ -124,7 +124,7 @@ fn edits_in(edited: &[String], root: &Path, changes: &[Change]) -> Option<Edits>
 }
 
 /// An agent's name: the conversation's title (the agents name their terminal after it), else the tool's name.
-pub(super) fn agent_name(tool: &str, title: &str) -> String {
+pub(crate) fn agent_name(tool: &str, title: &str) -> String {
     let t = super::chrome::tab_title(title).trim();
     // (A folder is what the shell called the terminal before the agent came.)
     if t.is_empty() || t.starts_with(['/', '~']) || t.eq_ignore_ascii_case(tool) || t == "Claude Code" { tool_name(tool).to_string() } else { t.to_string() }
@@ -375,7 +375,7 @@ pub(super) fn tool_name(tool: &str) -> &'static str {
 }
 
 /// A program's command line as it would be typed: its name without its folder, then its arguments.
-pub(super) fn command_line(cmd: &[String]) -> String {
+pub(crate) fn command_line(cmd: &[String]) -> String {
     let name = cmd.first().map(|c| Path::new(c).file_name().map_or_else(|| c.clone(), |n| n.to_string_lossy().into_owned())).unwrap_or_default();
     let line = std::iter::once(name.as_str()).chain(cmd[1.min(cmd.len())..].iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
     line.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect::<String>().trim_end().to_string()

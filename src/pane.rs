@@ -5,7 +5,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
-use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg, Notifier};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term};
@@ -27,6 +27,7 @@ pub struct Listener {
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
+        self.status.bell.ring();
         // Printed again for a window that took the pane over: the bell rang then, and the clipboard has moved on.
         if self.status.replaying() && !matches!(event, Event::Title(_) | Event::ResetTitle) {
             return;
@@ -175,13 +176,177 @@ fn window_size(size: GridSize, cell: egui::Vec2) -> WindowSize {
     }
 }
 
+/// A pane's size. Its window sets it; while a phone shows the pane (`phone.rs`) it is the phone's, and what the window wants
+/// waits, so that programs draw for the screen that is looked at.
+pub struct Fit {
+    pub term: Arc<FairMutex<Term<Listener>>>,
+    pub io: EventLoopSender,
+    pub status: Arc<crate::status::Shared>,
+    pub shell: u32,
+    ring: Option<Arc<Mutex<Ring>>>,
+    at: Mutex<Sizes>,
+}
+
+#[derive(Clone, Copy)]
+struct Sizes {
+    now: GridSize,
+    cell: egui::Vec2,
+    /// What the window last asked for.
+    window: GridSize,
+    /// Which phone has the pane.
+    phone: Option<u64>,
+    /// How often the size changed: lines are in other rows then.
+    changes: u64,
+}
+
+impl Fit {
+    fn at(&self) -> std::sync::MutexGuard<'_, Sizes> {
+        self.at.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn now(&self) -> GridSize {
+        self.at().now
+    }
+
+    /// The lines of the commands `want`, as far as they are in the grid.
+    fn commands(&self, want: &[u64]) -> Vec<(u64, String)> {
+        let term = self.term.lock();
+        let bottom = term.grid().screen_lines() as i32;
+        let from = -(term.grid().history_size() as i32).min(2000);
+        // Enter has been printed once the cursor is under the line (the marks are read before the grid takes them).
+        let below = term.grid().cursor.point.line.0;
+        crate::commands::prompts(&term, from, bottom, false).iter().filter(|p| want.contains(&p.n) && below > p.end).filter_map(|p| Some((p.n, crate::commands::typed(&term, p)?))).collect()
+    }
+
+    /// Reads the lines of new commands into the log (`Pane::read_commands`), for a window that draws no frames.
+    pub fn read_commands(&self) {
+        let want = self.status.log().unread();
+        if !want.is_empty() {
+            let found = self.commands(&want);
+            let mut log = self.status.log();
+            found.into_iter().for_each(|(n, text)| log.set_text(n, text));
+        }
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.at().changes
+    }
+
+    /// Which phone has the pane, if one has.
+    pub fn phone(&self) -> Option<u64> {
+        self.at().phone
+    }
+
+    fn window_size(&self) -> WindowSize {
+        let at = self.at();
+        window_size(at.now, at.cell)
+    }
+
+    /// The window lays the pane out in `size`.
+    fn window(&self, size: GridSize, cell: egui::Vec2) {
+        let mut at = self.at();
+        at.window = size;
+        let size = if at.phone.is_some() { at.now } else { size };
+        self.set(&mut at, size, cell);
+    }
+
+    /// Phone `who` shows the pane, on a screen of `size`. (Not while the window draws: see `phone::frame`.)
+    pub fn to_phone(&self, who: u64, size: GridSize) {
+        let _frame = crate::phone::frame();
+        let mut at = self.at();
+        at.phone = Some(who);
+        let cell = at.cell;
+        self.set(&mut at, size, cell);
+    }
+
+    /// Phone `who` doesn't show it any more: the window has its size back, unless another phone took it meanwhile.
+    pub fn from_phone(&self, who: u64) {
+        let _frame = crate::phone::frame();
+        if self.phone() == Some(who) {
+            self.to_window();
+        }
+    }
+
+    /// The user is at the window again. (Called by the window, or by who holds `phone::frame`.)
+    pub fn to_window(&self) {
+        let mut at = self.at();
+        if at.phone.take().is_some() {
+            let (size, cell) = (at.window, at.cell);
+            self.set(&mut at, size, cell);
+            drop(at);
+            // Its phone hears of it, also when the size stays.
+            self.status.bell.ring();
+        }
+    }
+
+    fn set(&self, at: &mut Sizes, size: GridSize, cell: egui::Vec2) {
+        if size == at.now && cell == at.cell {
+            return;
+        }
+        let below = if size.cols != at.now.cols { self.rows_below_prompt() } else { None };
+        (at.now, at.cell) = (size, cell);
+        at.changes += 1;
+        self.status.set_size(window_size(size, cell));
+        self.term.lock().resize(size);
+        if let Some(r) = &self.ring {
+            r.lock().unwrap_or_else(|e| e.into_inner()).resized(size.cols, size.rows);
+        }
+        if let Some((n, rows)) = below {
+            self.room_for_prompt(n, rows);
+        }
+        let _ = self.io.send(Msg::Resize(window_size(size, cell)));
+        self.status.bell.ring();
+    }
+
+    /// Bash waits at a prompt of one line, wrapped or not: which one, and how many rows under its first the cursor stands.
+    fn rows_below_prompt(&self) -> Option<(u64, i32)> {
+        let n = self.status.log().waiting()?;
+        if foreground_of(self.shell) != ("bash".to_string(), true) {
+            return None;
+        }
+        let term = self.term.lock();
+        let (grid, last) = (term.grid(), term.grid().columns() - 1);
+        if term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) || grid.display_offset() != 0 {
+            return None;
+        }
+        let at = grid.cursor.point.line.0;
+        let p = crate::commands::prompts(&term, 0, grid.screen_lines() as i32, false).into_iter().rev().find(|p| p.n == n && p.col == 0)?;
+        use alacritty_terminal::index::{Column, Line};
+        let wraps = |l: i32| grid[Line(l)][Column(last)].flags.contains(alacritty_terminal::term::cell::Flags::WRAPLINE);
+        (at >= p.top && (p.top..at).all(wraps)).then_some((n, at - p.top))
+    }
+
+    /// Bash draws prompt `n` again when it hears of a new width, from as many rows above the cursor as there were in the old one
+    /// (`rows`): with fewer now it would write over the output above, with more it would leave its beginning there. So the
+    /// place is made as bash takes it to be: nothing from the prompt's first row on, and the cursor `rows` under that. On a full
+    /// screen what stands above goes up for it, into the scrollback.
+    fn room_for_prompt(&self, n: u64, rows: i32) {
+        let mut term = self.term.lock();
+        let lines = term.grid().screen_lines() as i32;
+        let Some(top) = crate::commands::prompts(&term, 0, lines, false).into_iter().rev().find(|p| p.n == n && p.col == 0).map(|p| p.top) else { return };
+        if rows >= lines {
+            return;
+        }
+        let up = (top + rows + 1 - lines).max(0);
+        let text = format!("\x1b[{};1H\x1b[J\x1b[{lines};1H{}\x1b[{};1H", top + 1, "\n".repeat(up as usize), top - up + rows + 1);
+        let mut proc: alacritty_terminal::vte::ansi::Processor = Default::default();
+        for &b in text.as_bytes() {
+            proc.advance(&mut *term, b);
+        }
+        if let Some(r) = &self.ring {
+            r.lock().unwrap_or_else(|e| e.into_inner()).append(text.as_bytes());
+        }
+    }
+}
+
 /// One terminal session: a shell on a PTY plus its emulator state.
 pub struct Pane {
     pub term: Arc<FairMutex<Term<Listener>>>,
     notifier: Notifier,
     pub title: String,
+    /// As it was when this frame began (`Fit` has it, and a phone may change it between two).
     pub size: GridSize,
-    cell: egui::Vec2,
+    fit: Arc<Fit>,
     child_pid: u32,
     /// Fractional wheel scroll not yet applied, in lines.
     pub scroll_accum: f32,
@@ -343,13 +508,15 @@ impl Pane {
         let notifier = Notifier(event_loop.channel());
         status.set_reply(event_loop.channel());
         event_loop.spawn();
+        let at = Sizes { now: size, cell, window: size, phone: None, changes: 0 };
+        let fit = Arc::new(Fit { term: term.clone(), io: notifier.0.clone(), status: status.clone(), shell: child_pid, ring: ring.clone(), at: Mutex::new(at) });
 
         Ok(Self {
             term,
             notifier,
             title: "shell".into(),
             size,
-            cell,
+            fit,
             child_pid,
             scroll_accum: 0.0,
             edge_scroll: 0.0,
@@ -448,69 +615,37 @@ impl Pane {
 
     /// What the control socket's threads need to read this pane and type into it.
     pub fn handle(&self) -> crate::ctl::Handle {
-        crate::ctl::Handle::new(self.term.clone(), self.notifier.0.clone(), self.child_pid)
+        crate::ctl::Handle::new(self.fit.clone())
     }
 
     pub fn window_size(&self) -> WindowSize {
-        window_size(self.size, self.cell)
+        self.fit.window_size()
+    }
+
+    #[cfg(test)]
+    pub fn fit_for_tests(&self) -> &Fit {
+        &self.fit
+    }
+
+    /// It is open on a phone, and has its size.
+    pub fn on_phone(&self) -> bool {
+        self.fit.phone().is_some()
+    }
+
+    /// The user is at this window again.
+    pub fn off_phone(&mut self) {
+        self.fit.to_window();
+        self.size = self.fit.now();
+    }
+
+    /// A frame begins: a phone may have changed the size since the last one.
+    pub fn new_frame(&mut self) {
+        self.size = self.fit.now();
     }
 
     pub fn resize(&mut self, size: GridSize, cell: egui::Vec2) {
-        if size == self.size && cell == self.cell {
-            return;
-        }
-        let below = if size.cols != self.size.cols { self.rows_below_prompt() } else { None };
-        self.size = size;
-        self.cell = cell;
-        self.status.set_size(window_size(size, cell));
-        self.term.lock().resize(size);
-        if let Some(r) = &self.ring {
-            r.lock().unwrap_or_else(|e| e.into_inner()).resized(size.cols, size.rows);
-        }
-        if let Some((n, rows)) = below {
-            self.room_for_prompt(n, rows);
-        }
-        self.notifier.on_resize(window_size(size, cell));
-    }
-
-    /// Bash waits at a prompt of one line, wrapped or not: which one, and how many rows under its first the cursor stands.
-    fn rows_below_prompt(&self) -> Option<(u64, i32)> {
-        let n = self.status.log().waiting()?;
-        if self.foreground() != ("bash".to_string(), true) {
-            return None;
-        }
-        let term = self.term.lock();
-        let (grid, last) = (term.grid(), term.grid().columns() - 1);
-        if term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) || grid.display_offset() != 0 {
-            return None;
-        }
-        let at = grid.cursor.point.line.0;
-        let p = crate::commands::prompts(&term, 0, grid.screen_lines() as i32, false).into_iter().rev().find(|p| p.n == n && p.col == 0)?;
-        use alacritty_terminal::index::{Column, Line};
-        let wraps = |l: i32| grid[Line(l)][Column(last)].flags.contains(alacritty_terminal::term::cell::Flags::WRAPLINE);
-        (at >= p.top && (p.top..at).all(wraps)).then_some((n, at - p.top))
-    }
-
-    /// Bash draws prompt `n` again when it hears of a new width, from as many rows above the cursor as there were in the old one
-    /// (`rows`): with fewer now it would write over the output above, with more it would leave its beginning there. So the
-    /// place is made as bash takes it to be: nothing from the prompt's first row on, and the cursor `rows` under that. On a full
-    /// screen what stands above goes up for it, into the scrollback.
-    fn room_for_prompt(&self, n: u64, rows: i32) {
-        let mut term = self.term.lock();
-        let lines = term.grid().screen_lines() as i32;
-        let Some(top) = crate::commands::prompts(&term, 0, lines, false).into_iter().rev().find(|p| p.n == n && p.col == 0).map(|p| p.top) else { return };
-        if rows >= lines {
-            return;
-        }
-        let up = (top + rows + 1 - lines).max(0);
-        let text = format!("\x1b[{};1H\x1b[J\x1b[{lines};1H{}\x1b[{};1H", top + 1, "\n".repeat(up as usize), top - up + rows + 1);
-        let mut proc: alacritty_terminal::vte::ansi::Processor = Default::default();
-        for &b in text.as_bytes() {
-            proc.advance(&mut *term, b);
-        }
-        if let Some(r) = &self.ring {
-            r.lock().unwrap_or_else(|e| e.into_inner()).append(text.as_bytes());
-        }
+        self.fit.window(size, cell);
+        self.size = self.fit.now();
     }
 
     pub fn shell_pid(&self) -> u32 {
@@ -761,14 +896,7 @@ impl Pane {
         if want.is_empty() {
             return;
         }
-        let mut found: Vec<(u64, String)> = {
-            let term = self.term.lock();
-            let bottom = term.grid().screen_lines() as i32;
-            let from = -(term.grid().history_size() as i32).min(2000);
-            // Enter has been printed once the cursor is under the line (the marks are read before the grid takes them).
-            let below = term.grid().cursor.point.line.0;
-            crate::commands::prompts(&term, from, bottom, false).iter().filter(|p| want.contains(&p.n) && below > p.end).filter_map(|p| Some((p.n, crate::commands::typed(&term, p)?))).collect()
-        };
+        let mut found = self.fit.commands(&want);
         // Its prompt is gone from the grid: the line as it was when Enter was pressed.
         if let Some((n, line)) = self.entered.borrow().as_ref().filter(|(n, _)| want.contains(n) && found.iter().all(|f| f.0 != *n)) {
             let term = self.term.lock();

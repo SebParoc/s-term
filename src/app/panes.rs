@@ -13,7 +13,7 @@ use crate::config::{CursorStyle, PaneHeaders};
 use crate::icons::{self, Icon};
 use crate::input;
 use crate::layout::{Divider, Orientation};
-use crate::pane::{GridSize, Press};
+use crate::pane::{GridSize, Pane, Press};
 use crate::render;
 use crate::theme::{lerp_color, lerp_rect};
 
@@ -72,6 +72,17 @@ fn pane_parts(r: Rect, header_h: f32) -> (Rect, Rect, Rect) {
 /// How long a pane's size must be the same before its program is told, when it changed several times in a row.
 const SETTLED: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// With a phone's size a pane may have more rows than there is room for. The ones with the cursor show, so this much of it is
+/// above `inner`.
+fn rows_above(pane: &Pane, inner: Rect, cell: egui::Vec2) -> f32 {
+    let fits = grid_of(inner, cell).rows;
+    if !pane.on_phone() || pane.size.rows <= fits {
+        return 0.0;
+    }
+    let row = pane.term.lock().grid().cursor.point.line.0.max(0) as usize;
+    (row + 1).saturating_sub(fits) as f32 * cell.y
+}
+
 /// How many cells fit in `inner`.
 fn grid_of(inner: Rect, cell: egui::Vec2) -> GridSize {
     GridSize { cols: ((inner.width() / cell.x).floor() as usize).max(2), rows: ((inner.height() / cell.y).floor() as usize).max(1) }
@@ -90,7 +101,8 @@ impl STerm {
     /// Where pane `id`'s text is on screen: what it has under its header, and where the first cell begins.
     pub(super) fn text_place(&self, id: crate::pane::PaneId, ppp: f32) -> Option<(Rect, Pos2)> {
         let (_, body, inner) = pane_parts(*self.anim_rects.get(&id)?, self.stage.header);
-        Some((body, pos2((inner.min.x * ppp).round() / ppp, (inner.min.y * ppp).round() / ppp)))
+        let above = self.panes.get(&id).map_or(0.0, |p| rows_above(p, inner, self.cell));
+        Some((body, pos2((inner.min.x * ppp).round() / ppp, (inner.min.y * ppp).round() / ppp - above)))
     }
 
     /// How many cells pane `id` will have in a tab laid out as `root`, before it is drawn there for the first time.
@@ -285,7 +297,7 @@ impl STerm {
             pane.marks.read(&pane.term.lock(), pane.output, newest, false);
 
             let (header, body, inner) = pane_parts(r, header_h);
-            let origin = snap_px(inner.min);
+            let origin = snap_px(inner.min) - vec2(0.0, rows_above(pane, inner, cell));
 
             // ---- mouse
             let resp = ui.interact(r, Id::new(("s-term-pane", id)), CLICK_DRAG);
@@ -662,6 +674,15 @@ impl STerm {
             let place = super::blocks::Place { id, origin, cell, body, right: body.max.x - 12.0, font: self.config.font_size };
             if let Some(a) = super::blocks::paint(ui, &self.look, &place, &strips) {
                 block = Some((id, a));
+            }
+            // It has a phone's size while it is open there: why it is so narrow, and the way back.
+            if pane.on_phone() {
+                let y = body.max.y - if offset > 0 { 42.0 } else { 18.0 };
+                let grid = format!("Open on your phone, {} × {}. Take it back", size.cols, size.rows);
+                if super::blocks::word(ui, &self.look, pos2(body.max.x - 16.0, y), &grid, "Gives it this window's size again. Typing here does too", egui::Id::new(("s-term-on-phone", id))).1 {
+                    pane.off_phone();
+                    ctx.request_repaint();
+                }
             }
             // Scrolled back: how much is below, and the way there.
             if offset > 0 && super::blocks::word(ui, &self.look, pos2(body.max.x - 16.0, body.max.y - 18.0), &format!("↓ {offset} more line{}", if offset == 1 { "" } else { "s" }), "Back to the end", egui::Id::new(("s-term-to-end", id))).1 {

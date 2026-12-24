@@ -18,9 +18,12 @@ What differs from 0.24.2:
 - `src/grid/resize.rs`: rows that a narrower window adds on the screen use up the blank rows below the cursor before anything goes
   into the scrollback, and a wider one gives them back while a blank row is left there, so the screen's top stays where it is
   (tested in `src/commands.rs`).
+- `src/grid/mod.rs`: `Grid::scrolled` is new: how many lines went up past the screen's top, so that `src/phone.rs` can give each line
+  a number that stays (a full history has no other sign of having moved).
 - The crate's `tests` folder (46 MB of recordings) and the test that reads it aren't here.
 
 Flags are left as they are: their two letters are a cell wide each, and S-term draws one picture over both (`src/render.rs`).
 
 S-term's `src/emoji.rs` tests what is in the cells after such a sequence. To update: take the new version's `src`, put
-`continues_emoji` with its use, the lines in `set_hyperlink` and the change in `src/grid/resize.rs` back, and run those tests.
+`continues_emoji` with its use, the lines in `set_hyperlink`, the change in `src/grid/resize.rs` and `Grid::scrolled` back, and run
+those tests.

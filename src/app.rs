@@ -43,6 +43,8 @@ mod setup;
 mod stage;
 mod start;
 
+pub(crate) use ident::{agent_name, command_line};
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -228,6 +230,8 @@ pub struct STerm {
     used: Vec<PaneId>,
     /// The question that was answered last from its card, in which pane and when.
     answered: Option<(PaneId, crate::ctl::Menu, std::time::Instant)>,
+    /// The projects a phone offers for a new pane, and when they were looked up.
+    phone_folders: (Option<Instant>, Vec<PathBuf>),
     /// The primary selection: set by selecting in a pane, pasted by middle-click and Shift+Insert.
     primary: crate::primary::Primary,
     /// The pane last told it has the keyboard (focus reporting, mode 1004); None while the window hasn't it.
@@ -363,6 +367,7 @@ impl STerm {
             hints: Default::default(),
             used: Vec::new(),
             answered: None,
+            phone_folders: (None, Vec::new()),
             primary: crate::primary::Primary::new(ctx.clone(), {
                 use raw_window_handle::HasDisplayHandle;
                 cc.display_handle().ok().map(|d| d.as_raw())
@@ -387,6 +392,7 @@ impl STerm {
             app.sidebar.toggle();
         }
         app.sync_desk();
+        app.peers.door.set_maker(crate::phone::Maker { tx: app.tx.clone(), ctx: ctx.clone(), desk: app.desk.clone(), hold: app.devshot.is_none() });
         if !app.config.setup_done && app.devshot.is_none() {
             app.setup = Some(Default::default());
         }
@@ -539,7 +545,7 @@ impl STerm {
                 let (state, wait, unseen) = s.as_ref().map_or((None, None, false), |s| (Some(s.state), s.wait, s.unseen));
                 let msg = s.and_then(|s| s.msg);
                 // What its question offers, read off the screen only while it says it waits.
-                let menu = (state == Some(crate::status::State::Blocked)).then(|| crate::ctl::menu(&crate::pane::lines_from(&p.term.lock(), 0))).flatten();
+                let menu = (state == Some(crate::status::State::Blocked)).then(|| crate::ctl::on_screen(&p.term.lock())).flatten();
                 // Its colour: one no agent here or in another window wears yet, when there is one.
                 let others = self.peers.others();
                 let (hue, name) = (Some(self.idents.slot(id, others.iter().filter_map(|a| a.hue))), given.unwrap_or_else(|| ident::agent_name(tool, &p.title)));
@@ -561,6 +567,33 @@ impl STerm {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
         }
+    }
+
+    /// Panes opened from the phone get a tab each. The one in view stays.
+    fn phone_made(&mut self) {
+        for (id, pane) in self.peers.door.made() {
+            self.add_pane(id, pane);
+            self.tabs.push(Tab { id, root: Node::Leaf(id), focus: id, zoomed: None, broadcast: false, custom_title: None });
+        }
+    }
+
+    /// What a phone's list calls the panes, and the folders it offers for a new one.
+    fn tell_phone(&mut self) {
+        let mut panes = Vec::new();
+        for t in &self.tabs {
+            let mut leaves = Vec::new();
+            t.root.leaves(&mut leaves);
+            for id in leaves {
+                let given = self.idents.given_name(t, id);
+                let (name, agent) = self.idents.by_pane.get(&id).map_or((String::new(), false), |w| (w.name.clone(), w.tool.is_some()));
+                let hue = agent.then(|| self.idents.slot(id, []));
+                panes.push((id, crate::phone::Named { given: given.is_some(), name: given.unwrap_or(name), hue }));
+            }
+        }
+        if self.phone_folders.0.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
+            self.phone_folders = (Some(Instant::now()), self.recent_roots());
+        }
+        self.peers.door.tell(panes, self.phone_folders.1.clone());
     }
 
     fn new_tab(&mut self) {
@@ -732,7 +765,8 @@ impl STerm {
             targets.push(tab.focus);
         }
         for id in targets {
-            if let Some(p) = self.panes.get(&id) {
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.off_phone();
                 p.term.lock().scroll_display(Scroll::Bottom);
                 p.write(bytes.clone());
             }
@@ -1885,6 +1919,9 @@ impl eframe::App for STerm {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // No phone changes a pane's size while it is drawn.
+        let _drawn = crate::phone::frame();
+        self.panes.values_mut().for_each(Pane::new_frame);
         self.font_fallbacks(ctx);
         self.follow_config_file();
         self.apply_config(ctx);
@@ -1896,6 +1933,7 @@ impl eframe::App for STerm {
         self.handle_keyboard(ctx);
         self.close_requested(ctx);
         self.wheel_zoom(ctx);
+        self.phone_made();
         if self.tabs.is_empty() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
@@ -1910,6 +1948,7 @@ impl eframe::App for STerm {
             if !self.devshot.as_ref().is_some_and(|d| d.agents().is_some()) {
                 self.track_agents();
             }
+            self.tell_phone();
             self.poll_pane_activity(ctx);
         }
         if ctx.input(|i| i.focused) && !self.unseen() {

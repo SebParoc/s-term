@@ -762,6 +762,8 @@ pub struct Shared {
     again: Mutex<Option<Instant>>,
     /// The pictures programs showed in it.
     pictures: crate::graphics::Pictures,
+    /// Rung when the program printed something, for a phone that shows the pane (`phone.rs`).
+    pub bell: crate::phone::Bell,
 }
 
 /// What to slip into the output after something found in it.
@@ -795,6 +797,7 @@ impl Shared {
             log: Mutex::default(),
             again: Mutex::default(),
             pictures: Default::default(),
+            bell: Default::default(),
         })
     }
 
@@ -847,6 +850,11 @@ impl Shared {
     /// Writes to the program from the I/O thread (answers to its queries). False before the event loop exists.
     pub fn write(&self, bytes: &[u8]) -> bool {
         self.replaying() || self.reply.get().is_some_and(|s| s.send(Msg::Input(bytes.to_vec().into())).is_ok())
+    }
+
+    /// The pane's title as its program last set it, also in a window that isn't drawn.
+    pub fn title(&self) -> String {
+        self.title.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_title(&self, title: &str) {
